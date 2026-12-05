@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use chariox_relay::protocol::RelayIceServer;
 use chariox_relay::turn::{
     self, long_term_key, parse_attrs, parse_stun_header, StunBuilder, ATTR_LIFETIME, ATTR_NONCE,
-    ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS,
-    MSG_ALLOCATE_ERROR, MSG_ALLOCATE_REQUEST, MSG_ALLOCATE_SUCCESS,
-    MSG_CREATE_PERMISSION_ERROR, MSG_CREATE_PERMISSION_REQUEST, MSG_CREATE_PERMISSION_SUCCESS,
-    MSG_DATA_INDICATION, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST, MSG_REFRESH_SUCCESS, TURN_REALM,
+    ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS, MSG_ALLOCATE_ERROR,
+    MSG_ALLOCATE_REQUEST, MSG_ALLOCATE_SUCCESS, MSG_CREATE_PERMISSION_ERROR,
+    MSG_CREATE_PERMISSION_REQUEST, MSG_CREATE_PERMISSION_SUCCESS, MSG_DATA_INDICATION,
+    MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST, MSG_REFRESH_SUCCESS, TURN_REALM,
 };
 use rand::RngCore;
 use tokio::net::UdpSocket;
@@ -40,8 +40,6 @@ pub(crate) struct TurnClient {
     local_addr: SocketAddr,
     server_addr: SocketAddr,
     relayed_addr: SocketAddr,
-    #[allow(dead_code)]
-    mapped_addr: Option<SocketAddr>,
     username: String,
     realm: String,
     nonce: String,
@@ -146,11 +144,6 @@ impl TurnClient {
 
     pub(crate) fn relayed_addr(&self) -> SocketAddr {
         self.relayed_addr
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn mapped_addr(&self) -> Option<SocketAddr> {
-        self.mapped_addr
     }
 
     pub(crate) fn server_addr(&self) -> SocketAddr {
@@ -447,17 +440,24 @@ async fn allocate_one(
     req1.add_attr(ATTR_REQUESTED_TRANSPORT, &[PROTO_UDP, 0, 0, 0]);
     let pkt1 = req1.finish();
 
-    let (realm, nonce) = send_and_wait(&socket, server_addr, &pkt1, tx1, deadline, |kind, body, tx| {
-        if kind == MSG_ALLOCATE_ERROR {
-            let attrs = parse_attrs(body, tx);
-            if attrs.error_code == Some(401) {
-                let realm = attrs.realm.unwrap_or(TURN_REALM).to_string();
-                let nonce = attrs.nonce?.to_string();
-                return Some((realm, nonce));
+    let (realm, nonce) = send_and_wait(
+        &socket,
+        server_addr,
+        &pkt1,
+        tx1,
+        deadline,
+        |kind, body, tx| {
+            if kind == MSG_ALLOCATE_ERROR {
+                let attrs = parse_attrs(body, tx);
+                if attrs.error_code == Some(401) {
+                    let realm = attrs.realm.unwrap_or(TURN_REALM).to_string();
+                    let nonce = attrs.nonce?.to_string();
+                    return Some((realm, nonce));
+                }
             }
-        }
-        None
-    })
+            None
+        },
+    )
     .await?;
 
     // Step 2: Authenticated Allocate with long-term key
@@ -472,24 +472,29 @@ async fn allocate_one(
     req2.add_attr(ATTR_NONCE, nonce.as_bytes());
     let pkt2 = req2.finish_signed(&key);
 
-    let (relayed_addr, mapped_addr, lifetime_secs) =
-        send_and_wait(&socket, server_addr, &pkt2, tx2, deadline, |kind, body, tx| {
+    let (relayed_addr, lifetime_secs) = send_and_wait(
+        &socket,
+        server_addr,
+        &pkt2,
+        tx2,
+        deadline,
+        |kind, body, tx| {
             if kind == MSG_ALLOCATE_SUCCESS {
                 let attrs = parse_attrs(body, tx);
                 let relayed = attrs.relayed_addr?;
                 let lifetime = attrs.lifetime.unwrap_or(DEFAULT_LIFETIME_SECS);
-                return Some((relayed, attrs.mapped_addr, lifetime));
+                return Some((relayed, lifetime));
             }
             None
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     Some(TurnClient {
         socket,
         local_addr,
         server_addr,
         relayed_addr,
-        mapped_addr,
         username: username.to_string(),
         realm,
         nonce,
@@ -655,7 +660,6 @@ mod tests {
             local_addr,
             server_addr,
             relayed_addr: server_addr,
-            mapped_addr: None,
             username: "u1".to_string(),
             realm: TURN_REALM.to_string(),
             nonce: "expired-nonce-1".to_string(),
@@ -731,7 +735,6 @@ mod tests {
             local_addr,
             server_addr,
             relayed_addr: server_addr,
-            mapped_addr: None,
             username: "u-rel".to_string(),
             realm: TURN_REALM.to_string(),
             nonce: "stale-close-nonce".to_string(),
@@ -779,7 +782,10 @@ mod tests {
             assert_eq!(a3.nonce, Some("fresh-close-nonce"));
             let mut ok = StunBuilder::new(MSG_REFRESH_SUCCESS, tx3);
             ok.add_u32(ATTR_LIFETIME, 0);
-            mock_server.send_to(&ok.finish_signed(&key), from3).await.unwrap();
+            mock_server
+                .send_to(&ok.finish_signed(&key), from3)
+                .await
+                .unwrap();
         });
 
         let released = tc.close_allocation(Duration::from_millis(800)).await;
@@ -787,7 +793,10 @@ mod tests {
             .await
             .expect("mock TURN server task timed out")
             .unwrap();
-        assert!(released, "close_allocation must confirm RefreshSuccess after drop + 438");
+        assert!(
+            released,
+            "close_allocation must confirm RefreshSuccess after drop + 438"
+        );
         assert_eq!(tc.nonce, "fresh-close-nonce");
     }
 
@@ -803,7 +812,6 @@ mod tests {
             local_addr,
             server_addr,
             relayed_addr: server_addr,
-            mapped_addr: None,
             username: "u-dly".to_string(),
             realm: TURN_REALM.to_string(),
             nonce: "stale-delayed-nonce".to_string(),
@@ -834,7 +842,10 @@ mod tests {
                 .unwrap();
             let (k2, tx2, _) = parse_stun_header(&buf[..n2]).unwrap();
             assert_eq!(k2, MSG_REFRESH_REQUEST);
-            assert_eq!(tx2, tx1, "timeout retransmit must keep the same transaction id");
+            assert_eq!(
+                tx2, tx1,
+                "timeout retransmit must keep the same transaction id"
+            );
 
             // Now deliver the delayed 438 Stale Nonce replying to tx1 during attempt 2's wait!
             let err_438 = build_438(MSG_REFRESH_ERROR, tx1, "fresh-delayed-nonce");
@@ -848,13 +859,19 @@ mod tests {
                 .unwrap();
             let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
             assert_eq!(k3, MSG_REFRESH_REQUEST);
-            assert_ne!(tx3, tx1, "fresh-nonce retry after 438 must use a new transaction id");
+            assert_ne!(
+                tx3, tx1,
+                "fresh-nonce retry after 438 must use a new transaction id"
+            );
             let a3 = parse_attrs(body3, &tx3);
             assert_eq!(a3.lifetime, Some(0));
             assert_eq!(a3.nonce, Some("fresh-delayed-nonce"));
             let mut ok = StunBuilder::new(MSG_REFRESH_SUCCESS, tx3);
             ok.add_u32(ATTR_LIFETIME, 0);
-            mock_server.send_to(&ok.finish_signed(&key), from3).await.unwrap();
+            mock_server
+                .send_to(&ok.finish_signed(&key), from3)
+                .await
+                .unwrap();
         });
 
         let released = tc.close_allocation(Duration::from_millis(500)).await;
@@ -862,7 +879,10 @@ mod tests {
             .await
             .expect("mock TURN server task timed out")
             .unwrap();
-        assert!(released, "delayed 438 reply arriving during retransmit must succeed within budget");
+        assert!(
+            released,
+            "delayed 438 reply arriving during retransmit must succeed within budget"
+        );
         assert_eq!(tc.nonce, "fresh-delayed-nonce");
     }
 
@@ -916,7 +936,10 @@ mod tests {
         req.add_attr(ATTR_USERNAME, tc.username.as_bytes());
         req.add_attr(ATTR_REALM, tc.realm.as_bytes());
         req.add_attr(ATTR_NONCE, tc.nonce.as_bytes());
-        tc.socket.send_to(&req.finish_signed(&tc.key), server_addr).await.unwrap();
+        tc.socket
+            .send_to(&req.finish_signed(&tc.key), server_addr)
+            .await
+            .unwrap();
         let mut buf = [0_u8; 1024];
         let (n, _) = timeout(Duration::from_secs(1), tc.socket.recv_from(&mut buf))
             .await

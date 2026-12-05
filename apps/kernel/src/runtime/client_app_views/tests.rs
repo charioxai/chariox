@@ -519,6 +519,7 @@ async fn client_app_views_open_closes_during_preparing_update_and_reopens_after_
     assert!(matches!(
         views.handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Open {
                 installation_id: "installed".into()
@@ -539,6 +540,7 @@ async fn client_app_views_open_closes_during_preparing_update_and_reopens_after_
     views
         .handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Close {
                 view_id: opened.view_id,
@@ -548,6 +550,7 @@ async fn client_app_views_open_closes_during_preparing_update_and_reopens_after_
     views
         .handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Close {
                 view_id: reopened.view_id,
@@ -573,7 +576,7 @@ async fn opportunistic_expiry_sweep_unregisters_expired_view_and_closing_view_un
 
     // Expire `expired_view` before its timer fires, then open a second view which sweeps it.
     {
-        let mut registry = views.views.lock().unwrap();
+        let mut registry = views.deliveries.lock().unwrap();
         Arc::get_mut(registry.get_mut(&expired_view.view_id).unwrap())
             .unwrap()
             .expires = Instant::now() - Duration::from_secs(1);
@@ -595,6 +598,7 @@ async fn opportunistic_expiry_sweep_unregisters_expired_view_and_closing_view_un
     views
         .handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Close {
                 view_id: live_view.view_id,
@@ -617,6 +621,7 @@ async fn open_durable_surfaces_storage_failure_and_open_or_held_resumes_after_ab
     assert!(matches!(
         broken_views.handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Open {
                 installation_id: "installed".into()
@@ -693,6 +698,7 @@ async fn staged_generation_skip_recovery_join_request_scoped_abort_and_store_reo
     assert!(matches!(
         recoverable.handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Open {
                 installation_id: "installed".into()
@@ -704,6 +710,7 @@ async fn staged_generation_skip_recovery_join_request_scoped_abort_and_store_reo
     let opened = recoverable
         .handle(
             &store,
+            &test_vault_config(),
             "alice",
             Request::Open {
                 installation_id: "installed".into(),
@@ -1089,6 +1096,7 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
         .abort_handoff_for_token("alice", "installed", token, "test_cleanup")
         .unwrap()
         .is_some());
+}
 
 struct CapabilityIsolationEnvGuard {
     prev_iso: Option<std::ffi::OsString>,

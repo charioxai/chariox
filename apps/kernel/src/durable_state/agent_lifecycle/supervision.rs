@@ -222,6 +222,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         agent: parent.clone(),
                         sequence,
                         handled: true,
+                        reader: None,
                         now,
                     },
                 )?;

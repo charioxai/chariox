@@ -200,7 +200,8 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
         flags: [],
         labels: [],
       });
-      assert.equal(preservedId, 'msg-bill-1');
+      assert.equal(preservedId.id, 'msg-bill-1');
+      assert.equal(preservedId.inserted, false);
       assert.deepEqual(db.getMessageById('msg-bill-1').labels, ['Billing']);
       assert.equal(actions.mailLabel({ messageIds: ['msg-nonexistent'], add: ['X'] }).undoToken, null);
 

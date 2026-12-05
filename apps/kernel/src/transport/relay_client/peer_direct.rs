@@ -18,11 +18,11 @@ use chariox_relay::protocol::{
 use chariox_relay::stun;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
-use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tokio::time::timeout;
@@ -187,7 +187,10 @@ impl Drop for DedupInFlightGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             if let Ok(mut guard) = self.manager.inner.lock() {
-                if matches!(guard.request_dedup.get(&self.key), Some(PeerDedupEntry::InFlight(_))) {
+                if matches!(
+                    guard.request_dedup.get(&self.key),
+                    Some(PeerDedupEntry::InFlight(_))
+                ) {
                     guard.request_dedup.remove(&self.key);
                 }
             }
@@ -331,11 +334,7 @@ impl PeerDirectManager {
 
 impl std::fmt::Debug for PeerDirectManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self
-            .inner
-            .lock()
-            .map(|g| g.links.len())
-            .unwrap_or(0);
+        let count = self.inner.lock().map(|g| g.links.len()).unwrap_or(0);
         f.debug_struct("PeerDirectManager")
             .field("active_links", &count)
             .finish()
@@ -476,13 +475,7 @@ impl PeerDirectManager {
         peer_public_key: String,
     ) {
         let result = self
-            .dial_peer_direct_inner(
-                router,
-                &config,
-                &state,
-                &peer_daemon_id,
-                &peer_public_key,
-            )
+            .dial_peer_direct_inner(router, &config, &state, &peer_daemon_id, &peer_public_key)
             .await;
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,18 +522,19 @@ impl PeerDirectManager {
             daemon_alias: None,
         };
         let rpc_start = Instant::now();
-        let response = super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-            config,
-            state,
-            target.clone(),
-            peer_public_key,
-            RelayPeerRequest::PeerDirectConnect {
-                offer: pending.offer_sdp().to_string(),
-            },
-            Duration::from_secs(8),
-        )
-        .await
-        .map_err(|e| (e.to_string(), PEER_DIRECT_COOLDOWN))?;
+        let response =
+            super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                config,
+                state,
+                target.clone(),
+                peer_public_key,
+                RelayPeerRequest::PeerDirectConnect {
+                    offer: pending.offer_sdp().to_string(),
+                },
+                Duration::from_secs(8),
+            )
+            .await
+            .map_err(|e| (e.to_string(), PEER_DIRECT_COOLDOWN))?;
         let connect_relay_rtt_ms = rpc_start.elapsed().as_secs_f64() * 1000.0;
 
         let RelayPeerResponse::PeerDirectConnectIssued {
@@ -571,20 +565,41 @@ impl PeerDirectManager {
         // Mutual kernel-key proof handshake
         let challenge_raw = timeout(HANDSHAKE_TIMEOUT, handle.incoming_rx.recv())
             .await
-            .map_err(|_| ("peer direct handshake timed out".to_string(), PEER_DIRECT_COOLDOWN))?
-            .ok_or_else(|| ("peer direct channel closed before challenge".to_string(), PEER_DIRECT_COOLDOWN))?;
-        let challenge_frame: PeerDirectWireFrame = serde_json::from_str(&challenge_raw)
-            .map_err(|_| ("invalid peer challenge frame".to_string(), PEER_DIRECT_COOLDOWN))?;
+            .map_err(|_| {
+                (
+                    "peer direct handshake timed out".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    "peer direct channel closed before challenge".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?;
+        let challenge_frame: PeerDirectWireFrame =
+            serde_json::from_str(&challenge_raw).map_err(|_| {
+                (
+                    "invalid peer challenge frame".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?;
         let PeerDirectWireFrame::PeerChallenge {
             kernel_id: ch_kernel_id,
             endpoint_epoch: ch_epoch,
             challenge,
         } = challenge_frame
         else {
-            return Err(("expected peer_challenge frame".to_string(), PEER_DIRECT_COOLDOWN));
+            return Err((
+                "expected peer_challenge frame".to_string(),
+                PEER_DIRECT_COOLDOWN,
+            ));
         };
         if ch_kernel_id != peer_daemon_id || ch_epoch != endpoint_epoch {
-            return Err(("peer challenge identity mismatch".to_string(), PEER_DIRECT_COOLDOWN));
+            return Err((
+                "peer challenge identity mismatch".to_string(),
+                PEER_DIRECT_COOLDOWN,
+            ));
         }
 
         let self_daemon_id = config.daemon_id.clone();
@@ -613,27 +628,56 @@ impl PeerDirectManager {
 
         let connected_raw = timeout(HANDSHAKE_TIMEOUT, handle.incoming_rx.recv())
             .await
-            .map_err(|_| ("peer direct connected timeout".to_string(), PEER_DIRECT_COOLDOWN))?
-            .ok_or_else(|| ("peer direct channel closed before connected".to_string(), PEER_DIRECT_COOLDOWN))?;
-        let connected_frame: PeerDirectWireFrame = serde_json::from_str(&connected_raw)
-            .map_err(|_| ("invalid peer_connected frame".to_string(), PEER_DIRECT_COOLDOWN))?;
+            .map_err(|_| {
+                (
+                    "peer direct connected timeout".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    "peer direct channel closed before connected".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?;
+        let connected_frame: PeerDirectWireFrame =
+            serde_json::from_str(&connected_raw).map_err(|_| {
+                (
+                    "invalid peer_connected frame".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?;
         let PeerDirectWireFrame::PeerConnected {
             daemon_public_key,
             proof,
         } = connected_frame
         else {
-            return Err(("expected peer_connected frame".to_string(), PEER_DIRECT_COOLDOWN));
+            return Err((
+                "expected peer_connected frame".to_string(),
+                PEER_DIRECT_COOLDOWN,
+            ));
         };
         if daemon_public_key != peer_public_key || proof.sender_public_key != peer_public_key {
-            return Err(("peer_connected key mismatch".to_string(), PEER_DIRECT_COOLDOWN));
+            return Err((
+                "peer_connected key mismatch".to_string(),
+                PEER_DIRECT_COOLDOWN,
+            ));
         }
         let decrypted =
             relay_crypto::decrypt_payload_for_private_key(&config.relay_private_key, &proof)
                 .map_err(|e| (e.to_string(), PEER_DIRECT_COOLDOWN))?;
-        let confirmed: PeerConnectedProof = serde_json::from_slice(&decrypted.plaintext)
-            .map_err(|_| ("invalid peer_connected proof".to_string(), PEER_DIRECT_COOLDOWN))?;
+        let confirmed: PeerConnectedProof =
+            serde_json::from_slice(&decrypted.plaintext).map_err(|_| {
+                (
+                    "invalid peer_connected proof".to_string(),
+                    PEER_DIRECT_COOLDOWN,
+                )
+            })?;
         if confirmed.grant != grant || confirmed.challenge != challenge {
-            return Err(("peer_connected proof mismatch".to_string(), PEER_DIRECT_COOLDOWN));
+            return Err((
+                "peer_connected proof mismatch".to_string(),
+                PEER_DIRECT_COOLDOWN,
+            ));
         }
 
         // Brief settle window so ICE can finish promoting srflx over relayed when both exist.
@@ -642,18 +686,19 @@ impl PeerDirectManager {
         let direct_rtt_ms = handle.measure_rtt_ms(3).await;
         // Measure clean 1-RTT relay speed with PeerDirectRenew(sequence=1) so STUN setup never skews relay RTT.
         let renew_start = Instant::now();
-        let first_renew = super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-            config,
-            state,
-            target.clone(),
-            peer_public_key,
-            RelayPeerRequest::PeerDirectRenew {
-                grant: grant.clone(),
-                sequence: 1,
-            },
-            Duration::from_secs(5),
-        )
-        .await;
+        let first_renew =
+            super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                config,
+                state,
+                target.clone(),
+                peer_public_key,
+                RelayPeerRequest::PeerDirectRenew {
+                    grant: grant.clone(),
+                    sequence: 1,
+                },
+                Duration::from_secs(5),
+            )
+            .await;
         let relay_rtt_ms = match first_renew {
             Ok(RelayPeerResponse::PeerDirectLeaseRenewed { .. }) => {
                 renew_start.elapsed().as_secs_f64() * 1000.0
@@ -728,23 +773,25 @@ impl PeerDirectManager {
                 let seq = next_sequence;
                 next_sequence += 1;
                 let t0 = Instant::now();
-                let renewed = super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-                    &config_renew,
-                    &state_renew,
-                    target.clone(),
-                    &peer_pk_renew,
-                    RelayPeerRequest::PeerDirectRenew {
-                        grant: grant.clone(),
-                        sequence: seq,
-                    },
-                    Duration::from_secs(5),
-                )
-                .await;
+                let renewed =
+                    super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                        &config_renew,
+                        &state_renew,
+                        target.clone(),
+                        &peer_pk_renew,
+                        RelayPeerRequest::PeerDirectRenew {
+                            grant: grant.clone(),
+                            sequence: seq,
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await;
                 let relay_rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 match renewed {
-                    Ok(RelayPeerResponse::PeerDirectLeaseRenewed { next_sequence: ack_seq, .. })
-                        if ack_seq == seq + 1 =>
-                    {
+                    Ok(RelayPeerResponse::PeerDirectLeaseRenewed {
+                        next_sequence: ack_seq,
+                        ..
+                    }) if ack_seq == seq + 1 => {
                         // Skip speed-demotion probes while bulk requests are actively
                         // saturating the channel so self-induced SCTP queueing never
                         // triggers a false path demotion mid-copy.
@@ -804,125 +851,163 @@ impl PeerDirectManager {
         Box<dyn std::future::Future<Output = Result<RelayPeerResponse, RelayError>> + Send + 'a>,
     > {
         Box::pin(async move {
-        if offer_sdp.len() > 16 * 1024 {
-            return Err(relay_error("invalid_webrtc_offer", "peer WebRTC offer too large", false));
-        }
-        let offer = SdpOffer::from_sdp_string(offer_sdp)
-            .map_err(|_| relay_error("invalid_webrtc_offer", "invalid peer WebRTC offer SDP", false))?;
-        let mut interfaces = host_addresses();
-        if interfaces.is_empty() {
-            interfaces.push(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        }
-        let mut sockets = Vec::new();
-        let mut addresses = Vec::new();
-        for ip in interfaces {
-            if let Ok(socket) = UdpSocket::bind((ip, 0)).await {
-                if let Ok(addr) = socket.local_addr() {
-                    sockets.push(Arc::new(socket));
-                    addresses.push(addr);
-                }
+            if offer_sdp.len() > 16 * 1024 {
+                return Err(relay_error(
+                    "invalid_webrtc_offer",
+                    "peer WebRTC offer too large",
+                    false,
+                ));
             }
-        }
-        if sockets.is_empty() {
-            return Err(relay_error("direct_unavailable", "no UDP socket available for peer direct", true));
-        }
-        let config = router.relay_config_snapshot();
-        let stun_servers = resolve_relay_stun(&config).await;
-        let (ice_servers, relay_url) = {
-            let guard = state.read().await;
-            (guard.ice_servers.clone(), guard.connected_relay_url.clone())
-        };
-        let stun_fut = async {
-            let mut out = Vec::new();
-            if !stun_servers.is_empty() {
-                let lookups = sockets.iter().zip(addresses.iter()).filter_map(|(sock, base)| {
-                    let server = *stun_servers
-                        .iter()
-                        .find(|s| s.is_ipv4() == base.is_ipv4())?;
-                    Some(stun_lookup_quick(Arc::clone(sock), *base, server))
-                });
-                for res in futures_util::future::join_all(lookups).await.into_iter().flatten() {
-                    if res.0 != res.1 {
-                        out.push(res);
+            let offer = SdpOffer::from_sdp_string(offer_sdp).map_err(|_| {
+                relay_error(
+                    "invalid_webrtc_offer",
+                    "invalid peer WebRTC offer SDP",
+                    false,
+                )
+            })?;
+            let mut interfaces = host_addresses();
+            if interfaces.is_empty() {
+                interfaces.push(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            }
+            let mut sockets = Vec::new();
+            let mut addresses = Vec::new();
+            for ip in interfaces {
+                if let Ok(socket) = UdpSocket::bind((ip, 0)).await {
+                    if let Ok(addr) = socket.local_addr() {
+                        sockets.push(Arc::new(socket));
+                        addresses.push(addr);
                     }
                 }
             }
-            out
-        };
-        let turn_fut = async {
-            if ice_servers.is_empty() {
-                None
-            } else {
-                TurnClient::allocate(&ice_servers, relay_url.as_deref(), Duration::from_millis(600))
-                    .await
+            if sockets.is_empty() {
+                return Err(relay_error(
+                    "direct_unavailable",
+                    "no UDP socket available for peer direct",
+                    true,
+                ));
             }
-        };
-        let (reflexive, mut turn) = tokio::join!(stun_fut, turn_fut);
-        if let Some(ref mut tc) = turn {
-            tc.prime_permissions_from_sdp(offer_sdp).await;
-        }
-        let mut rtc = RtcConfig::new()
-            .set_crypto_provider(crypto_provider())
-            .build(Instant::now());
-        for addr in &addresses {
-            if let Ok(candidate) = Candidate::host(*addr, "udp") {
-                rtc.add_local_candidate(candidate);
-            }
-        }
-        for (mapped, base) in reflexive {
-            if let Ok(candidate) = Candidate::server_reflexive(mapped, base, "udp") {
-                rtc.add_local_candidate(candidate);
-            }
-        }
-        if let Some(ref tc) = turn {
-            if let Ok(candidate) = Candidate::relayed(tc.relayed_addr(), tc.local_addr(), "udp") {
-                rtc.add_local_candidate(candidate);
-            }
-        }
-        let answer = rtc
-            .sdp_api()
-            .accept_offer(offer)
-            .map_err(|_| relay_error("invalid_webrtc_offer", "peer offer has no usable data channel", false))?;
-
-        let now_ms = crate::session::unix_epoch_ms();
-        let expires_at_ms = now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS);
-        let grant_id = random_token();
-        let endpoint_epoch = random_token();
-        let pending_grant = PendingPeerGrant {
-            grant_id: grant_id.clone(),
-            peer_daemon_id: from_daemon_id.to_string(),
-            peer_public_key: requester_public_key.to_string(),
-            caller_identity,
-            endpoint_epoch: endpoint_epoch.clone(),
-            expires_at_ms,
-        };
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.grants.retain(|_, g| g.expires_at_ms > now_ms);
-            while guard.grants.len() >= MAX_OUTSTANDING_PEER_GRANTS {
-                if let Some(first) = guard.grants.keys().next().cloned() {
-                    guard.grants.remove(&first);
+            let config = router.relay_config_snapshot();
+            let stun_servers = resolve_relay_stun(&config).await;
+            let (ice_servers, relay_url) = {
+                let guard = state.read().await;
+                (guard.ice_servers.clone(), guard.connected_relay_url.clone())
+            };
+            let stun_fut = async {
+                let mut out = Vec::new();
+                if !stun_servers.is_empty() {
+                    let lookups =
+                        sockets
+                            .iter()
+                            .zip(addresses.iter())
+                            .filter_map(|(sock, base)| {
+                                let server = *stun_servers
+                                    .iter()
+                                    .find(|s| s.is_ipv4() == base.is_ipv4())?;
+                                Some(stun_lookup_quick(Arc::clone(sock), *base, server))
+                            });
+                    for res in futures_util::future::join_all(lookups)
+                        .await
+                        .into_iter()
+                        .flatten()
+                    {
+                        if res.0 != res.1 {
+                            out.push(res);
+                        }
+                    }
+                }
+                out
+            };
+            let turn_fut = async {
+                if ice_servers.is_empty() {
+                    None
                 } else {
-                    break;
+                    TurnClient::allocate(
+                        &ice_servers,
+                        relay_url.as_deref(),
+                        Duration::from_millis(600),
+                    )
+                    .await
+                }
+            };
+            let (reflexive, mut turn) = tokio::join!(stun_fut, turn_fut);
+            if let Some(ref mut tc) = turn {
+                tc.prime_permissions_from_sdp(offer_sdp).await;
+            }
+            let mut rtc = RtcConfig::new()
+                .set_crypto_provider(crypto_provider())
+                .build(Instant::now());
+            for addr in &addresses {
+                if let Ok(candidate) = Candidate::host(*addr, "udp") {
+                    rtc.add_local_candidate(candidate);
                 }
             }
-            guard.grants.insert(grant_id.clone(), pending_grant.clone());
-        }
+            for (mapped, base) in reflexive {
+                if let Ok(candidate) = Candidate::server_reflexive(mapped, base, "udp") {
+                    rtc.add_local_candidate(candidate);
+                }
+            }
+            if let Some(ref tc) = turn {
+                if let Ok(candidate) = Candidate::relayed(tc.relayed_addr(), tc.local_addr(), "udp")
+                {
+                    rtc.add_local_candidate(candidate);
+                }
+            }
+            let answer = rtc.sdp_api().accept_offer(offer).map_err(|_| {
+                relay_error(
+                    "invalid_webrtc_offer",
+                    "peer offer has no usable data channel",
+                    false,
+                )
+            })?;
 
-        let self_kernel_id = router.relay_daemon_id();
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            run_peer_direct_responder(manager, router, state, rtc, sockets, turn, pending_grant).await;
-        });
+            let now_ms = crate::session::unix_epoch_ms();
+            let expires_at_ms = now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS);
+            let grant_id = random_token();
+            let endpoint_epoch = random_token();
+            let pending_grant = PendingPeerGrant {
+                grant_id: grant_id.clone(),
+                peer_daemon_id: from_daemon_id.to_string(),
+                peer_public_key: requester_public_key.to_string(),
+                caller_identity,
+                endpoint_epoch: endpoint_epoch.clone(),
+                expires_at_ms,
+            };
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.grants.retain(|_, g| g.expires_at_ms > now_ms);
+                while guard.grants.len() >= MAX_OUTSTANDING_PEER_GRANTS {
+                    if let Some(first) = guard.grants.keys().next().cloned() {
+                        guard.grants.remove(&first);
+                    } else {
+                        break;
+                    }
+                }
+                guard.grants.insert(grant_id.clone(), pending_grant.clone());
+            }
 
-        Ok(RelayPeerResponse::PeerDirectConnectIssued {
-            answer: answer.to_sdp_string(),
-            grant: grant_id,
-            kernel_id: self_kernel_id,
-            endpoint_epoch,
-            expires_at_ms,
-            expires_in_ms: PEER_DIRECT_GRANT_TTL_MS,
-        })
+            let self_kernel_id = router.relay_daemon_id();
+            let manager = Arc::clone(self);
+            tokio::spawn(async move {
+                run_peer_direct_responder(
+                    manager,
+                    router,
+                    state,
+                    rtc,
+                    sockets,
+                    turn,
+                    pending_grant,
+                )
+                .await;
+            });
+
+            Ok(RelayPeerResponse::PeerDirectConnectIssued {
+                answer: answer.to_sdp_string(),
+                grant: grant_id,
+                kernel_id: self_kernel_id,
+                endpoint_epoch,
+                expires_at_ms,
+                expires_in_ms: PEER_DIRECT_GRANT_TTL_MS,
+            })
         })
     }
 
@@ -938,13 +1023,21 @@ impl PeerDirectManager {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.leases.retain(|_, l| l.expires_at_ms > now_ms);
         let Some(lease) = guard.leases.get_mut(grant_id) else {
-            return Err(relay_error("lease_unknown", "peer direct lease not found or expired", false));
+            return Err(relay_error(
+                "lease_unknown",
+                "peer direct lease not found or expired",
+                false,
+            ));
         };
         if lease.peer_daemon_id != from_daemon_id
             || lease.peer_public_key != requester_public_key
             || lease.next_sequence != sequence
         {
-            return Err(relay_error("lease_refused", "peer direct lease renewal refused", false));
+            return Err(relay_error(
+                "lease_refused",
+                "peer direct lease renewal refused",
+                false,
+            ));
         }
         lease.next_sequence = sequence.saturating_add(1);
         lease.expires_at_ms = now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS);
@@ -1003,7 +1096,11 @@ async fn run_peer_direct_responder(
         readers.push(tokio::spawn(async move {
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = s.recv_from(&mut buf).await {
-                if tx.send((buf[..len].to_vec(), src, dst, false)).await.is_err() {
+                if tx
+                    .send((buf[..len].to_vec(), src, dst, false))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1018,7 +1115,11 @@ async fn run_peer_direct_responder(
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = s.recv_from(&mut buf).await {
                 if src == server {
-                    if tx.send((buf[..len].to_vec(), src, relayed, true)).await.is_err() {
+                    if tx
+                        .send((buf[..len].to_vec(), src, relayed, true))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1093,7 +1194,10 @@ async fn run_peer_direct_responder(
         // Redeem single-use grant into active lease
         let redeemed = {
             let now_ms = crate::session::unix_epoch_ms();
-            let mut guard = manager_session.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = manager_session
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(g) = guard.grants.remove(&grant_for_session.grant_id) {
                 if g.expires_at_ms > now_ms {
                     guard.leases.insert(
@@ -1175,15 +1279,16 @@ async fn run_peer_direct_responder(
                     let identity = grant_for_session.caller_identity.clone();
                     let reply_tx = send_tx_session.clone();
                     tokio::spawn(async move {
-                        let outcome = Box::pin(super::peer_requests::handle_daemon_peer_request_inner(
-                            &router,
-                            &state,
-                            &from_id,
-                            identity,
-                            encrypted_request,
-                            true,
-                        ))
-                        .await;
+                        let outcome =
+                            Box::pin(super::peer_requests::handle_daemon_peer_request_inner(
+                                &router,
+                                &state,
+                                &from_id,
+                                identity,
+                                encrypted_request,
+                                true,
+                            ))
+                            .await;
                         let resp_frame = PeerDirectWireFrame::PeerResponse {
                             request_id,
                             encrypted_response: outcome.encrypted_response,
@@ -1284,13 +1389,15 @@ async fn run_peer_direct_responder(
                 Output::Transmit(transmit) => {
                     if let Some(ref mut tc) = turn {
                         if transmit.source == tc.relayed_addr() {
-                            tc.send_to_peer(transmit.destination, &transmit.contents).await;
+                            tc.send_to_peer(transmit.destination, &transmit.contents)
+                                .await;
                             continue;
                         }
                     }
-                    if let Some(sock) = sockets.iter().find(|s| {
-                        s.local_addr().is_ok_and(|a| a == transmit.source)
-                    }) {
+                    if let Some(sock) = sockets
+                        .iter()
+                        .find(|s| s.local_addr().is_ok_and(|a| a == transmit.source))
+                    {
                         let _ = sock.send_to(&transmit.contents, transmit.destination).await;
                     } else if let Some(sock) = sockets.iter().find(|s| {
                         s.local_addr()
@@ -1317,7 +1424,8 @@ async fn run_peer_direct_responder(
                     }
                     Event::ChannelData(data) if Some(data.id) == channel_id => {
                         last_heard = Instant::now();
-                        let Some((&kind, payload)) = data.data.split_first().filter(|_| data.binary)
+                        let Some((&kind, payload)) =
+                            data.data.split_first().filter(|_| data.binary)
                         else {
                             ended = true;
                             break;
@@ -1387,7 +1495,8 @@ async fn run_peer_direct_responder(
         if let Some(cid) = channel_id {
             if !write_blocked && !pending_frames.is_empty() {
                 if let Some(mut ch) = rtc.channel(cid) {
-                    let is_pong = pending_frames.front().and_then(|f| f.first()) == Some(&FRAME_PONG);
+                    let is_pong =
+                        pending_frames.front().and_then(|f| f.first()) == Some(&FRAME_PONG);
                     if is_pong || ch.buffered_amount() < SEND_BUFFER_HIGH {
                         continue;
                     }
@@ -1528,15 +1637,16 @@ async fn run_peer_direct_reader(
                     let identity = caller_identity.clone();
                     let reply_sender = sender.clone();
                     tokio::spawn(async move {
-                        let outcome = Box::pin(super::peer_requests::handle_daemon_peer_request_inner(
-                            &router,
-                            &state,
-                            &from_id,
-                            identity,
-                            encrypted_request,
-                            true,
-                        ))
-                        .await;
+                        let outcome =
+                            Box::pin(super::peer_requests::handle_daemon_peer_request_inner(
+                                &router,
+                                &state,
+                                &from_id,
+                                identity,
+                                encrypted_request,
+                                true,
+                            ))
+                            .await;
                         let resp_frame = PeerDirectWireFrame::PeerResponse {
                             request_id,
                             encrypted_response: outcome.encrypted_response,
@@ -1599,10 +1709,10 @@ async fn resolve_relay_stun(config: &DaemonConfig) -> Vec<SocketAddr> {
     let Some(relay_url) = config.relay_url.as_deref() else {
         return Vec::new();
     };
-    let Some(host) = url::Url::parse(relay_url).ok().and_then(|u| {
-        u.host_str()
-            .map(|h| h.trim_matches(['[', ']']).to_owned())
-    }) else {
+    let Some(host) = url::Url::parse(relay_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_owned()))
+    else {
         return Vec::new();
     };
     let port = std::env::var(super::local_browser::rtc::STUN_PORT_ENV)
@@ -1663,19 +1773,23 @@ mod tests {
         let k1 = key.clone();
         let e1 = Arc::clone(&executions);
         let first = tokio::spawn(async move {
-            m1.dedup_run_checked(k1, || async { Ok(()) }, || async move {
-                e1.fetch_add(1, Ordering::SeqCst);
-                let _ = release_rx.await;
-                RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: Some(EncryptedRelayPayload {
-                        sender_public_key: "pk-worker".into(),
-                        nonce: "resp-nonce".into(),
-                        ciphertext: "ok-once".into(),
-                    }),
-                    error: None,
-                }
-            })
+            m1.dedup_run_checked(
+                k1,
+                || async { Ok(()) },
+                || async move {
+                    e1.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.await;
+                    RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: Some(EncryptedRelayPayload {
+                            sender_public_key: "pk-worker".into(),
+                            nonce: "resp-nonce".into(),
+                            ciphertext: "ok-once".into(),
+                        }),
+                        error: None,
+                    }
+                },
+            )
             .await
         });
 
@@ -1685,10 +1799,14 @@ mod tests {
         let k2 = key.clone();
         let e2 = Arc::clone(&executions);
         let second = tokio::spawn(async move {
-            m2.dedup_run_checked(k2, || async { Ok(()) }, || async move {
-                e2.fetch_add(1, Ordering::SeqCst);
-                unreachable!("concurrent replay must coalesce onto in-flight execution")
-            })
+            m2.dedup_run_checked(
+                k2,
+                || async { Ok(()) },
+                || async move {
+                    e2.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("concurrent replay must coalesce onto in-flight execution")
+                },
+            )
             .await
         });
 
@@ -1697,24 +1815,34 @@ mod tests {
         let r2 = second.await.unwrap();
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(
-            r1.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            r1.encrypted_response
+                .as_ref()
+                .map(|p| p.ciphertext.as_str()),
             Some("ok-once")
         );
         assert_eq!(
-            r2.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            r2.encrypted_response
+                .as_ref()
+                .map(|p| p.ciphertext.as_str()),
             Some("ok-once")
         );
 
         // Post-completion relay fallback also returns cached outcome without re-executing
         let r3 = manager
-            .dedup_run_checked(key, || async { Ok(()) }, || async {
-                executions.fetch_add(1, Ordering::SeqCst);
-                unreachable!("completed replay must return cached outcome")
-            })
+            .dedup_run_checked(
+                key,
+                || async { Ok(()) },
+                || async {
+                    executions.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("completed replay must return cached outcome")
+                },
+            )
             .await;
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(
-            r3.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            r3.encrypted_response
+                .as_ref()
+                .map(|p| p.ciphertext.as_str()),
             Some("ok-once")
         );
     }
@@ -1746,21 +1874,36 @@ mod tests {
         let k3 = mk_key("n3");
 
         let r1 = manager
-            .dedup_run_checked_with_limit(k1.clone(), 2, || async { Ok(()) }, || async { mk_ok("ok-1") })
+            .dedup_run_checked_with_limit(
+                k1.clone(),
+                2,
+                || async { Ok(()) },
+                || async { mk_ok("ok-1") },
+            )
             .await;
         assert_eq!(r1.encrypted_response.unwrap().ciphertext, "ok-1");
         let r2 = manager
-            .dedup_run_checked_with_limit(k2.clone(), 2, || async { Ok(()) }, || async { mk_ok("ok-2") })
+            .dedup_run_checked_with_limit(
+                k2.clone(),
+                2,
+                || async { Ok(()) },
+                || async { mk_ok("ok-2") },
+            )
             .await;
         assert_eq!(r2.encrypted_response.unwrap().ciphertext, "ok-2");
 
         // 3rd distinct request hits capacity limit -> retryable backpressure, never executes and never evicts k1/k2
         let exec3 = AtomicUsize::new(0);
         let r3 = manager
-            .dedup_run_checked_with_limit(k3, 2, || async { Ok(()) }, || async {
-                exec3.fetch_add(1, Ordering::SeqCst);
-                mk_ok("should-not-run")
-            })
+            .dedup_run_checked_with_limit(
+                k3,
+                2,
+                || async { Ok(()) },
+                || async {
+                    exec3.fetch_add(1, Ordering::SeqCst);
+                    mk_ok("should-not-run")
+                },
+            )
             .await;
         assert_eq!(exec3.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1770,9 +1913,12 @@ mod tests {
 
         // Both k1 and k2 replay records MUST still be intact!
         let replay1 = manager
-            .dedup_run_checked_with_limit(k1, 2, || async { Ok(()) }, || async {
-                unreachable!("k1 record must not have been evicted")
-            })
+            .dedup_run_checked_with_limit(
+                k1,
+                2,
+                || async { Ok(()) },
+                || async { unreachable!("k1 record must not have been evicted") },
+            )
             .await;
         assert_eq!(replay1.encrypted_response.unwrap().ciphertext, "ok-1");
     }
@@ -1833,7 +1979,8 @@ mod tests {
         let k2 = key.clone();
         let c2 = auth_check.clone();
         let coalesced = tokio::spawn(async move {
-            m2.dedup_run_checked(k2, c2, || async { unreachable!() }).await
+            m2.dedup_run_checked(k2, c2, || async { unreachable!() })
+                .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         authorized.store(false, Ordering::SeqCst);

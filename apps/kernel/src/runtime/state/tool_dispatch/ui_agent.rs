@@ -189,7 +189,10 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let turn = self.ui_turn(auth_token)?;
         let action = match name {
-            INVOKE => arguments.get("action").and_then(Value::as_str).unwrap_or("-"),
+            INVOKE => arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("-"),
             POINT_TOOL => POINT,
             HIGHLIGHT_TOOL => HIGHLIGHT,
             _ => "-",
@@ -236,16 +239,24 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .turn_prompts_snapshot(run.session_id(), agent_id);
         let (state, sender) = match (active, next) {
-            (Some(active), _) if !stopping(&active) => (TurnState::Active(active.id().to_owned()), Some(active)),
+            (Some(active), _) if !stopping(&active) => {
+                (TurnState::Active(active.id().to_owned()), Some(active))
+            }
             // Only a Stop makes a turn stopping; its late calls are withdrawn.
             (Some(active), next) => (TurnState::Between, next.or(Some(active))),
             // No turn of the kernel's (a provider's own turn, say): reads still see the sender of the prompt queued next.
             (None, next) => (TurnState::None, next),
         };
-        let origin = sender.and_then(|prompt| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
+        let origin = sender.and_then(|prompt| {
+            self.ui_surfaces
+                .origin_client(prompt.source_attachment_id())
+        });
         let person = match &origin {
             Some(origin) => Some(origin.person.clone()),
-            None => self.owned.session_store.session_owner_user_id(run.session_id()),
+            None => self
+                .owned
+                .session_store
+                .session_owner_user_id(run.session_id()),
         };
         let actor = crate::session::EnvironmentActor::new(
             crate::session::agent_environment_actor_id(agent_id),
@@ -290,13 +301,15 @@ impl KernelRuntimeState {
             }
             CATALOG => {
                 let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                let registered = surfaces.registrations(&surfaces.resolve(&call.target, &audience)?)?;
+                let registered =
+                    surfaces.registrations(&surfaces.resolve(&call.target, &audience)?)?;
                 Ok(json!({"actions": registered}))
             }
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                let declared = declared_actions::find_declared(ui_surface::catalogue(), &call.action)
-                    .map_err(|error| refusal(error.code, error.message))?;
+                let declared =
+                    declared_actions::find_declared(ui_surface::catalogue(), &call.action)
+                        .map_err(|error| refusal(error.code, error.message))?;
                 declared_actions::check_input(declared, &call.input)
                     .map_err(|error| refusal(error.code, error.message))?;
                 let prompt = self.acting_turn(turn)?;
@@ -308,10 +321,14 @@ impl KernelRuntimeState {
                 {
                     return Err(refusal(
                         "action_not_registered",
-                        format!("that screen does not handle {:?}; read chariox.ui_catalog", call.action),
+                        format!(
+                            "that screen does not handle {:?}; read chariox.ui_catalog",
+                            call.action
+                        ),
                     ));
                 }
-                self.ui_call(turn, &prompt, &surface, &call.action, call.input).await
+                self.ui_call(turn, &prompt, &surface, &call.action, call.input)
+                    .await
             }
             POINT_TOOL => {
                 let call: PointArguments = serde_json::from_value(arguments).map_err(malformed)?;
@@ -325,8 +342,14 @@ impl KernelRuntimeState {
                     serde_json::from_value(arguments).map_err(malformed)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
-                self.ui_call(turn, &prompt, &surface, HIGHLIGHT, json!({"control": call.control}))
-                    .await
+                self.ui_call(
+                    turn,
+                    &prompt,
+                    &surface,
+                    HIGHLIGHT,
+                    json!({"control": call.control}),
+                )
+                .await
             }
         }
     }

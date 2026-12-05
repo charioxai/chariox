@@ -9,15 +9,12 @@
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
-    build_confirmation_interaction, format_confirmation_input, generate_confirmation_id,
-    resolve_confirmation_outcome, validate_confirmation_preview,
+    format_confirmation_input, resolve_confirmation_outcome,
     validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
     CONFIRMATION_TIMEOUT_SEC,
 };
-use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
 
-const CONFIRMATION_TIMEOUT_SEC: u64 = 300;
 /// What a backend's preview may hold, so a card stays readable whatever the App answers.
 const PREVIEW_MAX_ROWS: usize = 12;
 const PREVIEW_MAX_LABEL_CHARS: usize = 48;

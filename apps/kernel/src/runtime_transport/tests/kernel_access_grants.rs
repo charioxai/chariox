@@ -1044,14 +1044,12 @@ fn reaping_a_fixture_ends_a_job_still_in_its_group() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     let seconds = 400_000 + std::process::id() % 100_000;
-    let mut child = contained(
+    let mut child = spawn_contained(
         Command::new("sh")
             .arg("-c")
             .arg(format!("sleep {seconds} & exec sleep 600")),
         &root,
-    )
-    .spawn()
-    .unwrap();
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !crate::test_support::detached_sleeper_running(seconds) {
         assert!(std::time::Instant::now() < deadline, "the job should start");

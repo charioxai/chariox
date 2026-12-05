@@ -1003,9 +1003,8 @@ mod tests {
 
     #[test]
     fn b4_a_vanished_unit_recreates_instead_of_failing_domain_create() {
-        let (root, own) = service();
-        let parent = own.parent().unwrap();
-        let budget = Budget::create_under(parent).expect("budget");
+        let (root, runs) = fixture();
+        let budget = Budget::create_at(runs.clone());
         let first = Domain::create(&budget, "agent-1").expect("first domain");
         let first_unit = first.unit.path.clone();
         // External cleanup removes both the empty leaf and its now-empty unit

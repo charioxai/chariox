@@ -660,9 +660,7 @@ impl KernelRuntimeState {
             {
                 return Ok(());
             }
-            let (active_prompt, queued_prompts) =
-                owned.prompt_state_owner.state_parts(&session, agent);
-            owned.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+            owned.mirror_prompt_owner_agent_state(room, agent)?;
         }
         self.finalize_remote_prompt_cancellation_and_advance(
             room,

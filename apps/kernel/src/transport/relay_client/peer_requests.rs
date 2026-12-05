@@ -227,29 +227,35 @@ pub(super) async fn handle_daemon_peer_request_inner(
             }
         };
         return peer_direct
-            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
-                let result = router
-                    .runtime_state()
-                    .send_requested_provider_account_copy(
-                        stable_peer_daemon_id(from_daemon_id),
-                        &requester_public_key,
-                        identity,
-                        request,
-                    )
-                    .await;
-                let response = match result {
-                    Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Installed(
-                        receipt,
-                    )) => RelayPeerResponse::ProviderAccountCopyInstalled { receipt },
-                    Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Waiting(wait)) => {
-                        RelayPeerResponse::ProviderAccountCopyWaiting { wait }
-                    }
-                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                        code: map_relay_error(&error).code,
-                    },
-                };
-                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
-            })
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let result = router
+                        .runtime_state()
+                        .send_requested_provider_account_copy(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            request,
+                        )
+                        .await;
+                    let response = match result {
+                        Ok(
+                            crate::provider_account_copy::ProviderAccountCopyOutcome::Installed(
+                                receipt,
+                            ),
+                        ) => RelayPeerResponse::ProviderAccountCopyInstalled { receipt },
+                        Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Waiting(
+                            wait,
+                        )) => RelayPeerResponse::ProviderAccountCopyWaiting { wait },
+                        Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                            code: map_relay_error(&error).code,
+                        },
+                    };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
             .await;
     }
     if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
@@ -272,24 +278,28 @@ pub(super) async fn handle_daemon_peer_request_inner(
             }
         };
         return peer_direct
-            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
-                let result = router
-                    .runtime_state()
-                    .read_provider_account_copy_receipt(
-                        stable_peer_daemon_id(from_daemon_id),
-                        &requester_public_key,
-                        identity,
-                        binding,
-                    )
-                    .await;
-                let response = match result {
-                    Ok(response) => response,
-                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                        code: map_relay_error(&error).code,
-                    },
-                };
-                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
-            })
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let result = router
+                        .runtime_state()
+                        .read_provider_account_copy_receipt(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            binding,
+                        )
+                        .await;
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                            code: map_relay_error(&error).code,
+                        },
+                    };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
             .await;
     }
     if let RelayPeerRequest::InstallProviderAccountCopy {
@@ -317,26 +327,30 @@ pub(super) async fn handle_daemon_peer_request_inner(
             }
         };
         return peer_direct
-            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
-                let result = router
-                    .runtime_state()
-                    .install_provider_account_copy(
-                        stable_peer_daemon_id(from_daemon_id),
-                        &requester_public_key,
-                        identity,
-                        binding,
-                        credential,
-                        resume_after_unlock,
-                    )
-                    .await;
-                let response = match result {
-                    Ok(response) => response,
-                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                        code: map_relay_error(&error).code,
-                    },
-                };
-                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
-            })
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let result = router
+                        .runtime_state()
+                        .install_provider_account_copy(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            binding,
+                            credential,
+                            resume_after_unlock,
+                        )
+                        .await;
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                            code: map_relay_error(&error).code,
+                        },
+                    };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
             .await;
     }
     let disposable_home_caller =
@@ -771,7 +785,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
     );
     let recheck_lease_target = if matches!(
         &request,
-        RelayPeerRequest::DestroyLeasedAgent { .. } | RelayPeerRequest::DestroyExecutionLease { .. }
+        RelayPeerRequest::DestroyLeasedAgent { .. }
+            | RelayPeerRequest::DestroyExecutionLease { .. }
     ) {
         None
     } else {
@@ -825,20 +840,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
     };
     peer_direct
         .dedup_run_checked(dedup_key, recheck_auth, || async {
-    let router = match peer_router.authorize_forwarded_peer_request(&request).await {
-        Ok(router) => Arc::new(router),
-        Err(error) => {
-            return RelayRequestOutcome {
-                display_event: None,
-                encrypted_response: None,
-                error: Some(map_relay_error(&error)),
-            }
-        }
-    };
-    let response = match request {
-        RelayPeerRequest::AgentMove { request } => {
-            match router.relay_agent_move(request, lease_worker_caller).await {
-                Ok(response) => RelayPeerResponse::AgentMove { response },
+            let router = match peer_router.authorize_forwarded_peer_request(&request).await {
+                Ok(router) => Arc::new(router),
                 Err(error) => {
                     return RelayRequestOutcome {
                         display_event: None,
@@ -846,352 +849,365 @@ pub(super) async fn handle_daemon_peer_request_inner(
                         error: Some(map_relay_error(&error)),
                     }
                 }
-            }
-        }
-        RelayPeerRequest::SetLeasedComputerGrant {
-            leased_agent_id,
-            epoch,
-            grant,
-        } => {
-            match router
-                .runtime_state()
-                .install_leased_computer_grant(&leased_agent_id, &epoch, grant)
-                .await
-            {
-                Ok(()) => RelayPeerResponse::LeasedComputerGrantUpdated {},
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+            };
+            let response = match request {
+                RelayPeerRequest::AgentMove { request } => {
+                    match router.relay_agent_move(request, lease_worker_caller).await {
+                        Ok(response) => RelayPeerResponse::AgentMove { response },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::CheckLeasedComputerGrant { context, epoch } => {
-            match router
-                .runtime_state()
-                .check_leased_computer_grant(&context, &epoch)
-            {
-                Ok(grant) => RelayPeerResponse::LeasedComputerGrantChecked { grant },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::SetLeasedComputerGrant {
+                    leased_agent_id,
+                    epoch,
+                    grant,
+                } => {
+                    match router
+                        .runtime_state()
+                        .install_leased_computer_grant(&leased_agent_id, &epoch, grant)
+                        .await
+                    {
+                        Ok(()) => RelayPeerResponse::LeasedComputerGrantUpdated {},
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ListWorkflowNotificationSources { .. }
-        | RelayPeerRequest::SubscribeWorkflowNotifications { .. }
-        | RelayPeerRequest::UnsubscribeWorkflowNotifications { .. }
-        | RelayPeerRequest::DeliverWorkflowNotification { .. }
-        | RelayPeerRequest::PeerAgentMessage { .. }
-        | RelayPeerRequest::PeerAgentCancel { .. }
-        | RelayPeerRequest::SetWorkflowResponsible { .. }
-        | RelayPeerRequest::ApplyWorkflowResponsible { .. }
-        | RelayPeerRequest::SubscribePeerAgent { .. }
-        | RelayPeerRequest::UnsubscribePeerAgent { .. }
-        | RelayPeerRequest::SpawnRoomPeer { .. }
-        | RelayPeerRequest::DeleteRoomPeer { .. }
-        | RelayPeerRequest::DeliverPeerAgentOutcome { .. }
-        | RelayPeerRequest::WatchMachineFiles { .. }
-        | RelayPeerRequest::UnwatchMachineFiles { .. }
-        | RelayPeerRequest::MachineFilesChanged { .. }
-        | RelayPeerRequest::StatMachinePath { .. }
-        | RelayPeerRequest::ListMachineDirectory { .. }
-        | RelayPeerRequest::ReadMachineFile { .. }
-        | RelayPeerRequest::DeleteMachinePath { .. }
-        | RelayPeerRequest::TrashMachineFiles { .. }
-        | RelayPeerRequest::RestoreMachineTrash { .. }
-        | RelayPeerRequest::StartFileTransfer { .. }
-        | RelayPeerRequest::GetFileTransfer { .. }
-        | RelayPeerRequest::CancelFileTransfer { .. }
-        | RelayPeerRequest::ReadProjectEnvironment { .. }
-        | RelayPeerRequest::PullProjectEnvironmentSecret { .. }
-        | RelayPeerRequest::PullProjectEnvironmentFile { .. }
-        | RelayPeerRequest::PullProjectEnvironmentRegistration { .. }
-        | RelayPeerRequest::RunProjectEnvironmentSetup { .. }
-        | RelayPeerRequest::GetProjectEnvironmentOperation { .. }
-        | RelayPeerRequest::CancelProjectEnvironmentOperation { .. } => {
-            unreachable!("same-owner requests handled above")
-        }
-        RelayPeerRequest::RoomBrowserController {
-            session_id,
-            slice_id,
-            command,
-        } => {
-            match router
-                .relay_room_browser_controller(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                    command,
-                )
-                .await
-            {
-                Ok(result) => RelayPeerResponse::RoomBrowserController {
+                RelayPeerRequest::CheckLeasedComputerGrant { context, epoch } => {
+                    match router
+                        .runtime_state()
+                        .check_leased_computer_grant(&context, &epoch)
+                    {
+                        Ok(grant) => RelayPeerResponse::LeasedComputerGrantChecked { grant },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::ListWorkflowNotificationSources { .. }
+                | RelayPeerRequest::SubscribeWorkflowNotifications { .. }
+                | RelayPeerRequest::UnsubscribeWorkflowNotifications { .. }
+                | RelayPeerRequest::DeliverWorkflowNotification { .. }
+                | RelayPeerRequest::PeerAgentMessage { .. }
+                | RelayPeerRequest::PeerAgentCancel { .. }
+                | RelayPeerRequest::SetWorkflowResponsible { .. }
+                | RelayPeerRequest::ApplyWorkflowResponsible { .. }
+                | RelayPeerRequest::SubscribePeerAgent { .. }
+                | RelayPeerRequest::UnsubscribePeerAgent { .. }
+                | RelayPeerRequest::SpawnRoomPeer { .. }
+                | RelayPeerRequest::DeleteRoomPeer { .. }
+                | RelayPeerRequest::DeliverPeerAgentOutcome { .. }
+                | RelayPeerRequest::WatchMachineFiles { .. }
+                | RelayPeerRequest::UnwatchMachineFiles { .. }
+                | RelayPeerRequest::MachineFilesChanged { .. }
+                | RelayPeerRequest::StatMachinePath { .. }
+                | RelayPeerRequest::ListMachineDirectory { .. }
+                | RelayPeerRequest::ReadMachineFile { .. }
+                | RelayPeerRequest::DeleteMachinePath { .. }
+                | RelayPeerRequest::TrashMachineFiles { .. }
+                | RelayPeerRequest::RestoreMachineTrash { .. }
+                | RelayPeerRequest::StartFileTransfer { .. }
+                | RelayPeerRequest::GetFileTransfer { .. }
+                | RelayPeerRequest::CancelFileTransfer { .. }
+                | RelayPeerRequest::ReadProjectEnvironment { .. }
+                | RelayPeerRequest::PullProjectEnvironmentSecret { .. }
+                | RelayPeerRequest::PullProjectEnvironmentFile { .. }
+                | RelayPeerRequest::PullProjectEnvironmentRegistration { .. }
+                | RelayPeerRequest::RunProjectEnvironmentSetup { .. }
+                | RelayPeerRequest::GetProjectEnvironmentOperation { .. }
+                | RelayPeerRequest::CancelProjectEnvironmentOperation { .. } => {
+                    unreachable!("same-owner requests handled above")
+                }
+                RelayPeerRequest::RoomBrowserController {
                     session_id,
                     slice_id,
-                    result,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                    command,
+                } => {
+                    match router
+                        .relay_room_browser_controller(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                            command,
+                        )
+                        .await
+                    {
+                        Ok(result) => RelayPeerResponse::RoomBrowserController {
+                            session_id,
+                            slice_id,
+                            result,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::OpenRoomSharedDisplay {
-            session_id,
-            slice_id,
-            lease_id,
-            viewer_public_key,
-            audience,
-            offer,
-            viewport,
-            target,
-        } => {
-            match router
-                .runtime_state()
-                .execute_bound_room_shared_display_open(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                    &lease_id,
+                RelayPeerRequest::OpenRoomSharedDisplay {
+                    session_id,
+                    slice_id,
+                    lease_id,
                     viewer_public_key,
                     audience,
                     offer,
                     viewport,
                     target,
-                )
-                .await
-            {
-                Ok(result) => RelayPeerResponse::RoomSharedDisplay {
-                    session_id,
-                    slice_id,
-                    result,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    }
-                }
-            }
-        }
-        RelayPeerRequest::RoomSharedDisplay {
-            session_id,
-            slice_id,
-            lease_id,
-            command,
-        } => {
-            match router
-                .runtime_state()
-                .execute_bound_room_shared_display(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                    &lease_id,
-                    command,
-                )
-                .await
-            {
-                Ok(result) => RelayPeerResponse::RoomSharedDisplay {
-                    session_id,
-                    slice_id,
-                    result,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    }
-                }
-            }
-        }
-        RelayPeerRequest::OpenRoomDisplay {
-            session_id,
-            slice_id,
-            viewer_public_key,
-        } => {
-            match router
-                .relay_open_room_display(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                    viewer_public_key,
-                )
-                .await
-            {
-                Ok(endpoint) => RelayPeerResponse::RoomDisplayOpened {
-                    session_id,
-                    slice_id,
-                    endpoint,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::CaptureRoomScreenshot {
-            session_id,
-            slice_id,
-        } => {
-            match router
-                .relay_capture_room_screenshot(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                )
-                .await
-            {
-                Ok(artifact) => RelayPeerResponse::RoomScreenshotCaptured {
-                    session_id,
-                    slice_id,
-                    artifact,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ReadRoomScreenshotChunk {
-            session_id,
-            slice_id,
-            artifact_id,
-            offset,
-            max_bytes,
-        } => {
-            match router.relay_read_room_screenshot_chunk(
-                stable_peer_daemon_id(from_daemon_id),
-                &requester_public_key,
-                &session_id,
-                &slice_id,
-                &artifact_id,
-                offset,
-                max_bytes,
-            ) {
-                Ok(chunk) => RelayPeerResponse::RoomScreenshotChunk {
-                    session_id,
-                    slice_id,
-                    chunk,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ObserveRoomComputer {
-            session_id,
-            slice_id,
-            call,
-        } => {
-            match router
-                .relay_observe_room_computer(
-                    stable_peer_daemon_id(from_daemon_id),
-                    &requester_public_key,
-                    &session_id,
-                    &slice_id,
-                    call,
-                )
-                .await
-            {
-                Ok(result) => RelayPeerResponse::RoomComputerObserved {
-                    session_id,
-                    slice_id,
-                    result: crate::transport::relay_peer::RemoteRoomComputerObservationResult(
-                        result,
-                    ),
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::InstallProviderAccountCopy { .. }
-        | RelayPeerRequest::RequestProviderAccountCopy { .. }
-        | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
-            unreachable!("account copy is admitted before generic peer dispatch")
-        }
-        RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
-            value,
-            daemon_id,
-            relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
-        },
-        RelayPeerRequest::InstallManagedSliceRelayToken {
-            slice_id,
-            owner_kernel_id,
-            owner_machine_id,
-            activation_nonce,
-            relay_token,
-            expires_at_ms,
-            relay_recovery_token,
-            recovery_expires_at_ms,
-        } => {
-            let identity =
-                require_bound_daemon_sender(caller_identity.as_ref(), &encrypted_request);
-            let authorized = identity.is_ok_and(|identity| {
-                stable_peer_daemon_id(from_daemon_id) == owner_kernel_id
-                    && match identity.subject_kind {
-                        chariox_relay::auth::RelaySubjectKind::Kernel => {
-                            identity.subject == owner_kernel_id
-                        }
-                        chariox_relay::auth::RelaySubjectKind::Machine => {
-                            identity.subject == owner_machine_id
-                        }
-                        _ => false,
-                    }
-            });
-            if !authorized {
-                RelayPeerResponse::ManagedSliceRelayTokenFailed {
-                    code: "unauthorized".to_string(),
-                    retryable: false,
-                }
-            } else {
-                match router
-                    .install_managed_slice_relay_token(
-                        crate::runtime::router::ManagedSliceRelayTokenInstallRequest {
-                            slice_id: slice_id.clone(),
-                            owner_kernel_id: owner_kernel_id.clone(),
-                            owner_machine_id: owner_machine_id.clone(),
-                            relay_token: relay_token.into_inner(),
-                            expires_at_ms,
-                            relay_recovery_token: relay_recovery_token.into_inner(),
-                            recovery_expires_at_ms,
-                            owner_public_key: requester_public_key.clone(),
+                } => {
+                    match router
+                        .runtime_state()
+                        .execute_bound_room_shared_display_open(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                            &lease_id,
+                            viewer_public_key,
+                            audience,
+                            offer,
+                            viewport,
+                            target,
+                        )
+                        .await
+                    {
+                        Ok(result) => RelayPeerResponse::RoomSharedDisplay {
+                            session_id,
+                            slice_id,
+                            result,
                         },
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        state
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    }
+                }
+                RelayPeerRequest::RoomSharedDisplay {
+                    session_id,
+                    slice_id,
+                    lease_id,
+                    command,
+                } => {
+                    match router
+                        .runtime_state()
+                        .execute_bound_room_shared_display(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                            &lease_id,
+                            command,
+                        )
+                        .await
+                    {
+                        Ok(result) => RelayPeerResponse::RoomSharedDisplay {
+                            session_id,
+                            slice_id,
+                            result,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    }
+                }
+                RelayPeerRequest::OpenRoomDisplay {
+                    session_id,
+                    slice_id,
+                    viewer_public_key,
+                } => {
+                    match router
+                        .relay_open_room_display(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                            viewer_public_key,
+                        )
+                        .await
+                    {
+                        Ok(endpoint) => RelayPeerResponse::RoomDisplayOpened {
+                            session_id,
+                            slice_id,
+                            endpoint,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::CaptureRoomScreenshot {
+                    session_id,
+                    slice_id,
+                } => {
+                    match router
+                        .relay_capture_room_screenshot(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                        )
+                        .await
+                    {
+                        Ok(artifact) => RelayPeerResponse::RoomScreenshotCaptured {
+                            session_id,
+                            slice_id,
+                            artifact,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::ReadRoomScreenshotChunk {
+                    session_id,
+                    slice_id,
+                    artifact_id,
+                    offset,
+                    max_bytes,
+                } => {
+                    match router.relay_read_room_screenshot_chunk(
+                        stable_peer_daemon_id(from_daemon_id),
+                        &requester_public_key,
+                        &session_id,
+                        &slice_id,
+                        &artifact_id,
+                        offset,
+                        max_bytes,
+                    ) {
+                        Ok(chunk) => RelayPeerResponse::RoomScreenshotChunk {
+                            session_id,
+                            slice_id,
+                            chunk,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::ObserveRoomComputer {
+                    session_id,
+                    slice_id,
+                    call,
+                } => {
+                    match router
+                        .relay_observe_room_computer(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            &session_id,
+                            &slice_id,
+                            call,
+                        )
+                        .await
+                    {
+                        Ok(result) => RelayPeerResponse::RoomComputerObserved {
+                            session_id,
+                            slice_id,
+                            result:
+                                crate::transport::relay_peer::RemoteRoomComputerObservationResult(
+                                    result,
+                                ),
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::InstallProviderAccountCopy { .. }
+                | RelayPeerRequest::RequestProviderAccountCopy { .. }
+                | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
+                    unreachable!("account copy is admitted before generic peer dispatch")
+                }
+                RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
+                    value,
+                    daemon_id,
+                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                },
+                RelayPeerRequest::InstallManagedSliceRelayToken {
+                    slice_id,
+                    owner_kernel_id,
+                    owner_machine_id,
+                    activation_nonce,
+                    relay_token,
+                    expires_at_ms,
+                    relay_recovery_token,
+                    recovery_expires_at_ms,
+                } => {
+                    let identity =
+                        require_bound_daemon_sender(caller_identity.as_ref(), &encrypted_request);
+                    let authorized = identity.is_ok_and(|identity| {
+                        stable_peer_daemon_id(from_daemon_id) == owner_kernel_id
+                            && match identity.subject_kind {
+                                chariox_relay::auth::RelaySubjectKind::Kernel => {
+                                    identity.subject == owner_kernel_id
+                                }
+                                chariox_relay::auth::RelaySubjectKind::Machine => {
+                                    identity.subject == owner_machine_id
+                                }
+                                _ => false,
+                            }
+                    });
+                    if !authorized {
+                        RelayPeerResponse::ManagedSliceRelayTokenFailed {
+                            code: "unauthorized".to_string(),
+                            retryable: false,
+                        }
+                    } else {
+                        match router
+                            .install_managed_slice_relay_token(
+                                crate::runtime::router::ManagedSliceRelayTokenInstallRequest {
+                                    slice_id: slice_id.clone(),
+                                    owner_kernel_id: owner_kernel_id.clone(),
+                                    owner_machine_id: owner_machine_id.clone(),
+                                    relay_token: relay_token.into_inner(),
+                                    expires_at_ms,
+                                    relay_recovery_token: relay_recovery_token.into_inner(),
+                                    recovery_expires_at_ms,
+                                    owner_public_key: requester_public_key.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                state
                             .write()
                             .await
                             .stage_managed_slice_activation_confirmation(
@@ -1203,182 +1219,170 @@ pub(super) async fn handle_daemon_peer_request_inner(
                                 activation_nonce.clone(),
                             ),
                         );
-                        RelayPeerResponse::ManagedSliceRelayTokenInstalled {
+                                RelayPeerResponse::ManagedSliceRelayTokenInstalled {
+                                    slice_id,
+                                    activation_nonce,
+                                    relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                                }
+                            }
+                            Err(error) => managed_slice_token_failure_response(&error),
+                        }
+                    }
+                }
+                RelayPeerRequest::ConfirmManagedSliceRelayToken {
+                    slice_id,
+                    owner_kernel_id,
+                    worker_kernel_id,
+                    activation_nonce,
+                } => {
+                    let identity =
+                        require_bound_kernel_sender(caller_identity.as_ref(), &encrypted_request);
+                    let authorized = match identity {
+                        Ok(identity)
+                            if daemon_id == owner_kernel_id
+                                && stable_peer_daemon_id(from_daemon_id) == worker_kernel_id =>
+                        {
+                            state.write().await.confirm_managed_slice_relay_activation(
+                                &slice_id,
+                                &worker_kernel_id,
+                                &identity.subject,
+                                &requester_public_key,
+                                &activation_nonce,
+                            )
+                        }
+                        _ => false,
+                    };
+                    if authorized {
+                        RelayPeerResponse::ManagedSliceRelayTokenActivated {
                             slice_id,
                             activation_nonce,
                             relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
                         }
+                    } else {
+                        RelayPeerResponse::ManagedSliceRelayTokenFailed {
+                            code: "unauthorized".to_string(),
+                            retryable: false,
+                        }
                     }
-                    Err(error) => managed_slice_token_failure_response(&error),
                 }
-            }
-        }
-        RelayPeerRequest::ConfirmManagedSliceRelayToken {
-            slice_id,
-            owner_kernel_id,
-            worker_kernel_id,
-            activation_nonce,
-        } => {
-            let identity =
-                require_bound_kernel_sender(caller_identity.as_ref(), &encrypted_request);
-            let authorized = match identity {
-                Ok(identity)
-                    if daemon_id == owner_kernel_id
-                        && stable_peer_daemon_id(from_daemon_id) == worker_kernel_id =>
-                {
-                    state.write().await.confirm_managed_slice_relay_activation(
-                        &slice_id,
-                        &worker_kernel_id,
-                        &identity.subject,
-                        &requester_public_key,
-                        &activation_nonce,
-                    )
-                }
-                _ => false,
-            };
-            if authorized {
-                RelayPeerResponse::ManagedSliceRelayTokenActivated {
+                RelayPeerRequest::RefreshManagedSliceRelayToken {
                     slice_id,
-                    activation_nonce,
-                    relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
-                }
-            } else {
-                RelayPeerResponse::ManagedSliceRelayTokenFailed {
-                    code: "unauthorized".to_string(),
-                    retryable: false,
-                }
-            }
-        }
-        RelayPeerRequest::RefreshManagedSliceRelayToken {
-            slice_id,
-            owner_kernel_id,
-            worker_kernel_id,
-        } => {
-            let stable_worker_kernel_id = stable_peer_daemon_id(from_daemon_id);
-            let identity = caller_identity.as_ref();
-            let worker_identity = if stable_worker_kernel_id != worker_kernel_id {
-                None
-            } else if let Ok(bound) = require_bound_kernel_sender(identity, &encrypted_request) {
-                Some(bound.subject.clone())
-            } else {
-                // The narrow bootstrap token is deliberately unkeyed. The router
-                // claims this daemon id and encrypted sender key before it asks
-                // Cloud for the key-bound runtime and recovery tokens.
-                scoped_unbound_kernel_subject(identity)
-            };
-            if let Some(worker_relay_subject) = worker_identity {
-                match router
-                    .refresh_managed_slice_relay_token(
-                        &slice_id,
-                        &owner_kernel_id,
-                        &worker_kernel_id,
-                        &worker_relay_subject,
-                        &requester_public_key,
-                    )
-                    .await
-                {
-                    Ok((
-                        relay_token,
-                        expires_at_ms,
-                        relay_recovery_token,
-                        recovery_expires_at_ms,
-                    )) => RelayPeerResponse::ManagedSliceRelayTokenRefreshed {
-                        slice_id,
-                        relay_token: crate::transport::relay_peer::RelayManagedSliceToken::new(
-                            relay_token,
-                        ),
-                        expires_at_ms,
-                        relay_recovery_token:
-                            crate::transport::relay_peer::RelayManagedSliceToken::new(
+                    owner_kernel_id,
+                    worker_kernel_id,
+                } => {
+                    let stable_worker_kernel_id = stable_peer_daemon_id(from_daemon_id);
+                    let identity = caller_identity.as_ref();
+                    let worker_identity = if stable_worker_kernel_id != worker_kernel_id {
+                        None
+                    } else if let Ok(bound) =
+                        require_bound_kernel_sender(identity, &encrypted_request)
+                    {
+                        Some(bound.subject.clone())
+                    } else {
+                        // The narrow bootstrap token is deliberately unkeyed. The router
+                        // claims this daemon id and encrypted sender key before it asks
+                        // Cloud for the key-bound runtime and recovery tokens.
+                        scoped_unbound_kernel_subject(identity)
+                    };
+                    if let Some(worker_relay_subject) = worker_identity {
+                        match router
+                            .refresh_managed_slice_relay_token(
+                                &slice_id,
+                                &owner_kernel_id,
+                                &worker_kernel_id,
+                                &worker_relay_subject,
+                                &requester_public_key,
+                            )
+                            .await
+                        {
+                            Ok((
+                                relay_token,
+                                expires_at_ms,
                                 relay_recovery_token,
-                            ),
-                        recovery_expires_at_ms,
-                        relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
-                    },
-                    Err(error) => managed_slice_token_failure_response(&error),
+                                recovery_expires_at_ms,
+                            )) => RelayPeerResponse::ManagedSliceRelayTokenRefreshed {
+                                slice_id,
+                                relay_token:
+                                    crate::transport::relay_peer::RelayManagedSliceToken::new(
+                                        relay_token,
+                                    ),
+                                expires_at_ms,
+                                relay_recovery_token:
+                                    crate::transport::relay_peer::RelayManagedSliceToken::new(
+                                        relay_recovery_token,
+                                    ),
+                                recovery_expires_at_ms,
+                                relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            },
+                            Err(error) => managed_slice_token_failure_response(&error),
+                        }
+                    } else {
+                        RelayPeerResponse::ManagedSliceRelayTokenFailed {
+                            code: "unauthorized".to_string(),
+                            retryable: false,
+                        }
+                    }
                 }
-            } else {
-                RelayPeerResponse::ManagedSliceRelayTokenFailed {
-                    code: "unauthorized".to_string(),
-                    retryable: false,
-                }
-            }
-        }
-        RelayPeerRequest::CreateExecutionLease {
-            home_kernel_id,
-            home_session_id,
-            home_agent_id,
-            home_agent_metaagent,
-            owner_user_id,
-        } => {
-            let lease = if let Some(caller) = lease_worker_caller {
-                router
-                    .relay_create_bound_execution_lease(
-                        &home_kernel_id,
-                        &home_session_id,
-                        &home_agent_id,
-                        home_agent_metaagent,
-                        &owner_user_id,
-                        caller,
-                    )
-                    .await
-            } else {
-                router
-                    .relay_create_execution_lease(
-                        &home_kernel_id,
-                        &home_session_id,
-                        &home_agent_id,
-                        home_agent_metaagent,
-                        &owner_user_id,
-                    )
-                    .await
-            };
-            match lease {
-                Ok(lease) => RelayPeerResponse::ExecutionLeaseCreated {
-                    lease,
-                    relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
+                RelayPeerRequest::CreateExecutionLease {
+                    home_kernel_id,
+                    home_session_id,
+                    home_agent_id,
+                    home_agent_metaagent,
+                    owner_user_id,
+                } => {
+                    let lease = if let Some(caller) = lease_worker_caller {
+                        router
+                            .relay_create_bound_execution_lease(
+                                &home_kernel_id,
+                                &home_session_id,
+                                &home_agent_id,
+                                home_agent_metaagent,
+                                &owner_user_id,
+                                caller,
+                            )
+                            .await
+                    } else {
+                        router
+                            .relay_create_execution_lease(
+                                &home_kernel_id,
+                                &home_session_id,
+                                &home_agent_id,
+                                home_agent_metaagent,
+                                &owner_user_id,
+                            )
+                            .await
                     };
+                    match lease {
+                        Ok(lease) => RelayPeerResponse::ExecutionLeaseCreated {
+                            lease,
+                            relay_peer_protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::DestroyExecutionLease { lease_id } => {
-            let destroyed = router.relay_destroy_execution_lease(&lease_id).await;
-            match destroyed {
-                Ok(_) => RelayPeerResponse::ExecutionLeaseDestroyed { lease_id },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::DestroyExecutionLease { lease_id } => {
+                    let destroyed = router.relay_destroy_execution_lease(&lease_id).await;
+                    match destroyed {
+                        Ok(_) => RelayPeerResponse::ExecutionLeaseDestroyed { lease_id },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::SpawnLeasedAgent {
-            lease_id,
-            provider,
-            account_profile,
-            model,
-            effort,
-            service_tier,
-            service_tier_inherited,
-            execution_mode,
-            permission_level,
-            workspace_live_sync_mode,
-            worktree_id,
-            worktree_placement,
-        } => {
-            let leased_agent = router
-                .relay_create_leased_agent(
-                    &lease_id,
-                    &provider,
-                    &account_profile,
+                RelayPeerRequest::SpawnLeasedAgent {
+                    lease_id,
+                    provider,
+                    account_profile,
                     model,
                     effort,
                     service_tier,
@@ -1388,1185 +1392,1233 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     workspace_live_sync_mode,
                     worktree_id,
                     worktree_placement,
-                )
-                .await;
-            match leased_agent {
-                Ok(leased_agent) => RelayPeerResponse::LeasedAgentSpawned { leased_agent },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                } => {
+                    let leased_agent = router
+                        .relay_create_leased_agent(
+                            &lease_id,
+                            &provider,
+                            &account_profile,
+                            model,
+                            effort,
+                            service_tier,
+                            service_tier_inherited,
+                            execution_mode,
+                            permission_level,
+                            workspace_live_sync_mode,
+                            worktree_id,
+                            worktree_placement,
+                        )
+                        .await;
+                    match leased_agent {
+                        Ok(leased_agent) => RelayPeerResponse::LeasedAgentSpawned { leased_agent },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::DestroyLeasedAgent { leased_agent_id } => {
-            let destroyed = router.relay_destroy_leased_agent(&leased_agent_id).await;
-            match destroyed {
-                Ok(_) => RelayPeerResponse::LeasedAgentDestroyed { leased_agent_id },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::DestroyLeasedAgent { leased_agent_id } => {
+                    let destroyed = router.relay_destroy_leased_agent(&leased_agent_id).await;
+                    match destroyed {
+                        Ok(_) => RelayPeerResponse::LeasedAgentDestroyed { leased_agent_id },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::UpdateLeasedAgentConfig {
-            leased_agent_id,
-            execution_mode,
-            permission_level,
-        } => {
-            let updated = router
-                .relay_update_leased_agent_config(
-                    &leased_agent_id,
+                RelayPeerRequest::UpdateLeasedAgentConfig {
+                    leased_agent_id,
                     execution_mode,
                     permission_level,
-                )
-                .await;
-            match updated {
-                Ok(leased_agent) => RelayPeerResponse::LeasedAgentConfigUpdated { leased_agent },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                } => {
+                    let updated = router
+                        .relay_update_leased_agent_config(
+                            &leased_agent_id,
+                            execution_mode,
+                            permission_level,
+                        )
+                        .await;
+                    match updated {
+                        Ok(leased_agent) => {
+                            RelayPeerResponse::LeasedAgentConfigUpdated { leased_agent }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::UpdateLeasedAgentProfile {
-            leased_agent_id,
-            provider,
-            account_profile,
-            model,
-            effort,
-            service_tier,
-        } => {
-            let updated = router
-                .relay_update_leased_agent_profile(
-                    &leased_agent_id,
+                RelayPeerRequest::UpdateLeasedAgentProfile {
+                    leased_agent_id,
                     provider,
                     account_profile,
                     model,
                     effort,
                     service_tier,
-                )
-                .await;
-            match updated {
-                Ok(leased_agent) => RelayPeerResponse::LeasedAgentProfileUpdated { leased_agent },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                } => {
+                    let updated = router
+                        .relay_update_leased_agent_profile(
+                            &leased_agent_id,
+                            provider,
+                            account_profile,
+                            model,
+                            effort,
+                            service_tier,
+                        )
+                        .await;
+                    match updated {
+                        Ok(leased_agent) => {
+                            RelayPeerResponse::LeasedAgentProfileUpdated { leased_agent }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::UpdateLeasedAgentMetaMode {
-            leased_agent_id,
-            active,
-        } => {
-            let updated = router
-                .relay_update_leased_agent_meta_mode(&leased_agent_id, active)
-                .await;
-            match updated {
-                Ok(leased_agent) => RelayPeerResponse::LeasedAgentMetaModeUpdated { leased_agent },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::UpdateLeasedAgentMetaMode {
+                    leased_agent_id,
+                    active,
+                } => {
+                    let updated = router
+                        .relay_update_leased_agent_meta_mode(&leased_agent_id, active)
+                        .await;
+                    match updated {
+                        Ok(leased_agent) => {
+                            RelayPeerResponse::LeasedAgentMetaModeUpdated { leased_agent }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        request @ (RelayPeerRequest::ReadLeasedAgentFile { .. }
-        | RelayPeerRequest::WriteLeasedAgentFile { .. }
-        | RelayPeerRequest::DiscardLeasedAgentFile { .. }) => {
-            match router.relay_leased_agent_file(request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                request @ (RelayPeerRequest::ReadLeasedAgentFile { .. }
+                | RelayPeerRequest::WriteLeasedAgentFile { .. }
+                | RelayPeerRequest::DiscardLeasedAgentFile { .. }) => {
+                    match router.relay_leased_agent_file(request).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest {
-            leased_agent_id,
-            remote_extension_manifest,
-        } => {
-            let updated = router
-                .relay_update_leased_agent_remote_extension_manifest(
-                    &leased_agent_id,
+                RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest {
+                    leased_agent_id,
                     remote_extension_manifest,
-                )
-                .await;
-            match updated {
-                Ok(()) => {
-                    RelayPeerResponse::LeasedAgentRemoteExtensionManifestUpdated { leased_agent_id }
+                } => {
+                    let updated = router
+                        .relay_update_leased_agent_remote_extension_manifest(
+                            &leased_agent_id,
+                            remote_extension_manifest,
+                        )
+                        .await;
+                    match updated {
+                        Ok(()) => RelayPeerResponse::LeasedAgentRemoteExtensionManifestUpdated {
+                            leased_agent_id,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::SetLeasedAgentDeadline {
+                    leased_agent_id,
+                    deadline_ms,
+                } => {
+                    let armed = router
+                        .relay_set_leased_agent_deadline(&leased_agent_id, deadline_ms)
+                        .await;
+                    match armed {
+                        Ok(()) => RelayPeerResponse::LeasedAgentDeadlineSet { leased_agent_id },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::SetLeasedAgentDeadline {
-            leased_agent_id,
-            deadline_ms,
-        } => {
-            let armed = router
-                .relay_set_leased_agent_deadline(&leased_agent_id, deadline_ms)
-                .await;
-            match armed {
-                Ok(()) => RelayPeerResponse::LeasedAgentDeadlineSet { leased_agent_id },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::LaunchLeasedNativeProviderRun {
-            leased_agent_id,
-            adapter_key,
-            provider,
-            account_profile,
-            model,
-            variant,
-            structured_endpoint,
-            provider_session_id,
-            required_mcps,
-            remote_extension_manifest,
-        } => {
-            let launched = router
-                .relay_launch_leased_native_provider_run(
-                    &leased_agent_id,
-                    &adapter_key,
-                    &provider,
-                    &account_profile,
-                    &model,
+                RelayPeerRequest::LaunchLeasedNativeProviderRun {
+                    leased_agent_id,
+                    adapter_key,
+                    provider,
+                    account_profile,
+                    model,
                     variant,
                     structured_endpoint,
                     provider_session_id,
                     required_mcps,
                     remote_extension_manifest,
-                )
-                .await;
-            match launched {
-                Ok(provider_run) => {
-                    RelayPeerResponse::LeasedNativeProviderRunLaunched { provider_run }
+                } => {
+                    let launched = router
+                        .relay_launch_leased_native_provider_run(
+                            &leased_agent_id,
+                            &adapter_key,
+                            &provider,
+                            &account_profile,
+                            &model,
+                            variant,
+                            structured_endpoint,
+                            provider_session_id,
+                            required_mcps,
+                            remote_extension_manifest,
+                        )
+                        .await;
+                    match launched {
+                        Ok(provider_run) => {
+                            RelayPeerResponse::LeasedNativeProviderRunLaunched { provider_run }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::SendLeasedNativeProviderInput {
+                    leased_agent_id,
+                    provider_run_id,
+                    attachment_id,
+                    data_base64,
+                } => {
+                    let sent = router
+                        .relay_send_leased_native_provider_input(
+                            &leased_agent_id,
+                            &provider_run_id,
+                            &attachment_id,
+                            &data_base64,
+                        )
+                        .await;
+                    match sent {
+                        Ok(byte_count) => {
+                            RelayPeerResponse::LeasedNativeProviderInputSent { byte_count }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::SendLeasedNativeProviderInput {
-            leased_agent_id,
-            provider_run_id,
-            attachment_id,
-            data_base64,
-        } => {
-            let sent = router
-                .relay_send_leased_native_provider_input(
-                    &leased_agent_id,
-                    &provider_run_id,
-                    &attachment_id,
-                    &data_base64,
-                )
-                .await;
-            match sent {
-                Ok(byte_count) => RelayPeerResponse::LeasedNativeProviderInputSent { byte_count },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ResizeLeasedProviderTerminal {
-            leased_agent_id,
-            provider_run_id,
-            cols,
-            rows,
-        } => {
-            let resized = router
-                .relay_resize_leased_provider_terminal(
-                    &leased_agent_id,
-                    &provider_run_id,
-                    cols,
-                    rows,
-                )
-                .await;
-            match resized {
-                Ok(()) => RelayPeerResponse::LeasedProviderTerminalResized {
+                RelayPeerRequest::ResizeLeasedProviderTerminal {
+                    leased_agent_id,
                     provider_run_id,
                     cols,
                     rows,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                } => {
+                    let resized = router
+                        .relay_resize_leased_provider_terminal(
+                            &leased_agent_id,
+                            &provider_run_id,
+                            cols,
+                            rows,
+                        )
+                        .await;
+                    match resized {
+                        Ok(()) => RelayPeerResponse::LeasedProviderTerminalResized {
+                            provider_run_id,
+                            cols,
+                            rows,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::RoomTerminal {
-            leased_agent_id,
-            actor,
-            operation,
-        } => match router
-            .relay_room_terminal(&leased_agent_id, actor, operation)
-            .await
-        {
-            Ok(result) => RelayPeerResponse::RoomTerminal { result },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::RunAgentCommand {
-            leased_agent_id,
-            actor,
-            operation,
-        } => match router
-            .relay_agent_command(&leased_agent_id, actor, operation)
-            .await
-        {
-            Ok(result) => RelayPeerResponse::RunAgentCommand { result },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::SubmitLeasedPrompt {
-            leased_agent_id,
-            expected_profile,
-            provider_resume_state,
-            prompt,
-            hidden_system_context,
-            attachments,
-            workflow_context,
-            git_context,
-            required_mcps,
-            remote_extension_manifest,
-            native_skill_selections,
-        } => {
-            let submitted = router
-                .relay_submit_leased_prompt(
-                    &leased_agent_id,
+                RelayPeerRequest::RoomTerminal {
+                    leased_agent_id,
+                    actor,
+                    operation,
+                } => match router
+                    .relay_room_terminal(&leased_agent_id, actor, operation)
+                    .await
+                {
+                    Ok(result) => RelayPeerResponse::RoomTerminal { result },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
+                },
+                RelayPeerRequest::RunAgentCommand {
+                    leased_agent_id,
+                    actor,
+                    operation,
+                } => match router
+                    .relay_agent_command(&leased_agent_id, actor, operation)
+                    .await
+                {
+                    Ok(result) => RelayPeerResponse::RunAgentCommand { result },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
+                },
+                RelayPeerRequest::SubmitLeasedPrompt {
+                    leased_agent_id,
                     expected_profile,
                     provider_resume_state,
-                    &prompt,
-                    &hidden_system_context,
+                    prompt,
+                    hidden_system_context,
                     attachments,
                     workflow_context,
                     git_context,
                     required_mcps,
                     remote_extension_manifest,
                     native_skill_selections,
-                )
-                .await;
-            match submitted {
-                // No projection push before this ACK. The home binds the run only
-                // when it processes the ACK and drops a Chariox run's snapshot
-                // that arrives first, yet the push would already mark the run and
-                // its output as projected. The home drains after the ACK instead.
-                Ok((provider_run_id, outcome)) => RelayPeerResponse::LeasedPromptSubmitted {
-                    provider_run_id,
-                    outcome,
+                } => {
+                    let submitted = router
+                        .relay_submit_leased_prompt(
+                            &leased_agent_id,
+                            expected_profile,
+                            provider_resume_state,
+                            &prompt,
+                            &hidden_system_context,
+                            attachments,
+                            workflow_context,
+                            git_context,
+                            required_mcps,
+                            remote_extension_manifest,
+                            native_skill_selections,
+                        )
+                        .await;
+                    match submitted {
+                        // No projection push before this ACK. The home binds the run only
+                        // when it processes the ACK and drops a Chariox run's snapshot
+                        // that arrives first, yet the push would already mark the run and
+                        // its output as projected. The home drains after the ACK instead.
+                        Ok((provider_run_id, outcome)) => {
+                            RelayPeerResponse::LeasedPromptSubmitted {
+                                provider_run_id,
+                                outcome,
+                            }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::LeasedWatchedProcess {
+                    leased_agent_id,
+                    action,
+                } => match router
+                    .relay_leased_watched_process(&leased_agent_id, action)
+                    .await
+                {
+                    Ok(receipt) => RelayPeerResponse::LeasedWatchedProcess { receipt },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        }
+                    }
                 },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::LeasedWatchedProcess {
-            leased_agent_id,
-            action,
-        } => match router
-            .relay_leased_watched_process(&leased_agent_id, action)
-            .await
-        {
-            Ok(receipt) => RelayPeerResponse::LeasedWatchedProcess { receipt },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                }
-            }
-        },
-        RelayPeerRequest::GetLeasedPromptReceipt {
-            leased_agent_id,
-            home_prompt_id,
-        } => match router
-            .relay_query_leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
-            .await
-        {
-            Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried { receipt },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::ReconcileLeasedPromptReceipt {
-            leased_agent_id,
-            home_prompt_id,
-            execution_lease_id,
-        } => match router
-            .relay_reconcile_leased_prompt_receipt(
-                &leased_agent_id,
-                &home_prompt_id,
-                &execution_lease_id,
-            )
-            .await
-        {
-            Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {
-                receipt: Some(receipt),
-            },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
-            leased_agent_id,
-            steer_id,
-            target_home_prompt_id,
-            worker_provider_run_id,
-            execution_lease_id,
-        } => match router
-            .relay_reconcile_leased_prompt_steer_receipt(
-                &leased_agent_id,
-                &steer_id,
-                &target_home_prompt_id,
-                &worker_provider_run_id,
-                &execution_lease_id,
-            )
-            .await
-        {
-            Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {
-                receipt: Some(receipt),
-            },
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::UpdateLeasedSudo {
-            leased_agent_id,
-            home_prompt_id,
-            grant,
-        } => match router
-            .runtime_state()
-            .update_relay_leased_sudo(&leased_agent_id, &home_prompt_id, grant)
-            .await
-        {
-            Ok(()) => RelayPeerResponse::LeasedSudoUpdated,
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::SteerLeasedPrompt {
-            leased_agent_id,
-            steer_id,
-            target_home_prompt_id,
-            prompt,
-            hidden_system_context,
-            attachments,
-        } => {
-            let steered = router
-                .relay_steer_leased_prompt(
-                    &leased_agent_id,
-                    &steer_id,
-                    &target_home_prompt_id,
-                    &prompt,
-                    &hidden_system_context,
-                    attachments,
-                )
-                .await;
-            match steered {
-                // The home's acknowledged projection drain delivers the steered output.
-                Ok((provider_run_id, replayed)) => RelayPeerResponse::LeasedPromptSteered {
-                    provider_run_id,
-                    steer_id,
-                    replayed,
+                RelayPeerRequest::GetLeasedPromptReceipt {
+                    leased_agent_id,
+                    home_prompt_id,
+                } => match router
+                    .relay_query_leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
+                    .await
+                {
+                    Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried { receipt },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
                 },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::GetLeasedTurnAccounting {
-            leased_agent_id,
-            home_prompt_id,
-            provider_run_id,
-            acknowledged_projection_sequence,
-        } => {
-            let accounting = router
-                .runtime_state()
-                .with_app_side_effect_blocking(move |app| {
-                    crate::app::RemoteLeaseRuntime::new(app).leased_turn_accounting(
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                    leased_agent_id,
+                    home_prompt_id,
+                    execution_lease_id,
+                } => match router
+                    .relay_reconcile_leased_prompt_receipt(
                         &leased_agent_id,
                         &home_prompt_id,
-                        &provider_run_id,
-                        acknowledged_projection_sequence,
+                        &execution_lease_id,
                     )
-                })
-                .await;
-            match accounting {
-                Ok(accounting) => RelayPeerResponse::LeasedTurnAccountingRead { accounting },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
+                    .await
+                {
+                    Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(receipt),
+                    },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
                     }
-                }
-            }
-        }
-        RelayPeerRequest::DrainLeasedRuntimeProjection {
-            leased_agent_id,
-            provider_run_id,
-            pump_output,
-            acknowledged_projection_sequence,
-        } => {
-            let drained = router
-                .relay_drain_leased_runtime_projection_authorized(
-                    &leased_agent_id,
-                    &provider_run_id,
-                    pump_output,
-                    true,
-                    acknowledged_projection_sequence,
-                )
-                .await;
-            match drained {
-                Ok(drained) => RelayPeerResponse::LeasedRuntimeProjectionDrained {
-                    projection_sequence: drained.as_ref().map(|drained| drained.sequence),
-                    event: drained.map(|drained| drained.event),
                 },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::CompleteLeasedPrompt {
-            leased_agent_id,
-            home_prompt_id,
-            worker_provider_run_id,
-        } => {
-            let completion = router
-                .relay_complete_leased_prompt(
-                    &leased_agent_id,
-                    &home_prompt_id,
-                    &worker_provider_run_id,
-                )
-                .await;
-            match completion {
-                Ok(completion) => {
-                    let provider_run_id = router
-                        .relay_leased_agent_provider_run_id(&leased_agent_id)
-                        .await
-                        .ok()
-                        .flatten();
-                    let provider_diagnostic =
-                        if let Some(provider_run_id) = provider_run_id.as_deref() {
-                            router
-                                .relay_provider_run_terminal_diagnostic(provider_run_id)
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
+                RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
+                    leased_agent_id,
+                    steer_id,
+                    target_home_prompt_id,
+                    worker_provider_run_id,
+                    execution_lease_id,
+                } => match router
+                    .relay_reconcile_leased_prompt_steer_receipt(
+                        &leased_agent_id,
+                        &steer_id,
+                        &target_home_prompt_id,
+                        &worker_provider_run_id,
+                        &execution_lease_id,
+                    )
+                    .await
+                {
+                    Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(receipt),
+                    },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
                         };
-                    let provider_termination =
-                        if let Some(provider_run_id) = provider_run_id.as_deref() {
-                            router
-                                .relay_leased_agent_provider_termination(
-                                    &leased_agent_id,
-                                    provider_run_id,
-                                )
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
+                    }
+                },
+                RelayPeerRequest::UpdateLeasedSudo {
+                    leased_agent_id,
+                    home_prompt_id,
+                    grant,
+                } => match router
+                    .runtime_state()
+                    .update_relay_leased_sudo(&leased_agent_id, &home_prompt_id, grant)
+                    .await
+                {
+                    Ok(()) => RelayPeerResponse::LeasedSudoUpdated,
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
                         };
-                    let (git_observations, workspace_live_sync_change) =
-                        if let Some(provider_run_id) = provider_run_id.as_deref() {
-                            router
-                                .relay_observe_leased_git_after(&leased_agent_id, provider_run_id)
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            (Vec::new(), None)
-                        };
-                    RelayPeerResponse::LeasedPromptCompleted {
-                        provider_run_id,
-                        provider_diagnostic,
-                        provider_termination,
-                        git_observations,
-                        workspace_live_sync_change,
-                        completion,
+                    }
+                },
+                RelayPeerRequest::SteerLeasedPrompt {
+                    leased_agent_id,
+                    steer_id,
+                    target_home_prompt_id,
+                    prompt,
+                    hidden_system_context,
+                    attachments,
+                } => {
+                    let steered = router
+                        .relay_steer_leased_prompt(
+                            &leased_agent_id,
+                            &steer_id,
+                            &target_home_prompt_id,
+                            &prompt,
+                            &hidden_system_context,
+                            attachments,
+                        )
+                        .await;
+                    match steered {
+                        // The home's acknowledged projection drain delivers the steered output.
+                        Ok((provider_run_id, replayed)) => RelayPeerResponse::LeasedPromptSteered {
+                            provider_run_id,
+                            steer_id,
+                            replayed,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
                     }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ObserveLeasedGitAfter {
-            leased_agent_id,
-            provider_run_id,
-        } => match router
-            .relay_observe_leased_git_after_authorized(&leased_agent_id, &provider_run_id)
-            .await
-        {
-            Ok((git_observations, workspace_live_sync_change)) => {
-                RelayPeerResponse::LeasedGitObserved {
+                RelayPeerRequest::GetLeasedTurnAccounting {
+                    leased_agent_id,
+                    home_prompt_id,
                     provider_run_id,
-                    git_observations,
-                    workspace_live_sync_change,
+                    acknowledged_projection_sequence,
+                } => {
+                    let accounting = router
+                        .runtime_state()
+                        .with_app_side_effect_blocking(move |app| {
+                            crate::app::RemoteLeaseRuntime::new(app).leased_turn_accounting(
+                                &leased_agent_id,
+                                &home_prompt_id,
+                                &provider_run_id,
+                                acknowledged_projection_sequence,
+                            )
+                        })
+                        .await;
+                    match accounting {
+                        Ok(accounting) => {
+                            RelayPeerResponse::LeasedTurnAccountingRead { accounting }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    }
                 }
-            }
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                };
-            }
-        },
-        RelayPeerRequest::CancelLeasedPrompt {
-            leased_agent_id,
-            home_prompt_id,
-            worker_provider_run_id,
-        } => {
-            let cancellation = router
-                .relay_cancel_leased_prompt(
-                    &leased_agent_id,
-                    &home_prompt_id,
-                    &worker_provider_run_id,
-                )
-                .await;
-            match cancellation {
-                Ok(cancellation) => RelayPeerResponse::LeasedPromptCancelled { cancellation },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::DrainLeasedRuntimeProjection {
+                    leased_agent_id,
+                    provider_run_id,
+                    pump_output,
+                    acknowledged_projection_sequence,
+                } => {
+                    let drained = router
+                        .relay_drain_leased_runtime_projection_authorized(
+                            &leased_agent_id,
+                            &provider_run_id,
+                            pump_output,
+                            true,
+                            acknowledged_projection_sequence,
+                        )
+                        .await;
+                    match drained {
+                        Ok(drained) => RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                            projection_sequence: drained.as_ref().map(|drained| drained.sequence),
+                            event: drained.map(|drained| drained.event),
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ForwardWorkflowRuntimeTool {
-            context,
-            tool_name,
-            arguments,
-        } => {
-            let handled = router
-                .dispatch_forwarded_workflow_runtime_tool_call(
+                RelayPeerRequest::CompleteLeasedPrompt {
+                    leased_agent_id,
+                    home_prompt_id,
+                    worker_provider_run_id,
+                } => {
+                    let completion = router
+                        .relay_complete_leased_prompt(
+                            &leased_agent_id,
+                            &home_prompt_id,
+                            &worker_provider_run_id,
+                        )
+                        .await;
+                    match completion {
+                        Ok(completion) => {
+                            let provider_run_id = router
+                                .relay_leased_agent_provider_run_id(&leased_agent_id)
+                                .await
+                                .ok()
+                                .flatten();
+                            let provider_diagnostic =
+                                if let Some(provider_run_id) = provider_run_id.as_deref() {
+                                    router
+                                        .relay_provider_run_terminal_diagnostic(provider_run_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                            let provider_termination =
+                                if let Some(provider_run_id) = provider_run_id.as_deref() {
+                                    router
+                                        .relay_leased_agent_provider_termination(
+                                            &leased_agent_id,
+                                            provider_run_id,
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                            let (git_observations, workspace_live_sync_change) =
+                                if let Some(provider_run_id) = provider_run_id.as_deref() {
+                                    router
+                                        .relay_observe_leased_git_after(
+                                            &leased_agent_id,
+                                            provider_run_id,
+                                        )
+                                        .await
+                                        .unwrap_or_default()
+                                } else {
+                                    (Vec::new(), None)
+                                };
+                            RelayPeerResponse::LeasedPromptCompleted {
+                                provider_run_id,
+                                provider_diagnostic,
+                                provider_termination,
+                                git_observations,
+                                workspace_live_sync_change,
+                                completion,
+                            }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::ObserveLeasedGitAfter {
+                    leased_agent_id,
+                    provider_run_id,
+                } => match router
+                    .relay_observe_leased_git_after_authorized(&leased_agent_id, &provider_run_id)
+                    .await
+                {
+                    Ok((git_observations, workspace_live_sync_change)) => {
+                        RelayPeerResponse::LeasedGitObserved {
+                            provider_run_id,
+                            git_observations,
+                            workspace_live_sync_change,
+                        }
+                    }
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
+                },
+                RelayPeerRequest::CancelLeasedPrompt {
+                    leased_agent_id,
+                    home_prompt_id,
+                    worker_provider_run_id,
+                } => {
+                    let cancellation = router
+                        .relay_cancel_leased_prompt(
+                            &leased_agent_id,
+                            &home_prompt_id,
+                            &worker_provider_run_id,
+                        )
+                        .await;
+                    match cancellation {
+                        Ok(cancellation) => {
+                            RelayPeerResponse::LeasedPromptCancelled { cancellation }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::ForwardWorkflowRuntimeTool {
                     context,
                     tool_name,
                     arguments,
-                    |result| {
-                        router.with_forwarded_response_authority(|| {
-                            let outcome = encrypt_peer_response(
-                                &daemon_private_key,
-                                &requester_public_key,
-                                RelayPeerResponse::WorkflowRuntimeToolHandled { result },
-                            );
-                            if let Some(error) = outcome.error.as_ref() {
-                                return Err(DaemonError::RelayTransport {
-                                    operation: "release forwarded workflow response",
-                                    code: error.code.clone(),
-                                    message: error.message.clone(),
-                                    retryable: error.retryable,
-                                });
-                            }
-                            Ok(outcome)
-                        })
-                    },
-                )
-                .await;
-            return match handled {
-                Ok(outcome) => outcome,
-                Err(error) => RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                },
-            };
-        }
-        RelayPeerRequest::ForwardWorkspaceLiveSyncRuntimeTool {
-            context,
-            metadata,
-            tool_name,
-            arguments,
-            artifact_states,
-        } => {
-            let handled = router
-                .dispatch_forwarded_workspace_live_sync_runtime_tool_call(
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_workflow_runtime_tool_call(
+                            context,
+                            tool_name,
+                            arguments,
+                            |result| {
+                                router.with_forwarded_response_authority(|| {
+                                    let outcome = encrypt_peer_response(
+                                        &daemon_private_key,
+                                        &requester_public_key,
+                                        RelayPeerResponse::WorkflowRuntimeToolHandled { result },
+                                    );
+                                    if let Some(error) = outcome.error.as_ref() {
+                                        return Err(DaemonError::RelayTransport {
+                                            operation: "release forwarded workflow response",
+                                            code: error.code.clone(),
+                                            message: error.message.clone(),
+                                            retryable: error.retryable,
+                                        });
+                                    }
+                                    Ok(outcome)
+                                })
+                            },
+                        )
+                        .await;
+                    return match handled {
+                        Ok(outcome) => outcome,
+                        Err(error) => RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        },
+                    };
+                }
+                RelayPeerRequest::ForwardWorkspaceLiveSyncRuntimeTool {
                     context,
                     metadata,
                     tool_name,
                     arguments,
                     artifact_states,
-                )
-                .await;
-            match handled {
-                Ok((result, final_artifact_states)) => {
-                    RelayPeerResponse::WorkspaceLiveSyncRuntimeToolHandled {
-                        result,
-                        final_artifact_states,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_workspace_live_sync_runtime_tool_call(
+                            context,
+                            metadata,
+                            tool_name,
+                            arguments,
+                            artifact_states,
+                        )
+                        .await;
+                    match handled {
+                        Ok((result, final_artifact_states)) => {
+                            RelayPeerResponse::WorkspaceLiveSyncRuntimeToolHandled {
+                                result,
+                                final_artifact_states,
+                            }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
                     }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::FinalizeWorkspaceLiveSyncRuntimeTool {
-            context,
-            metadata,
-            tool_name,
-            arguments,
-            initial_artifact_states,
-            final_artifact_states,
-        } => {
-            let finalized = router
-                .finalize_forwarded_workspace_live_sync_runtime_tool_call(
+                RelayPeerRequest::FinalizeWorkspaceLiveSyncRuntimeTool {
                     context,
                     metadata,
                     tool_name,
                     arguments,
                     initial_artifact_states,
                     final_artifact_states,
-                )
-                .await;
-            match finalized {
-                Ok(()) => RelayPeerResponse::WorkspaceLiveSyncRuntimeToolFinalized,
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ForwardCapabilityRuntimeTool {
-            context,
-            tool_name,
-            arguments,
-        } => {
-            let handled = router
-                .dispatch_forwarded_capability_runtime_tool_call(context, tool_name, arguments)
-                .await;
-            match handled {
-                Ok((result, remote_extension_manifest)) => {
-                    RelayPeerResponse::CapabilityRuntimeToolHandled {
-                        result,
-                        remote_extension_manifest,
+                } => {
+                    let finalized = router
+                        .finalize_forwarded_workspace_live_sync_runtime_tool_call(
+                            context,
+                            metadata,
+                            tool_name,
+                            arguments,
+                            initial_artifact_states,
+                            final_artifact_states,
+                        )
+                        .await;
+                    match finalized {
+                        Ok(()) => RelayPeerResponse::WorkspaceLiveSyncRuntimeToolFinalized,
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
                     }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ForwardMetaRuntimeTool {
-            context,
-            tool_name,
-            arguments,
-        } => {
-            let handled = router
-                .dispatch_forwarded_meta_runtime_tool_call(context, tool_name, arguments)
-                .await;
-            match handled {
-                Ok(result) => RelayPeerResponse::MetaRuntimeToolHandled { result },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ForwardRoomBrowserRuntimeTool { context, call } => {
-            let handled = router
-                .dispatch_forwarded_room_browser_runtime_tool_call(
-                    stable_peer_daemon_id(from_daemon_id),
+                RelayPeerRequest::ForwardCapabilityRuntimeTool {
                     context,
-                    call,
-                )
-                .await;
-            match handled {
-                Ok(result) => RelayPeerResponse::RoomBrowserRuntimeToolHandled {
-                    result: crate::transport::relay_peer::RemoteRoomBrowserRuntimeToolResult(
-                        result,
-                    ),
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                    tool_name,
+                    arguments,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_capability_runtime_tool_call(
+                            context, tool_name, arguments,
+                        )
+                        .await;
+                    match handled {
+                        Ok((result, remote_extension_manifest)) => {
+                            RelayPeerResponse::CapabilityRuntimeToolHandled {
+                                result,
+                                remote_extension_manifest,
+                            }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ForwardTerminalRuntimeTool { context, call } => {
-            let handled = router
-                .dispatch_forwarded_terminal_runtime_tool_call(
-                    stable_peer_daemon_id(from_daemon_id),
+                RelayPeerRequest::ForwardMetaRuntimeTool {
                     context,
-                    call,
-                )
-                .await;
-            match handled {
-                Ok(result) => RelayPeerResponse::TerminalRuntimeToolHandled {
-                    result: crate::transport::relay_peer::RemoteTerminalRuntimeToolResult(result),
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                    tool_name,
+                    arguments,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_meta_runtime_tool_call(context, tool_name, arguments)
+                        .await;
+                    match handled {
+                        Ok(result) => RelayPeerResponse::MetaRuntimeToolHandled { result },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::InvokeHomeExtensionTool {
-            context,
-            metadata,
-            tool,
-            arguments,
-        } => {
-            let handled = router
-                .dispatch_forwarded_home_extension_tool_call(context, metadata, tool, arguments)
-                .await;
-            match handled {
-                Ok(result) => RelayPeerResponse::HomeExtensionToolHandled { result },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::ForwardRoomBrowserRuntimeTool { context, call } => {
+                    let handled = router
+                        .dispatch_forwarded_room_browser_runtime_tool_call(
+                            stable_peer_daemon_id(from_daemon_id),
+                            context,
+                            call,
+                        )
+                        .await;
+                    match handled {
+                        Ok(result) => RelayPeerResponse::RoomBrowserRuntimeToolHandled {
+                            result:
+                                crate::transport::relay_peer::RemoteRoomBrowserRuntimeToolResult(
+                                    result,
+                                ),
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::InvokeHomeMcpProxy {
-            context,
-            metadata,
-            name,
-            tool,
-            payload,
-        } => {
-            let handled = router
-                .dispatch_forwarded_home_mcp_proxy_call(context, metadata, name, tool, payload)
-                .await;
-            match handled {
-                Ok(response) => RelayPeerResponse::HomeMcpProxyHandled { response },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::CancelHomeExtensionInvocation { context, metadata } => {
-            let invocation_id = metadata.invocation_id.clone();
-            let cancelled = router
-                .cancel_forwarded_home_extension_invocation(context, metadata)
-                .await;
-            match cancelled {
-                Ok(cancelled) => RelayPeerResponse::HomeExtensionInvocationCancelled {
-                    invocation_id,
-                    cancelled,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::InvokeHomeCredentialTool {
-            context,
-            tool_name,
-            arguments,
-        } => {
-            let handled = router
-                .dispatch_forwarded_home_credential_tool_call(context, tool_name, arguments)
-                .await;
-            match handled {
-                Ok(result) => RelayPeerResponse::HomeCredentialToolHandled { result },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
-                }
-            }
-        }
-        RelayPeerRequest::ResolveHomeCredentialSecret {
-            context,
-            credential_id,
-            injection,
-        } => {
-            let resolved = router
-                .resolve_forwarded_home_credential_secret(context, credential_id, injection)
-                .await;
-            match resolved {
-                Ok((credential_id, secret_input)) => {
-                    RelayPeerResponse::HomeCredentialSecretResolved {
-                        credential_id,
-                        secret_input:
-                            crate::transport::relay_peer::RemoteCredentialSecretInput::new(
-                                secret_input,
+                RelayPeerRequest::ForwardTerminalRuntimeTool { context, call } => {
+                    let handled = router
+                        .dispatch_forwarded_terminal_runtime_tool_call(
+                            stable_peer_daemon_id(from_daemon_id),
+                            context,
+                            call,
+                        )
+                        .await;
+                    match handled {
+                        Ok(result) => RelayPeerResponse::TerminalRuntimeToolHandled {
+                            result: crate::transport::relay_peer::RemoteTerminalRuntimeToolResult(
+                                result,
                             ),
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
                     }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::InvokeHomeExtensionTool {
+                    context,
+                    metadata,
+                    tool,
+                    arguments,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_home_extension_tool_call(
+                            context, metadata, tool, arguments,
+                        )
+                        .await;
+                    match handled {
+                        Ok(result) => RelayPeerResponse::HomeExtensionToolHandled { result },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::CaptureForHomeVault { context, capture } => {
-            match router
-                .handle_forwarded_home_vault_capture(context, capture)
-                .await
-            {
-                Ok(crate::runtime::state::HomeVaultCaptureAnswer::Prepared { committed }) => {
-                    RelayPeerResponse::HomeVaultCapturePrepared { committed }
+                RelayPeerRequest::InvokeHomeMcpProxy {
+                    context,
+                    metadata,
+                    name,
+                    tool,
+                    payload,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_home_mcp_proxy_call(
+                            context, metadata, name, tool, payload,
+                        )
+                        .await;
+                    match handled {
+                        Ok(response) => RelayPeerResponse::HomeMcpProxyHandled { response },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Ok(crate::runtime::state::HomeVaultCaptureAnswer::Stored { result }) => {
-                    RelayPeerResponse::HomeCredentialToolHandled { result }
+                RelayPeerRequest::CancelHomeExtensionInvocation { context, metadata } => {
+                    let invocation_id = metadata.invocation_id.clone();
+                    let cancelled = router
+                        .cancel_forwarded_home_extension_invocation(context, metadata)
+                        .await;
+                    match cancelled {
+                        Ok(cancelled) => RelayPeerResponse::HomeExtensionInvocationCancelled {
+                            invocation_id,
+                            cancelled,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::InvokeHomeCredentialTool {
+                    context,
+                    tool_name,
+                    arguments,
+                } => {
+                    let handled = router
+                        .dispatch_forwarded_home_credential_tool_call(context, tool_name, arguments)
+                        .await;
+                    match handled {
+                        Ok(result) => RelayPeerResponse::HomeCredentialToolHandled { result },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ApplyWorkspaceLiveSyncChange { context, change } => {
-            let applied = router
-                .relay_apply_workspace_live_sync_change(context, change)
-                .await;
-            match applied {
-                Ok(target_result) => {
-                    RelayPeerResponse::WorkspaceLiveSyncChangeApplied { target_result }
+                RelayPeerRequest::ResolveHomeCredentialSecret {
+                    context,
+                    credential_id,
+                    injection,
+                } => {
+                    let resolved = router
+                        .resolve_forwarded_home_credential_secret(context, credential_id, injection)
+                        .await;
+                    match resolved {
+                        Ok((credential_id, secret_input)) => {
+                            RelayPeerResponse::HomeCredentialSecretResolved {
+                                credential_id,
+                                secret_input:
+                                    crate::transport::relay_peer::RemoteCredentialSecretInput::new(
+                                        secret_input,
+                                    ),
+                            }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::CaptureForHomeVault { context, capture } => {
+                    match router
+                        .handle_forwarded_home_vault_capture(context, capture)
+                        .await
+                    {
+                        Ok(crate::runtime::state::HomeVaultCaptureAnswer::Prepared {
+                            committed,
+                        }) => RelayPeerResponse::HomeVaultCapturePrepared { committed },
+                        Ok(crate::runtime::state::HomeVaultCaptureAnswer::Stored { result }) => {
+                            RelayPeerResponse::HomeCredentialToolHandled { result }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::UpdateNativeInteraction {
-            context,
-            interaction_id,
-            login,
-        } => {
-            match router
-                .relay_update_native_interaction(
-                    stable_peer_daemon_id(from_daemon_id),
+                RelayPeerRequest::ApplyWorkspaceLiveSyncChange { context, change } => {
+                    let applied = router
+                        .relay_apply_workspace_live_sync_change(context, change)
+                        .await;
+                    match applied {
+                        Ok(target_result) => {
+                            RelayPeerResponse::WorkspaceLiveSyncChangeApplied { target_result }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
+                }
+                RelayPeerRequest::UpdateNativeInteraction {
                     context,
                     interaction_id,
                     login,
-                )
-                .await
-            {
-                Ok(()) => RelayPeerResponse::NativeInteractionUpdated {},
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
+                } => {
+                    match router
+                        .relay_update_native_interaction(
+                            stable_peer_daemon_id(from_daemon_id),
+                            context,
+                            interaction_id,
+                            login,
+                        )
+                        .await
+                    {
+                        Ok(()) => RelayPeerResponse::NativeInteractionUpdated {},
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
                     }
                 }
-            }
-        }
-        RelayPeerRequest::ForwardNativeTurnInteraction {
-            context,
-            interaction,
-        } => {
-            let handled = router
-                .relay_forward_native_interaction(
-                    stable_peer_daemon_id(from_daemon_id),
+                RelayPeerRequest::ForwardNativeTurnInteraction {
                     context,
                     interaction,
-                )
-                .await;
-            match handled {
-                Ok(resolution) => RelayPeerResponse::NativeInteractionResolved { resolution },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                } => {
+                    let handled = router
+                        .relay_forward_native_interaction(
+                            stable_peer_daemon_id(from_daemon_id),
+                            context,
+                            interaction,
+                        )
+                        .await;
+                    match handled {
+                        Ok(resolution) => {
+                            RelayPeerResponse::NativeInteractionResolved { resolution }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::EnsureRemoteSkillPackages {
-            execution_lease_id,
-            context,
-            packages,
-            manifest,
-            skill_names,
-        } => {
-            let ensured = router
-                .relay_ensure_remote_skill_packages(
-                    context.clone(),
-                    execution_lease_id.clone(),
-                    manifest.clone(),
-                    packages,
-                    skill_names,
-                )
-                .await;
-            match ensured {
-                Ok(materialized) => RelayPeerResponse::RemoteSkillPackagesEnsured {
+                RelayPeerRequest::EnsureRemoteSkillPackages {
                     execution_lease_id,
                     context,
+                    packages,
                     manifest,
-                    materialized,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                        display_event: None,
-                    };
+                    skill_names,
+                } => {
+                    let ensured = router
+                        .relay_ensure_remote_skill_packages(
+                            context.clone(),
+                            execution_lease_id.clone(),
+                            manifest.clone(),
+                            packages,
+                            skill_names,
+                        )
+                        .await;
+                    match ensured {
+                        Ok(materialized) => RelayPeerResponse::RemoteSkillPackagesEnsured {
+                            execution_lease_id,
+                            context,
+                            manifest,
+                            materialized,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                                display_event: None,
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ReadLeasedSkillNativeInventory {
-            context,
-            catalog_revision,
-            refresh,
-            details_for,
-        } => {
-            if context.home_kernel_id != stable_peer_daemon_id(from_daemon_id) {
-                return RelayRequestOutcome {
-                    encrypted_response: None,
-                    error: Some(relay_error(
-                        "unauthorized",
-                        "Skills inventory sender mismatch",
-                        false,
-                    )),
-                    display_event: None,
-                };
-            }
-            match router
-                .relay_read_skill_native_inventory(context, catalog_revision, refresh, details_for)
-                .await
-            {
-                Ok((inventory, details)) => {
-                    RelayPeerResponse::LeasedSkillNativeInventory { inventory, details }
+                RelayPeerRequest::ReadLeasedSkillNativeInventory {
+                    context,
+                    catalog_revision,
+                    refresh,
+                    details_for,
+                } => {
+                    if context.home_kernel_id != stable_peer_daemon_id(from_daemon_id) {
+                        return RelayRequestOutcome {
+                            encrypted_response: None,
+                            error: Some(relay_error(
+                                "unauthorized",
+                                "Skills inventory sender mismatch",
+                                false,
+                            )),
+                            display_event: None,
+                        };
+                    }
+                    match router
+                        .relay_read_skill_native_inventory(
+                            context,
+                            catalog_revision,
+                            refresh,
+                            details_for,
+                        )
+                        .await
+                    {
+                        Ok((inventory, details)) => {
+                            RelayPeerResponse::LeasedSkillNativeInventory { inventory, details }
+                        }
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::EnsureRemoteProviderAccount {
+                    context,
+                    materialization,
+                } => {
+                    let ensured = router
+                        .relay_ensure_remote_provider_account(context, materialization)
+                        .await;
+                    match ensured {
+                        Ok(profile) => RelayPeerResponse::RemoteProviderAccountEnsured {
+                            provider: profile.provider,
+                            account_profile: profile.profile_id,
+                        },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::EnsureRemoteProviderAccount {
-            context,
-            materialization,
-        } => {
-            let ensured = router
-                .relay_ensure_remote_provider_account(context, materialization)
-                .await;
-            match ensured {
-                Ok(profile) => RelayPeerResponse::RemoteProviderAccountEnsured {
-                    provider: profile.provider,
-                    account_profile: profile.profile_id,
-                },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::CheckRemoteMcpAvailability {
+                    context,
+                    required_mcps,
+                } => {
+                    let checked = router
+                        .relay_check_remote_mcp_availability(context, required_mcps)
+                        .await;
+                    match checked {
+                        Ok(results) => RelayPeerResponse::RemoteMcpAvailabilityChecked { results },
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            };
+                        }
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::CheckRemoteMcpAvailability {
-            context,
-            required_mcps,
-        } => {
-            let checked = router
-                .relay_check_remote_mcp_availability(context, required_mcps)
-                .await;
-            match checked {
-                Ok(results) => RelayPeerResponse::RemoteMcpAvailabilityChecked { results },
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    };
+                RelayPeerRequest::ArmManagedContextImport {
+                    plan,
+                    target_environment_id,
+                    destination,
+                    target_kernel_id,
+                    target_key_thumbprint,
+                    capability,
+                    archive_sha256,
+                    archive_size_bytes,
+                } => {
+                    let (identity, source_kernel_id) = managed_context_caller
+                        .clone()
+                        .expect("managed context caller checked before dispatch");
+                    let result = router
+                        .relay_arm_managed_context_import_with_home_caller(
+                            crate::runtime::router::RelayManagedContextArmRequest {
+                                identity,
+                                source_kernel_id,
+                                plan,
+                                target_environment_id,
+                                destination,
+                                target_kernel_id,
+                                target_key_thumbprint,
+                                capability: capability.into_inner(),
+                                archive_sha256,
+                                archive_size_bytes,
+                            },
+                            disposable_home_caller.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(response) => response,
+                        Err(error) => managed_context_failure_response(&error),
+                    }
                 }
-            }
-        }
-        RelayPeerRequest::ArmManagedContextImport {
-            plan,
-            target_environment_id,
-            destination,
-            target_kernel_id,
-            target_key_thumbprint,
-            capability,
-            archive_sha256,
-            archive_size_bytes,
-        } => {
-            let (identity, source_kernel_id) = managed_context_caller
-                .clone()
-                .expect("managed context caller checked before dispatch");
-            let result = router
-                .relay_arm_managed_context_import_with_home_caller(
-                    crate::runtime::router::RelayManagedContextArmRequest {
-                        identity,
-                        source_kernel_id,
-                        plan,
-                        target_environment_id,
-                        destination,
-                        target_kernel_id,
-                        target_key_thumbprint,
-                        capability: capability.into_inner(),
-                        archive_sha256,
-                        archive_size_bytes,
-                    },
-                    disposable_home_caller.as_ref(),
-                )
-                .await;
-            match result {
-                Ok(response) => response,
-                Err(error) => managed_context_failure_response(&error),
-            }
-        }
-        RelayPeerRequest::BeginManagedContextImport {
-            transfer_id,
-            capability,
-        } => {
-            let (identity, source_kernel_id) = managed_context_caller
-                .clone()
-                .expect("managed context caller checked before dispatch");
-            let result = router
-                .relay_begin_managed_context_import_with_home_caller(
-                    identity,
-                    source_kernel_id,
+                RelayPeerRequest::BeginManagedContextImport {
                     transfer_id,
-                    capability.into_inner(),
-                    disposable_home_caller.as_ref(),
-                )
-                .await;
-            match result {
-                Ok(response) => response,
-                Err(error) => managed_context_failure_response(&error),
-            }
-        }
-        RelayPeerRequest::UploadManagedContextChunk {
-            transfer_id,
-            capability,
-            offset,
-            data_base64,
-            chunk_sha256,
-        } => {
-            const MAX_ENCODED_CHUNK_BYTES: usize =
-                crate::managed_context::transfer::MAX_TRANSFER_CHUNK_BYTES.div_ceil(3) * 4;
-            let data_base64 = data_base64.into_inner();
-            let bytes = if data_base64.len() > MAX_ENCODED_CHUNK_BYTES {
-                None
-            } else {
-                match base64::engine::general_purpose::STANDARD.decode(data_base64) {
+                    capability,
+                } => {
+                    let (identity, source_kernel_id) = managed_context_caller
+                        .clone()
+                        .expect("managed context caller checked before dispatch");
+                    let result = router
+                        .relay_begin_managed_context_import_with_home_caller(
+                            identity,
+                            source_kernel_id,
+                            transfer_id,
+                            capability.into_inner(),
+                            disposable_home_caller.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(response) => response,
+                        Err(error) => managed_context_failure_response(&error),
+                    }
+                }
+                RelayPeerRequest::UploadManagedContextChunk {
+                    transfer_id,
+                    capability,
+                    offset,
+                    data_base64,
+                    chunk_sha256,
+                } => {
+                    const MAX_ENCODED_CHUNK_BYTES: usize =
+                        crate::managed_context::transfer::MAX_TRANSFER_CHUNK_BYTES.div_ceil(3) * 4;
+                    let data_base64 = data_base64.into_inner();
+                    let bytes = if data_base64.len() > MAX_ENCODED_CHUNK_BYTES {
+                        None
+                    } else {
+                        match base64::engine::general_purpose::STANDARD.decode(data_base64) {
                     Ok(bytes)
                         if !bytes.is_empty()
                             && bytes.len()
@@ -2576,99 +2628,100 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     }
                     _ => None,
                 }
+                    };
+                    let Some(bytes) = bytes else {
+                        return encrypt_peer_response(
+                            &daemon_private_key,
+                            &requester_public_key,
+                            RelayPeerResponse::ManagedContextImportFailed {
+                                code: "invalid_request".to_string(),
+                                retryable: false,
+                            },
+                        );
+                    };
+                    let (identity, source_kernel_id) = managed_context_caller
+                        .clone()
+                        .expect("managed context caller checked before dispatch");
+                    let result = router
+                        .relay_upload_managed_context_chunk_with_home_caller(
+                            crate::runtime::router::RelayManagedContextChunkRequest {
+                                identity,
+                                source_kernel_id,
+                                transfer_id,
+                                capability: capability.into_inner(),
+                                offset,
+                                bytes,
+                                chunk_sha256,
+                            },
+                            disposable_home_caller.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(response) => response,
+                        Err(error) => managed_context_failure_response(&error),
+                    }
+                }
+                RelayPeerRequest::FinalizeManagedContextImport {
+                    transfer_id,
+                    capability,
+                } => {
+                    let (identity, source_kernel_id) = managed_context_caller
+                        .clone()
+                        .expect("managed context caller checked before dispatch");
+                    let result = router
+                        .relay_finalize_managed_context_import_with_home_caller(
+                            identity,
+                            source_kernel_id,
+                            transfer_id,
+                            capability.into_inner(),
+                            disposable_home_caller.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(response) => response,
+                        Err(error) => managed_context_failure_response(&error),
+                    }
+                }
+                RelayPeerRequest::GetManagedContextImportStatus {
+                    transfer_id,
+                    capability,
+                } => {
+                    let (identity, source_kernel_id) = managed_context_caller
+                        .clone()
+                        .expect("managed context caller checked before dispatch");
+                    let result = router
+                        .relay_get_managed_context_import_status_with_home_caller(
+                            identity,
+                            source_kernel_id,
+                            transfer_id,
+                            capability.into_inner(),
+                            disposable_home_caller.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(response) => response,
+                        Err(error) => managed_context_failure_response(&error),
+                    }
+                }
+                RelayPeerRequest::PeerDirectConnect { .. }
+                | RelayPeerRequest::PeerDirectRenew { .. } => {
+                    unreachable!("peer direct signaling is handled before main dispatch")
+                }
             };
-            let Some(bytes) = bytes else {
-                return encrypt_peer_response(
+            match router.with_forwarded_response_authority(|| {
+                Ok(encrypt_peer_response(
                     &daemon_private_key,
                     &requester_public_key,
-                    RelayPeerResponse::ManagedContextImportFailed {
-                        code: "invalid_request".to_string(),
-                        retryable: false,
-                    },
-                );
-            };
-            let (identity, source_kernel_id) = managed_context_caller
-                .clone()
-                .expect("managed context caller checked before dispatch");
-            let result = router
-                .relay_upload_managed_context_chunk_with_home_caller(
-                    crate::runtime::router::RelayManagedContextChunkRequest {
-                        identity,
-                        source_kernel_id,
-                        transfer_id,
-                        capability: capability.into_inner(),
-                        offset,
-                        bytes,
-                        chunk_sha256,
-                    },
-                    disposable_home_caller.as_ref(),
-                )
-                .await;
-            match result {
-                Ok(response) => response,
-                Err(error) => managed_context_failure_response(&error),
+                    response,
+                ))
+            }) {
+                Ok(outcome) => outcome,
+                Err(error) => RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: None,
+                    error: Some(map_relay_error(&error)),
+                },
             }
-        }
-        RelayPeerRequest::FinalizeManagedContextImport {
-            transfer_id,
-            capability,
-        } => {
-            let (identity, source_kernel_id) = managed_context_caller
-                .clone()
-                .expect("managed context caller checked before dispatch");
-            let result = router
-                .relay_finalize_managed_context_import_with_home_caller(
-                    identity,
-                    source_kernel_id,
-                    transfer_id,
-                    capability.into_inner(),
-                    disposable_home_caller.as_ref(),
-                )
-                .await;
-            match result {
-                Ok(response) => response,
-                Err(error) => managed_context_failure_response(&error),
-            }
-        }
-        RelayPeerRequest::GetManagedContextImportStatus {
-            transfer_id,
-            capability,
-        } => {
-            let (identity, source_kernel_id) = managed_context_caller
-                .clone()
-                .expect("managed context caller checked before dispatch");
-            let result = router
-                .relay_get_managed_context_import_status_with_home_caller(
-                    identity,
-                    source_kernel_id,
-                    transfer_id,
-                    capability.into_inner(),
-                    disposable_home_caller.as_ref(),
-                )
-                .await;
-            match result {
-                Ok(response) => response,
-                Err(error) => managed_context_failure_response(&error),
-            }
-        }
-        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. } => {
-            unreachable!("peer direct signaling is handled before main dispatch")
-        }
-    };
-    match router.with_forwarded_response_authority(|| {
-        Ok(encrypt_peer_response(
-            &daemon_private_key,
-            &requester_public_key,
-            response,
-        ))
-    }) {
-        Ok(outcome) => outcome,
-        Err(error) => RelayRequestOutcome {
-            display_event: None,
-            encrypted_response: None,
-            error: Some(map_relay_error(&error)),
-        },
-    }
         })
         .await
 }

@@ -217,7 +217,9 @@ test("voluntary speed demotion admits relay first, drains in-flight requests, an
   await sleep(120)
   assert.ok(relayAdmissions > admissionsBefore, "replacement relay must be admitted before closing direct")
   assert.equal(directCloses, 0, "direct must stay open while in-flight command is pending")
-  releaseDelayed!()
+  const release = releaseDelayed as (() => void) | undefined
+  assert(release)
+  release()
   assert.deepEqual(await inflight, { DaemonHealth: { ok: true } })
   await demotePromise
   assert.equal(client.isLocalDirectTransport(), false)
@@ -503,7 +505,9 @@ test("admitted replacement relay socket error during pending direct drain keeps 
   assert.deepEqual(uncaught, [], "replacement error before adoption must not emit uncaught error")
   assert.equal(directCloses, 0, "healthy direct carrier must stay open when replacement errors before adoption")
   assert.equal(client.isLocalDirectTransport(), true)
-  releaseDelayed!()
+  const release = releaseDelayed as (() => void) | undefined
+  assert(release)
+  release()
   assert.deepEqual(await inflight, { DaemonHealth: { ok: true } })
   assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-healthy"] })
 })

@@ -412,6 +412,7 @@ async fn stop_ends_a_turn_whose_provider_is_blocked_in_a_tool_call() {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: Some(agent.clone()),
             expected_prompt_id: None,
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-blocked-tool-call",

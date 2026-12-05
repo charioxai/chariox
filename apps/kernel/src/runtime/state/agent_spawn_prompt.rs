@@ -267,6 +267,7 @@ mod tests {
                 reason: ProviderProfileRefusal::UsageExhausted,
                 provider: "codex".into(),
                 account_name: "default".into(),
+                requester: None,
             }
         ));
     }

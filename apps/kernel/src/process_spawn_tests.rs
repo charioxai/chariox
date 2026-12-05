@@ -410,8 +410,8 @@ fn the_next_kernel_program_replaces_this_one_after_the_stop_closed_spawns() {
         );
         let mut next = Command::new("/bin/sh");
         next.args(["-c", "exit 42"]);
-        let error = exec_in_place(next, Vec::new());
-        panic!("the next program did not replace this one: {error}");
+        let error = exec_in_place(next, Vec::new(), || false);
+        panic!("the next program did not replace this one: {error:?}");
     }
     // The close is for good: only a child of its own may make it.
     let mut probe = Command::new(std::env::current_exe().unwrap())

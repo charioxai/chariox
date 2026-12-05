@@ -550,8 +550,13 @@ export class MailSyncEngine {
       if (!this.db.claimPendingOpForRun(op.id)) {
         continue;
       }
-      // Local-only ops (such as local label undo records) do not require an IMAP connection.
-      if (op.opType === 'label') {
+      // Local-only label ops with no folder/UID targets settle without an IMAP connection.
+      if (
+        op.opType === 'label' &&
+        !op.payload?.folderPath &&
+        !(op.payload?.uids?.length > 0) &&
+        !(op.payload?.pendingMessageIds?.length > 0)
+      ) {
         this.db.markPendingOpDone(op.id);
         continue;
       }

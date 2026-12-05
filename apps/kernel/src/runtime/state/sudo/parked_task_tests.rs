@@ -1751,6 +1751,7 @@ async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent()
         attachment_id: t.f.request.attachment_id.clone(),
         target_agent_id: Some(t.orchestrator.clone()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-retired-orchestrator",

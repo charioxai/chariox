@@ -91,7 +91,12 @@ impl Rig {
     }
 
     /// Subscribes `ui_surface` as `who`; the subscribe's own reply, `Err(code)` when refused.
-    async fn subscribe(&mut self, id: &str, who: RelayCallerIdentity, keys: &Keys) -> Result<(), String> {
+    async fn subscribe(
+        &mut self,
+        id: &str,
+        who: RelayCallerIdentity,
+        keys: &Keys,
+    ) -> Result<(), String> {
         handle_relay_subscribe(
             &self.router,
             &self.outgoing_tx,
@@ -111,7 +116,11 @@ impl Rig {
         .unwrap();
         loop {
             match tokio::time::timeout(Duration::from_secs(5), self.priority_rx.recv()).await {
-                Ok(Some(RelayEnvelope::DaemonResponse { relay_request_id, encrypted_response, error })) if relay_request_id == format!("req-{id}") => {
+                Ok(Some(RelayEnvelope::DaemonResponse {
+                    relay_request_id,
+                    encrypted_response,
+                    error,
+                })) if relay_request_id == format!("req-{id}") => {
                     return match error {
                         Some(error) => Err(error.code),
                         None => {
@@ -127,10 +136,21 @@ impl Rig {
     }
 
     /// One request through the relay request entry point, signed with the client's request key.
-    async fn request(&self, who: RelayCallerIdentity, keys: &Keys, request: Value) -> Result<Value, String> {
-        let kernel = relay_crypto::public_key_from_private_key_base64(&self.router.relay_private_key()).unwrap();
-        let encrypted =
-            relay_crypto::encrypt_payload_for_peer(&keys.request, &kernel, &serde_json::to_vec(&request).unwrap()).unwrap();
+    async fn request(
+        &self,
+        who: RelayCallerIdentity,
+        keys: &Keys,
+        request: Value,
+    ) -> Result<Value, String> {
+        let kernel =
+            relay_crypto::public_key_from_private_key_base64(&self.router.relay_private_key())
+                .unwrap();
+        let encrypted = relay_crypto::encrypt_payload_for_peer(
+            &keys.request,
+            &kernel,
+            &serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
         let outcome = handle_daemon_request(
             &self.router,
             &AtomicU64::new(1),
@@ -144,7 +164,11 @@ impl Rig {
         if let Some(error) = outcome.error {
             return Err(error.code);
         }
-        let reply = relay_crypto::decrypt_payload_for_private_key(&keys.request, &outcome.encrypted_response.unwrap()).unwrap();
+        let reply = relay_crypto::decrypt_payload_for_private_key(
+            &keys.request,
+            &outcome.encrypted_response.unwrap(),
+        )
+        .unwrap();
         Ok(serde_json::from_slice(&reply.plaintext).unwrap())
     }
 
@@ -155,9 +179,17 @@ impl Rig {
                 .await
                 .expect("a ui_surface event")
                 .expect("the relay channel is open");
-            let RelayEnvelope::DaemonEvent { encrypted_event, .. } = envelope else { continue };
-            let decrypted = relay_crypto::decrypt_payload_for_private_key(&keys.subscription, &encrypted_event).unwrap();
-            let plaintext = crate::transport::terminal_output_wire::open(&decrypted.plaintext).unwrap();
+            let RelayEnvelope::DaemonEvent {
+                encrypted_event, ..
+            } = envelope
+            else {
+                continue;
+            };
+            let decrypted =
+                relay_crypto::decrypt_payload_for_private_key(&keys.subscription, &encrypted_event)
+                    .unwrap();
+            let plaintext =
+                crate::transport::terminal_output_wire::open(&decrypted.plaintext).unwrap();
             let event: Value = serde_json::from_slice(&plaintext).unwrap();
             if event["event"] != "heartbeat" {
                 return event;
@@ -175,7 +207,11 @@ fn all_clients(surfaces: &UiSurfaces) -> Value {
 }
 
 fn register(subscription: &str) -> Value {
-    let registrations: Vec<_> = catalogue().iter().filter(|action| action.name == "app.open").cloned().collect();
+    let registrations: Vec<_> = catalogue()
+        .iter()
+        .filter(|action| action.name == "app.open")
+        .cloned()
+        .collect();
     json!({"RegisterUiSurface": {
         "subscription_request_id": subscription, "name": "Mac · Chrome", "kind": "desktop",
         "registrations": registrations, "state": {"focused_at_ms": 1}
@@ -191,10 +227,20 @@ fn agent() -> crate::local::UiActionAgent {
 }
 
 /// An agent's call on `surface`, run apart so the test can play the screen.
-fn spawn_call(surfaces: UiSurfaces, surface: String) -> JoinHandle<Result<Value, crate::runtime::ui_surface::UiSurfaceError>> {
+fn spawn_call(
+    surfaces: UiSurfaces,
+    surface: String,
+) -> JoinHandle<Result<Value, crate::runtime::ui_surface::UiSurfaceError>> {
     tokio::spawn(async move {
         surfaces
-            .call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, std::future::pending())
+            .call(
+                &surface,
+                agent(),
+                "app.open",
+                json!({"app": "files"}),
+                CALL_DEADLINE,
+                std::future::pending(),
+            )
             .await
     })
 }
@@ -204,19 +250,43 @@ async fn a_relay_ui_surface_serves_its_owner_only() {
     let mut rig = rig();
     let alice = Keys::new();
     let bob = Keys::new();
-    rig.subscribe("sub-a", person("alice"), &alice).await.unwrap();
+    rig.subscribe("sub-a", person("alice"), &alice)
+        .await
+        .unwrap();
     assert_eq!(
-        rig.subscribe("sub-a", person("bob"), &bob).await.unwrap_err(),
+        rig.subscribe("sub-a", person("bob"), &bob)
+            .await
+            .unwrap_err(),
         "ui_surface_not_yours",
         "another client cannot take over the subscription id"
     );
-    assert_eq!(rig.request(person("bob"), &bob, register("sub-a")).await.unwrap_err(), "ui_surface_not_yours");
-    let registered = rig.request(person("alice"), &alice, register("sub-a")).await.unwrap();
-    let surface = registered["UiSurfaceRegistered"]["surface_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rig.request(person("bob"), &bob, register("sub-a"))
+            .await
+            .unwrap_err(),
+        "ui_surface_not_yours"
+    );
+    let registered = rig
+        .request(person("alice"), &alice, register("sub-a"))
+        .await
+        .unwrap();
+    let surface = registered["UiSurfaceRegistered"]["surface_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let machine = KernelCaller::from_relay_identity(identity("worker", RelaySubjectKind::Machine));
-    let refused = super::answer(&rig.router, &machine, &serde_json::from_value(register("sub-a")).unwrap()).unwrap();
-    assert_eq!(refused.unwrap_err().code, "invalid_ui_surface", "only a person's client registers");
+    let refused = super::answer(
+        &rig.router,
+        &machine,
+        &serde_json::from_value(register("sub-a")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refused.unwrap_err().code,
+        "invalid_ui_surface",
+        "only a person's client registers"
+    );
 
     let call = spawn_call(rig.surfaces(), surface.clone());
     let pushed = rig.next_event(&alice).await;
@@ -230,7 +300,13 @@ async fn a_relay_ui_surface_serves_its_owner_only() {
         json!({"UpdateUiState": {"surface_id": surface, "revision": 5, "state": {}}}),
         json!({"UnregisterUiSurface": {"surface_id": surface}}),
     ] {
-        assert_eq!(rig.request(person("bob"), &bob, foreign.clone()).await.unwrap_err(), "ui_surface_not_yours", "{foreign}");
+        assert_eq!(
+            rig.request(person("bob"), &bob, foreign.clone())
+                .await
+                .unwrap_err(),
+            "ui_surface_not_yours",
+            "{foreign}"
+        );
     }
     let updated = rig
         .request(person("alice"), &alice, json!({"UpdateUiState": {"surface_id": surface, "revision": 1, "state": {"focused_at_ms": 2}}}))
@@ -244,10 +320,17 @@ async fn a_relay_ui_surface_serves_its_owner_only() {
     assert_eq!(answered, json!({"UiActionAnswered": {"call_id": call_id}}));
     assert_eq!(call.await.unwrap().unwrap(), json!({"opened": "files"}));
     let gone = rig
-        .request(person("alice"), &alice, json!({"UnregisterUiSurface": {"surface_id": surface}}))
+        .request(
+            person("alice"),
+            &alice,
+            json!({"UnregisterUiSurface": {"surface_id": surface}}),
+        )
         .await
         .unwrap();
-    assert_eq!(gone, json!({"UiSurfaceUnregistered": {"surface_id": surface}}));
+    assert_eq!(
+        gone,
+        json!({"UiSurfaceUnregistered": {"surface_id": surface}})
+    );
     assert_eq!(all_clients(&rig.surfaces()), json!([]));
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
 }
@@ -256,26 +339,59 @@ async fn a_relay_ui_surface_serves_its_owner_only() {
 async fn unsubscribe_and_a_lost_connection_end_the_surface_and_its_call() {
     let mut rig = rig();
     let alice = Keys::new();
-    rig.subscribe("sub-a", person("alice"), &alice).await.unwrap();
-    let registered = rig.request(person("alice"), &alice, register("sub-a")).await.unwrap();
-    let surface = registered["UiSurfaceRegistered"]["surface_id"].as_str().unwrap().to_owned();
-    let call = spawn_call(rig.surfaces(), surface);
-    rig.next_event(&alice).await;
-    handle_relay_unsubscribe(&rig.router, &rig.outgoing_tx, &rig.tasks, "req-unsub".into(), "sub-a".into(), alice.subscription_public())
+    rig.subscribe("sub-a", person("alice"), &alice)
         .await
         .unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+    let registered = rig
+        .request(person("alice"), &alice, register("sub-a"))
+        .await
+        .unwrap();
+    let surface = registered["UiSurfaceRegistered"]["surface_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call = spawn_call(rig.surfaces(), surface);
+    rig.next_event(&alice).await;
+    handle_relay_unsubscribe(
+        &rig.router,
+        &rig.outgoing_tx,
+        &rig.tasks,
+        "req-unsub".into(),
+        "sub-a".into(),
+        alice.subscription_public(),
+    )
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
-    assert_eq!(all_clients(&rig.surfaces()), json!([]), "no dead surface is left to pick");
+    assert_eq!(
+        all_clients(&rig.surfaces()),
+        json!([]),
+        "no dead surface is left to pick"
+    );
 
-    rig.subscribe("sub-b", person("alice"), &alice).await.unwrap();
-    let registered = rig.request(person("alice"), &alice, register("sub-b")).await.unwrap();
-    let surface = registered["UiSurfaceRegistered"]["surface_id"].as_str().unwrap().to_owned();
+    rig.subscribe("sub-b", person("alice"), &alice)
+        .await
+        .unwrap();
+    let registered = rig
+        .request(person("alice"), &alice, register("sub-b"))
+        .await
+        .unwrap();
+    let surface = registered["UiSurfaceRegistered"]["surface_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let call = spawn_call(rig.surfaces(), surface);
     rig.next_event(&alice).await;
     // The relay connection drops: every subscription task of it ends.
     super::super::subscriptions::abort_subscription_tasks(&rig.router, &rig.tasks).await;
-    let ended = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
     assert_eq!(all_clients(&rig.surfaces()), json!([]));
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
@@ -292,7 +408,9 @@ async fn the_direct_socket_refuses_ui_surfaces() {
             crate::runtime_transport::serve_admitted_test_socket(router, socket).await
         })
     };
-    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", client_io).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+        .await
+        .unwrap();
     let mut frames = vec![json!({
         "type": "subscribe", "request_id": "ui-sub", "session_id": SENTINEL, "attachment_id": SENTINEL, "subscription_scope": SCOPE,
     })];
@@ -305,10 +423,15 @@ async fn the_direct_socket_refuses_ui_surfaces() {
     .into_iter()
     .enumerate()
     {
-        frames.push(json!({"type": "request", "request_id": format!("ui-req-{index}"), "request": request}));
+        frames.push(
+            json!({"type": "request", "request_id": format!("ui-req-{index}"), "request": request}),
+        );
     }
     for frame in &frames {
-        socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
     }
     let mut refused = BTreeMap::new();
     while refused.len() < frames.len() {
@@ -317,7 +440,9 @@ async fn the_direct_socket_refuses_ui_surfaces() {
             .expect("a reply to every frame")
             .unwrap()
             .unwrap();
-        let Message::Text(text) = message else { continue };
+        let Message::Text(text) = message else {
+            continue;
+        };
         let reply: Value = serde_json::from_str(&text).unwrap();
         if let Some(id) = reply["request_id"].as_str() {
             refused.insert(id.to_owned(), text.contains("ui_surface_relay_only"));

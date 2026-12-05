@@ -2560,10 +2560,10 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       const parts = cmd.split(/\s+/);
       assert.match(parts[4], kernelAccountNameRe, `printed /app account grant account arg must match kernel validator: ${parts[4]}`);
     }
-    const appUiSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    const settingsUiSrc = fs.readFileSync(new URL('../ui/components/settings.mjs', import.meta.url), 'utf8');
     assert.ok(
-      appUiSrc.includes('formatAccountGrantCommand'),
-      'apps/mail/ui/app.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
+      settingsUiSrc.includes('formatAccountGrantCommand'),
+      'apps/mail/ui/components/settings.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
     );
   });
 });

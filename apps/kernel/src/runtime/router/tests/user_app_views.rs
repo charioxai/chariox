@@ -265,6 +265,11 @@ fn run_drill(stall: bool) {
                         view_id: view.view_id.clone(),
                         method: "echo".into(),
                         input: serde_json::json!({"text":"native"}),
+                        operation_id: None,
+                        scope_id: None,
+                        prepare_save: None,
+                        expected_state_revision: None,
+                        draft_ref: None,
                     });
                     assert!(matches!(
                         request(&router, "bob", call.clone()).await,
@@ -338,6 +343,7 @@ fn run_drill(stall: bool) {
                         cursor,
                         views,
                         interactions,
+                        ..
                     } = request(&router, "alice", snapshot()).await.unwrap()
                     else {
                         panic!("subscription");
@@ -730,7 +736,6 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                     .unwrap() else {
                         panic!("expected UserAppViewOpened");
                     };
-                    assert!(view.browser.is_none());
                     let inspect = LocalDaemonRequest::InspectAppView(InspectAppViewRequest {
                         session_id: String::new(),
                         target_id: Some(view.view_id.clone()),

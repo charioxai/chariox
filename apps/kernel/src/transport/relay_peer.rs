@@ -1638,6 +1638,15 @@ pub enum RelayPeerRequest {
         transfer_id: String,
         capability: RelayManagedContextCapability,
     },
+    /// Initiates a direct kernel-to-kernel WebRTC data channel (signaled strictly over relay).
+    PeerDirectConnect {
+        offer: String,
+    },
+    /// Renews an active kernel-to-kernel direct lease (strictly over relay).
+    PeerDirectRenew {
+        grant: String,
+        sequence: u64,
+    },
 }
 
 impl RelayPeerRequest {
@@ -2079,6 +2088,19 @@ pub enum RelayPeerResponse {
     ManagedContextImportFailed {
         code: String,
         retryable: bool,
+    },
+    PeerDirectConnectIssued {
+        answer: String,
+        grant: String,
+        kernel_id: String,
+        endpoint_epoch: String,
+        expires_at_ms: u64,
+        expires_in_ms: u64,
+    },
+    PeerDirectLeaseRenewed {
+        next_sequence: u64,
+        expires_at_ms: u64,
+        expires_in_ms: u64,
     },
 }
 

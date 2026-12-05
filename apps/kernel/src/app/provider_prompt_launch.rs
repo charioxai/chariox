@@ -81,7 +81,7 @@ impl DaemonApp {
         &mut self,
         run: PromptProviderRun,
     ) -> Result<String, DaemonError> {
-        let binding = run.handshake()();
+        let binding = run.handshake(self.providers.spawn_gate())();
         self.finish_prompt_provider_run(run, binding)
     }
 
@@ -301,6 +301,7 @@ impl PromptProviderRun {
     /// The new process's provider handshake, which needs no app; a ready run has none.
     pub(crate) fn handshake(
         &self,
+        spawn_gate: crate::provider::ProviderSpawnGate,
     ) -> impl FnOnce() -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>
            + Send
            + 'static {
@@ -314,9 +315,11 @@ impl PromptProviderRun {
             let Some((run, credentials)) = started else {
                 return Ok(None);
             };
+            spawn_gate.refuse_if_closed()?;
             crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
                 &run,
                 &credentials,
+                &spawn_gate,
             )
         }
     }

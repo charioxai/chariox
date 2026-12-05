@@ -511,9 +511,7 @@ impl KernelRuntimeState {
                 return Ok(Err(AppRequestErrorCode::StorageUnavailable));
             }
             match handoff.check_open_admission(owner, installation) {
-                Ok(crate::runtime::client_app_view_handoff::OpenGate::Held {
-                    waiter, ..
-                }) => {
+                Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => {
                     if waiter.wait().await.is_err() {
                         return Ok(Err(AppRequestErrorCode::StorageUnavailable));
                     }
@@ -584,8 +582,7 @@ impl KernelRuntimeState {
         input: serde_json::Value,
         tracked: &mut crate::runtime::app_views::ViewCall,
         caller: super::app_view_runtime::ViewCaller<'_>,
-    ) -> Result<serde_json::Value, AppViewChannelError>
-    {
+    ) -> Result<serde_json::Value, AppViewChannelError> {
         self.invoke_user_app_view_call_classified(
             owner, view_id, binding, method, input, tracked, caller,
         )
@@ -671,8 +668,7 @@ impl KernelRuntimeState {
         installation_id: &str,
         method: &str,
         input: serde_json::Value,
-    ) -> Result<serde_json::Value, crate::runtime::browser_controller_app_view::BrowserAppViewError>
-    {
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ViewStartOAuthInput {

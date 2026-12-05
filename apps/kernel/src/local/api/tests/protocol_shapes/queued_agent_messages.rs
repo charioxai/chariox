@@ -50,6 +50,6 @@ fn queued_agent_messages_protocol_1012_shape_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&snapshot).unwrap().as_bytes())
         ),
-        "c6db8235b01448a856a6043da17bca3ac94ead6050851753b8c86d31b0d7329c"
+        "ae43705237c2e2f70ea28369d11054dbe1f02f33403edf095cccefbf5f760900"
     );
 }

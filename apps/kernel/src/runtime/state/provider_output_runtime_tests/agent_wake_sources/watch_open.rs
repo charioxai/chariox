@@ -310,6 +310,7 @@ async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep()
             room: f.room.clone(),
             agent: f.agent.clone(),
             sequences: vec![ended[0].sequence],
+            reader: None,
         })
         .unwrap();
     f.store()
@@ -318,6 +319,7 @@ async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep()
             agent: f.agent.clone(),
             sequence: ended[0].sequence,
             handled: true,
+            reader: None,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();

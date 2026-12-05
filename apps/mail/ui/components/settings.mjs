@@ -9,6 +9,7 @@ import {
   SUPPORTED_MAIL_PORTS,
   validateMailPort,
 } from './utils.mjs';
+import { formatAccountGrantCommand } from '../setup-helpers.mjs';
 
 const OAUTH_PROVIDER_SCOPES = Object.freeze({
   google: ['https://mail.google.com/'],
@@ -437,7 +438,10 @@ export function createSettingsController({
         const res = await callBackend('mail_setup_discover', { email });
         latestDiscovery = { email, ...res };
         if (res?.found || res?.imap) {
-          statusMsg.textContent = `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}).`;
+          const grantCmd = formatAccountGrantCommand(email, res);
+          statusMsg.textContent = grantCmd
+            ? `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}). CLI grant: ${grantCmd}`
+            : `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}).`;
           showConfigForm(res);
         } else {
           statusMsg.textContent = 'Automatic discovery found no record. Enter server settings manually below.';

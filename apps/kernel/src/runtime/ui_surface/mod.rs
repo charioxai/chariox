@@ -68,10 +68,7 @@ fn gone() -> UiSurfaceError {
 }
 
 fn cancelled() -> UiSurfaceError {
-    refusal(
-        "CANCELLED",
-        "the agent was stopped; the call was withdrawn",
-    )
+    refusal("CANCELLED", "the agent was stopped; the call was withdrawn")
 }
 
 /// A person's client: its authenticated identity, and the person (user id) it is signed in as. Agents see and drive
@@ -295,7 +292,11 @@ impl UiSurfaces {
         request: RegisterUiSurfaceRequest,
     ) -> Result<String, UiSurfaceError> {
         let name = request.name.trim();
-        if client.id.is_empty() || client.person.is_empty() || name.is_empty() || name.chars().count() > NAME_LIMIT {
+        if client.id.is_empty()
+            || client.person.is_empty()
+            || name.is_empty()
+            || name.chars().count() > NAME_LIMIT
+        {
             return Err(refusal(
                 "invalid_ui_surface",
                 format!("a surface needs an authenticated client and a name of 1 to {NAME_LIMIT} characters"),
@@ -352,7 +353,11 @@ impl UiSurfaces {
         Ok(surface.revision)
     }
 
-    pub(crate) fn unregister(&self, client: &UiClient, surface_id: &str) -> Result<(), UiSurfaceError> {
+    pub(crate) fn unregister(
+        &self,
+        client: &UiClient,
+        surface_id: &str,
+    ) -> Result<(), UiSurfaceError> {
         let mut registry = self.lock();
         let (_, surface) = registry.surface(surface_id).ok_or_else(unknown_surface)?;
         if surface.client != *client {
@@ -575,9 +580,13 @@ impl Drop for Withdrawal<'_> {
 /// The client a person's connection is: its authenticated identity and the person it is signed in as. Agents,
 /// workflows, other kernels and connections without a person are none.
 pub(crate) fn person_client(caller: &crate::runtime::command::KernelCaller) -> Option<UiClient> {
-    let id = caller.client_id.clone().unwrap_or_else(|| caller.caller_id.clone());
+    let id = caller
+        .client_id
+        .clone()
+        .unwrap_or_else(|| caller.caller_id.clone());
     let person = caller.user_id.clone()?;
-    (caller.is_terminal_caller() && !id.is_empty() && !person.is_empty()).then_some(UiClient { id, person })
+    (caller.is_terminal_caller() && !id.is_empty() && !person.is_empty())
+        .then_some(UiClient { id, person })
 }
 
 impl UiSurfaces {
@@ -598,10 +607,16 @@ impl UiSurfaces {
             return;
         };
         match (request, response) {
-            (LocalDaemonRequest::SubmitPrompt(prompt), LocalDaemonResponse::PromptSubmitted { .. }) => {
+            (
+                LocalDaemonRequest::SubmitPrompt(prompt),
+                LocalDaemonResponse::PromptSubmitted { .. },
+            ) => {
                 self.note_origin(&prompt.attachment_id, &client);
             }
-            (LocalDaemonRequest::SubmitPrompts(batch), LocalDaemonResponse::PromptsSubmitted { results, .. }) => {
+            (
+                LocalDaemonRequest::SubmitPrompts(batch),
+                LocalDaemonResponse::PromptsSubmitted { results, .. },
+            ) => {
                 for result in results {
                     let attachment_id = batch
                         .prompts

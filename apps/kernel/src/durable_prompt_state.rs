@@ -84,7 +84,7 @@ pub(crate) struct HeldEndedTurn {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
     pub(crate) ended_turn: EndedTurnSettlement,
-
+}
 
 /// The worker run a prompt commit leaves on a leased agent's binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,7 +227,6 @@ pub(crate) fn append_durable_prompt_state_event(
     )
 }
 
-
 /// The prompt state of `agent_id` and the agent fields its commit leaves, in one append.
 pub(crate) fn append_durable_prompt_state_event_leaving_agent(
     store: &DurableKernelStateStore,
@@ -237,7 +236,8 @@ pub(crate) fn append_durable_prompt_state_event_leaving_agent(
 ) -> Result<(), DaemonError> {
     #[cfg(test)]
     let leaves_idle = agent.state == Some(crate::agent::AgentState::Idle);
-    let payload = DurablePromptStateEventPayload::capture_from_session(session, agent_id).leaving(agent);
+    let payload =
+        DurablePromptStateEventPayload::capture_from_session(session, agent_id).leaving(agent);
     append_prompt_state_payload(store, payload)?;
     #[cfg(test)]
     if leaves_idle {
@@ -286,11 +286,11 @@ pub(crate) fn append_durable_prompt_state_event_with_remote_settlement(
     agent: CommittedAgentFields,
 ) -> Result<(), DaemonError> {
     let mut payload =
-        DurablePromptStateEventPayload::capture_from_session(session, &settlement.agent_id).leaving(agent);
+        DurablePromptStateEventPayload::capture_from_session(session, &settlement.agent_id)
+            .leaving(agent);
     payload.remote_settlement = Some(settlement);
     append_prompt_state_payload(store, payload)
 }
-
 
 pub(crate) fn append_prompt_state_payload(
     store: &DurableKernelStateStore,

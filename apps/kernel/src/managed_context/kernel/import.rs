@@ -1660,8 +1660,7 @@ fn contained(
 
 fn terminate_child_tree(child: &mut Child, run: &crate::runtime::process_resources::Run) {
     run.end();
-    let _ = child.kill();
-    let _ = child.bounded_wait();
+    let _ = crate::runtime::child_shutdown::stop(child, "managed_import");
 }
 
 struct TemporaryDirectoryCleanup(PathBuf);
@@ -2092,8 +2091,7 @@ mod tests {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 self.1.end();
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                let _ = crate::runtime::child_shutdown::stop(&mut self.0, "managed_import_test");
                 let _ = fs::remove_dir_all(&self.2);
             }
         }

@@ -943,7 +943,9 @@ async fn a_deadline_that_stops_a_working_child_tells_the_parent() {
 #[tokio::test]
 async fn a_deadline_cancelled_task_its_turn_end_also_reaches_is_announced_once() {
     let team = team_with("child-finished-deadline-once", None, false).await;
-    let call = team.runtime.wait_for_worker(&team.child);
+    let call = team
+        .runtime
+        .wait_for_worker(&team.parent, &team.child, "child");
     let deadline_ms = crate::session::unix_epoch_ms() + 30;
     let store = &team.runtime.owned.durable_state_store;
     store

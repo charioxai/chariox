@@ -5,6 +5,7 @@ use crate::{
     local::{InspectAppViewRequest, LocalDaemonResponse},
     runtime::app_views::AppViewBinding,
 };
+use chariox_app_runtime::view_catalog::ViewCatalog;
 
 use super::app_view_runtime::open_error as error;
 
@@ -22,7 +23,12 @@ impl KernelRuntimeState {
         request: &InspectAppViewRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         if let Some(view_id) = request.target_id.as_deref() {
-            if self.app_control().user_views().get(&owner, view_id).is_some() {
+            if self
+                .app_control()
+                .user_views()
+                .get(&owner, view_id)
+                .is_some()
+            {
                 return self.inspect_native_user_app(&owner, view_id).await;
             }
         }
@@ -42,7 +48,6 @@ impl KernelRuntimeState {
         let views = self.app_control().user_views();
         let retained = views
             .get(owner, view_id)
-            .filter(|(_, view)| view.browser.is_none())
             .ok_or_else(|| error("The App view closed; reopen it"))?;
         let (binding, _) = &retained;
         let (development, declared) = self.check_inspected_release(None, binding).await?;

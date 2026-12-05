@@ -819,6 +819,7 @@ mod tests {
                 reason: ProviderProfileRefusal::UsageExhausted,
                 provider: "codex".into(),
                 account_name: "Copied account 30fea6f9".into(),
+                requester: None,
             },
         );
         assert_eq!(exhausted.kind, TurnOutcomeKind::UsageLimit);
@@ -833,6 +834,7 @@ mod tests {
                 reason: ProviderProfileRefusal::Unauthenticated,
                 provider: "codex".into(),
                 account_name: "default".into(),
+                requester: None,
             },
         );
         assert_eq!(unauth.kind, TurnOutcomeKind::SignInRequired);

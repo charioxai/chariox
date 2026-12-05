@@ -60,7 +60,7 @@ impl ProviderProcessService {
 
     /// Callers outside the service start a child through the store, which
     /// refuses it once the kernel stops.
-    pub(super) fn initialize_runtime_binding_with_credentials(
+    pub(crate) fn initialize_runtime_binding_with_credentials(
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
         spawn_gate: &crate::provider::ProviderSpawnGate,

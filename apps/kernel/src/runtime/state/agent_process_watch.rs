@@ -313,7 +313,6 @@ fn wrap_isolated_launch(
 /// Builds the launch through the same managed isolation every other
 /// agent-launched command uses, then adds kernel session ownership and the
 /// agent's resource domain.
-#[cfg(test)]
 fn command(
     wake: &str,
     argv: &[String],
@@ -780,7 +779,8 @@ impl KernelRuntimeState {
                 )));
             }
         };
-        let spawned = wrap_isolated_launch(launch, &resources).and_then(spawn_owned_session);
+        let spawned = wrap_isolated_launch(launch, &resources)
+            .and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {

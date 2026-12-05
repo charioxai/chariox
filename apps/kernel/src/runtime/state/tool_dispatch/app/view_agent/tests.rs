@@ -33,6 +33,14 @@ fn rig() -> Rig {
     rig_with(true, false)
 }
 
+fn rig_with_installation(install_fixture: bool) -> Rig {
+    rig_with(install_fixture, false)
+}
+
+fn rig_for_catalog(with_tools: bool) -> Rig {
+    rig_with(true, with_tools)
+}
+
 fn rig_with(install_fixture: bool, with_tools: bool) -> Rig {
     let root =
         std::env::temp_dir().join(format!("chariox-view-agent-{:016x}", rand::random::<u64>()));
@@ -124,6 +132,7 @@ impl Rig {
             agent_id: self.agent.id().to_owned(),
             session: self.session.clone(),
             changes: false,
+            user_view: None,
             binding: AppViewBinding {
                 owner: "alice".into(),
                 installation: APP.into(),

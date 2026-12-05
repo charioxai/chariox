@@ -1009,7 +1009,7 @@ export class MailActions {
       });
     }
     this.recordChange('mail_labeled', { updated });
-    return { updated, undoToken: inverseItems.length > 0 ? undoToken : null };
+    return { updated, undoToken: updated > 0 && (addLabels.length > 0 || removeLabels.length > 0) ? undoToken : null };
   }
 
   mailArchive({ messageIds }) {

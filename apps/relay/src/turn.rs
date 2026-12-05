@@ -193,11 +193,7 @@ pub struct TurnService {
 
 impl std::fmt::Debug for TurnService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let allocs = self
-            .inner
-            .lock()
-            .map(|g| g.allocations.len())
-            .unwrap_or(0);
+        let allocs = self.inner.lock().map(|g| g.allocations.len()).unwrap_or(0);
         f.debug_struct("TurnService")
             .field("active_allocations", &allocs)
             .finish()
@@ -221,7 +217,12 @@ impl TurnService {
         })
     }
 
-    pub fn update_network(&self, bind_addr: SocketAddr, external_ip: Option<IpAddr>, port_range: (u16, u16)) {
+    pub fn update_network(
+        &self,
+        bind_addr: SocketAddr,
+        external_ip: Option<IpAddr>,
+        port_range: (u16, u16),
+    ) {
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.stun_port = bind_addr.port();
         cfg.bind_ip = bind_addr.ip();
@@ -386,7 +387,11 @@ impl TurnService {
             );
         }
 
-        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if cfg.stun_port == 0 {
             return Vec::new();
         }
@@ -506,7 +511,8 @@ impl TurnService {
         let mut mac = HmacSha256::new_from_slice(&self.ephemeral_key).expect("HMAC key");
         mac.update(b"nonce:");
         mac.update(payload.as_bytes());
-        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..12]);
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(&mac.finalize().into_bytes()[..12]);
         format!("{exp}:{sig}")
     }
 
@@ -524,8 +530,8 @@ impl TurnService {
         let mut mac = HmacSha256::new_from_slice(&self.ephemeral_key).expect("HMAC key");
         mac.update(b"nonce:");
         mac.update(payload.as_bytes());
-        let expected =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..12]);
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(&mac.finalize().into_bytes()[..12]);
         sig == expected
     }
 
@@ -615,7 +621,12 @@ impl TurnService {
         Ok(grant)
     }
 
-    fn is_grant_live_locked(&self, grant: &TurnSessionGrant, inner: &TurnInner, now_ms: u64) -> bool {
+    fn is_grant_live_locked(
+        &self,
+        grant: &TurnSessionGrant,
+        inner: &TurnInner,
+        now_ms: u64,
+    ) -> bool {
         if grant.expires_at_ms <= now_ms {
             return false;
         }
@@ -654,7 +665,12 @@ impl TurnService {
     ) -> bool {
         let (allow_loopback, port_range, bind_ip, external_ip) = {
             let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (cfg.allow_loopback_peers, cfg.port_range, cfg.bind_ip, cfg.external_ip)
+            (
+                cfg.allow_loopback_peers,
+                cfg.port_range,
+                cfg.bind_ip,
+                cfg.external_ip,
+            )
         };
         if !is_routable_peer_ip(peer.ip(), allow_loopback) {
             return false;
@@ -668,7 +684,9 @@ impl TurnService {
             let Some(other) = inner.sessions.get(uname) else {
                 return false;
             };
-            if !Self::grants_compatible(grant, other) || !self.is_grant_live_locked(other, inner, now_ms) {
+            if !Self::grants_compatible(grant, other)
+                || !self.is_grant_live_locked(other, inner, now_ms)
+            {
                 return false;
             }
             inner.allocations.get(ep).is_some_and(|alloc| {
@@ -706,7 +724,11 @@ impl TurnService {
         let is_relay_ip = external_ip == Some(peer.ip())
             || (!bind_ip.is_unspecified() && bind_ip == peer.ip())
             || inner.relay_addrs.keys().any(|addr| addr.ip() == peer.ip());
-        if !allow_loopback && is_relay_ip && peer.port() >= port_range.0 && peer.port() <= port_range.1 {
+        if !allow_loopback
+            && is_relay_ip
+            && peer.port() >= port_range.0
+            && peer.port() <= port_range.1
+        {
             return false;
         }
         // 2. Direct peers MUST match an exact live allocation client endpoint
@@ -731,11 +753,7 @@ impl TurnService {
     /// revocation status, and exact peer endpoint membership before forwarding
     /// any datagram in either direction. Returns `Err(())` if the owning
     /// allocation itself lost authority and must be torn down immediately.
-    fn authorize_forwarding(
-        &self,
-        grant: &TurnSessionGrant,
-        peer: SocketAddr,
-    ) -> Result<bool, ()> {
+    fn authorize_forwarding(&self, grant: &TurnSessionGrant, peer: SocketAddr) -> Result<bool, ()> {
         let now_ms = unix_epoch_ms();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(live_grant) = inner.sessions.get(&grant.username) else {
@@ -769,7 +787,12 @@ impl TurnService {
     fn resolve_advertised_ip(&self, client: SocketAddr) -> Option<IpAddr> {
         let (bind_ip, external_ip, public_host, stun_port) = {
             let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (cfg.bind_ip, cfg.external_ip, cfg.public_host.clone(), cfg.stun_port)
+            (
+                cfg.bind_ip,
+                cfg.external_ip,
+                cfg.public_host.clone(),
+                cfg.stun_port,
+            )
         };
         let want_ipv4 = bind_ip.is_ipv4();
         let client_is_private = is_private_or_loopback_ip(client.ip());
@@ -778,7 +801,8 @@ impl TurnService {
                 && ip.is_ipv4() == want_ipv4
                 && (client_is_private || !is_private_or_loopback_ip(ip))
         };
-        if let Some(ip) = external_ip.filter(|ip| !ip.is_unspecified() && ip.is_ipv4() == want_ipv4) {
+        if let Some(ip) = external_ip.filter(|ip| !ip.is_unspecified() && ip.is_ipv4() == want_ipv4)
+        {
             return Some(ip);
         }
         if let Some(host) = public_host.as_deref() {
@@ -789,7 +813,8 @@ impl TurnService {
                 }
             } else if !trimmed.is_empty() {
                 if let Ok(addrs) = (trimmed, stun_port.max(1)).to_socket_addrs() {
-                    if let Some(ip) = Self::select_resolved_ip(addrs, want_ipv4, client_is_private) {
+                    if let Some(ip) = Self::select_resolved_ip(addrs, want_ipv4, client_is_private)
+                    {
                         return Some(ip);
                     }
                 }
@@ -804,7 +829,10 @@ impl TurnService {
                 IpAddr::V4(_) => SocketAddr::new(client.ip(), client.port().max(1)),
                 IpAddr::V6(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80),
             };
-            [primary, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80)]
+            [
+                primary,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80),
+            ]
         } else {
             let primary = match client.ip() {
                 IpAddr::V6(_) => SocketAddr::new(client.ip(), client.port().max(1)),
@@ -998,7 +1026,11 @@ async fn handle_allocate(
                 MSG_ALLOCATE_ERROR,
                 tx,
                 code,
-                if code == 438 { "Stale Nonce" } else { "Unauthorized" },
+                if code == 438 {
+                    "Stale Nonce"
+                } else {
+                    "Unauthorized"
+                },
                 Some(TURN_REALM),
                 Some(&nonce),
             );
@@ -1067,13 +1099,27 @@ async fn handle_allocate(
         .len()
         >= MAX_ALLOCATIONS
     {
-        let resp = build_error_response(MSG_ALLOCATE_ERROR, tx, 486, "Allocation Quota Reached", None, None);
+        let resp = build_error_response(
+            MSG_ALLOCATE_ERROR,
+            tx,
+            486,
+            "Allocation Quota Reached",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
 
     let Some((relay_socket, relay_addr)) = turn.bind_relay_socket(source).await else {
-        let resp = build_error_response(MSG_ALLOCATE_ERROR, tx, 508, "Insufficient Capacity", None, None);
+        let resp = build_error_response(
+            MSG_ALLOCATE_ERROR,
+            tx,
+            508,
+            "Insufficient Capacity",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
@@ -1096,7 +1142,10 @@ async fn handle_allocate(
             let Ok((n, peer_addr)) = relay_sock_for_rx.recv_from(&mut peer_buf).await else {
                 break;
             };
-            let Some(alloc_arc) = alloc_slot_rx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            let Some(alloc_arc) = alloc_slot_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
             else {
                 continue;
             };
@@ -1153,10 +1202,16 @@ async fn handle_allocate(
     {
         let mut inner = turn.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.allocations.insert(source, allocation);
-        inner.client_endpoints.insert(source, grant.username.clone());
+        inner
+            .client_endpoints
+            .insert(source, grant.username.clone());
         inner.relay_addrs.insert(relay_addr, grant.clone());
     }
-    let key = long_term_key(&grant.username, TURN_REALM, &turn.derive_credential(&grant.username));
+    let key = long_term_key(
+        &grant.username,
+        TURN_REALM,
+        &turn.derive_credential(&grant.username),
+    );
     let resp = build_allocate_success(tx, relay_addr, source, lifetime, &key);
     let _ = main_socket.send_to(&resp, source).await;
 }
@@ -1177,7 +1232,11 @@ async fn handle_refresh(
                 MSG_REFRESH_ERROR,
                 tx,
                 code,
-                if code == 438 { "Stale Nonce" } else { "Unauthorized" },
+                if code == 438 {
+                    "Stale Nonce"
+                } else {
+                    "Unauthorized"
+                },
                 Some(TURN_REALM),
                 Some(&nonce),
             );
@@ -1193,7 +1252,14 @@ async fn handle_refresh(
         .get(&source)
         .cloned()
     else {
-        let resp = build_error_response(MSG_REFRESH_ERROR, tx, 437, "Allocation Mismatch", None, None);
+        let resp = build_error_response(
+            MSG_REFRESH_ERROR,
+            tx,
+            437,
+            "Allocation Mismatch",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
@@ -1203,7 +1269,8 @@ async fn handle_refresh(
         g.grant.username != grant.username
     };
     if wrong_owner {
-        let resp = build_error_response(MSG_REFRESH_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let resp =
+            build_error_response(MSG_REFRESH_ERROR, tx, 441, "Wrong Credentials", None, None);
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
@@ -1225,7 +1292,11 @@ async fn handle_refresh(
         }
         secs
     };
-    let key = long_term_key(&grant.username, TURN_REALM, &turn.derive_credential(&grant.username));
+    let key = long_term_key(
+        &grant.username,
+        TURN_REALM,
+        &turn.derive_credential(&grant.username),
+    );
     let mut builder = StunBuilder::new(MSG_REFRESH_SUCCESS, tx);
     builder.add_u32(ATTR_LIFETIME, granted);
     let resp = builder.finish_signed(&key);
@@ -1248,7 +1319,11 @@ async fn handle_create_permission(
                 MSG_CREATE_PERMISSION_ERROR,
                 tx,
                 code,
-                if code == 438 { "Stale Nonce" } else { "Unauthorized" },
+                if code == 438 {
+                    "Stale Nonce"
+                } else {
+                    "Unauthorized"
+                },
                 Some(TURN_REALM),
                 Some(&nonce),
             );
@@ -1264,7 +1339,14 @@ async fn handle_create_permission(
         .get(&source)
         .cloned()
     else {
-        let resp = build_error_response(MSG_CREATE_PERMISSION_ERROR, tx, 437, "Allocation Mismatch", None, None);
+        let resp = build_error_response(
+            MSG_CREATE_PERMISSION_ERROR,
+            tx,
+            437,
+            "Allocation Mismatch",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
@@ -1273,12 +1355,26 @@ async fn handle_create_permission(
         g.grant.username != grant.username
     };
     if wrong_owner {
-        let resp = build_error_response(MSG_CREATE_PERMISSION_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let resp = build_error_response(
+            MSG_CREATE_PERMISSION_ERROR,
+            tx,
+            441,
+            "Wrong Credentials",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
     if attrs.peer_addrs.is_empty() {
-        let resp = build_error_response(MSG_CREATE_PERMISSION_ERROR, tx, 400, "Bad Request", None, None);
+        let resp = build_error_response(
+            MSG_CREATE_PERMISSION_ERROR,
+            tx,
+            400,
+            "Bad Request",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
@@ -1303,7 +1399,11 @@ async fn handle_create_permission(
             g.permissions.insert(peer.ip(), exp);
         }
     }
-    let key = long_term_key(&grant.username, TURN_REALM, &turn.derive_credential(&grant.username));
+    let key = long_term_key(
+        &grant.username,
+        TURN_REALM,
+        &turn.derive_credential(&grant.username),
+    );
     let resp = StunBuilder::new(MSG_CREATE_PERMISSION_SUCCESS, tx).finish_signed(&key);
     let _ = main_socket.send_to(&resp, source).await;
 }
@@ -1324,7 +1424,11 @@ async fn handle_channel_bind(
                 MSG_CHANNEL_BIND_ERROR,
                 tx,
                 code,
-                if code == 438 { "Stale Nonce" } else { "Unauthorized" },
+                if code == 438 {
+                    "Stale Nonce"
+                } else {
+                    "Unauthorized"
+                },
                 Some(TURN_REALM),
                 Some(&nonce),
             );
@@ -1340,7 +1444,14 @@ async fn handle_channel_bind(
         .get(&source)
         .cloned()
     else {
-        let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 437, "Allocation Mismatch", None, None);
+        let resp = build_error_response(
+            MSG_CHANNEL_BIND_ERROR,
+            tx,
+            437,
+            "Allocation Mismatch",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
@@ -1349,17 +1460,32 @@ async fn handle_channel_bind(
         g.grant.username != grant.username
     };
     if wrong_owner {
-        let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let resp = build_error_response(
+            MSG_CHANNEL_BIND_ERROR,
+            tx,
+            441,
+            "Wrong Credentials",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
-    let (Some(channel), Some(peer)) = (attrs.channel_number, attrs.peer_addrs.first().copied()) else {
+    let (Some(channel), Some(peer)) = (attrs.channel_number, attrs.peer_addrs.first().copied())
+    else {
         let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 400, "Bad Request", None, None);
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
     if !(0x4000..=0x7FFF).contains(&channel) {
-        let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 400, "Invalid Channel Number", None, None);
+        let resp = build_error_response(
+            MSG_CHANNEL_BIND_ERROR,
+            tx,
+            400,
+            "Invalid Channel Number",
+            None,
+            None,
+        );
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
@@ -1382,7 +1508,11 @@ async fn handle_channel_bind(
         g.channels.insert(channel, (peer, now + CHANNEL_LIFETIME));
         g.peer_channels.insert(peer, channel);
     }
-    let key = long_term_key(&grant.username, TURN_REALM, &turn.derive_credential(&grant.username));
+    let key = long_term_key(
+        &grant.username,
+        TURN_REALM,
+        &turn.derive_credential(&grant.username),
+    );
     let resp = StunBuilder::new(MSG_CHANNEL_BIND_SUCCESS, tx).finish_signed(&key);
     let _ = main_socket.send_to(&resp, source).await;
 }
@@ -1426,9 +1556,11 @@ async fn handle_send_indication(
         }
     }
     let realm_id = &grant_snapshot.realm_id;
-    turn.meter.record(realm_id, TURN_SCOPE, Direction::In, data.len());
+    turn.meter
+        .record(realm_id, TURN_SCOPE, Direction::In, data.len());
     if relay_socket.send_to(data, peer).await.is_ok() {
-        turn.meter.record(realm_id, TURN_SCOPE, Direction::Out, data.len());
+        turn.meter
+            .record(realm_id, TURN_SCOPE, Direction::Out, data.len());
     }
 }
 
@@ -1471,9 +1603,11 @@ async fn handle_channel_data(
         }
     }
     let realm_id = &grant_snapshot.realm_id;
-    turn.meter.record(realm_id, TURN_SCOPE, Direction::In, data.len());
+    turn.meter
+        .record(realm_id, TURN_SCOPE, Direction::In, data.len());
     if relay_socket.send_to(data, peer).await.is_ok() {
-        turn.meter.record(realm_id, TURN_SCOPE, Direction::Out, data.len());
+        turn.meter
+            .record(realm_id, TURN_SCOPE, Direction::Out, data.len());
     }
 }
 
@@ -1591,7 +1725,8 @@ impl StunBuilder {
 
     pub fn add_attr(&mut self, attr_type: u16, value: &[u8]) {
         self.buf.extend_from_slice(&attr_type.to_be_bytes());
-        self.buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        self.buf
+            .extend_from_slice(&(value.len() as u16).to_be_bytes());
         self.buf.extend_from_slice(value);
         let pad = (4 - (value.len() % 4)) % 4;
         for _ in 0..pad {
@@ -1770,9 +1905,7 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
                 || (a == 100 && (64..=127).contains(&b))
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unicast_link_local()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
+            v6.is_loopback() || v6.is_unicast_link_local() || (v6.segments()[0] & 0xfe00) == 0xfc00
         }
     }
 }
@@ -1783,10 +1916,7 @@ fn is_routable_peer_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if v4.is_loopback() {
                 return allow_loopback;
             }
-            !v4.is_unspecified()
-                && !v4.is_broadcast()
-                && !v4.is_multicast()
-                && !v4.is_link_local()
+            !v4.is_unspecified() && !v4.is_broadcast() && !v4.is_multicast() && !v4.is_link_local()
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
@@ -1814,20 +1944,21 @@ fn unix_epoch_secs() -> u64 {
 /// Pure-Rust RFC 1321 MD5 solely for RFC 8489 §15.4 STUN/TURN long-term credential keys.
 pub fn md5_digest(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -1837,11 +1968,17 @@ pub fn md5_digest(data: &[u8]) -> [u8; 16] {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
     for chunk in msg.chunks_exact(64) {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+            *w = u32::from_le_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -1915,7 +2052,10 @@ mod tests {
         req2.add_attr(ATTR_USERNAME, user.as_bytes());
         req2.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req2.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req2.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req2.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_ALLOCATE_SUCCESS);
@@ -1992,7 +2132,10 @@ mod tests {
         req3.add_attr(ATTR_USERNAME, user.as_bytes());
         req3.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req3.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req3.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req3.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_CREATE_PERMISSION_ERROR);
@@ -2006,39 +2149,72 @@ mod tests {
         req4.add_attr(ATTR_USERNAME, user.as_bytes());
         req4.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req4.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req4.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req4.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         let (kind, _, _) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_CHANNEL_BIND_SUCCESS);
 
         // Client -> TURN -> Peer via ChannelData
-        client.send_to(&build_channel_data(0x4000, b"opaque-dtls-hello"), server_addr).await.unwrap();
+        client
+            .send_to(
+                &build_channel_data(0x4000, b"opaque-dtls-hello"),
+                server_addr,
+            )
+            .await
+            .unwrap();
         let (n, from) = peer.recv_from(&mut buf).await.unwrap();
         assert_eq!(from, relay_addr);
         assert_eq!(&buf[..n], b"opaque-dtls-hello");
 
         // Peer -> TURN -> Client via ChannelData
-        peer.send_to(b"opaque-dtls-reply", relay_addr).await.unwrap();
+        peer.send_to(b"opaque-dtls-reply", relay_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 0x4000);
         assert_eq!(&buf[4..n], b"opaque-dtls-reply");
 
         // Metering check: both directions counted under ("realm-a", "turn")
         let snap = meter.snapshot();
-        let counters = snap.get(&("realm-a".to_string(), TURN_SCOPE.to_string())).unwrap();
-        assert_eq!(counters.bytes_in, (b"opaque-dtls-hello".len() + b"opaque-dtls-reply".len()) as u64);
-        assert_eq!(counters.bytes_out, (b"opaque-dtls-hello".len() + b"opaque-dtls-reply".len()) as u64);
+        let counters = snap
+            .get(&("realm-a".to_string(), TURN_SCOPE.to_string()))
+            .unwrap();
+        assert_eq!(
+            counters.bytes_in,
+            (b"opaque-dtls-hello".len() + b"opaque-dtls-reply".len()) as u64
+        );
+        assert_eq!(
+            counters.bytes_out,
+            (b"opaque-dtls-hello".len() + b"opaque-dtls-reply".len()) as u64
+        );
         assert_eq!(counters.frames_in, 2);
         assert_eq!(counters.frames_out, 2);
 
         // 5. Revoked token -> Refresh rejected with 401 AND established forwarding stops in BOTH directions
         revocations.revoke_token_id("tok-1", unix_epoch_ms() + 60_000);
         // Outbound ChannelData must be dropped immediately
-        client.send_to(&build_channel_data(0x4000, b"after-revoke-out"), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf)).await.is_err());
+        client
+            .send_to(
+                &build_channel_data(0x4000, b"after-revoke-out"),
+                server_addr,
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
         // Inbound Peer -> Client must also be dropped immediately
         peer.send_to(b"after-revoke-in", relay_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf)).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
         // Refresh rejected with 401
         let tx5: [u8; 12] = *b"ref-rev-0005";
         let mut req5 = StunBuilder::new(MSG_REFRESH_REQUEST, tx5);
@@ -2046,7 +2222,10 @@ mod tests {
         req5.add_attr(ATTR_USERNAME, user.as_bytes());
         req5.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req5.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req5.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req5.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_REFRESH_ERROR);
@@ -2076,9 +2255,27 @@ mod tests {
         let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
 
         let exp = unix_epoch_ms() + 60_000;
-        let daemon_ice = turn.admit_session("realm-a", Some("k1"), "127.0.0.1:42001".parse().unwrap(), "k1", Some("acct-1".into()), None, exp, true);
+        let daemon_ice = turn.admit_session(
+            "realm-a",
+            Some("k1"),
+            "127.0.0.1:42001".parse().unwrap(),
+            "k1",
+            Some("acct-1".into()),
+            None,
+            exp,
+            true,
+        );
         let d_srv = daemon_ice.iter().find(|s| s.username.is_some()).unwrap();
-        let ice = turn.admit_session("realm-a", Some("k1"), "127.0.0.1:42002".parse().unwrap(), "user-1", Some("acct-1".into()), Some("tok-acct".into()), exp, false);
+        let ice = turn.admit_session(
+            "realm-a",
+            Some("k1"),
+            "127.0.0.1:42002".parse().unwrap(),
+            "user-1",
+            Some("acct-1".into()),
+            Some("tok-acct".into()),
+            exp,
+            false,
+        );
         let turn_srv = ice.iter().find(|s| s.username.is_some()).unwrap();
         let user = turn_srv.username.as_deref().unwrap();
         let pass = turn_srv.credential.as_deref().unwrap();
@@ -2088,7 +2285,13 @@ mod tests {
         let peer_addr = peer.local_addr().unwrap();
         let mut buf = [0_u8; 1024];
 
-        let _ = allocate_for(&peer, server_addr, d_srv.username.as_deref().unwrap(), d_srv.credential.as_deref().unwrap()).await;
+        let _ = allocate_for(
+            &peer,
+            server_addr,
+            d_srv.username.as_deref().unwrap(),
+            d_srv.credential.as_deref().unwrap(),
+        )
+        .await;
         let (relay_addr, nonce, key) = allocate_for(&client, server_addr, user, pass).await;
         let tx: [u8; 12] = *b"bind-acct-01";
         let mut req = StunBuilder::new(MSG_CHANNEL_BIND_REQUEST, tx);
@@ -2097,21 +2300,44 @@ mod tests {
         req.add_attr(ATTR_USERNAME, user.as_bytes());
         req.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CHANNEL_BIND_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CHANNEL_BIND_SUCCESS
+        );
 
         // Sanity: works before account revocation
-        client.send_to(&build_channel_data(0x4001, b"ok-before"), server_addr).await.unwrap();
+        client
+            .send_to(&build_channel_data(0x4001, b"ok-before"), server_addr)
+            .await
+            .unwrap();
         let (n, _) = peer.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ok-before");
 
         // Account-level revocation stops inbound AND outbound traffic + rejects Refresh
         revocations.revoke_account("acct-1", unix_epoch_ms() + 60_000);
         peer.send_to(b"blocked-inbound", relay_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf)).await.is_err());
-        client.send_to(&build_channel_data(0x4001, b"blocked-outbound"), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf)).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        client
+            .send_to(
+                &build_channel_data(0x4001, b"blocked-outbound"),
+                server_addr,
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         let tx_ref: [u8; 12] = *b"ref-acct-002";
         let mut req_ref = StunBuilder::new(MSG_REFRESH_REQUEST, tx_ref);
@@ -2119,7 +2345,10 @@ mod tests {
         req_ref.add_attr(ATTR_USERNAME, user.as_bytes());
         req_ref.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_ref.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req_ref.finish_signed(&key), server_addr).await.unwrap();
+        client
+            .send_to(&req_ref.finish_signed(&key), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_REFRESH_ERROR);
@@ -2150,9 +2379,36 @@ mod tests {
         let ws_a_daemon: SocketAddr = "127.0.0.1:43001".parse().unwrap();
         let ws_a_client: SocketAddr = "127.0.0.1:43002".parse().unwrap();
         let ws_b_daemon: SocketAddr = "127.0.0.1:43003".parse().unwrap();
-        let ice_a_d = turn.admit_session("realm-a", Some("ka"), ws_a_daemon, "ka", Some("acct-a".into()), None, exp, true);
-        let ice_a_c = turn.admit_session("realm-a", Some("ka"), ws_a_client, "ca", Some("acct-a".into()), None, exp, false);
-        let ice_b_d = turn.admit_session("realm-b", Some("kb"), ws_b_daemon, "kb", Some("acct-b".into()), None, exp, true);
+        let ice_a_d = turn.admit_session(
+            "realm-a",
+            Some("ka"),
+            ws_a_daemon,
+            "ka",
+            Some("acct-a".into()),
+            None,
+            exp,
+            true,
+        );
+        let ice_a_c = turn.admit_session(
+            "realm-a",
+            Some("ka"),
+            ws_a_client,
+            "ca",
+            Some("acct-a".into()),
+            None,
+            exp,
+            false,
+        );
+        let ice_b_d = turn.admit_session(
+            "realm-b",
+            Some("kb"),
+            ws_b_daemon,
+            "kb",
+            Some("acct-b".into()),
+            None,
+            exp,
+            true,
+        );
 
         let creds = |ice: &[RelayIceServer]| {
             let s = ice.iter().find(|x| x.username.is_some()).unwrap();
@@ -2168,7 +2424,8 @@ mod tests {
 
         let (relay_ad, nonce_ad, key_ad) = allocate_for(&sock_ad, server_addr, &u_ad, &p_ad).await;
         let (relay_ac, nonce_ac, key_ac) = allocate_for(&sock_ac, server_addr, &u_ac, &p_ac).await;
-        let (relay_bd, _nonce_bd, _key_bd) = allocate_for(&sock_bd, server_addr, &u_bd, &p_bd).await;
+        let (relay_bd, _nonce_bd, _key_bd) =
+            allocate_for(&sock_bd, server_addr, &u_bd, &p_bd).await;
 
         // All three allocations share the same relay IP 127.0.0.1!
         assert_eq!(relay_ac.ip(), relay_bd.ip());
@@ -2182,9 +2439,15 @@ mod tests {
         req_p.add_attr(ATTR_USERNAME, u_ac.as_bytes());
         req_p.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_p.add_attr(ATTR_NONCE, nonce_ac.as_bytes());
-        sock_ac.send_to(&req_p.finish_signed(&key_ac), server_addr).await.unwrap();
+        sock_ac
+            .send_to(&req_p.finish_signed(&key_ac), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_ac.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CREATE_PERMISSION_SUCCESS
+        );
 
         // Daemon A also permits Client A
         let tx_pd: [u8; 12] = *b"perm-ad-0001";
@@ -2193,9 +2456,15 @@ mod tests {
         req_pd.add_attr(ATTR_USERNAME, u_ad.as_bytes());
         req_pd.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_pd.add_attr(ATTR_NONCE, nonce_ad.as_bytes());
-        sock_ad.send_to(&req_pd.finish_signed(&key_ad), server_addr).await.unwrap();
+        sock_ad
+            .send_to(&req_pd.finish_signed(&key_ad), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_ad.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CREATE_PERMISSION_SUCCESS
+        );
 
         // Cross-realm ChannelBind from Client A to Realm B's relayed port MUST be refused (403)
         let tx_cb: [u8; 12] = *b"bind-xb-0001";
@@ -2205,7 +2474,10 @@ mod tests {
         req_cb.add_attr(ATTR_USERNAME, u_ac.as_bytes());
         req_cb.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_cb.add_attr(ATTR_NONCE, nonce_ac.as_bytes());
-        sock_ac.send_to(&req_cb.finish_signed(&key_ac), server_addr).await.unwrap();
+        sock_ac
+            .send_to(&req_cb.finish_signed(&key_ac), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_ac.recv_from(&mut buf).await.unwrap();
         let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_CHANNEL_BIND_ERROR);
@@ -2215,14 +2487,24 @@ mod tests {
         let mut send_b = StunBuilder::new(MSG_SEND_INDICATION, *b"send-xb-0001");
         send_b.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_bd);
         send_b.add_attr(ATTR_DATA, b"cross-realm-leak");
-        sock_ac.send_to(&send_b.finish(), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), sock_bd.recv_from(&mut buf)).await.is_err());
+        sock_ac
+            .send_to(&send_b.finish(), server_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), sock_bd.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         // Same-realm SendIndication Client A -> Daemon A succeeds
         let mut send_a = StunBuilder::new(MSG_SEND_INDICATION, *b"send-xa-0001");
         send_a.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_ad);
         send_a.add_attr(ATTR_DATA, b"same-realm-ok");
-        sock_ac.send_to(&send_a.finish(), server_addr).await.unwrap();
+        sock_ac
+            .send_to(&send_a.finish(), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_ad.recv_from(&mut buf).await.unwrap();
         let (kind, tx_in, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_DATA_INDICATION);
@@ -2233,8 +2515,15 @@ mod tests {
         let mut send_after = StunBuilder::new(MSG_SEND_INDICATION, *b"send-dc-0001");
         send_after.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_ad);
         send_after.add_attr(ATTR_DATA, b"after-disconnect");
-        sock_ac.send_to(&send_after.finish(), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), sock_ad.recv_from(&mut buf)).await.is_err());
+        sock_ac
+            .send_to(&send_after.finish(), server_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), sock_ad.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         task.abort();
     }
@@ -2267,7 +2556,10 @@ mod tests {
             exp,
             false,
         );
-        let turn_srv = ice.iter().find(|s| s.username.is_some()).expect("TURN ICE server advertised");
+        let turn_srv = ice
+            .iter()
+            .find(|s| s.username.is_some())
+            .expect("TURN ICE server advertised");
         let user = turn_srv.username.as_deref().unwrap();
         let pass = turn_srv.credential.as_deref().unwrap();
 
@@ -2301,9 +2593,36 @@ mod tests {
         let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
         let exp = unix_epoch_ms() + 60_000;
 
-        let ice_da = turn.admit_session("realm-a", Some("ka"), "127.0.0.1:45001".parse().unwrap(), "ka", Some("acct-a".into()), None, exp, true);
-        let ice_ca = turn.admit_session("realm-a", Some("ka"), "127.0.0.1:45002".parse().unwrap(), "ca", Some("acct-a".into()), None, exp, false);
-        let ice_db = turn.admit_session("realm-b", Some("kb"), "127.0.0.1:45003".parse().unwrap(), "kb", Some("acct-b".into()), None, exp, true);
+        let ice_da = turn.admit_session(
+            "realm-a",
+            Some("ka"),
+            "127.0.0.1:45001".parse().unwrap(),
+            "ka",
+            Some("acct-a".into()),
+            None,
+            exp,
+            true,
+        );
+        let ice_ca = turn.admit_session(
+            "realm-a",
+            Some("ka"),
+            "127.0.0.1:45002".parse().unwrap(),
+            "ca",
+            Some("acct-a".into()),
+            None,
+            exp,
+            false,
+        );
+        let ice_db = turn.admit_session(
+            "realm-b",
+            Some("kb"),
+            "127.0.0.1:45003".parse().unwrap(),
+            "kb",
+            Some("acct-b".into()),
+            None,
+            exp,
+            true,
+        );
         let creds = |ice: &[RelayIceServer]| {
             let s = ice.iter().find(|x| x.username.is_some()).unwrap();
             (s.username.clone().unwrap(), s.credential.clone().unwrap())
@@ -2333,34 +2652,64 @@ mod tests {
         req_p.add_attr(ATTR_USERNAME, u_ca.as_bytes());
         req_p.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_p.add_attr(ATTR_NONCE, nonce_ca.as_bytes());
-        sock_ca.send_to(&req_p.finish_signed(&key_ca), server_addr).await.unwrap();
+        sock_ca
+            .send_to(&req_p.finish_signed(&key_ca), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_ca.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CREATE_PERMISSION_SUCCESS
+        );
 
         // Outbound SendIndication to Daemon B's direct port on the SAME NAT IP -> DROPPED
         let mut send_b = StunBuilder::new(MSG_SEND_INDICATION, *b"snd-natb-001");
         send_b.add_xor_addr(ATTR_XOR_PEER_ADDRESS, db_direct);
         send_b.add_attr(ATTR_DATA, b"leak-to-db");
-        sock_ca.send_to(&send_b.finish(), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), sock_db.recv_from(&mut buf)).await.is_err());
+        sock_ca
+            .send_to(&send_b.finish(), server_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), sock_db.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         // Outbound SendIndication to unauthenticated bystander port on SAME NAT IP -> DROPPED
         let mut send_by = StunBuilder::new(MSG_SEND_INDICATION, *b"snd-by-00001");
         send_by.add_xor_addr(ATTR_XOR_PEER_ADDRESS, bystander_addr);
         send_by.add_attr(ATTR_DATA, b"leak-to-bystander");
-        sock_ca.send_to(&send_by.finish(), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), bystander.recv_from(&mut buf)).await.is_err());
+        sock_ca
+            .send_to(&send_by.finish(), server_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), bystander.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         // Inbound packet from Daemon B's direct port or bystander to Client A's relay port -> DROPPED
         sock_db.send_to(b"spoof-from-db", relay_ca).await.unwrap();
-        bystander.send_to(b"spoof-from-bystander", relay_ca).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), sock_ca.recv_from(&mut buf)).await.is_err());
+        bystander
+            .send_to(b"spoof-from-bystander", relay_ca)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), sock_ca.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         // Outbound & inbound with Daemon A's exact authenticated direct port -> SUCCEEDS
         let mut send_a = StunBuilder::new(MSG_SEND_INDICATION, *b"snd-nata-001");
         send_a.add_xor_addr(ATTR_XOR_PEER_ADDRESS, da_direct);
         send_a.add_attr(ATTR_DATA, b"exact-match-out");
-        sock_ca.send_to(&send_a.finish(), server_addr).await.unwrap();
+        sock_ca
+            .send_to(&send_a.finish(), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_da.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"exact-match-out");
 
@@ -2395,8 +2744,26 @@ mod tests {
         let short_exp = unix_epoch_ms() + 600;
         let ws_d: SocketAddr = "127.0.0.1:46001".parse().unwrap();
         let ws_c: SocketAddr = "127.0.0.1:46002".parse().unwrap();
-        let ice_d = turn.admit_session("realm-r", Some("kr"), ws_d, "kr", Some("acct-r".into()), Some("tok-d1".into()), short_exp, true);
-        let ice_c = turn.admit_session("realm-r", Some("kr"), ws_c, "cr", Some("acct-r".into()), Some("tok-c1".into()), short_exp, false);
+        let ice_d = turn.admit_session(
+            "realm-r",
+            Some("kr"),
+            ws_d,
+            "kr",
+            Some("acct-r".into()),
+            Some("tok-d1".into()),
+            short_exp,
+            true,
+        );
+        let ice_c = turn.admit_session(
+            "realm-r",
+            Some("kr"),
+            ws_c,
+            "cr",
+            Some("acct-r".into()),
+            Some("tok-c1".into()),
+            short_exp,
+            false,
+        );
         let creds = |ice: &[RelayIceServer]| {
             let s = ice.iter().find(|x| x.username.is_some()).unwrap();
             (s.username.clone().unwrap(), s.credential.clone().unwrap())
@@ -2412,23 +2779,60 @@ mod tests {
 
         // Install mutual permissions
         for (sock, target_ip, user, nonce, key, tx) in [
-            (&sock_c, relay_d.ip(), &u_c, &nonce_c, &key_c, *b"perm-rnw-001"),
-            (&sock_d, relay_c.ip(), &u_d, &nonce_d, &key_d, *b"perm-rnw-002"),
+            (
+                &sock_c,
+                relay_d.ip(),
+                &u_c,
+                &nonce_c,
+                &key_c,
+                *b"perm-rnw-001",
+            ),
+            (
+                &sock_d,
+                relay_c.ip(),
+                &u_d,
+                &nonce_d,
+                &key_d,
+                *b"perm-rnw-002",
+            ),
         ] {
             let mut req = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, tx);
             req.add_xor_addr(ATTR_XOR_PEER_ADDRESS, SocketAddr::new(target_ip, 0));
             req.add_attr(ATTR_USERNAME, user.as_bytes());
             req.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
             req.add_attr(ATTR_NONCE, nonce.as_bytes());
-            sock.send_to(&req.finish_signed(key), server_addr).await.unwrap();
+            sock.send_to(&req.finish_signed(key), server_addr)
+                .await
+                .unwrap();
             let (n, _) = sock.recv_from(&mut buf).await.unwrap();
-            assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+            assert_eq!(
+                parse_stun_header(&buf[..n]).unwrap().0,
+                MSG_CREATE_PERMISSION_SUCCESS
+            );
         }
 
         // Renew both daemon and client authorization BEFORE the initial 600ms expiry
         let renewed_exp = unix_epoch_ms() + 60_000;
-        let _ = turn.admit_session("realm-r", Some("kr"), ws_d, "kr", Some("acct-r".into()), Some("tok-d2".into()), renewed_exp, true);
-        let _ = turn.admit_session("realm-r", Some("kr"), ws_c, "cr", Some("acct-r".into()), Some("tok-c2".into()), renewed_exp, false);
+        let _ = turn.admit_session(
+            "realm-r",
+            Some("kr"),
+            ws_d,
+            "kr",
+            Some("acct-r".into()),
+            Some("tok-d2".into()),
+            renewed_exp,
+            true,
+        );
+        let _ = turn.admit_session(
+            "realm-r",
+            Some("kr"),
+            ws_c,
+            "cr",
+            Some("acct-r".into()),
+            Some("tok-c2".into()),
+            renewed_exp,
+            false,
+        );
 
         // Wait PAST the original 600ms credential expiry!
         tokio::time::sleep(Duration::from_millis(750)).await;
@@ -2440,7 +2844,10 @@ mod tests {
         req_ref.add_attr(ATTR_USERNAME, u_c.as_bytes());
         req_ref.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_ref.add_attr(ATTR_NONCE, nonce_c.as_bytes());
-        sock_c.send_to(&req_ref.finish_signed(&key_c), server_addr).await.unwrap();
+        sock_c
+            .send_to(&req_ref.finish_signed(&key_c), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_c.recv_from(&mut buf).await.unwrap();
         assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_REFRESH_SUCCESS);
 
@@ -2452,7 +2859,10 @@ mod tests {
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_in, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_DATA_INDICATION);
-        assert_eq!(parse_attrs(body, &tx_in).data, Some(&b"alive-after-renewal"[..]));
+        assert_eq!(
+            parse_attrs(body, &tx_in).data,
+            Some(&b"alive-after-renewal"[..])
+        );
 
         // Meanwhile, attempting a NEW Allocate with the SAME original credential
         // from a fresh UDP socket past its original `allocate_expires_at_ms` MUST
@@ -2460,7 +2870,10 @@ mod tests {
         let sock_new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut req_probe = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"alc-prb-0005");
         req_probe.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
-        sock_new.send_to(&req_probe.finish(), server_addr).await.unwrap();
+        sock_new
+            .send_to(&req_probe.finish(), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_new.recv_from(&mut buf).await.unwrap();
         let (k_p, tx_p, body_p) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(k_p, MSG_ALLOCATE_ERROR);
@@ -2471,7 +2884,10 @@ mod tests {
         req_new_alloc.add_attr(ATTR_USERNAME, u_c.as_bytes());
         req_new_alloc.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_new_alloc.add_attr(ATTR_NONCE, nonce_new.as_bytes());
-        sock_new.send_to(&req_new_alloc.finish_signed(&key_c), server_addr).await.unwrap();
+        sock_new
+            .send_to(&req_new_alloc.finish_signed(&key_c), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_new.recv_from(&mut buf).await.unwrap();
         let (k_e, tx_e, body_e) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(k_e, MSG_ALLOCATE_ERROR);
@@ -2485,7 +2901,8 @@ mod tests {
     }
 
     #[test]
-    fn turn_wildcard_with_public_host_advertises_reachable_address_and_rejects_private_for_public_peer() {
+    fn turn_wildcard_with_public_host_advertises_reachable_address_and_rejects_private_for_public_peer(
+    ) {
         // 1. Wildcard listener behind NAT with a configured public host advertises the public host's IP, not a private NIC
         let turn_pub = TurnService::new(
             TurnConfig {
@@ -2560,9 +2977,36 @@ mod tests {
         let ws_d: SocketAddr = "127.0.0.1:47001".parse().unwrap();
         let ws_c1: SocketAddr = "127.0.0.1:47002".parse().unwrap();
         let ws_c2: SocketAddr = "127.0.0.1:47003".parse().unwrap();
-        let ice_d = turn.admit_session("realm-i", Some("ki"), ws_d, "ki", Some("acct-i".into()), Some("tok-d".into()), exp1, true);
-        let ice_c1 = turn.admit_session("realm-i", Some("ki"), ws_c1, "ci", Some("acct-i".into()), Some("tok-old".into()), exp1, false);
-        let ice_c1_unalloc = turn.admit_session("realm-i", Some("ki"), ws_c1, "ci", Some("acct-i".into()), Some("tok-old-unalloc".into()), exp1, false);
+        let ice_d = turn.admit_session(
+            "realm-i",
+            Some("ki"),
+            ws_d,
+            "ki",
+            Some("acct-i".into()),
+            Some("tok-d".into()),
+            exp1,
+            true,
+        );
+        let ice_c1 = turn.admit_session(
+            "realm-i",
+            Some("ki"),
+            ws_c1,
+            "ci",
+            Some("acct-i".into()),
+            Some("tok-old".into()),
+            exp1,
+            false,
+        );
+        let ice_c1_unalloc = turn.admit_session(
+            "realm-i",
+            Some("ki"),
+            ws_c1,
+            "ci",
+            Some("acct-i".into()),
+            Some("tok-old-unalloc".into()),
+            exp1,
+            false,
+        );
         let (u_d, p_d) = creds(&ice_d);
         let (u_c1, p_c1) = creds(&ice_c1);
         let (u_unalloc, _) = creds(&ice_c1_unalloc);
@@ -2575,7 +3019,16 @@ mod tests {
         // Independent sign-in #2 on a DIFFERENT WebSocket connection (`ws_c2`) for
         // the exact same realm, target, role, and subject with `tok-new` and longer expiry!
         let exp2 = unix_epoch_ms() + 180_000;
-        let ice_c2 = turn.admit_session("realm-i", Some("ki"), ws_c2, "ci", Some("acct-i".into()), Some("tok-new".into()), exp2, false);
+        let ice_c2 = turn.admit_session(
+            "realm-i",
+            Some("ki"),
+            ws_c2,
+            "ci",
+            Some("acct-i".into()),
+            Some("tok-new".into()),
+            exp2,
+            false,
+        );
         let (u_c2, p_c2) = creds(&ice_c2);
 
         // Neither the allocated nor unallocated ws_c1 credential may be extended or rebound by ws_c2!
@@ -2593,7 +3046,15 @@ mod tests {
         // Revoking `tok-old` MUST immediately terminate sign-in #1's TURN credentials & allocation
         // while independent sign-in #2 (`tok-new`) continues working.
         revocations.revoke_token_id("tok-old", unix_epoch_ms() + 300_000);
-        let grant_d = { turn.inner.lock().unwrap().sessions.get(&u_d).unwrap().clone() };
+        let grant_d = {
+            turn.inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&u_d)
+                .unwrap()
+                .clone()
+        };
         assert!(!turn.is_peer_admitted(&grant_d, sock_c1.local_addr().unwrap()));
         let mut buf = [0_u8; 1024];
         let mut req_ref = StunBuilder::new(MSG_REFRESH_REQUEST, *b"ref-old-0001");
@@ -2601,7 +3062,10 @@ mod tests {
         req_ref.add_attr(ATTR_USERNAME, u_c1.as_bytes());
         req_ref.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_ref.add_attr(ATTR_NONCE, nonce_c1.as_bytes());
-        sock_c1.send_to(&req_ref.finish_signed(&key_c1), server_addr).await.unwrap();
+        sock_c1
+            .send_to(&req_ref.finish_signed(&key_c1), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_c1.recv_from(&mut buf).await.unwrap();
         assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_REFRESH_ERROR);
 
@@ -2613,9 +3077,15 @@ mod tests {
         req_p.add_attr(ATTR_USERNAME, u_c2.as_bytes());
         req_p.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_p.add_attr(ATTR_NONCE, nonce_c2.as_bytes());
-        sock_c2.send_to(&req_p.finish_signed(&key_c2), server_addr).await.unwrap();
+        sock_c2
+            .send_to(&req_p.finish_signed(&key_c2), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_c2.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CREATE_PERMISSION_SUCCESS
+        );
 
         task.abort();
     }
@@ -2643,9 +3113,36 @@ mod tests {
         };
 
         let exp = unix_epoch_ms() + 60_000;
-        let ice_d = turn.admit_session("realm-e", Some("ke"), "127.0.0.1:48001".parse().unwrap(), "ke", Some("acct-e".into()), None, exp, true);
-        let ice_c = turn.admit_session("realm-e", Some("ke"), "127.0.0.1:48002".parse().unwrap(), "ce", Some("acct-e".into()), None, exp, false);
-        let ice_other = turn.admit_session("realm-other", Some("ko"), "127.0.0.1:48003".parse().unwrap(), "co", Some("acct-o".into()), None, exp, false);
+        let ice_d = turn.admit_session(
+            "realm-e",
+            Some("ke"),
+            "127.0.0.1:48001".parse().unwrap(),
+            "ke",
+            Some("acct-e".into()),
+            None,
+            exp,
+            true,
+        );
+        let ice_c = turn.admit_session(
+            "realm-e",
+            Some("ke"),
+            "127.0.0.1:48002".parse().unwrap(),
+            "ce",
+            Some("acct-e".into()),
+            None,
+            exp,
+            false,
+        );
+        let ice_other = turn.admit_session(
+            "realm-other",
+            Some("ko"),
+            "127.0.0.1:48003".parse().unwrap(),
+            "co",
+            Some("acct-o".into()),
+            None,
+            exp,
+            false,
+        );
         let (u_d, p_d) = creds(&ice_d);
         let (u_c, p_c) = creds(&ice_c);
         let (u_other, p_other) = creds(&ice_other);
@@ -2663,9 +3160,15 @@ mod tests {
         req_p.add_attr(ATTR_USERNAME, u_c.as_bytes());
         req_p.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_p.add_attr(ATTR_NONCE, nonce_c.as_bytes());
-        sock_c.send_to(&req_p.finish_signed(&key_c), server_addr).await.unwrap();
+        sock_c
+            .send_to(&req_p.finish_signed(&key_c), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_c.recv_from(&mut buf).await.unwrap();
-        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+        assert_eq!(
+            parse_stun_header(&buf[..n]).unwrap().0,
+            MSG_CREATE_PERMISSION_SUCCESS
+        );
 
         // Conflicting ownership from another session on the SAME active UDP port
         // MUST be rejected across Allocate (437), Refresh(0) (441), CreatePermission (441),
@@ -2676,7 +3179,10 @@ mod tests {
         req_conflict.add_attr(ATTR_USERNAME, u_other.as_bytes());
         req_conflict.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_conflict.add_attr(ATTR_NONCE, nonce_d.as_bytes());
-        sock_d.send_to(&req_conflict.finish_signed(&key_other), server_addr).await.unwrap();
+        sock_d
+            .send_to(&req_conflict.finish_signed(&key_other), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_ALLOCATE_ERROR);
@@ -2687,7 +3193,10 @@ mod tests {
         req_steal_rel.add_attr(ATTR_USERNAME, u_other.as_bytes());
         req_steal_rel.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_steal_rel.add_attr(ATTR_NONCE, nonce_d.as_bytes());
-        sock_d.send_to(&req_steal_rel.finish_signed(&key_other), server_addr).await.unwrap();
+        sock_d
+            .send_to(&req_steal_rel.finish_signed(&key_other), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_REFRESH_ERROR);
@@ -2698,7 +3207,10 @@ mod tests {
         req_steal_perm.add_attr(ATTR_USERNAME, u_other.as_bytes());
         req_steal_perm.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_steal_perm.add_attr(ATTR_NONCE, nonce_d.as_bytes());
-        sock_d.send_to(&req_steal_perm.finish_signed(&key_other), server_addr).await.unwrap();
+        sock_d
+            .send_to(&req_steal_perm.finish_signed(&key_other), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_CREATE_PERMISSION_ERROR);
@@ -2710,14 +3222,22 @@ mod tests {
         req_steal_bind.add_attr(ATTR_USERNAME, u_other.as_bytes());
         req_steal_bind.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_steal_bind.add_attr(ATTR_NONCE, nonce_d.as_bytes());
-        sock_d.send_to(&req_steal_bind.finish_signed(&key_other), server_addr).await.unwrap();
+        sock_d
+            .send_to(&req_steal_bind.finish_signed(&key_other), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_CHANNEL_BIND_ERROR);
         assert_eq!(parse_attrs(body_c, &tx_c).error_code, Some(441));
 
         // D's allocation MUST still be intact and owned by D!
-        assert!(turn.inner.lock().unwrap().allocations.contains_key(&d_direct));
+        assert!(turn
+            .inner
+            .lock()
+            .unwrap()
+            .allocations
+            .contains_key(&d_direct));
 
         // Release D's allocation (`Refresh(lifetime = 0)`) while D's session stays admitted!
         let mut req_rel = StunBuilder::new(MSG_REFRESH_REQUEST, *b"rel-ret-0001");
@@ -2725,7 +3245,10 @@ mod tests {
         req_rel.add_attr(ATTR_USERNAME, u_d.as_bytes());
         req_rel.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
         req_rel.add_attr(ATTR_NONCE, nonce_d.as_bytes());
-        sock_d.send_to(&req_rel.finish_signed(&key_d), server_addr).await.unwrap();
+        sock_d
+            .send_to(&req_rel.finish_signed(&key_d), server_addr)
+            .await
+            .unwrap();
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_REFRESH_SUCCESS);
 
@@ -2738,11 +3261,25 @@ mod tests {
         let mut send_out = StunBuilder::new(MSG_SEND_INDICATION, *b"snd-ret-0001");
         send_out.add_xor_addr(ATTR_XOR_PEER_ADDRESS, d_direct);
         send_out.add_attr(ATTR_DATA, b"must-not-reach-recycled-port");
-        sock_c.send_to(&send_out.finish(), server_addr).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), recycled.recv_from(&mut buf)).await.is_err());
+        sock_c
+            .send_to(&send_out.finish(), server_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), recycled.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
-        recycled.send_to(b"spoof-from-recycled-port", relay_c).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), sock_c.recv_from(&mut buf)).await.is_err());
+        recycled
+            .send_to(b"spoof-from-recycled-port", relay_c)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), sock_c.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
         task.abort();
     }
@@ -2786,8 +3323,26 @@ mod tests {
         };
 
         let exp = unix_epoch_ms() + 60_000;
-        let ice_d = turn.admit_session("realm-dns", Some("kd"), "127.0.0.1:49001".parse().unwrap(), "kd", None, None, exp, true);
-        let ice_c = turn.admit_session("realm-dns", Some("kd"), "127.0.0.1:49002".parse().unwrap(), "cd", None, None, exp, false);
+        let ice_d = turn.admit_session(
+            "realm-dns",
+            Some("kd"),
+            "127.0.0.1:49001".parse().unwrap(),
+            "kd",
+            None,
+            None,
+            exp,
+            true,
+        );
+        let ice_c = turn.admit_session(
+            "realm-dns",
+            Some("kd"),
+            "127.0.0.1:49002".parse().unwrap(),
+            "cd",
+            None,
+            None,
+            exp,
+            false,
+        );
         let (u_d, p_d) = creds(&ice_d);
         let (u_c, p_c) = creds(&ice_c);
 
@@ -2795,22 +3350,47 @@ mod tests {
         let sock_c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (relay_d, nonce_d, key_d) = allocate_for(&sock_d, server_addr, &u_d, &p_d).await;
         let (relay_c, nonce_c, key_c) = allocate_for(&sock_c, server_addr, &u_c, &p_c).await;
-        assert!(relay_d.is_ipv4() && !relay_d.ip().is_unspecified(), "got {relay_d}");
-        assert!(relay_c.is_ipv4() && !relay_c.ip().is_unspecified(), "got {relay_c}");
+        assert!(
+            relay_d.is_ipv4() && !relay_d.ip().is_unspecified(),
+            "got {relay_d}"
+        );
+        assert!(
+            relay_c.is_ipv4() && !relay_c.ip().is_unspecified(),
+            "got {relay_c}"
+        );
 
         let mut buf = [0_u8; 1024];
         for (sock, target_ip, user, nonce, key, tx) in [
-            (&sock_c, relay_d.ip(), &u_c, &nonce_c, &key_c, *b"prm-dns-0001"),
-            (&sock_d, relay_c.ip(), &u_d, &nonce_d, &key_d, *b"prm-dns-0002"),
+            (
+                &sock_c,
+                relay_d.ip(),
+                &u_c,
+                &nonce_c,
+                &key_c,
+                *b"prm-dns-0001",
+            ),
+            (
+                &sock_d,
+                relay_c.ip(),
+                &u_d,
+                &nonce_d,
+                &key_d,
+                *b"prm-dns-0002",
+            ),
         ] {
             let mut req = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, tx);
             req.add_xor_addr(ATTR_XOR_PEER_ADDRESS, SocketAddr::new(target_ip, 0));
             req.add_attr(ATTR_USERNAME, user.as_bytes());
             req.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
             req.add_attr(ATTR_NONCE, nonce.as_bytes());
-            sock.send_to(&req.finish_signed(key), server_addr).await.unwrap();
+            sock.send_to(&req.finish_signed(key), server_addr)
+                .await
+                .unwrap();
             let (n, _) = sock.recv_from(&mut buf).await.unwrap();
-            assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+            assert_eq!(
+                parse_stun_header(&buf[..n]).unwrap().0,
+                MSG_CREATE_PERMISSION_SUCCESS
+            );
         }
 
         // Send a real datagram through the DNS-advertised relayed candidate!
@@ -2821,7 +3401,10 @@ mod tests {
         let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
         let (kind, tx_in, body) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_DATA_INDICATION);
-        assert_eq!(parse_attrs(body, &tx_in).data, Some(&b"dns-wildcard-candidate-ok"[..]));
+        assert_eq!(
+            parse_attrs(body, &tx_in).data,
+            Some(&b"dns-wildcard-candidate-ok"[..])
+        );
 
         task.abort();
     }

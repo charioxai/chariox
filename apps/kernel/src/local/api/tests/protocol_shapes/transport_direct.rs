@@ -11,7 +11,7 @@ fn transport_direct_1080_snapshot_and_hash() {
     let bytes = include_bytes!("transport-direct-1080.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "62224bf5646cf39b7b96759a04e899d606706bd3d3eff425ff648b58d2947513"
+        "b358f7960be884e156322648f0ea087c70823d520cdfc2f490ca37582b7a734d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -31,5 +31,8 @@ fn transport_direct_1080_snapshot_and_hash() {
         let envelope: RelayEnvelope = serde_json::from_value(shape.clone()).unwrap();
         assert_eq!(serde_json::to_value(envelope).unwrap(), *shape);
     }
-    assert_eq!(fixture["local_terminal_connect"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fixture["local_terminal_connect"].as_array().unwrap().len(),
+        2
+    );
 }

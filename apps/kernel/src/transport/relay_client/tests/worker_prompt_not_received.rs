@@ -145,6 +145,8 @@ impl NotReceivedWorld {
                 account_profile: "default".to_string(),
                 model: Some("native-tui-idle".to_string()),
                 effort: None,
+                service_tier: None,
+                service_tier_inherited: None,
                 execution_mode: None,
                 permission_level: None,
                 workspace_live_sync_mode: None,
@@ -190,6 +192,7 @@ impl NotReceivedWorld {
             account_profile: self.leased_agent.account_profile.clone(),
             model: self.leased_agent.model.clone(),
             effort: self.leased_agent.effort.clone(),
+            service_tier: self.leased_agent.service_tier.clone(),
         }
     }
 

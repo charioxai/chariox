@@ -80,6 +80,8 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
         ui: Ui {
             entry: "ui/index.html".into(),
             agent_panel: None,
+            links: Default::default(),
+            window_mode: Default::default(),
         },
         tools: Some("schemas/tools.json".into()),
         events: None,

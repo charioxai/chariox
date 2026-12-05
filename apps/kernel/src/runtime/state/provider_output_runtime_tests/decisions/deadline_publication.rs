@@ -134,7 +134,7 @@ async fn a_deadline_cut_short_while_a_decision_moves_up_still_tells_the_parent_o
 async fn a_deadline_still_telling_the_parent_is_not_told_beside_it() {
     let (t, task, g_run) = deadline_over_a_held_decision("deadline-telling").await;
     let lane = t.runtime.provider_runtime_lanes.acquire(&g_run).await;
-    let call = t.runtime.wait_for_worker(&t.p);
+    let call = t.runtime.wait_for_worker(&t.g, &t.p, "p");
     let publisher = {
         let runtime = t.runtime.clone();
         tokio::spawn(async move { runtime.run_finished_task_publisher().await })

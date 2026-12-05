@@ -672,7 +672,10 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
         .await
         .unwrap();
     let (n, _) = udp.recv_from(&mut buf).await.unwrap();
-    assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_ALLOCATE_SUCCESS);
+    assert_eq!(
+        parse_stun_header(&buf[..n]).unwrap().0,
+        MSG_ALLOCATE_SUCCESS
+    );
 
     // Renew daemon authority via REAL DaemonHeartbeat before initial 2s expiry
     let reg2 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok2);
@@ -687,7 +690,10 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
     .await
     .unwrap();
     let (u2, p2, exp2) = recv_ice(&mut ws).await;
-    assert_ne!(u1, u2, "DaemonHeartbeat must mint fresh TURN credentials for future dials");
+    assert_ne!(
+        u1, u2,
+        "DaemonHeartbeat must mint fresh TURN credentials for future dials"
+    );
     assert!(exp2 > exp1 + 30_000);
 
     // Wait PAST the initial 2s expiry!

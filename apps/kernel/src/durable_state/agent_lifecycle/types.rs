@@ -325,14 +325,6 @@ pub(crate) mod work_rows {
             .map(Arc::new)
             .map_err(serde::de::Error::custom)
     }
-    /// Who a cancellation of the task's turn was noted from when it began (`NoteTurnCancel`).
-    pub(crate) fn noted_cancel_initiator(&self) -> CancelInitiator {
-        if self.reason == super::supervision::AGENT_CANCELLED_REASON {
-            CancelInitiator::Agent
-        } else {
-            CancelInitiator::Owner
-        }
-    }
 }
 /// Who stops a running turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

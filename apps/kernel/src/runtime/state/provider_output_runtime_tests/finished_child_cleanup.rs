@@ -823,6 +823,7 @@ async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry
             .ack_agent_inbox(
                 &team.room,
                 &team.parent,
+                None,
                 &serde_json::json!({"sequence": receipt, "handled": true}),
                 deadline + 1,
             )

@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use chariox_relay::protocol::RelayIceServer;
 use chariox_relay::stun;
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, Write};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
-use std::io::{BufRead, Write};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -131,10 +131,7 @@ impl PendingRtcDial {
         }
     }
 
-    pub(crate) async fn connect(
-        mut self,
-        answer_sdp: &str,
-    ) -> Result<RtcDialHandle, String> {
+    pub(crate) async fn connect(mut self, answer_sdp: &str) -> Result<RtcDialHandle, String> {
         let answer = SdpAnswer::from_sdp_string(answer_sdp)
             .map_err(|e| format!("invalid WebRTC SDP answer: {e}"))?;
         if let Some(ref mut turn) = self.turn {
@@ -311,14 +308,21 @@ pub(crate) async fn create_offer(options: RtcDialOptions) -> Result<PendingRtcDi
     let stun_fut = async {
         let mut out = Vec::new();
         if !options.stun_servers.is_empty() {
-            let lookups = sockets.iter().zip(addresses.iter()).filter_map(|(sock, base)| {
-                let server = *options
-                    .stun_servers
-                    .iter()
-                    .find(|s| s.is_ipv4() == base.is_ipv4())?;
-                Some(stun_lookup(Arc::clone(sock), *base, server))
-            });
-            for result in futures_util::future::join_all(lookups).await.into_iter().flatten() {
+            let lookups = sockets
+                .iter()
+                .zip(addresses.iter())
+                .filter_map(|(sock, base)| {
+                    let server = *options
+                        .stun_servers
+                        .iter()
+                        .find(|s| s.is_ipv4() == base.is_ipv4())?;
+                    Some(stun_lookup(Arc::clone(sock), *base, server))
+                });
+            for result in futures_util::future::join_all(lookups)
+                .await
+                .into_iter()
+                .flatten()
+            {
                 if result.0 != result.1 {
                     out.push(result);
                 }
@@ -448,7 +452,11 @@ async fn drive_dialer(
         reader_tasks.push(tokio::spawn(async move {
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = sock.recv_from(&mut buf).await {
-                if tx.send((buf[..len].to_vec(), src, dest, false)).await.is_err() {
+                if tx
+                    .send((buf[..len].to_vec(), src, dest, false))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -463,7 +471,11 @@ async fn drive_dialer(
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = sock.recv_from(&mut buf).await {
                 if src == server {
-                    if tx.send((buf[..len].to_vec(), src, relayed, true)).await.is_err() {
+                    if tx
+                        .send((buf[..len].to_vec(), src, relayed, true))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -535,14 +547,15 @@ async fn drive_dialer(
                         .is_some_and(|tc| transmit.source == tc.relayed_addr());
                     if via_turn {
                         if let Some(ref mut tc) = turn {
-                            tc.send_to_peer(transmit.destination, &transmit.contents).await;
+                            tc.send_to_peer(transmit.destination, &transmit.contents)
+                                .await;
                             continue;
                         }
                     }
-                    if let Some(sock) = sockets.iter().find(|s| {
-                        s.local_addr()
-                            .is_ok_and(|a| a == transmit.source)
-                    }) {
+                    if let Some(sock) = sockets
+                        .iter()
+                        .find(|s| s.local_addr().is_ok_and(|a| a == transmit.source))
+                    {
                         let _ = sock.send_to(&transmit.contents, transmit.destination).await;
                     } else if let Some(sock) = sockets.iter().find(|s| {
                         s.local_addr()
@@ -570,7 +583,9 @@ async fn drive_dialer(
                     }
                     Event::ChannelData(data) if data.id == channel_id => {
                         last_heard = Instant::now();
-                        let Some((&kind, payload)) = data.data.split_first().filter(|_| data.binary) else {
+                        let Some((&kind, payload)) =
+                            data.data.split_first().filter(|_| data.binary)
+                        else {
                             terminal_error = Some("invalid data channel frame".to_string());
                             break;
                         };
@@ -580,12 +595,14 @@ async fn drive_dialer(
                             }
                             FRAME_PONG => {
                                 if let Some((started, waiter)) = ping_waiters.pop_front() {
-                                    let _ = waiter.send(Some(started.elapsed().as_secs_f64() * 1000.0));
+                                    let _ =
+                                        waiter.send(Some(started.elapsed().as_secs_f64() * 1000.0));
                                 }
                             }
                             FRAME_MORE | FRAME_LAST => {
                                 if reassembly.len() + payload.len() > MAX_MESSAGE_BYTES {
-                                    terminal_error = Some("oversized data channel message".to_string());
+                                    terminal_error =
+                                        Some("oversized data channel message".to_string());
                                     break;
                                 }
                                 reassembly.extend_from_slice(payload);
@@ -593,19 +610,23 @@ async fn drive_dialer(
                                     match String::from_utf8(std::mem::take(&mut reassembly)) {
                                         Ok(text) => {
                                             if incoming_tx.try_send(text).is_err() {
-                                                terminal_error = Some("incoming queue full".to_string());
+                                                terminal_error =
+                                                    Some("incoming queue full".to_string());
                                                 break;
                                             }
                                         }
                                         Err(_) => {
-                                            terminal_error = Some("invalid UTF-8 data channel message".to_string());
+                                            terminal_error = Some(
+                                                "invalid UTF-8 data channel message".to_string(),
+                                            );
                                             break;
                                         }
                                     }
                                 }
                             }
                             _ => {
-                                terminal_error = Some("unknown data channel frame kind".to_string());
+                                terminal_error =
+                                    Some("unknown data channel frame kind".to_string());
                                 break;
                             }
                         }
@@ -661,7 +682,9 @@ async fn drive_dialer(
             if !is_open {
                 target = target.min(open_deadline);
             } else {
-                target = target.min(last_ping + KEEPALIVE_INTERVAL).min(last_heard + SILENCE_LIMIT);
+                target = target
+                    .min(last_ping + KEEPALIVE_INTERVAL)
+                    .min(last_heard + SILENCE_LIMIT);
             }
             target
         };
@@ -998,7 +1021,10 @@ mod tests {
         let mut tracker = IcePathTracker::new(Some(relayed), Some(exp));
 
         // STUN connectivity checks (first byte 0x00/0x01) must never flip path state.
-        assert_eq!(tracker.record_outbound(relayed, &[0x00, 0x01, 0x00, 0x00]), None);
+        assert_eq!(
+            tracker.record_outbound(relayed, &[0x00, 0x01, 0x00, 0x00]),
+            None
+        );
         assert_eq!(tracker.current_state().uses_turn, false);
 
         // Nominated DTLS handshake (first byte 0x16 = 22) emitted via TURN relay.
@@ -1034,7 +1060,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rtc_dial_ignores_late_inbound_traffic_on_unused_turn_path_and_confirms_release_on_close() {
+    async fn rtc_dial_ignores_late_inbound_traffic_on_unused_turn_path_and_confirms_release_on_close(
+    ) {
         use chariox_relay::auth::RelayRevocationRegistry;
         use chariox_relay::meter::UsageMeter;
         use chariox_relay::turn::{serve, TurnConfig, TurnService};
@@ -1212,8 +1239,8 @@ mod tests {
         // from the dialer's TURN socket must now receive 437 Allocation Mismatch!
         {
             use chariox_relay::turn::{
-                parse_attrs, parse_stun_header, StunBuilder, ATTR_LIFETIME, ATTR_NONCE,
-                ATTR_REALM, ATTR_USERNAME, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST,
+                parse_attrs, parse_stun_header, StunBuilder, ATTR_LIFETIME, ATTR_NONCE, ATTR_REALM,
+                ATTR_USERNAME, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST,
             };
             let tx = *b"dial-gone-01";
             let mut req = StunBuilder::new(MSG_REFRESH_REQUEST, tx);

@@ -16,7 +16,6 @@ mod agent_wake_listing;
 pub(super) mod agent_wakes;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app;
-mod ui_agent;
 mod capability_registry;
 mod computer_secret;
 mod connector;
@@ -28,6 +27,7 @@ mod home_connector_executor;
 mod home_extension_authorizer;
 mod notification;
 mod popup;
+mod ui_agent;
 pub(in crate::runtime::state) use popup::{
     blocking_popup_timeout_seconds, popup_status, CANCEL_CHOICE_ID,
 };

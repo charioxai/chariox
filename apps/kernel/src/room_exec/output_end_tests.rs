@@ -7,19 +7,22 @@ const TIMEOUT_MS: u64 = 3000;
 
 /// Starts `script` with a 3 s timeout; the PID it prints first.
 async fn timed(service: &RoomExecService, cwd: &Path, script: &str) -> (String, u32) {
+    let argv = ["/bin/sh".into(), "-c".into(), script.into()];
     let id = service
         .open_launch(
             "room",
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             cwd,
-            &["/bin/sh".into(), "-c".into(), script.into()],
+            &argv,
+            &argv,
             None,
             None,
             None,
             false,
             0,
             Some(TIMEOUT_MS),
+            None,
             None,
             None,
         )

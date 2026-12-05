@@ -967,7 +967,6 @@ async fn a_mixed_batch_led_by_a_retired_process_match_reports_sibling_budget_exh
     );
 }
 
-
 impl Fixture {
     /// Row 619: the child armed a check-in every minute in a turn that then ended. The fire is
     /// admitted to a turn, and the person cancels the schedule before that turn starts. Returns

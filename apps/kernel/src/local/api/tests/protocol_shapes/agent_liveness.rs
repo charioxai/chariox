@@ -26,7 +26,7 @@ fn waiting_events_wait_without_long_notice_and_question_task_are_bound_to_protoc
     let bytes = include_bytes!("agent-waiting-events-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "6701c8da3b0b6692f13f3aacd8bbf8b49c540fb5f3f427d461a0db73d08d357b"
+        "c1608b74ea6b0f31cfdbb7dec513ab1772e083644f1e4e158e1198c534d110ba"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -66,7 +66,7 @@ fn declared_wait_and_adopted_command_are_bound_to_protocol1024() {
     let bytes = include_bytes!("agent-declared-wait-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b5ddffc51948843a275b1a8cb107759be23bcbae70d4929a4624bca2ac7917e6"
+        "1f89254a4ab9afd1c4d55550ddf12610b3d123cad2803d89a06bb1fbb4a63f33"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

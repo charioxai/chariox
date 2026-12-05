@@ -54,7 +54,8 @@ pub(super) async fn pump_leased_projection_events(
                 }
             };
         let peer_direct = Arc::clone(&state.read().await.peer_direct);
-        if peer_direct.try_send_peer_event(&target_daemon_id, &target_public_key, &encrypted_event) {
+        if peer_direct.try_send_peer_event(&target_daemon_id, &target_public_key, &encrypted_event)
+        {
             continue;
         }
         peer_direct.ensure_direct_channel_background(

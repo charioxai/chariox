@@ -352,7 +352,7 @@ async fn a_blocking_worker_result_the_publisher_and_its_turn_end_both_reach_is_d
         .owned
         .complete_local_prompt_without_advance(room.id(), parent.id(), Some(&parent_run))
         .unwrap();
-    let call = runtime.wait_for_worker(worker.id());
+    let call = runtime.wait_for_worker(parent.id(), worker.id(), "worker");
     let task = end_turn_unpublished(&runtime, room.id(), worker.id(), &prompt, &run);
 
     // The publisher reaches the task first, then the turn's own settlement runs.
@@ -451,7 +451,7 @@ async fn ends_their_blocking_calls_hold_take_no_place_and_are_told_when_the_call
     let session = runtime.owned.session_store.get_session(room.id()).unwrap();
     let mut ends = Vec::new();
     for (worker, prompt, run) in &workers {
-        let call = runtime.wait_for_worker(worker);
+        let call = runtime.wait_for_worker(parent.id(), worker, worker);
         let task = end_turn_unpublished(&runtime, room.id(), worker, prompt, run);
         assert!(runtime
             .publish_finished_task(&task, &session)

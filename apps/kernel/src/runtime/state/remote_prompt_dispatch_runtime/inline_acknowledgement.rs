@@ -466,6 +466,7 @@ async fn answer_config_update(listener: TcpListener, fixture: &ReceiptReconcilia
         account_profile: "default".to_string(),
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: Some(execution_mode),
         permission_level: Some(permission_level),
         backing_session_id: "worker-session-1".to_string(),

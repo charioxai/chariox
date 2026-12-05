@@ -2443,6 +2443,7 @@ mod tests {
                 provider: agent.provider().to_string(),
                 model: Some("staged-model".to_string()),
                 effort: None,
+                service_tier: None,
                 account_profile,
             }));
             agents.restore_agent(agent);

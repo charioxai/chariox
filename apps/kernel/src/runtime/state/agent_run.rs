@@ -2,7 +2,7 @@
 //! the hand-over of a worker that outlives the call to the event path.
 use super::agent_run_waiters::WorkerEnd;
 use super::*;
-use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState};
 
 /// The answer a call returns for one worker; the whole answer is read with `chariox.history.turn`.
 const WORKER_ANSWER_CHARS: usize = 16 * 1024;

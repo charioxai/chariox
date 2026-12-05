@@ -796,7 +796,10 @@ impl PromptStateOwner {
             .states
             .get(&PromptStateKey::new(session_id, agent_id))
             .map_or((None, None), |state| {
-                (state.active_prompt.clone(), state.queued_prompts.front().cloned())
+                (
+                    state.active_prompt.clone(),
+                    state.queued_prompts.front().cloned(),
+                )
             })
     }
 

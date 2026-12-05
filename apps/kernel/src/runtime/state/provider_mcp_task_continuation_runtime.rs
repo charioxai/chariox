@@ -388,9 +388,7 @@ impl KernelRuntimeOwnedState {
                 .remove_queued_prompt(&session, &agent, &id)
                 .is_some()
             {
-                let (active_prompt, queued_prompts) =
-                    self.prompt_state_owner.state_parts(&session, &agent);
-                self.mirror_prompt_owner_agent_state(&room, &agent, active_prompt, queued_prompts)?;
+                self.mirror_prompt_owner_agent_state(&room, &agent)?;
             }
         }
         Ok(())
@@ -428,7 +426,7 @@ impl KernelRuntimeOwnedState {
             return Ok(());
         };
         self.durable_state_store
-            .agent_lifecycle(task.noted_cancel_initiator().cancel_task(
+            .agent_lifecycle(task.recorded_cancel_initiator().cancel_task(
                 task.task_id,
                 task.owner_user_id,
                 task.revision,

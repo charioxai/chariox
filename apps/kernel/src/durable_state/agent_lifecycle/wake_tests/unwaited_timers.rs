@@ -64,6 +64,7 @@ fn handle(f: &Fixture, sequence: u64, now: u64) {
         agent: "agent".into(),
         sequence,
         handled: true,
+        reader: None,
         now,
     });
 }

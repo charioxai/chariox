@@ -1556,14 +1556,15 @@ impl KernelRuntimeState {
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
             .await;
-        let binding = tokio::task::spawn_blocking(started.handshake())
-            .await
-            .unwrap_or_else(|error| {
-                Err(DaemonError::LocalTransport {
-                    operation: "initialize recovered provider runtime",
-                    message: error.to_string(),
-                })
-            });
+        let binding =
+            tokio::task::spawn_blocking(started.handshake(self.owned.provider_store.spawn_gate()))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(DaemonError::LocalTransport {
+                        operation: "initialize recovered provider runtime",
+                        message: error.to_string(),
+                    })
+                });
         self.with_app_side_effect(|app| {
             let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
             bind(app, provider_run_id, noted)

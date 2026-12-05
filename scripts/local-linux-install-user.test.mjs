@@ -160,7 +160,7 @@ test("the user install probes the native codec in a systemd user service with th
   assert.equal(installed.status, 0, installed.stderr)
   const args = (await readFile(join(base, "systemd-run.args"), "utf8")).trimEnd().split("\n")
   const unit = await readFile(fileURLToPath(new URL("../deploy/local-linux/chariox-kernel.service", import.meta.url)), "utf8")
-  const environmentFile = unit.match(/^EnvironmentFile=(.*)$/m)[1].replace("%h", home)
+  const environmentFile = unit.match(/^EnvironmentFile=(.*kernel\.env)$/m)[1].replace("%h", home)
   assert.deepEqual(args, ["--user", "--wait", "--pipe", "--collect", "--quiet", "--property", `EnvironmentFile=${environmentFile}`, kernel, "--display-native-codec-probe"])
 })
 

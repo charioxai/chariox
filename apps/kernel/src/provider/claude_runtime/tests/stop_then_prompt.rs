@@ -31,7 +31,12 @@ fn the_prompt_after_a_stop_is_not_settled_by_the_stopped_turn() {
         )
     };
     let mut binding = initialize_claude_runtime(&run).unwrap();
-    submit_claude_prompt(&run, &mut binding.state, &prompt("open the Vault and Files")).unwrap();
+    submit_claude_prompt(
+        &run,
+        &mut binding.state,
+        &prompt("open the Vault and Files"),
+    )
+    .unwrap();
 
     // The Stop: the turn is interrupted, the process restarted, and the kernel settles the stopped turn from the
     // output the interrupt drained.
@@ -41,7 +46,10 @@ fn the_prompt_after_a_stop_is_not_settled_by_the_stopped_turn() {
     // The run stays idle (the kernel does not poll it) until the person's next prompt is written.
     submit_claude_prompt(&run, &mut binding.state, &prompt("open the terminal")).unwrap();
     let first = drain_claude_events(&run, &mut binding.state).unwrap();
-    assert!(!first.prompt_completed, "the new turn has not run yet; nothing may finish it");
+    assert!(
+        !first.prompt_completed,
+        "the new turn has not run yet; nothing may finish it"
+    );
     assert!(binding.state.active_turn_id.is_some());
     binding.state.child.stop();
 }

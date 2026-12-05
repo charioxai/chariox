@@ -60,11 +60,13 @@ COPY apps/aegs-dummy apps/aegs-dummy
 COPY apps/kernel apps/kernel
 COPY apps/relay apps/relay
 COPY examples/workflow-code examples/workflow-code
+COPY fixtures/appearance fixtures/appearance
 COPY packages/aegs-sdk packages/aegs-sdk
 COPY packages/app-package packages/app-package
 COPY packages/app-runtime packages/app-runtime
 COPY packages/app-wit packages/app-wit
 COPY packages/app-wasm-worker packages/app-wasm-worker
+COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
 COPY deploy/runtime-release/extract-release.py deploy/runtime-release/extract-release.py

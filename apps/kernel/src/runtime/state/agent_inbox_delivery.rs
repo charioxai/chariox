@@ -1019,7 +1019,7 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
-pub(super) fn record_leased_prompt_event_receipt(
+    pub(super) fn record_leased_prompt_event_receipt(
         &self,
         room: &str,
         agent: &str,
@@ -1568,8 +1568,7 @@ impl KernelRuntimeOwnedState {
         ) {
             return Ok(());
         }
-        let (active_prompt, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent);
-        self.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)
+        self.mirror_prompt_owner_agent_state(room, agent)
     }
 }
 

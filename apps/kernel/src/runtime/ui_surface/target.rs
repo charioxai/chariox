@@ -50,8 +50,13 @@ impl UiTarget {
     }
 
     fn matches(&self, client: &OpenClient<'_>) -> bool {
-        self.client.as_ref().is_none_or(|wanted| wanted == client.id)
-            && client.surfaces.iter().any(|surface| self.names_tab(surface))
+        self.client
+            .as_ref()
+            .is_none_or(|wanted| wanted == client.id)
+            && client
+                .surfaces
+                .iter()
+                .any(|surface| self.names_tab(surface))
     }
 }
 
@@ -77,7 +82,12 @@ struct OpenClient<'a> {
 
 impl OpenClient<'_> {
     fn label(&self) -> String {
-        format!("{:?} ({}, client {})", self.front.name, self.front.kind.word(), self.id)
+        format!(
+            "{:?} ({}, client {})",
+            self.front.name,
+            self.front.kind.word(),
+            self.id
+        )
     }
 }
 
@@ -88,13 +98,22 @@ fn open_clients<'a>(
 ) -> Vec<OpenClient<'a>> {
     let mut by_client: BTreeMap<&str, Vec<&Surface>> = BTreeMap::new();
     for surface in surfaces.filter(|surface| (audience.person)(&surface.client.person)) {
-        by_client.entry(&surface.client.id).or_default().push(surface);
+        by_client
+            .entry(&surface.client.id)
+            .or_default()
+            .push(surface);
     }
     by_client
         .into_iter()
         .filter_map(|(id, surfaces)| {
-            let front = *surfaces.iter().max_by_key(|surface| surface.focused_at_ms)?;
-            Some(OpenClient { id, front, surfaces })
+            let front = *surfaces
+                .iter()
+                .max_by_key(|surface| surface.focused_at_ms)?;
+            Some(OpenClient {
+                id,
+                front,
+                surfaces,
+            })
         })
         .collect()
 }
@@ -169,8 +188,10 @@ impl UiSurfaces {
             )
         };
         let chosen = if target.named() {
-            let matching: Vec<&OpenClient<'_>> =
-                clients.iter().filter(|client| target.matches(client)).collect();
+            let matching: Vec<&OpenClient<'_>> = clients
+                .iter()
+                .filter(|client| target.matches(client))
+                .collect();
             match matching.as_slice() {
                 [] => return Err(not_open(target.describe())),
                 [one] => *one,
@@ -180,7 +201,11 @@ impl UiSurfaces {
             clients
                 .iter()
                 .find(|client| client.id == origin)
-                .ok_or_else(|| not_open(format!("the screen this prompt came from (client {origin})")))?
+                .ok_or_else(|| {
+                    not_open(format!(
+                        "the screen this prompt came from (client {origin})"
+                    ))
+                })?
         } else {
             match all.as_slice() {
                 [] => return Err(not_open("no screen of the person".into())),

@@ -172,6 +172,8 @@ impl InstalledNodeApp {
             ui: Ui {
                 entry: "ui/index.html".into(),
                 agent_panel: None,
+                window_mode: Default::default(),
+                links: Default::default(),
             },
             tools: Some("schemas/tools.json".into()),
             events: None,

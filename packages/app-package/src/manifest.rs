@@ -182,7 +182,6 @@ pub struct HarnessAccess {
 /// Maximum provider harness names an App may declare.
 pub const MAX_HARNESS_PROVIDERS: usize = 8;
 
-
 /// Outbound TCP/TLS stream and DNS SRV/MX authority declared by a v2 App.
 /// The kernel enforces port allowlists, private/loopback blocking, TLS, and
 /// exact `(protocol, host, port)` Vault credential binding checks.

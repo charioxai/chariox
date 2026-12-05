@@ -136,6 +136,7 @@ fn outlive_wake_history(f: &Fixture) {
             agent: "agent".into(),
             sequence: f.wake(&id).last_sequence.unwrap(),
             handled: true,
+            reader: None,
             now: 51,
         });
     }
@@ -303,6 +304,7 @@ fn a_fire_the_agent_read_stays_read_after_the_cancel() {
         agent: "agent".into(),
         sequence: fired.sequence,
         handled: false,
+        reader: None,
         now: 2_500,
     });
     cancel(&f, Cancel::Person);

@@ -37,7 +37,8 @@ use super::*;
 
 pub(super) const UDP_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_UDP_PORT";
 /// The UDP port of the STUN responder on the relay's host (3478 unless set): a lab or a relay on another port can answer.
-pub(in crate::transport::relay_client) const STUN_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_STUN_PORT";
+pub(in crate::transport::relay_client) const STUN_PORT_ENV: &str =
+    "CHARIOX_KERNEL_DIRECT_STUN_PORT";
 /// Row 252: with nothing learned yet, an answer waits at most this long for the reflexive lookup (a prompt STUN answer still makes
 /// the first answer, as a browser behind another NAT needs it); an unanswered lookup no longer holds the grant for 300 + 400 ms.
 const REFLEXIVE_FIRST_WAIT: Duration = Duration::from_millis(100);
@@ -930,7 +931,9 @@ async fn poll_peer(
     wake: &Arc<Notify>,
 ) -> Option<std::time::Instant> {
     let keepalive = keep_alive(peer);
-    if let (Some(ref mut tc), Some(ref mut next_refresh)) = (&mut peer.turn, &mut peer.turn_next_refresh) {
+    if let (Some(ref mut tc), Some(ref mut next_refresh)) =
+        (&mut peer.turn, &mut peer.turn_next_refresh)
+    {
         let now = std::time::Instant::now();
         if now >= *next_refresh {
             tc.refresh(600).await;

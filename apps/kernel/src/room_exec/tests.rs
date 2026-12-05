@@ -962,6 +962,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
         )
         .unwrap();
     // The job's wrapper reads what to run from its stdin, then execs it.

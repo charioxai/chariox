@@ -413,6 +413,8 @@ mod tests {
             catalog_digest: format!("sha256:{}", "2".repeat(64)),
             view_digest: format!("sha256:{}", "3".repeat(64)),
             display_name: Some("Mail".into()),
+            links: Default::default(),
+            window_mode: Default::default(),
             icon: None,
         }
     }

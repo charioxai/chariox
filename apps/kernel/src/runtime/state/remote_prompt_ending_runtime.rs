@@ -147,7 +147,8 @@ impl KernelRuntimeOwnedState {
             *settled_at_ms,
             status.as_str(),
             settlement.failure.as_ref(),
-        )
+        )?;
+        Ok(())
     }
 
     /// A refused turn's error row and failed turn, each unless the history already holds it.
@@ -194,7 +195,9 @@ impl KernelRuntimeOwnedState {
             prompt,
             prompt.durable_delivery_provider_run_id(),
             failure,
-        )
+            None,
+        )?;
+        Ok(())
     }
 
     fn append_remote_dispatch_rejection_error_row(

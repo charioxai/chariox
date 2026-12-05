@@ -587,7 +587,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   const parsedAttestation = JSON.parse(attestation.toString("utf8"))
   assert.deepEqual(parsedAttestation.artifacts.map((entry) => entry.name), [
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
-    "chariox-app-package", "chariox-app-wasm-worker", "chariox",
+    "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker", "chariox",
     "libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)

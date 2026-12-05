@@ -104,6 +104,14 @@ fn action_error(error: declared_actions::ViewActionError) -> ViewError {
     failure(error.code, error.message)
 }
 
+/// Live tabless Desktop `UserAppView` bound to a view-agent call so closing it cancels the call.
+#[derive(Clone)]
+pub(super) struct BoundUserView {
+    pub(super) owner: String,
+    pub(super) view_id: String,
+    pub(super) retained: Box<(AppViewBinding, crate::local::UserAppView)>,
+}
+
 /// Everything one call needs from a backend-served view, fixed when the call begins.
 #[derive(Clone)]
 struct ViewContext {
@@ -112,6 +120,8 @@ struct ViewContext {
     session: String,
     /// Whether the App's backend also exposes a revisioned `view_changes` feed.
     changes: bool,
+    /// When resolved through an open Desktop `UserAppView`, binds lifecycle & cancellation to it.
+    user_view: Option<BoundUserView>,
     binding: AppViewBinding,
     authority: AppViewAuthority,
     declared: Vec<UiActionDeclaration>,
@@ -481,24 +491,27 @@ impl KernelRuntimeState {
         Ok(json!({"completed": completed, "stopped": stopped}))
     }
 
-    /// The backend-served view, the agent's grant on its App, and the signed
-    /// declarations of the active release.
+    /// The backend-served view (or open tabless Desktop `UserAppView`), the agent's grant on its
+    /// App, and the signed declarations of the active release.
     async fn view_context(
         &self,
         agent: &crate::agent::AgentInstance,
-        installation: &str,
+        requested: &str,
     ) -> Result<ViewContext, ViewError> {
-        if !agent.has_extension_grant(ExtensionKind::App, installation) {
+        if let Some(context) = self.bound_user_view(agent, requested).await? {
+            return Ok(context);
+        }
+        if !agent.has_extension_grant(ExtensionKind::App, requested) {
             return Err(failure(
                 "unknown_view",
                 "no such view is available in this Room; list them with chariox.app_view_catalog",
             ));
         }
-        if let Some(context) = self.backend_view(agent, installation).await? {
+        if let Some(context) = self.backend_view(agent, requested).await? {
             return Ok(context);
         }
         if self
-            .app_not_installed(agent.owner_user_id(), installation)
+            .app_not_installed(agent.owner_user_id(), requested)
             .await
         {
             return Err(failure(
@@ -510,6 +523,104 @@ impl KernelRuntimeState {
             "view_unavailable",
             "This App does not expose backend view actions or state.",
         ))
+    }
+
+    async fn bound_user_view(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        requested: &str,
+    ) -> Result<Option<ViewContext>, ViewError> {
+        let canonical_owner = agent.owner_user_id().to_owned();
+        let views = self.app_control().user_views().clone();
+        for owner in self.user_domain_owner_aliases(&canonical_owner) {
+            for listed in views.list(&owner) {
+                let matches_view = listed.view_id == requested;
+                let matches_installation = listed.installation_id == requested;
+                if !matches_view && !matches_installation {
+                    continue;
+                }
+                if !agent.has_extension_grant(ExtensionKind::App, &listed.installation_id) {
+                    continue;
+                }
+                let Some(retained) = views.get(&owner, &listed.view_id) else {
+                    continue;
+                };
+                let (binding, view) = &retained;
+                if binding.owner != owner
+                    || binding.installation != view.installation_id
+                    || view.generation.parse::<u64>().ok() != Some(binding.generation)
+                {
+                    return Err(failure(
+                        "APP_VIEW_STALE",
+                        "The App view binding changed; reopen it before using App actions",
+                    ));
+                }
+                let authority = AppViewAuthority::new(
+                    self.owned.agent_store.clone(),
+                    Some(agent),
+                    &binding.installation,
+                    None,
+                    Some(self.app_binding_epoch(agent.id(), &binding.installation)),
+                );
+                authority.check()?;
+                let (_, signed_actions) = self
+                    .check_inspected_release(None, binding)
+                    .await
+                    .map_err(|_| {
+                        failure(
+                            "APP_VIEW_STALE",
+                            "The signed App release changed; reopen the view",
+                        )
+                    })?;
+                let store = self.owned.durable_state_store.clone();
+                let (catalog_owner, catalog_app) =
+                    (binding.owner.clone(), binding.installation.clone());
+                let catalog = tokio::task::spawn_blocking(move || {
+                    store.active_app_event_catalog(&catalog_owner, &catalog_app)
+                })
+                .await
+                .map_err(|_| failure("APP_UNAVAILABLE", "The App catalog is unavailable"))?
+                .map_err(|_| failure("APP_UNAVAILABLE", "The App is not installed"))?;
+                if !matches_view && !backend::serves_view(catalog.app_catalog()) {
+                    continue;
+                }
+                let declared = catalog.app_catalog().ui_actions().to_vec();
+                if catalog.generation() != binding.generation || declared != signed_actions {
+                    return Err(failure(
+                        "APP_VIEW_STALE",
+                        "The App release changed; reopen its view",
+                    ));
+                }
+                if views.get(&owner, &view.view_id).as_ref() != Some(&retained) {
+                    return Err(failure(
+                        "APP_VIEW_STALE",
+                        "The App view changed; retry the action",
+                    ));
+                }
+                authority.check()?;
+                let changes = catalog
+                    .app_catalog()
+                    .tools()
+                    .any(|tool| tool.local_name == "view_changes");
+                let view_id = view.view_id.clone();
+                let context_binding = binding.clone();
+                return Ok(Some(ViewContext {
+                    agent_id: agent.id().to_owned(),
+                    session: agent.session_id().to_owned(),
+                    changes,
+                    user_view: Some(BoundUserView {
+                        owner,
+                        view_id,
+                        retained: Box::new(retained),
+                    }),
+                    binding: context_binding,
+                    authority,
+                    declared,
+                    approved: false,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn app_not_installed(&self, owner: &str, installation: &str) -> bool {
@@ -576,6 +687,27 @@ impl KernelRuntimeState {
 
     async fn ensure_context_current(&self, context: &ViewContext) -> Result<(), ViewError> {
         context.authority.check()?;
+        if let Some(BoundUserView {
+            owner,
+            view_id,
+            retained,
+        }) = &context.user_view
+        {
+            let user_views = self.app_control().user_views();
+            if user_views.get(owner, view_id).as_ref() != Some(&**retained) {
+                return Err(failure("unknown_view", "The App view closed; reopen it"));
+            }
+            let (binding, view) = &**retained;
+            if binding != &context.binding
+                || view_id != &view.view_id
+                || view.generation.parse::<u64>().ok() != Some(binding.generation)
+            {
+                return Err(failure(
+                    "APP_VIEW_STALE",
+                    "The App view binding changed; reopen it before using App actions",
+                ));
+            }
+        }
         let (_, signed_actions) = self
             .check_inspected_release(None, &context.binding)
             .await

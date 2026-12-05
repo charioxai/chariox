@@ -38,8 +38,6 @@ pub(crate) enum MappingProtocol {
 enum ProtocolHandle {
     Pcp {
         router: SocketAddr,
-        #[allow(dead_code)]
-        client_ip: Ipv4Addr,
         nonce: [u8; 12],
     },
     NatPmp {
@@ -253,21 +251,19 @@ async fn renew_mapping(mapping: &ActivePortMapping) -> Option<ActivePortMapping>
             gateway_ip,
             control_url,
             service_type,
-        } => {
-            upnp_add_port_mapping(
-                *gateway_ip,
-                control_url,
-                service_type,
-                local,
-                mapping.external.port(),
-                mapping.lifetime_secs,
-            )
-            .await
-            .then(|| ActivePortMapping {
-                renewed_at: Instant::now(),
-                ..mapping.clone()
-            })
-        }
+        } => upnp_add_port_mapping(
+            *gateway_ip,
+            control_url,
+            service_type,
+            local,
+            mapping.external.port(),
+            mapping.lifetime_secs,
+        )
+        .await
+        .then(|| ActivePortMapping {
+            renewed_at: Instant::now(),
+            ..mapping.clone()
+        }),
     }
 }
 
@@ -276,9 +272,7 @@ async fn release_mapping(mapping: &ActivePortMapping) -> bool {
         return false;
     };
     match &mapping.handle {
-        ProtocolHandle::Pcp { router, nonce, .. } => {
-            pcp_delete(local, *router, *nonce).await
-        }
+        ProtocolHandle::Pcp { router, nonce, .. } => pcp_delete(local, *router, *nonce).await,
         ProtocolHandle::NatPmp { router } => natpmp_delete(local, *router).await,
         ProtocolHandle::UpnpIgd {
             gateway_ip,
@@ -302,7 +296,9 @@ async fn release_mapping(mapping: &ActivePortMapping) -> bool {
 
 fn ipv4_mapped_v6(ip: Ipv4Addr) -> [u8; 16] {
     let o = ip.octets();
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, o[0], o[1], o[2], o[3]]
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, o[0], o[1], o[2], o[3],
+    ]
 }
 
 fn parse_pcp_ip(bytes: &[u8]) -> Option<IpAddr> {
@@ -345,17 +341,25 @@ pub(crate) async fn map_pcp(
 ) -> Option<ActivePortMapping> {
     let sock = UdpSocket::bind((*local.ip(), 0))
         .await
-        .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| {
-            s.set_nonblocking(true)?;
-            UdpSocket::from_std(s)
-        }))
+        .or_else(|_| {
+            std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+                s.set_nonblocking(true)?;
+                UdpSocket::from_std(s)
+            })
+        })
         .ok()?;
     let nonce = existing_nonce.unwrap_or_else(|| {
         let mut n = [0_u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut n);
         n
     });
-    let req = build_pcp_map_request(*local.ip(), local.port(), local.port(), lifetime_secs, nonce);
+    let req = build_pcp_map_request(
+        *local.ip(),
+        local.port(),
+        local.port(),
+        lifetime_secs,
+        nonce,
+    );
     sock.send_to(&req, router).await.ok()?;
     let mut buf = [0_u8; 128];
     let (len, _) = timeout(PROTO_TIMEOUT, sock.recv_from(&mut buf))
@@ -381,11 +385,7 @@ pub(crate) async fn map_pcp(
         external: SocketAddr::new(external_ip, external_port),
         lifetime_secs: assigned_lifetime,
         renewed_at: Instant::now(),
-        handle: ProtocolHandle::Pcp {
-            router,
-            client_ip: *local.ip(),
-            nonce,
-        },
+        handle: ProtocolHandle::Pcp { router, nonce },
     })
 }
 
@@ -774,9 +774,10 @@ fn default_gateway_v4() -> Option<Ipv4Addr> {
 
 #[cfg(target_os = "macos")]
 fn default_gateway_v4() -> Option<Ipv4Addr> {
+    use crate::runtime::bounded_process::BoundedCommandExt;
     let out = std::process::Command::new("route")
         .args(["-n", "get", "default"])
-        .output()
+        .bounded_output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
@@ -843,7 +844,10 @@ mod tests {
         assert!(release_mapping(&renewed).await);
         srv.await.unwrap();
         let ops = seen.lock().unwrap();
-        assert_eq!(ops.as_slice(), &[(17, 45123, 120), (17, 45123, 120), (17, 45123, 0)]);
+        assert_eq!(
+            ops.as_slice(),
+            &[(17, 45123, 120), (17, 45123, 120), (17, 45123, 0)]
+        );
     }
 
     #[tokio::test]
@@ -887,7 +891,10 @@ mod tests {
         assert!(release_mapping(&renewed).await);
         srv.await.unwrap();
         let ops = seen.lock().unwrap();
-        assert_eq!(ops.as_slice(), &[(1, 45124, 90), (1, 45124, 90), (1, 45124, 0)]);
+        assert_eq!(
+            ops.as_slice(),
+            &[(1, 45124, 90), (1, 45124, 90), (1, 45124, 0)]
+        );
     }
 
     #[tokio::test]
@@ -918,7 +925,10 @@ mod tests {
                     "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></root>"
                         .to_string()
                 } else if req.contains("GetExternalIPAddress") {
-                    actions_http.lock().unwrap().push("GetExternalIPAddress".into());
+                    actions_http
+                        .lock()
+                        .unwrap()
+                        .push("GetExternalIPAddress".into());
                     "<s:Envelope><NewExternalIPAddress>198.51.100.42</NewExternalIPAddress></s:Envelope>".to_string()
                 } else if req.contains("AddPortMapping") {
                     assert!(req.contains("<NewProtocol>UDP</NewProtocol>"));
@@ -928,7 +938,10 @@ mod tests {
                 } else if req.contains("DeletePortMapping") {
                     assert!(req.contains("<NewProtocol>UDP</NewProtocol>"));
                     assert!(req.contains("<NewExternalPort>45125</NewExternalPort>"));
-                    actions_http.lock().unwrap().push("DeletePortMapping".into());
+                    actions_http
+                        .lock()
+                        .unwrap()
+                        .push("DeletePortMapping".into());
                     "<s:Envelope><u:DeletePortMappingResponse/></s:Envelope>".to_string()
                 } else {
                     String::new()
@@ -952,7 +965,11 @@ mod tests {
         http_task.await.unwrap();
         assert_eq!(
             actions.lock().unwrap().as_slice(),
-            &["GetExternalIPAddress", "AddPortMapping", "DeletePortMapping"]
+            &[
+                "GetExternalIPAddress",
+                "AddPortMapping",
+                "DeletePortMapping"
+            ]
         );
     }
 

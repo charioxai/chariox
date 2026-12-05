@@ -222,13 +222,9 @@ async fn stop_after_the_loader_call(
                 .prompt_state_owner
                 .begin_cancelling_prompt_if_matches(&session, agent_id, Some(prompt.id()))
                 .expect("the loader prompt is still active");
-            let (active, queued) = runtime
-                .owned
-                .prompt_state_owner
-                .state_parts(&session, agent_id);
             runtime
                 .owned
-                .mirror_prompt_owner_agent_state(session_id, agent_id, active, queued)
+                .mirror_prompt_owner_agent_state(session_id, agent_id)
                 .unwrap();
         }
     }
@@ -1736,6 +1732,7 @@ async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_p
             .remove(0),
         target_agent_id: Some(turn.agent_id.clone()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     };
     let stopped = runtime
         .cancel_parked_agent_task(&request, &turn.agent_id)
@@ -2419,6 +2416,7 @@ fn owner_stop(
             .remove(0),
         target_agent_id: Some(turn.agent_id.clone()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     }
 }
 

@@ -394,7 +394,7 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
         return Vec::new();
     };
     const REASON: &str = "the handover document was refused as a whole";
-    let lists: [(&'static str, Salvage); 6] = [
+    let lists: [(&'static str, Salvage); 7] = [
         ("terminals", terminal_part),
         ("providers", provider_part),
         ("retiring", provider_part),

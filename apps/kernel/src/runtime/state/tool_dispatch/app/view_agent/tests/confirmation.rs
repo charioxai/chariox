@@ -823,7 +823,7 @@ async fn desktop_vault_fill_delivers_to_trusted_chrome_masks_backend_view_state_
 
     let observed = rig
         .runtime
-        .backend_view_call(&context, ViewAgentCallKind::State, None, None)
+        .backend_view_call(&context, BackendCall::State)
         .await
         .unwrap();
 
@@ -862,7 +862,7 @@ async fn desktop_person_confirmed_action_routes_confirmation_view_through_real_c
         .await
         .unwrap()
         .expect("signed backend-served view resolved without browser Tab");
-    assert!(matches!(context.host, ViewHost::Backend { .. }));
+    assert!(context.user_view.is_none());
 
     // Fill a Desktop Vault secret so preview validation also proves Vault masking on the card.
     let scope = AppViewVaultScope {
@@ -986,7 +986,6 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
     let filled_view = user_views
         .open("alice", binding.clone(), "desktop-filled")
         .unwrap();
-    assert!(filled_view.browser.is_none());
     rig.runtime.app_control().views().register(
         &filled_view.view_id,
         &filled_view.view_id,
@@ -996,27 +995,19 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
     let other_view = user_views
         .open("alice", binding.clone(), "desktop-other")
         .unwrap();
-    assert!(other_view.browser.is_none());
     rig.runtime.app_control().views().register(
         &other_view.view_id,
         &other_view.view_id,
         binding.clone(),
     );
 
-    // Confirm `view_context` binds the tabless `ViewHost::User` directly by `view_id`.
+    // Confirm `view_context` binds the tabless Desktop `UserAppView` directly by `view_id`.
     let resolved_context = rig
         .runtime
         .view_context(&rig.agent, &filled_view.view_id)
         .await
         .unwrap();
-    assert!(matches!(
-        resolved_context.host,
-        ViewHost::User {
-            browser_target: None,
-            browser_generation: None,
-            ..
-        }
-    ));
+    assert!(resolved_context.user_view.is_some());
 
     // Fill both a 4-digit Vault PIN and a non-trivial (>= 8 char) password on `filled_view` ONLY.
     let vault = rig.runtime.app_control().client_view_vault();
@@ -1256,7 +1247,6 @@ async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
     let tabless_view = user_views
         .open("alice", binding.clone(), "desktop-cancel-test")
         .unwrap();
-    assert!(tabless_view.browser.is_none());
     rig.runtime.app_control().views().register(
         &tabless_view.view_id,
         &tabless_view.view_id,
@@ -1268,13 +1258,7 @@ async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
         .view_context(&rig.agent, &tabless_view.view_id)
         .await
         .unwrap();
-    assert!(matches!(
-        context.host,
-        ViewHost::User {
-            browser_target: None,
-            ..
-        }
-    ));
+    assert!(context.user_view.is_some());
 
     let runtime = rig.runtime.clone();
     let ctx_for_call = context.clone();
@@ -1282,9 +1266,7 @@ async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
         runtime
             .backend_view_call(
                 &ctx_for_call,
-                ViewAgentCallKind::Invoke,
-                Some((&tool_name, json!({"text": "stalled"}))),
-                None,
+                BackendCall::Invoke(&tool_name, json!({"text": "stalled"})),
             )
             .await
     });
@@ -1307,7 +1289,7 @@ async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
 
     // Closing/forgetting the tabless Desktop UserAppView must immediately cancel the in-flight call.
     rig.runtime
-        .forget_user_app_view("alice", &tabless_view.view_id);
+        .close_user_app_view("alice", &tabless_view.view_id);
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
         .await
@@ -1315,157 +1297,6 @@ async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
         .expect("call task joined");
     let err = outcome.expect_err("cancelled call must return error");
     assert_eq!(err.code, "CANCELLED");
-
-    rig.runtime
-        .app_control()
-        .lifecycle()
-        .stop_blocking("alice", APP)
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_backed_app_installation_id_routes_to_browser_view_even_when_tabless_view_is_open()
-{
-    use std::os::unix::fs::PermissionsExt;
-
-    // `rig_for_catalog(true)` + `stage_signed_v2_fixture()` installs a browser-backed App whose
-    // signed catalog declares `echo` but NO backend `view_actions` / `view_state` tools.
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    rig.start_signed_v2_fixture_worker().await;
-
-    let generation = rig.installation_generation();
-    let binding = AppViewBinding {
-        owner: "alice".into(),
-        installation: APP.into(),
-        generation,
-        panel: Default::default(),
-        logical_tab: None,
-    };
-    let user_views = rig.runtime.app_control().user_views().clone();
-    // Open a tabless native UserAppView FIRST so it appears ahead of any browser-backed view in
-    // `user_views.list("alice")`.
-    let tabless_view = user_views
-        .open("alice", binding.clone(), "native-tabless")
-        .unwrap();
-    assert!(tabless_view.browser.is_none());
-    rig.runtime.app_control().views().register(
-        &tabless_view.view_id,
-        &tabless_view.view_id,
-        binding.clone(),
-    );
-
-    // Also open a browser-backed UserAppView for the same installation.
-    let browser_view_id = rig.open_user_view(None);
-    let controller = rig.root.join("browser-routing-controller.sh");
-    let registrations_json = serde_json::to_string(&json!([
-        {
-            "name": "verify_pin",
-            "description": "Verify PIN or order",
-            "effect": "read",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "amount": {"type": "integer"}
-                }
-            }
-        }
-    ]))
-    .unwrap();
-    std::fs::write(
-        &controller,
-        format!(
-            r#"#!/bin/sh
-while IFS= read -r request; do
-  id=${{request#*:}}; id=${{id%%,*}}
-  case "$request" in
-    *'"method":"health"'*) printf '{{"id":%s,"ok":true,"result":{{"state":"ready","process_id":%s,"diagnostic_code":null}}}}\n' "$id" "$$" ;;
-    *'"call":"state"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{{"source":"browser-view"}}}}}}\n' "$id" ;;
-    *'"call":"registrations"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{regs}}}}}\n' "$id" ;;
-    *'"call":"invoke"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{{"invoked":"browser-view"}}}}}}\n' "$id" ;;
-    *) printf '{{"id":%s,"ok":true,"result":{{}}}}\n' "$id" ;;
-  esac
-done
-"#,
-            regs = registrations_json
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let host = rig.runtime.kernel_browser_host_for_test();
-    host.install_fixture_backend("alice", &controller, &rig.root);
-    host.protected_request(
-        "alice",
-        None,
-        "host.browser",
-        json!({"op":"start"}),
-        json!({"values":[],"targets":[],"unknown":false}),
-    )
-    .unwrap();
-
-    // Installation-ID handle must route to the browser-backed view, NOT the tabless view!
-    let resolved = rig.runtime.view_context(&rig.agent, APP).await.unwrap();
-    assert!(matches!(
-        resolved.host,
-        ViewHost::User {
-            ref view_id,
-            browser_target: Some(_),
-            ..
-        } if view_id == &browser_view_id
-    ));
-
-    let state = rig
-        .runtime
-        .app_view_tool(&rig.run, &rig.agent, STATE, json!({ "view": APP }))
-        .await
-        .expect("app_view_state routed to browser-backed view");
-    assert_eq!(state, json!({ "source": "browser-view" }));
-
-    // Invoking through the resolved browser-backed view routes to the browser controller
-    // instead of failing on missing backend `view_actions` / `view_state` tools.
-    let invoked = rig
-        .runtime
-        .view_call(
-            &resolved,
-            ViewAgentCallKind::Invoke,
-            Some(("verify_pin", json!({ "amount": 42 }))),
-            None,
-        )
-        .await
-        .expect("app_view_invoke routed to browser-backed view");
-    assert_eq!(invoked, json!({ "invoked": "browser-view" }));
-
-    // `chariox.app_view_invoke` by installation ID also resolves the browser-backed view and
-    // checks its signed declarations instead of failing on missing backend tools.
-    let invoke_err = rig
-        .runtime
-        .app_view_tool(
-            &rig.run,
-            &rig.agent,
-            INVOKE,
-            json!({
-                "view": APP,
-                "action": "verify_pin",
-                "input": { "amount": 42 },
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(invoke_err.code, "unknown_action");
-
-    // Even when ONLY the tabless UserAppView remains open (browser UserAppView closed),
-    // `bound_user_view` by installation ID skips the tabless view so Room browser routing stays intact.
-    rig.runtime.forget_user_app_view("alice", &browser_view_id);
-    assert!(
-        rig.runtime
-            .bound_user_view(&rig.agent, APP)
-            .await
-            .unwrap()
-            .is_none(),
-        "tabless UserAppView of a browser-backed App must not intercept installation-ID routing"
-    );
 
     rig.runtime
         .app_control()
@@ -1849,7 +1680,6 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         .open("alice", binding.clone(), "desktop-live")
         .unwrap();
     assert!(user_view.view_id.starts_with("user-app-"));
-    assert!(user_view.browser.is_none());
     app_control
         .user_views()
         .lease("alice", &user_view.view_id, tokio::time::Instant::now());
@@ -2021,8 +1851,7 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
 
     // (c) Closing the persistent UserAppView (`forget_user_app_view`) immediately invalidates
     // handles, attributions, and masking state.
-    rig.runtime
-        .forget_user_app_view("alice", &user_view.view_id);
+    rig.runtime.close_user_app_view("alice", &user_view.view_id);
     assert!(app_control
         .client_view_vault()
         .attribution_for_handle(&pin_handle)

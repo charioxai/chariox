@@ -591,8 +591,7 @@ impl KernelRuntimeState {
         ) else {
             return Ok(());
         };
-        let (active_prompt, queued_prompts) = owned.prompt_state_owner.state_parts(&session, agent);
-        owned.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+        owned.mirror_prompt_owner_agent_state(room, agent)?;
         let cancellation = self
             .finalize_cancelled_prompt(room, agent, prompt.id(), Some(&dispatch.provider_run_id))
             .await?;

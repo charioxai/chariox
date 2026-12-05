@@ -333,13 +333,10 @@ impl ClientAppViews {
         field_name: String,
         field_kind: crate::local::ClientAppViewVaultFieldKind,
     ) -> Result<Response, Error> {
-        let (binding, user_view) = self
+        let (binding, _) = self
             .user_views
             .get(owner, &view_id)
             .ok_or(Error::NotFound)?;
-        if user_view.browser.is_some() {
-            return Err(Error::InvalidRequest);
-        }
         self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
         let scope = AppViewVaultScope {
             owner_id: owner.to_owned(),
@@ -383,13 +380,10 @@ impl ClientAppViews {
                 return Err(Error::InvalidRequest);
             }
         }
-        let (binding, user_view) = self
+        let (binding, _) = self
             .user_views
             .get(owner, &view_id)
             .ok_or(Error::NotFound)?;
-        if user_view.browser.is_some() {
-            return Err(Error::InvalidRequest);
-        }
         self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
         let scope = AppViewVaultScope {
             owner_id: owner.to_owned(),
@@ -450,10 +444,8 @@ impl ClientAppViews {
         view_id: &str,
         binding: &AppViewBinding,
     ) -> Result<(), Error> {
-        let live_view = self.user_views.get(owner, view_id).filter(|(b, v)| {
-            b.installation == binding.installation
-                && b.generation == binding.generation
-                && v.browser.is_none()
+        let live_view = self.user_views.get(owner, view_id).filter(|(b, _)| {
+            b.installation == binding.installation && b.generation == binding.generation
         });
         let lease_expired = self
             .user_views
@@ -614,7 +606,10 @@ impl ClientAppViews {
         });
         let swept: Vec<(String, String, String)> = {
             let now = Instant::now();
-            let mut views = self.deliveries.lock().map_err(|_| Error::StorageUnavailable)?;
+            let mut views = self
+                .deliveries
+                .lock()
+                .map_err(|_| Error::StorageUnavailable)?;
             let mut expired = Vec::new();
             views.retain(|view_id, existing| {
                 if existing.expires > now {

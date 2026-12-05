@@ -18,7 +18,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // process, and signal-handling work all need a shared async execution model.
 fn main() -> Result<(), chariox_kernel::DaemonError> {
     allocator::configure();
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--rtc-dial") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--rtc-dial")
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

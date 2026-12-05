@@ -2169,7 +2169,6 @@ async fn fallback_stale_run_retirement_queues_prompt_when_concurrent_turn_starts
     ));
 }
 
-
 /// An idle agent that has finished a turn and still holds a live provider run.
 async fn idle_turn_on(provider: &str) -> FailingTurn {
     let turn = running(failing_turn_on(provider).await).await;

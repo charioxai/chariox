@@ -7,7 +7,7 @@ fn agent_max_context_1009_snapshot_and_hash() {
     let bytes = include_bytes!("agent-max-context-1009.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "265e2b5768028b071b3dbe1613989d6c5991e6684cbb00b8fe860c3d1a06d4b4"
+        "f4fcf4e07b88863970dc991bd97e873ebbe78d2b47b0fba67d96ef8394bb5351"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

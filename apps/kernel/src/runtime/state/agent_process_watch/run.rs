@@ -198,7 +198,7 @@ impl KernelRuntimeState {
             let vanished_before_spawn = matches!(request.launch, KernelLaunch::Isolated)
                 && resources
                     .as_ref()
-                    .and_then(|r| r.run().ok().and_then(|run| run.path().map(|p| p.to_path_buf())))
+                    .and_then(|r| r.run().ok().map(|run| run.path().to_path_buf()))
                     .is_some_and(|path| !path.is_dir());
             #[cfg(target_os = "linux")]
             if vanished_before_spawn {
@@ -232,9 +232,7 @@ impl KernelRuntimeState {
                 Ok(child) => child,
                 Err(error) => {
                     #[cfg(target_os = "linux")]
-                    if matches!(request.launch, KernelLaunch::Isolated)
-                        && run.path().is_some_and(|path| !path.is_dir())
-                    {
+                    if matches!(request.launch, KernelLaunch::Isolated) && !run.path().is_dir() {
                         crate::logging::warn_with_fields(
                             "agent_process_watch.resources",
                             "isolated command cgroup vanished during spawn admission",

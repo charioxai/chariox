@@ -106,7 +106,11 @@ pub(crate) fn dispatch_interactive_command<'a>(
     match request {
         LocalDaemonRequest::GetAgentSettings(request) => {
             boxed_interactive_handler(move || async move {
-                runtime_state.read_agent_settings(&command_caller_user_id(&command), request)
+                runtime_state.read_agent_settings(
+                    &command_caller_user_id(&command),
+                    command.caller.metaagent_id.as_deref(),
+                    request,
+                )
             })
         }
         LocalDaemonRequest::CopyProviderAccountFromKernel(request) => {

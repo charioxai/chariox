@@ -4,7 +4,6 @@
 //! same name. The signed declarations still decide what may run.
 
 use super::*;
-use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::app_view_runtime::ViewCaller;
 
 /// The backend lists the actions it registers, in the shape of the signed declarations.
@@ -93,6 +92,7 @@ impl KernelRuntimeState {
             agent_id: agent.id().to_owned(),
             session: agent.session_id().to_owned(),
             changes,
+            user_view: None,
             binding: AppViewBinding {
                 owner: agent.owner_user_id().to_owned(),
                 installation: installation.to_owned(),
@@ -122,8 +122,8 @@ impl KernelRuntimeState {
             if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved) {
                 return answer;
             }
-            let mut call = match &context.host {
-                ViewHost::User { owner, view_id, .. } => {
+            let mut call = match &context.user_view {
+                Some(BoundUserView { owner, view_id, .. }) => {
                     let tracked = state
                         .app_control()
                         .views()
@@ -141,9 +141,7 @@ impl KernelRuntimeState {
                     }
                     tracked
                 }
-                ViewHost::Backend { .. } | ViewHost::Room => {
-                    state.app_control().views().detached_call()
-                }
+                None => state.app_control().views().detached_call(),
             };
             let caller = if approved {
                 ViewCaller::ApprovedAgent(agent)
@@ -163,7 +161,7 @@ impl KernelRuntimeState {
                 if let Some(answer) =
                     test_backend::answer(&context.session, action, &input, context.approved)
                 {
-                    return Ok(answer);
+                    return answer;
                 }
                 run(action.to_owned(), input, context.approved).await
             }
