@@ -152,6 +152,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_held_turn_ends(task_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL,through_sequence INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_moved_delegates(delegate_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
     CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,UNIQUE(room_id,source_id,occurrence_id));
@@ -1704,6 +1705,14 @@ fn source_tasks(
     source: &str,
 ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
     tasks_where(tx, SOURCE_TASKS, params![room, source])
+}
+/// An agent's tasks that hold obligations, in every room, in ledger order: a delegate spawned
+/// into another room keeps its parent there.
+fn obligated_agent_tasks(
+    tx: &Transaction<'_>,
+    agent: &str,
+) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+    tasks_where(tx, "obligated=1 AND agent_id=?1", params![agent])
 }
 /// A room's tasks (one agent's when given), in ledger order.
 fn room_tasks(
