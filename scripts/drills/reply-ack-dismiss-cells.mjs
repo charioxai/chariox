@@ -108,6 +108,53 @@ function ackTargetsSequence(call, sequence) {
   return false
 }
 
+const MAX_BLOB_CONTENTS_PER_REQUEST = 64
+
+/** Fetch any missing `provider_tool` blobs for the target turn so `verifyReplyScript` sees older turns' tool calls. */
+export async function hydrateOutlineToolBlobs(outline, { rpc, sessionId, promptId = null }) {
+  if (!outline || !Array.isArray(outline.agents)) return outline
+  const agents = []
+  for (const agent of outline.agents) {
+    const existing = Array.isArray(agent.prefetched_blobs) ? agent.prefetched_blobs : []
+    const prefetchedIds = new Set(existing.map(b => b?.blob_id).filter(Boolean))
+    const missingIds = []
+    const seenMissing = new Set()
+    for (const turn of agent.turns ?? []) {
+      if (promptId && turn.prompt_id !== promptId) continue
+      for (const blob of turn.blobs ?? []) {
+        if (blob?.kind !== "provider_tool" || !blob.blob_id) continue
+        if (prefetchedIds.has(blob.blob_id) || seenMissing.has(blob.blob_id)) continue
+        seenMissing.add(blob.blob_id)
+        missingIds.push(blob.blob_id)
+      }
+    }
+    if (!missingIds.length) {
+      agents.push(agent)
+      continue
+    }
+    const fetched = []
+    for (let offset = 0; offset < missingIds.length; offset += MAX_BLOB_CONTENTS_PER_REQUEST) {
+      const batch = missingIds.slice(offset, offset + MAX_BLOB_CONTENTS_PER_REQUEST)
+      const response = await rpc(requests.getSessionHistoryBlobContentsRequest(sessionId, agent.agent_id, batch))
+      const blobs = response?.SessionHistoryBlobContents?.blobs
+      if (!Array.isArray(blobs)) {
+        throw new Error(`GetSessionHistoryBlobContents returned unexpected response for agent ${agent.agent_id}`)
+      }
+      const returnedIds = new Set(blobs.map(b => b?.blob_id).filter(Boolean))
+      const omitted = batch.filter(id => !returnedIds.has(id))
+      if (omitted.length) {
+        throw new Error(`GetSessionHistoryBlobContents omitted blob(s) for agent ${agent.agent_id}: ${omitted.join(", ")}`)
+      }
+      fetched.push(...blobs)
+    }
+    agents.push({
+      ...agent,
+      prefetched_blobs: [...existing, ...fetched],
+    })
+  }
+  return { ...outline, agents }
+}
+
 export function verifyReplyScript(outline, { variant, sequence, promptId = null }) {
   const detailed = chariToolCalls(outline, promptId)
   const called = detailed.map(t => t.name)
@@ -300,7 +347,12 @@ async function replyCells(variants) {
     const askerEvents = await asker.readAll()
     const askerTask = (await tasks(room)).find(t => t.work_id === asker.task.work_id)
     const obligation = askerTask?.obligations?.find(o => o.resource_id === source || o.id?.includes(source))
-    const outline = (await k.rpc({ GetSessionHistoryOutline: { session_id: room, agent_ids: [receiver], latest_prompt_count: 4, include_prefetched_content: true } })).SessionHistoryOutline
+    const rawOutline = (await k.rpc({ GetSessionHistoryOutline: { session_id: room, agent_ids: [receiver], latest_prompt_count: 4, include_prefetched_content: true } })).SessionHistoryOutline
+    const outline = await hydrateOutlineToolBlobs(rawOutline, {
+      rpc: k.rpc,
+      sessionId: room,
+      promptId: receiverTask.prompt_id,
+    })
     save(`${variant}-receiver-history.json`, outline)
     // What the receiver really did: its chariox tool calls, in order, from its history.
     const check = verifyReplyScript(outline, { variant, sequence: sent.sequence, promptId: receiverTask.prompt_id })
