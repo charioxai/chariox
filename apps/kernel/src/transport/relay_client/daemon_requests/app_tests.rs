@@ -58,6 +58,91 @@ async fn request_decode_refusal_uses_existing_relay_message_field() {
     }
 }
 
+#[tokio::test]
+async fn removed_request_over_relay_returns_decode_refusal_not_decrypt_prefix() {
+    let root = TestRoot::new();
+    let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let receiver =
+        relay_crypto::public_key_from_private_key_base64(&router.relay_private_key()).unwrap();
+    let sender = relay_crypto::generate_private_key_base64();
+    let cache = Arc::new(CommandResultCache::default());
+
+    let enveloped =
+        br#"{"command_id":"cmd-old","request":{"RunShellCommand":{"command":"echo hi"}}}"#;
+    let bare = br#"{"RunShellCommand":{"command":"echo hi"}}"#;
+    let framed = crate::transport::framed_plaintext::frame(enveloped);
+
+    for plaintext in [enveloped.as_slice(), bare.as_slice(), framed.as_slice()] {
+        let encrypted =
+            relay_crypto::encrypt_payload_for_peer(&sender, &receiver, plaintext).unwrap();
+        let outcome = handle_daemon_request(
+            &router,
+            &AtomicU64::new(1),
+            Some(caller("alice")),
+            encrypted,
+            &cache,
+            &Default::default(),
+            None,
+        )
+        .await;
+        assert!(outcome.encrypted_response.is_none());
+        let error = outcome.error.unwrap();
+        assert_eq!(error.code, "invalid_request");
+        assert!(!error.retryable);
+        assert!(
+            error.message.starts_with("invalid request: "),
+            "decoded request refusal must not reuse the decrypt-failure prefix: {}",
+            error.message
+        );
+        assert!(
+            !error.message.starts_with("invalid relay request payload"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("unknown request type `RunShellCommand`")
+                && error.message.contains("does not support this request")
+                && error
+                    .message
+                    .contains("update the Chariox client or kernel"),
+            "{}",
+            error.message
+        );
+    }
+
+    // A ciphertext encrypted to a different key (restarted kernel) still reports the decrypt-failure prefix.
+    let wrong_receiver = relay_crypto::public_key_from_private_key_base64(
+        &relay_crypto::generate_private_key_base64(),
+    )
+    .unwrap();
+    let wrong_key_payload =
+        relay_crypto::encrypt_payload_for_peer(&sender, &wrong_receiver, enveloped).unwrap();
+    let outcome = handle_daemon_request(
+        &router,
+        &AtomicU64::new(2),
+        Some(caller("alice")),
+        wrong_key_payload,
+        &cache,
+        &Default::default(),
+        None,
+    )
+    .await;
+    assert!(outcome.encrypted_response.is_none());
+    let error = outcome.error.unwrap();
+    assert_eq!(error.code, "invalid_request");
+    assert!(!error.retryable);
+    assert!(
+        error.message.starts_with("invalid relay request payload: "),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("aead::Error"), "{}", error.message);
+}
+
 struct TestRoot(std::path::PathBuf);
 
 impl TestRoot {

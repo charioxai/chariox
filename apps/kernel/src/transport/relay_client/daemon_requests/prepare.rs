@@ -177,11 +177,12 @@ pub(in crate::transport::relay_client) fn prepare_daemon_request(
 }
 
 /// Special relay envelopes have their own request types; report their own shape errors.
+/// Decryption and framing already succeeded, so use the request-decode prefix rather than
+/// `"invalid relay request payload"` (which callers treat as an unreadable/stale-key envelope).
 fn relay_decode_message(json: &[u8], error: &serde_json::Error) -> String {
-    use crate::transport::request_decode_error::{envelope_detail, message};
-    const PREFIX: &str = "invalid relay request payload";
+    use crate::transport::request_decode_error::{envelope_detail, message, DECODE_PREFIX};
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(json) else {
-        return message(PREFIX, error, None);
+        return message(DECODE_PREFIX, error, None);
     };
     let detail = if payload.get("local_terminal_connect").is_some() {
         envelope_detail::<LocalTerminalConnectEnvelope>(&payload)
@@ -197,10 +198,10 @@ fn relay_decode_message(json: &[u8], error: &serde_json::Error) -> String {
         None
     };
     if let Some(detail) = detail {
-        return format!("{PREFIX}: {detail}");
+        return format!("{DECODE_PREFIX}: {detail}");
     }
     message(
-        PREFIX,
+        DECODE_PREFIX,
         error,
         Some(payload.get("request").unwrap_or(&payload)),
     )

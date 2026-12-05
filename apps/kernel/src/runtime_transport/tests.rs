@@ -2529,6 +2529,37 @@ fn request_decode_refusal_preserves_websocket_correlation_for_malformed_field() 
 }
 
 #[test]
+fn removed_local_request_returns_plain_update_needed_refusal() {
+    let (request_id, error) = decode_error_reply(serde_json::json!({
+        "type": "request",
+        "request_id": "req-removed-shell",
+        "request": { "RunShellCommand": { "command": "echo hi" } }
+    }));
+    assert_eq!(request_id, "req-removed-shell");
+    assert_eq!(error.code, "invalid_request");
+    assert!(!error.retryable);
+    assert!(
+        error.message.starts_with("invalid request: ")
+            && error
+                .message
+                .contains("unknown request type `RunShellCommand`")
+            && error.message.contains("does not support this request")
+            && error
+                .message
+                .contains("update the Chariox client or kernel"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("new key")
+            && !error.message.contains("Retry")
+            && !error.message.contains("relay"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn undecodable_frame_without_request_id_replies_as_invalid_frame() {
     let payload = b"not json";
     let error = serde_json::from_slice::<KernelIncomingFrame>(payload).expect_err("not json");
