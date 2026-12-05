@@ -106,7 +106,6 @@ pub(crate) use claude::{
 };
 
 pub(crate) mod process_owner;
-pub(crate) use account_endpoints::AccountEndpointLease;
 pub(crate) use claude::{
     claude_native_hidden_context_room, ensure_claude_native_hidden_context_fits,
     fit_claude_native_hidden_context, CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS,

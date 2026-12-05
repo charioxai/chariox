@@ -380,10 +380,13 @@ fn supervise(name: &'static str, policy: AccountEndpointPolicy, receiver: Receiv
                         policy,
                         &mut endpoints,
                         &mut unreaped,
-                        (scope, credential_revision),
-                        healthy,
-                        timeout,
-                        launch,
+                        EnsureRequest {
+                            scope,
+                            credential_revision,
+                            healthy,
+                            timeout,
+                            launch,
+                        },
                     )
                 })();
                 let _ = reply.send(result);
@@ -468,17 +471,28 @@ fn retire_expired_endpoints(
     }
 }
 
+struct EnsureRequest {
+    scope: String,
+    credential_revision: Option<String>,
+    healthy: fn(&str) -> bool,
+    timeout: Duration,
+    launch: Launch,
+}
+
 fn ensure(
     name: &'static str,
     policy: AccountEndpointPolicy,
     endpoints: &mut BTreeMap<String, ManagedAccountEndpoint>,
     unreaped: &mut VecDeque<ManagedAccountEndpoint>,
-    identity: (String, Option<String>),
-    healthy: fn(&str) -> bool,
-    timeout: Duration,
-    launch: Launch,
+    request: EnsureRequest,
 ) -> Result<AccountEndpointLease, DaemonError> {
-    let (key, credential_revision) = identity;
+    let EnsureRequest {
+        scope: key,
+        credential_revision,
+        healthy,
+        timeout,
+        launch,
+    } = request;
     let _watch = stall_watchdog::watch(name, "ensure");
     if let Some(mut endpoint) = endpoints.remove(&key) {
         let age_expired = !endpoint.is_in_use()
