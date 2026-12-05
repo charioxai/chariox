@@ -120,10 +120,23 @@ impl DaemonApp {
         turn_prompt_id: Option<&str>,
         launch: impl FnOnce(&mut Self) -> Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
-        let engaged = self.engage_admission_substitute(session_id, agent_id, turn_prompt_id)?;
+        let pending_notices =
+            self.engage_admission_substitute(session_id, agent_id, turn_prompt_id)?;
+        let engaged = pending_notices.is_some();
         let result = launch(self);
         if engaged {
             self.turn_substitute_launch = None;
+        }
+        if let Some(notices) = pending_notices {
+            if !result
+                .as_ref()
+                .is_err_and(crate::pty::cleanup_retained_for_retry)
+            {
+                let recipients = self.attachments().list_session_attachment_ids(session_id);
+                for notice in notices {
+                    self.record_notice(session_id, None, recipients.clone(), notice);
+                }
+            }
         }
         result
     }
@@ -133,13 +146,13 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
         turn_prompt_id: Option<&str>,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<Option<Vec<String>>, DaemonError> {
         if self
             .turn_substitute_launch
             .as_ref()
             .is_some_and(|launch| launch.agent_id == agent_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let agent = self.agents.get_agent(agent_id)?;
         if agent.substitutes().is_empty()
@@ -148,7 +161,7 @@ impl DaemonApp {
                 .reusable_leased_claude_run_for_agent(session_id, &agent)?
                 .is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let owner = self.provider_account_authority_owner_for_agent(&agent)?;
         let refusal = match self.provider_account_profiles.require_agent_authenticated(
@@ -156,17 +169,17 @@ impl DaemonApp {
             &agent,
             "admit turn",
         ) {
-            Ok(()) => return Ok(false),
+            Ok(()) => return Ok(None),
             Err(refusal) => refusal,
         };
         if !crate::substitute_admission::substitute_can_answer(&refusal) {
-            return Ok(false);
+            return Ok(None);
         }
         let turn_prompt_id = match turn_prompt_id {
             Some(id) => id.to_string(),
             None => match self.prompt_owner_active_prompt_for_agent(session_id, agent_id)? {
                 Some(prompt) if !prompt.is_external() => prompt.id().to_string(),
-                _ => return Ok(false),
+                _ => return Ok(None),
             },
         };
         // A live process of the configured profile that holds no turn is idle:
@@ -176,7 +189,7 @@ impl DaemonApp {
                 && run.turn_substitute().is_none()
                 && self.provider_run_has_active_prompt(session_id, &run)?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let crate::substitute_admission::SubstituteChoice { index, skipped } =
@@ -186,19 +199,19 @@ impl DaemonApp {
                 &agent,
                 &[],
             )?;
+        let mut notices = Vec::with_capacity(skipped.len() + 1);
         for (skipped_index, reason) in skipped {
-            self.record_notice(
-                session_id,
-                None,
-                self.attachments().list_session_attachment_ids(session_id),
-                format!(
-                    "Skipping substitute {} for agent `{agent_id}`: {reason}.",
-                    skipped_index + 1
-                ),
-            );
+            notices.push(format!(
+                "Skipping substitute {} for agent `{agent_id}`: {reason}.",
+                skipped_index + 1
+            ));
         }
         let Some(index) = index else {
-            return Ok(false);
+            let recipients = self.attachments().list_session_attachment_ids(session_id);
+            for notice in notices {
+                self.record_notice(session_id, None, recipients.clone(), notice);
+            }
+            return Ok(None);
         };
         let profile = agent.substitutes()[index].clone();
         if self
@@ -213,15 +226,10 @@ impl DaemonApp {
         } else {
             profile.model.clone()
         };
-        self.record_notice(
-            session_id,
-            None,
-            self.attachments().list_session_attachment_ids(session_id),
-            format!(
-                "This turn runs on {label} because {}.",
-                refusal.to_string().trim_end_matches('.')
-            ),
-        );
+        notices.push(format!(
+            "This turn runs on {label} because {}.",
+            refusal.to_string().trim_end_matches('.')
+        ));
         self.turn_substitute_launch = Some(TurnSubstituteLaunch {
             agent_id: agent_id.to_string(),
             turn: TurnSubstitute {
@@ -230,7 +238,7 @@ impl DaemonApp {
             },
             profile,
         });
-        Ok(true)
+        Ok(Some(notices))
     }
 
     /// The profile a provider launch for `agent` uses, with the turn it reruns
