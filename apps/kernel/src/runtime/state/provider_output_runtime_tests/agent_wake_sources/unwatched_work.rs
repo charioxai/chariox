@@ -390,6 +390,68 @@ async fn cell_2_a_stated_wait_with_nothing_armed_gets_a_backstop_timer() {
     );
 }
 
+/// Row 825: a finished helper or lane whose final answer contains a PR body, bullet list, code
+/// block, or descriptive sentence mentioning "waiting" must not arm a backstop timer.
+#[tokio::test]
+async fn row_825_a_finished_report_or_pr_body_mentioning_waiting_arms_no_backstop() {
+    let team = team_with("row825-pr-body", None, false).await;
+    say(
+        &team,
+        "Row 825 complete on branch `rt18/825`.\n\n\
+         ## Summary\n\
+         Fixed a bug where finished helpers waiting for a wake armed spurious timers, ensuring the parent will be woken only on real completions.\n\n\
+         ## Draft PR\n\
+         Title: Kernel: tighten stated-wait detection\n\
+         Body:\n\
+         Fixes spurious wakes when a PR body mentions waiting on review or tasks awaiting completion.\n\
+         Waiting on review.\n\n\
+         ## Status\n\
+         - PR #1851: open, waiting on review\n\
+         - Cleanup: complete",
+    )
+    .await;
+
+    end_turn(&team).await.expect("the turn end is accepted");
+
+    let timers: Vec<_> = wakes(&team)
+        .into_iter()
+        .filter(|w| w.kind == "timer")
+        .collect();
+    assert!(
+        timers.is_empty(),
+        "row 825: a finished report mentioning waiting must not arm a backstop timer: {timers:?}"
+    );
+    let told = notices(&team);
+    assert!(
+        !told.contains("backstop"),
+        "row 825: no backstop notice should be recorded for a finished report: {told}"
+    );
+
+    // Also verify a plain-prose finished summary mentioning "waiting" arms no backstop.
+    let prose_team = team_with("row825-prose-summary", None, false).await;
+    say(
+        &prose_team,
+        "Completed Row 825. Fixed a bug where tasks waiting for a wake leaked timers and opened PR #1851 (waiting on review).",
+    )
+    .await;
+    end_turn(&prose_team)
+        .await
+        .expect("the turn end is accepted");
+    let prose_timers: Vec<_> = wakes(&prose_team)
+        .into_iter()
+        .filter(|w| w.kind == "timer")
+        .collect();
+    assert!(
+        prose_timers.is_empty(),
+        "row 825: a plain-prose summary mentioning waiting must not arm a backstop timer: {prose_timers:?}"
+    );
+    assert!(
+        !notices(&prose_team).contains("backstop"),
+        "row 825: no backstop notice for a plain-prose summary: {}",
+        notices(&prose_team)
+    );
+}
+
 /// Cell 2, review P2: the backstop covers an idle interval. When another turn resumes the agent
 /// and finishes before the deadline, the wait was satisfied: the timer's firing wakes nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
