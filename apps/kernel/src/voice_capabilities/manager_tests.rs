@@ -734,3 +734,122 @@ async fn manager_drop_cancels_active_session_tasks_cleanly() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn manager_immediate_remote_close_and_idle_barge_in_recover_cleanly() {
+    // 1. Immediate remote Close right after session.update must never leak a dead session/slot.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let close_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+        let _ = ws.send(Message::Close(None)).await;
+    });
+
+    let resolver: Arc<dyn VaultKeyResolver> = Arc::new(StaticKeyResolver {
+        key: SYNTHETIC_KEY.to_owned(),
+    });
+    let manager = DuplexSessionManager::with_test_config(Arc::clone(&resolver), Some(ws_url), 1, 2);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    let closed_action = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(closed_action, DuplexAction::Closed { .. }));
+    for _ in 0..50 {
+        if manager.active_session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(manager.active_session_count(), 0);
+    assert!(manager.list_sessions(OWNER_A).is_empty());
+    close_server.await.unwrap();
+
+    // 2. Idle barge_in -> server replies response_cancel_not_active -> subsequent AudioDelta
+    //    without ResponseStarted still plays instead of wedging interrupted=true.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let ws_url2 = format!("ws://{addr2}");
+    let expected_pcm: Vec<u8> = vec![10, 20, 30, 40];
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&expected_pcm);
+    let recover_server = tokio::spawn(async move {
+        let (stream, _) = listener2.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+        let cancel_frame = next_ws_json(&mut ws).await;
+        assert_eq!(cancel_frame["type"], "response.cancel");
+        ws.send(Message::Text(
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "response_cancel_not_active",
+                    "message": "No active response found"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.audio.delta",
+                "delta": audio_b64
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager2 = DuplexSessionManager::with_test_config(resolver, Some(ws_url2), 2, 4);
+    let mut started2 = manager2
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    manager2
+        .barge_in(OWNER_A, &started2.summary.session_id)
+        .await
+        .unwrap();
+    let stop_action = tokio::time::timeout(Duration::from_secs(5), started2.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop_action, DuplexAction::StopPlayback);
+
+    let play_action = tokio::time::timeout(Duration::from_secs(5), started2.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(play_action, DuplexAction::PlayAudio { ref pcm, .. } if pcm == &expected_pcm),
+        "AudioDelta after response_cancel_not_active must play cleanly, got: {play_action:?}"
+    );
+    manager2
+        .stop_session(OWNER_A, &started2.summary.session_id)
+        .await
+        .unwrap();
+    recover_server.await.unwrap();
+}

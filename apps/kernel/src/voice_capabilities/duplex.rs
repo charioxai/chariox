@@ -259,7 +259,13 @@ impl<T: DuplexFrontTransport> DuplexSession<T> {
                 self.interrupted = false;
                 Ok(None)
             }
-            DuplexEvent::RecoverableError { .. } => Ok(None),
+            DuplexEvent::RecoverableError { code, .. } => {
+                if code == "response_cancel_not_active" {
+                    self.response_active = false;
+                    self.interrupted = false;
+                }
+                Ok(None)
+            }
             DuplexEvent::AudioDelta {
                 pcm,
                 sample_rate_hz,

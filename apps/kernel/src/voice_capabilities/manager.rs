@@ -294,8 +294,15 @@ struct SlotReservation {
 }
 
 impl SlotReservation {
-    fn commit(mut self, session_id: String, managed: ManagedSession) {
+    /// Holds the manager state lock across both spawning the session task and
+    /// inserting the session entry so an immediately-exiting task can never
+    /// attempt `sessions.remove(&session_id)` before insertion.
+    fn commit_with<F>(mut self, session_id: String, build_managed: F)
+    where
+        F: FnOnce() -> ManagedSession,
+    {
         let mut guard = lock_state(&self.state);
+        let managed = build_managed();
         guard.release_pending(&self.owner_id);
         guard.sessions.insert(session_id, managed);
         self.committed = true;
@@ -423,30 +430,33 @@ impl DuplexSessionManager {
         let (actions_tx, actions_rx) = broadcast::channel(SESSION_ACTION_BUFFER);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let weak_state = Arc::downgrade(&self.state);
-        let task = tokio::spawn(run_duplex_session(
-            session_id.clone(),
-            room_session_id.to_owned(),
-            agent_id.to_owned(),
-            transport,
-            uplink.clone(),
-            request.invoker,
-            cmd_rx,
-            actions_tx.clone(),
-            cancel_rx,
-            weak_state,
-        ));
+        let summary_for_entry = summary.clone();
+        let room_session_id_owned = room_session_id.to_owned();
+        let agent_id_owned = agent_id.to_owned();
+        let invoker = request.invoker;
 
-        reservation.commit(
-            session_id,
+        reservation.commit_with(session_id.clone(), move || {
+            let task = tokio::spawn(run_duplex_session(
+                session_id,
+                room_session_id_owned,
+                agent_id_owned,
+                transport,
+                uplink.clone(),
+                invoker,
+                cmd_rx,
+                actions_tx.clone(),
+                cancel_rx,
+                weak_state,
+            ));
             ManagedSession {
-                summary: summary.clone(),
+                summary: summary_for_entry,
                 uplink,
                 cmd_tx,
                 actions_tx,
                 cancel_tx: Some(cancel_tx),
                 task,
-            },
-        );
+            }
+        });
 
         Ok(StartedDuplexSession {
             summary,
@@ -789,10 +799,10 @@ async fn run_duplex_session(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(SessionCommand::BargeIn { reply }) => {
-                        interrupted = true;
-                        response_active = false;
                         let result = uplink.cancel_response().await;
                         if result.is_ok() {
+                            interrupted = true;
+                            response_active = false;
                             let _ = actions_tx.send(DuplexAction::StopPlayback);
                         }
                         let _ = reply.send(result);
@@ -848,7 +858,12 @@ async fn run_duplex_session(
                         response_active = false;
                         interrupted = false;
                     }
-                    Ok(Some(DuplexEvent::RecoverableError { .. })) => {}
+                    Ok(Some(DuplexEvent::RecoverableError { code, .. })) => {
+                        if code == "response_cancel_not_active" {
+                            interrupted = false;
+                            response_active = false;
+                        }
+                    }
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
                         if !interrupted {
                             response_active = true;
@@ -860,8 +875,17 @@ async fn run_duplex_session(
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
                         if response_active {
+                            if uplink.cancel_response().await.is_err() {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                let _ = actions_tx.send(DuplexAction::Closed {
+                                    reason: Some(
+                                        "Could not interrupt the duplex speech service.".to_owned(),
+                                    ),
+                                });
+                                break;
+                            }
                             interrupted = true;
-                            let _ = uplink.cancel_response().await;
                             response_active = false;
                         }
                         let _ = actions_tx.send(DuplexAction::StopPlayback);
