@@ -58,7 +58,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const frameProof=browser.currentPageFrame?.(tab.target_id);
   let connection,sessionId;
   try{({connection,sessionId}=frameProof??await browser.resolvePageTarget(tab.target_id));}
-  catch(error){if(error?.code!=='browser_action_cancelled'&&(!window.isCurrent()||host.browser!==browser||host.generation!==generation||host.protection!==policy||policy.unknown))refuse();throw error;}
+  catch(error){if(error?.code!=='browser_action_cancelled'&&(!window.isCurrent()||host.browser!==browser||host.generation!==generation||host.protection!==policy||policy.unknown||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id))refuse();throw error;}
   // P1 (protocol 720): a Tab display keeps this binding for the Tab's later documents on the same connection and
   // session; its source follows each commit (LinuxCapture.followDocument) and this lease follows the source. Between a
   // navigation's start and its commit the page still shows the committed document, so that document stays current.
@@ -105,7 +105,10 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   try{geometry=visiblePageGeometry(window,viewport);}catch(error){closed=true;throw error;}
   host.timing.event?.('native_visible_page_geometry',{client_width:viewport.clientWidth,client_height:viewport.clientHeight,crop_width:geometry.width,crop_height:geometry.height,scale:window.scale});
   const current=async()=>alive()&&typeof window.isPageCurrent==='function'&&await window.isPageCurrent(tab.target_id)&&(viewportGuard?viewportGuard():JSON.stringify(await measure())===JSON.stringify(viewport))&&alive();
-  if(!await current()){closed=true;refuse();}
+  let ok;
+  try{ok=await current();}
+  catch(error){closed=true;if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
+  if(!ok){closed=true;refuse();}
   // Publication reuses the layout read while a page-side observer proves it current. A native-state guard already answers
   // without a read; the observer installs in the background so a busy renderer delays nothing.
   let observer=null,observerClosed=false,observerEpoch=0;
