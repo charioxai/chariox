@@ -3960,3 +3960,60 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   await host.start(); assert.equal(host.launchFailures, 0);
   chromium.start = start;
 }));
+
+test("row 74: stop is idempotent when already stopped and still stops after preserveDesktop or restart", () => using(async ({ host, chromium }) => {
+  let chromiumStops = 0;
+  const originalStop = chromium.stop;
+  chromium.stop = async (...args) => { chromiumStops++; return originalStop(...args); };
+  await host.request({ op: "open", url: "about:blank" });
+  chromiumStops = 0;
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = chunk => { logged.push(String(chunk)); return true; };
+  try {
+    const first = await host.stop();
+    const second = await host.stop();
+    assert.equal(first.state, "stopped");
+    assert.equal(second.state, "stopped");
+    assert.equal(chromiumStops, 1, "second stop after clean teardown must not run chromium.stop again");
+    assert.equal(logged.filter(line => line.includes("browser_stop")).length, 1, `expected one browser_stop log, got: ${logged.join("")}`);
+
+    // After starting again, stop must run teardown again.
+    await host.start();
+    chromiumStops = 0;
+    await host.stop({ recovering: true, preserveDesktop: true });
+    assert.equal(chromiumStops, 1, "preserveDesktop stop after restart must run teardown");
+    // A full stop after a preserveDesktop stop must still run full teardown.
+    await host.stop();
+    assert.equal(chromiumStops, 2, "full stop after preserveDesktop stop must tear down the preserved desktop");
+    // A further stop is now idempotent again.
+    await host.stop();
+    assert.equal(chromiumStops, 2, "repeat full stop must remain idempotent");
+  } finally {
+    process.stderr.write = write;
+    chromium.stop = originalStop;
+  }
+}));
+
+test("row 74: stdio shutdown logs browser_stop once instead of stopping a second time in finally", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "host-shutdown-once-"));
+  try {
+    const child = spawn(
+      process.execPath,
+      [path.join(import.meta.dirname, "kernel-browser-host.mjs"), "stdio", root],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += String(chunk); });
+    const reply = new Promise(resolve => readline.createInterface({ input: child.stdout }).once("line", resolve));
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    child.stdin.write(JSON.stringify({ id: 1, method: "shutdown", params: {} }) + "\n");
+    assert.equal(JSON.parse(await reply).ok, true);
+    const outcome = await Promise.race([exited.then(() => "exited"), new Promise(resolve => setTimeout(resolve, 5000, "still running"))]);
+    if (outcome !== "exited") child.kill("SIGKILL");
+    assert.equal(outcome, "exited");
+    const stopLogs = stderr.split("\n").filter(line => line.includes("browser_stop"));
+    assert.equal(stopLogs.length, 1, `expected exactly one browser_stop log on shutdown, got ${stopLogs.length}: ${stderr}`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
