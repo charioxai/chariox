@@ -420,7 +420,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map(), reconciledScrolls: new Map() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -716,7 +716,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -741,7 +741,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
-        stream.ownScrolls.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0;
+        stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
@@ -790,7 +790,15 @@ export class Mirror2 {
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
-      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream); }
+      const scrollKey = JSON.stringify(delta.scroll);
+      if (scrollKey !== stream.pageScroll) {
+        stream.pageScroll = scrollKey;
+        const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
+        if (!(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.movedAt = Date.now();
+          this.regions?.endDirectLeases?.(stream);
+        }
+      }
       for (const op of delta.ops) {
         if (op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
         if (op.op === 'children') {
@@ -1619,9 +1627,28 @@ export class Mirror2 {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
       const entry = frameOf(action.node_id);
       return { perform: async () => {
-        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
-        if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
-        else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
+        if (entry) {
+          stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
+          await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
+          return;
+        }
+        const watch = this.regions?.prepareScroll?.(stream) ?? [];
+        const payload = watch.length ? { node_id: action.node_id ?? null, x: action.x, y: action.y, watch } : { node_id: action.node_id ?? null, x: action.x, y: action.y };
+        stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
+        let out;
+        try { out = await call(`${m}.scrollTo(${JSON.stringify(payload)})`); }
+        finally { stream.scrollToInFlight = Math.max(0, (stream.scrollToInFlight ?? 1) - 1); }
+        const pos = Array.isArray(out) ? out : out.pos;
+        const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
+        stream.movedAt = movedAt;
+        const posKey = JSON.stringify(pos);
+        stream.ownScrolls.set(action.node_id ?? null, posKey);
+        if (!action.node_id) {
+          const recent = stream.reconciledScrolls ?? (stream.reconciledScrolls = new Map());
+          recent.set(posKey, Date.now());
+          if (recent.size > 16) recent.delete(recent.keys().next().value);
+        }
+        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt);
       } };
     }
     // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
