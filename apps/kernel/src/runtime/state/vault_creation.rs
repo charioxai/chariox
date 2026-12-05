@@ -1,7 +1,8 @@
 //! The owner's own client creates this kernel's Vault, and seals its key for another kernel's.
 use super::runtime_vault_unlock_state::{expand_vault_path, vault_unlock_request_lock};
 use super::vault_unlock_request::{
-    owner_client_lease, refusal, vault_locked_error, wording, EXISTS, NOT_CHARIOX_ENCRYPTED,
+    owner_client_lease, refusal, vault_locked_error_for_path, wording, EXISTS,
+    NOT_CHARIOX_ENCRYPTED,
 };
 use super::vault_unlock_requests::notify_vault_unlocked;
 use super::*;
@@ -85,7 +86,7 @@ impl KernelRuntimeState {
         )
         .map_err(|error| {
             if crate::secret::is_chariox_vault_locked_error(&error) {
-                vault_locked_error()
+                vault_locked_error_for_path(&path)
             } else {
                 error
             }
