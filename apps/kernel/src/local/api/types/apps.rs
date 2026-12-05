@@ -197,6 +197,12 @@ pub struct AppReleaseSummary {
     /// The signed manifest's icon as a PNG or SVG `data:` URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Signed window mode (`single` | `multiple`) from `manifest.ui.windowMode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<chariox_app_package::WindowMode>,
+    /// Signed deep-link patterns (`chariox-app://` and optional HTTPS matchers) from `manifest.ui.links`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<chariox_app_package::UiLinkPattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +219,11 @@ pub struct AppInstallationSummary {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Signed `window_mode` and `links` of the active release, for desktop/Room launch & link matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<chariox_app_package::WindowMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<chariox_app_package::UiLinkPattern>,
     pub pending_generation: Option<String>,
     pub admission_paused: bool,
     /// Protocol 363: an uninstalled installation that still holds its data; an
@@ -868,12 +879,77 @@ pub struct SubscribeUserAppViewsRequest {
     pub wait_ms: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewDraftRef {
+    pub ref_id: String,
+    pub total_bytes: u64,
+    pub sha256: String,
+    pub entity_id: String,
+    pub base_revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewPrepareReadyRequest {
+    pub installation_id: String,
+    pub handoff_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_ref: Option<AppViewDraftRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAppViewOperationRequest {
+    pub installation_id: String,
+    pub scope_id: String,
+    pub generation: u64,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppViewHandoffNoticeKind {
+    PrepareUpdate,
+    GenerationChanged,
+    UpdateAborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewHandoffNotice {
+    pub kind: AppViewHandoffNoticeKind,
+    pub installation_id: String,
+    pub handoff_id: String,
+    pub from_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallUserAppViewRequest {
     pub view_id: String,
     pub method: String,
     pub input: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_ref: Option<AppViewDraftRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

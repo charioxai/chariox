@@ -147,6 +147,8 @@ response_policies! {
         UserAppViewCallResult,
         AppViewInspected,
         UserAppViewsChanged,
+        AppViewPrepareReadyAck,
+        AppViewOperation,
         DebugBundleExported,
         McpServerInstalled,
         McpServerUpdated,

@@ -117,6 +117,8 @@ impl VerifiedInstallCandidate {
             view_digest,
             display_name,
             icon,
+            window_mode: manifest.ui.window_mode,
+            links: manifest.ui.links.clone(),
         };
         validate_release(&release)?;
         let publisher_name = match package.release_manifest() {

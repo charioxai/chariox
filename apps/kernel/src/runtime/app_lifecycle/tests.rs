@@ -114,6 +114,7 @@ fn make_control(
         prepare_delay: Duration::ZERO,
         budget: None,
         stop_after_commit: false,
+        fail_commit_unknown: false,
         observations: observations.clone(),
     });
     (control, observations)
@@ -176,6 +177,7 @@ impl AppLifecycleService {
             prepare_delay: Duration::ZERO,
             budget: None,
             stop_after_commit: false,
+            fail_commit_unknown: false,
             observations: observations.clone(),
         });
         observations

@@ -51,6 +51,8 @@ fn app_dev_register_snapshot_and_default_source() {
             active_release: None,
             display_name: None,
             icon: None,
+            window_mode: None,
+            links: vec![],
             pending_generation: Some("2".into()),
             admission_paused: false,
             data_kept: true,

@@ -56,6 +56,33 @@ impl AppLifecycleService {
                         break;
                     }
                     if first {
+                        if let Ok(op) = service
+                            .0
+                            .store
+                            .first_app_install_status(owner, installation)
+                        {
+                            if op.token.base_generation > 0
+                                && matches!(
+                                    op.phase,
+                                    InstallPhase::AwaitingApproval | InstallPhase::Starting
+                                )
+                            {
+                                // Approved public updates must pass through AppInstallControl's
+                                // pre-quiescence handoff barrier before lifecycle recovery starts
+                                // a replacement worker.
+                                if !matches!(
+                                    service.0.publisher.require_quiescent_handoff_for_recovery(
+                                        owner,
+                                        &op.token.installation_id,
+                                        installation,
+                                        op.token.generation,
+                                    ),
+                                    Ok(true)
+                                ) {
+                                    continue;
+                                }
+                            }
+                        }
                         let _ =
                             service.start_first_blocking(owner, installation, task_runtime.clone());
                     } else if service.0.publisher.is_dormant(owner, installation) {

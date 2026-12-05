@@ -57,37 +57,70 @@ pub enum RuntimeEngine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ui {
     pub entry: String,
     /// Where Chariox draws the private agent panel beside this App's view by
     /// default (kernel protocol 380). Omitted: at the right. The page can ask
     /// for another placement at runtime; the user's own choice wins.
-    #[serde(
-        default,
-        rename = "agentPanel",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_panel: Option<AgentPanel>,
+    /// Whether opening this App focuses an existing window (`single`, default)
+    /// or spawns a new window instance (`multiple`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<WindowMode>,
+    /// Deep-link route patterns (`chariox-app://<app-id>/<route>`) and optional
+    /// external HTTPS URL matchers rendered as rich chips in the Agent Pane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<UiLinkPattern>,
 }
 
 /// First kernel protocol that reads `ui.agentPanel`.
 pub const AGENT_PANEL_PROTOCOL: u32 = 380;
 
+/// Maximum deep-link patterns an App manifest may declare under `ui.links`.
+pub const MAX_UI_LINK_PATTERNS: usize = 16;
+const MAX_UI_LINK_PATTERN_LEN: usize = 256;
+const MAX_UI_LINK_TITLE_LEN: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    Single,
+    Multiple,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiLinkPattern {
+    /// Route template relative to `chariox-app://<app-id>`, e.g. `/pull/{owner}/{repo}/{number}`.
+    pub route: String,
+    /// Optional external HTTPS URL matcher, e.g. `https://github.com/{owner}/{repo}/pull/{number}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<String>,
+    /// Optional short label template shown on the Agent Pane chip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPanel {
     pub placement: PanelPlacement,
-    /// CSS pixels: the panel's width at the right or height at the bottom.
+    /// CSS pixels: the panel's width at the left/right/floating or height at the bottom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum PanelPlacement {
+    Left,
     Right,
     Bottom,
+    Floating,
+    InlinePrompt,
+    Hidden,
     /// The App shows no agent panel; approvals still reach the user.
     None,
 }
@@ -119,7 +152,31 @@ pub struct Capabilities {
     /// Only the App world 1.1.0 has the import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceAccess>,
+    /// Brokered provider harnesses the App may invoke under OS containment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<HarnessAccess>,
 }
+
+/// Containment mode for kernel-brokered in-app harnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessScope {
+    /// Sandboxed to the App's own private `app_data` directory.
+    AppData,
+    /// Scoped to owner-approved object-bound folders (`externalFiles: ["user_folder"]`).
+    ApprovedFolders,
+}
+
+/// Declaration of kernel-brokered provider harnesses an App may launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HarnessAccess {
+    pub scope: HarnessScope,
+    pub providers: Vec<String>,
+}
+
+/// Maximum provider harness names an App may declare.
+pub const MAX_HARNESS_PROVIDERS: usize = 8;
 
 /// The git actions an App may take in a worktree. They run as the owner's
 /// account bound to `credential`, whose destination must be GitHub's API: the
@@ -237,6 +294,7 @@ pub enum ClipboardAccess {
 #[serde(rename_all = "snake_case")]
 pub enum ExternalFileAccess {
     UserSelected,
+    UserFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -284,11 +342,114 @@ impl Publisher {
 impl AgentPanel {
     pub(crate) fn size_valid(&self) -> bool {
         match (self.placement, self.size) {
-            (PanelPlacement::None, Some(_)) => false,
+            (
+                PanelPlacement::None | PanelPlacement::Hidden | PanelPlacement::InlinePrompt,
+                Some(_),
+            ) => false,
             (_, Some(size)) => (120..=1200).contains(&size),
             (_, None) => true,
         }
     }
+}
+
+impl Ui {
+    pub(crate) fn validate_links(&self) -> Result<()> {
+        if self.links.len() > MAX_UI_LINK_PATTERNS {
+            return Err(invalid_manifest("too many ui.links patterns"));
+        }
+        let mut seen_routes = BTreeSet::new();
+        for link in &self.links {
+            let route_params = validate_link_route(&link.route)?;
+            if !seen_routes.insert(&link.route) {
+                return Err(invalid_manifest("ui.links routes must be unique"));
+            }
+            if let Some(external) = &link.external {
+                validate_external_link_matcher(external, &route_params)?;
+            }
+            if let Some(title) = &link.title {
+                let trimmed = title.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_UI_LINK_TITLE_LEN
+                    || title.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err(invalid_manifest(
+                        "ui.links title must be printable text up to 128 bytes",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_link_route(route: &str) -> Result<BTreeSet<String>> {
+    if route.is_empty() || route.len() > MAX_UI_LINK_PATTERN_LEN || !route_path(route) {
+        return Err(invalid_manifest(
+            "ui.links route must be a clean /-prefixed path template without dots, query or fragment",
+        ));
+    }
+    let mut params = BTreeSet::new();
+    for segment in route[1..].split('/') {
+        if let Some(name) = segment
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
+            if name.len() > 32
+                || !name.as_bytes()[0].is_ascii_alphabetic()
+                || !params.insert(name.to_owned())
+            {
+                return Err(invalid_manifest(
+                    "ui.links route parameters must be unique identifiers up to 32 chars",
+                ));
+            }
+        }
+    }
+    Ok(params)
+}
+
+fn validate_external_link_matcher(external: &str, route_params: &BTreeSet<String>) -> Result<()> {
+    if external.is_empty()
+        || external.len() > MAX_UI_LINK_PATTERN_LEN
+        || !external.starts_with("https://")
+        || external.contains('?')
+        || external.contains('#')
+    {
+        return Err(invalid_manifest(
+            "ui.links external matcher must be an https:// URL template without query or fragment",
+        ));
+    }
+    let rest = &external["https://".len()..];
+    let Some(slash) = rest.find('/') else {
+        return Err(invalid_manifest(
+            "ui.links external matcher must include a host and /-prefixed path",
+        ));
+    };
+    let host = &rest[..slash];
+    let path = &rest[slash..];
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains(':')
+        || Url::parse(&format!("https://{host}/")).is_err()
+        || !route_path(path)
+    {
+        return Err(invalid_manifest(
+            "ui.links external matcher has an invalid host or path template",
+        ));
+    }
+    let mut seen_params = BTreeSet::new();
+    for segment in path[1..].split('/') {
+        if let Some(name) = segment
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
+            if !seen_params.insert(name) || !route_params.contains(name) {
+                return Err(invalid_manifest(
+                    "ui.links external matcher parameters must be unique and declared in route",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Capabilities {
@@ -339,6 +500,9 @@ impl Capabilities {
                 ));
             }
         }
+        if let Some(harnesses) = &self.harnesses {
+            harnesses.validate(&self.external_files)?;
+        }
         if self.network.len() > 64 {
             return Err(invalid_manifest("too many network destinations"));
         }
@@ -384,6 +548,37 @@ impl Migrations {
                     "migration steps must be unique entries ordered from zero to target",
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+impl HarnessAccess {
+    fn validate(&self, external_files: &[ExternalFileAccess]) -> Result<()> {
+        if self.providers.is_empty() || self.providers.len() > MAX_HARNESS_PROVIDERS {
+            return Err(invalid_manifest(
+                "harnesses must declare 1 to 8 provider names",
+            ));
+        }
+        if !self.providers.iter().all(|provider| {
+            !provider.is_empty()
+                && provider.len() <= 64
+                && provider
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && provider.as_bytes()[0].is_ascii_lowercase()
+        }) {
+            return Err(invalid_manifest(
+                "harness provider names must be lowercase identifiers",
+            ));
+        }
+        unique(&self.providers)?;
+        if self.scope == HarnessScope::ApprovedFolders
+            && !external_files.contains(&ExternalFileAccess::UserFolder)
+        {
+            return Err(invalid_manifest(
+                "approved_folders harnesses require externalFiles user_folder capability",
+            ));
         }
         Ok(())
     }
@@ -544,11 +739,22 @@ impl Manifest {
             return Err(invalid("UI entry must be HTML inside ui/"));
         }
         if let Some(panel) = &self.ui.agent_panel {
+            if !matches!(
+                panel.placement,
+                PanelPlacement::Right | PanelPlacement::Bottom | PanelPlacement::None
+            ) {
+                return Err(invalid(
+                    "ui.agentPanel placements left, floating, inline-prompt and hidden need a v2 App",
+                ));
+            }
             if !panel.size_valid() || self.min_kernel_protocol < AGENT_PANEL_PROTOCOL {
                 return Err(invalid(
                     "ui.agentPanel needs minKernelProtocol 380 and a size of 120 to 1200 CSS pixels (none takes no size)",
                 ));
             }
+        }
+        if self.ui.window_mode.is_some() || !self.ui.links.is_empty() {
+            return Err(invalid("ui.windowMode and ui.links need a v2 App"));
         }
         for path in [&self.tools, &self.events, &self.actions]
             .into_iter()
@@ -565,6 +771,14 @@ impl Manifest {
         }
         if self.capabilities.workspace.is_some() {
             return Err(invalid("workspace needs a v2 App"));
+        }
+        if self.capabilities.harnesses.is_some()
+            || self
+                .capabilities
+                .external_files
+                .contains(&ExternalFileAccess::UserFolder)
+        {
+            return Err(invalid("harnesses and user_folder need a v2 App"));
         }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;
@@ -905,5 +1119,175 @@ mod workspace_tests {
     fn an_app_without_workspace_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("workspace"), "{json}");
+        assert!(!json.contains("harnesses"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod ui_and_harness_tests {
+    use super::*;
+
+    #[test]
+    fn ui_without_new_fields_keeps_existing_manifest_bytes() {
+        let ui = Ui {
+            entry: "ui/index.html".into(),
+            agent_panel: None,
+            window_mode: None,
+            links: Vec::new(),
+        };
+        let json = serde_json::to_string(&ui).unwrap();
+        assert_eq!(json, r#"{"entry":"ui/index.html"}"#);
+    }
+
+    #[test]
+    fn window_mode_and_agent_pane_placements_round_trip_and_validate_sizes() {
+        let parsed: Ui = serde_json::from_str(
+            r#"{"entry":"ui/index.html","windowMode":"multiple","agentPanel":{"placement":"inline-prompt"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.window_mode, Some(WindowMode::Multiple));
+        assert_eq!(
+            parsed.agent_panel.as_ref().map(|p| p.placement),
+            Some(PanelPlacement::InlinePrompt)
+        );
+        assert!(parsed.agent_panel.as_ref().unwrap().size_valid());
+
+        for (placement, size, valid) in [
+            (PanelPlacement::Left, Some(320), true),
+            (PanelPlacement::Floating, Some(360), true),
+            (PanelPlacement::Floating, Some(80), false),
+            (PanelPlacement::InlinePrompt, Some(240), false),
+            (PanelPlacement::Hidden, Some(240), false),
+            (PanelPlacement::Hidden, None, true),
+        ] {
+            let panel = AgentPanel { placement, size };
+            assert_eq!(panel.size_valid(), valid, "{panel:?}");
+        }
+
+        let single: WindowMode = serde_json::from_str(r#""single""#).unwrap();
+        assert_eq!(single, WindowMode::Single);
+        assert_eq!(serde_json::to_string(&single).unwrap(), r#""single""#);
+        assert!(serde_json::from_str::<WindowMode>(r#""singleton""#).is_err());
+    }
+
+    #[test]
+    fn ui_links_validate_routes_https_matchers_and_bound_params() {
+        let valid = Ui {
+            entry: "ui/index.html".into(),
+            agent_panel: None,
+            window_mode: Some(WindowMode::Single),
+            links: vec![UiLinkPattern {
+                route: "/pull/{owner}/{repo}/{number}".into(),
+                external: Some("https://github.com/{owner}/{repo}/pull/{number}".into()),
+                title: Some("PR #{number}".into()),
+            }],
+        };
+        valid.validate_links().unwrap();
+
+        let invalid_cases = [
+            // Relative path without leading slash
+            vec![UiLinkPattern {
+                route: "pull/{id}".into(),
+                external: None,
+                title: None,
+            }],
+            // Path traversal segment
+            vec![UiLinkPattern {
+                route: "/pull/../secret".into(),
+                external: None,
+                title: None,
+            }],
+            // Non-HTTPS external matcher
+            vec![UiLinkPattern {
+                route: "/pull/{id}".into(),
+                external: Some("http://github.com/pull/{id}".into()),
+                title: None,
+            }],
+            // Undeclared param in external matcher
+            vec![UiLinkPattern {
+                route: "/pull/{owner}".into(),
+                external: Some("https://github.com/{owner}/{repo}".into()),
+                title: None,
+            }],
+            // Duplicate routes
+            vec![
+                UiLinkPattern {
+                    route: "/doc/{id}".into(),
+                    external: None,
+                    title: None,
+                },
+                UiLinkPattern {
+                    route: "/doc/{id}".into(),
+                    external: None,
+                    title: None,
+                },
+            ],
+            // Too many patterns (> 16)
+            (0..=MAX_UI_LINK_PATTERNS)
+                .map(|i| UiLinkPattern {
+                    route: format!("/item/{i}"),
+                    external: None,
+                    title: None,
+                })
+                .collect(),
+        ];
+        for links in invalid_cases {
+            let ui = Ui {
+                entry: "ui/index.html".into(),
+                agent_panel: None,
+                window_mode: None,
+                links,
+            };
+            assert!(ui.validate_links().is_err(), "{ui:?}");
+        }
+    }
+
+    #[test]
+    fn harnesses_capability_enforces_scope_and_user_folder_prerequisite() {
+        let app_data = Capabilities {
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::AppData,
+                providers: vec!["claude".into(), "codex".into()],
+            }),
+            ..Capabilities::default()
+        };
+        app_data.validate().unwrap();
+
+        let approved_without_folder = Capabilities {
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::ApprovedFolders,
+                providers: vec!["claude".into()],
+            }),
+            ..Capabilities::default()
+        };
+        assert!(approved_without_folder.validate().is_err());
+
+        let approved_with_folder = Capabilities {
+            external_files: vec![ExternalFileAccess::UserFolder],
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::ApprovedFolders,
+                providers: vec!["claude".into(), "codex".into()],
+            }),
+            ..Capabilities::default()
+        };
+        approved_with_folder.validate().unwrap();
+
+        for bad_providers in [
+            vec![],
+            vec!["Claude".into()],
+            vec!["claude".into(), "claude".into()],
+            (0..=MAX_HARNESS_PROVIDERS)
+                .map(|i| format!("p{i}"))
+                .collect(),
+        ] {
+            let caps = Capabilities {
+                harnesses: Some(HarnessAccess {
+                    scope: HarnessScope::AppData,
+                    providers: bad_providers,
+                }),
+                ..Capabilities::default()
+            };
+            assert!(caps.validate().is_err(), "{caps:?}");
+        }
     }
 }

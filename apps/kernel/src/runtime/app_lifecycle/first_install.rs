@@ -25,6 +25,8 @@ impl AppLifecycleService {
                     StartKind::First {
                         request_id: request_id.into(),
                         replace: operation.token.base_generation > 0,
+                        base_generation: operation.token.base_generation,
+                        generation: operation.token.generation,
                     },
                     runtime,
                 );
@@ -39,6 +41,12 @@ impl AppLifecycleService {
                     ) {
                         if error == InstallOperationError::CommitUnknown {
                             let _ = self.0.store.fence_writer();
+                            self.0.publisher.fence_handoff_storage_error(
+                                owner,
+                                &operation.token.installation_id,
+                                request_id,
+                                "install_notification_fail_commit_unknown",
+                            );
                         }
                         return Err(error.into());
                     }
@@ -83,10 +91,28 @@ pub(super) fn activate(
     let commit = context.budget();
     commit.check()?;
     let report = healthy.take_health().map_err(|_| LifecycleError::Health)?;
+    #[cfg(test)]
+    if context
+        .fixture
+        .as_ref()
+        .is_some_and(|fixture| fixture.fail_commit_unknown)
+    {
+        return Err(LifecycleError::CommitUnknown);
+    }
     let committed =
         context
             .store
             .commit_first_app_install(admission, report, commit.fork(|| false))?;
+    let request_id = match &context.kind {
+        StartKind::First { request_id, .. } => Some(request_id.as_str()),
+        StartKind::Active { .. } => None,
+    };
+    context.publisher.finalize_handoff_commit(
+        &context.owner,
+        &context.installation,
+        committed.active.binding().token().generation,
+        request_id,
+    );
     #[cfg(test)]
     if context
         .fixture

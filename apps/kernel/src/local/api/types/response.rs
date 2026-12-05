@@ -107,7 +107,9 @@ pub enum LocalDaemonResponse {
     UserAppViewClosed { view_id: String },
     UserAppViewFrontend { view: UserAppView, frontend: AppFrontendBundle },
     UserAppViewCallResult { result: Option<serde_json::Value>, error: Option<AppViewChannelError> },
-    UserAppViewsChanged { cursor: u64, views: Vec<UserAppView>, interactions: Vec<crate::session::RuntimeInteraction> },
+    UserAppViewsChanged { cursor: u64, views: Vec<UserAppView>, interactions: Vec<crate::session::RuntimeInteraction>, #[serde(default, skip_serializing_if = "Vec::is_empty")] handoffs: Vec<AppViewHandoffNotice> },
+    AppViewPrepareReadyAck { handoff_id: String, remaining_views: u32, prepare_saves_closed: bool },
+    AppViewOperation { receipt: Option<serde_json::Value> },
     UserDomainInteractionAnswered { interaction_id: String },
     /// `target_id` is the logical Room Tab ID, for subsequent inspection reads.
     AppViewInspected { installation_id: String, target_id: String, generation: String, development: bool, catalog_json: String },

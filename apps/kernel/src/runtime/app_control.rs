@@ -124,13 +124,23 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let user_views = super::user_app_views::UserAppViews::default();
+        let handoff_notifier = {
+            let user_views = user_views.clone();
+            Arc::new(move |owner: &str| user_views.record_change(owner))
+        };
+        let client_views = super::client_app_views::ClientAppViews::open_durable_with_notifier(
+            &store.path().with_extension("client-app-view-handoff.db"),
+            Some(handoff_notifier),
+        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let lifecycle = super::app_lifecycle::AppLifecycleService::new(
             store.clone(),
             admission.clone(),
-            AppWorkerPublisher::new(workers.clone(), event_pump.clone()),
+            AppWorkerPublisher::new(workers.clone(), event_pump.clone())
+                .with_handoff(client_views.handoff_handle()),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
@@ -144,6 +154,7 @@ impl AppControlService {
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
+            client_views.handoff_handle(),
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -167,8 +178,8 @@ impl AppControlService {
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
             views: Default::default(),
-            user_views: Default::default(),
-            client_views: Default::default(),
+            user_views,
+            client_views,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,
@@ -243,6 +254,37 @@ impl AppControlService {
         owner: &str,
         request: crate::local::ClientAppViewRequest,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
+        if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
+            // Keep held Open alive across the actual handoff and replacement
+            // lifetime (prepare callback, old-worker drain, preparation/admission
+            // queuing, and commit) with no App permit held while awaiting; caller
+            // request cancellation drops the waiter cleanly.
+            loop {
+                let permit = self.try_admit()?;
+                let (views, store, owner_owned, inst_owned) = (
+                    self.client_views.clone(),
+                    self.store.clone(),
+                    owner.to_owned(),
+                    installation_id.clone(),
+                );
+                let step = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    views.open_or_held(&store, &owner_owned, &inst_owned)
+                })
+                .await
+                .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)??;
+                match step {
+                    Ok(response) => return Ok(response),
+                    Err(waiter) => {
+                        // Blocking permit is already released before awaiting the handoff barrier.
+                        waiter
+                            .wait()
+                            .await
+                            .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?;
+                    }
+                }
+            }
+        }
         let permit = self.try_admit()?;
         let (views, store, owner) = (
             self.client_views.clone(),
@@ -257,8 +299,17 @@ impl AppControlService {
         .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn client_views(&self) -> &super::client_app_views::ClientAppViews {
+        &self.client_views
+    }
+
     pub(crate) fn user_views(&self) -> &super::user_app_views::UserAppViews {
         &self.user_views
+    }
+
+    pub(crate) fn handoff_handle(&self) -> super::client_app_views::HandoffSlotHandle {
+        self.client_views.handoff_handle()
     }
 
     pub(crate) fn views(&self) -> &super::app_views::AppViews {

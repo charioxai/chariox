@@ -45,9 +45,13 @@ impl PanelRequest {
         };
         Self {
             placement: match panel.placement {
-                PanelPlacement::Right => Some(AppPanelPlacement::Right),
-                PanelPlacement::Bottom => Some(AppPanelPlacement::Bottom),
-                PanelPlacement::None => None,
+                PanelPlacement::Right | PanelPlacement::Left | PanelPlacement::Floating => {
+                    Some(AppPanelPlacement::Right)
+                }
+                PanelPlacement::Bottom | PanelPlacement::InlinePrompt => {
+                    Some(AppPanelPlacement::Bottom)
+                }
+                PanelPlacement::None | PanelPlacement::Hidden => None,
             },
             size: panel.size,
         }

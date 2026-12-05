@@ -184,6 +184,7 @@ impl ActiveWorkers {
 pub(crate) struct AppWorkerPublisher {
     workers: ActiveWorkers,
     event_pump: crate::runtime::app_event_pump::AppEventPump,
+    handoff: Option<crate::runtime::client_app_views::HandoffSlotHandle>,
 }
 impl AppWorkerPublisher {
     pub(super) fn new(
@@ -193,7 +194,109 @@ impl AppWorkerPublisher {
         Self {
             workers,
             event_pump,
+            handoff: None,
         }
+    }
+    pub(super) fn with_handoff(
+        mut self,
+        handoff: crate::runtime::client_app_views::HandoffSlotHandle,
+    ) -> Self {
+        self.handoff = Some(handoff);
+        self
+    }
+    pub(crate) fn finalize_handoff_commit(
+        &self,
+        owner: &str,
+        installation: &str,
+        committed_generation: u64,
+        request_id: Option<&str>,
+    ) {
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.commit_handoff_for_request(
+                owner,
+                installation,
+                committed_generation,
+                request_id,
+            );
+        }
+    }
+    pub(crate) fn abort_handoff_precommit(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        reason: &str,
+    ) {
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.abort_handoff_for_request(owner, installation, request_id, reason);
+        }
+    }
+    pub(crate) fn fence_handoff_storage_error(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        reason: &str,
+    ) {
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.fence_storage_error(owner, installation, Some(request_id), reason);
+        }
+    }
+    pub(crate) fn claim_quiescent_handoff_for_lifecycle(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        base_generation: u64,
+        expected_generation: u64,
+    ) -> Result<Option<HandoffLifecycleClaim>, crate::runtime::app_lifecycle::LifecycleError> {
+        let Some(slot) = &self.handoff else {
+            return Ok(None);
+        };
+        let handoff = slot
+            .get_or_reopen()
+            .map_err(|_| crate::runtime::app_lifecycle::LifecycleError::Storage)?;
+        match handoff
+            .claim_quiescent_handoff_for_lifecycle(
+                owner,
+                installation,
+                request_id,
+                base_generation,
+                expected_generation,
+            )
+            .map_err(|_| crate::runtime::app_lifecycle::LifecycleError::Storage)?
+        {
+            crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::Claimed(token) => {
+                Ok(Some(HandoffLifecycleClaim {
+                    handoff,
+                    owner: owner.to_owned(),
+                    installation: installation.to_owned(),
+                    token,
+                    disarmed: false,
+                }))
+            }
+            crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::AlreadyCommitted => {
+                Ok(None)
+            }
+            crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::Busy => {
+                Err(crate::runtime::app_lifecycle::LifecycleError::Busy)
+            }
+        }
+    }
+    pub(crate) fn require_quiescent_handoff_for_recovery(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ()> {
+        let Some(slot) = &self.handoff else {
+            return Ok(true);
+        };
+        let handoff = slot.get_or_reopen().map_err(|_| ())?;
+        handoff
+            .is_request_quiescent(owner, installation, request_id, expected_generation)
+            .map_err(|_| ())
     }
     pub(crate) fn publish(&self, owner: &str, worker: ActivatedApp) -> Result<(), AppWorkerError> {
         let lease = worker.lease(owner)?;
@@ -296,6 +399,36 @@ impl AppWorkerPublisher {
     }
     pub(crate) fn forget_dormant(&self, owner: &str, installation: &str) {
         self.workers.forget_dormant(owner, installation);
+    }
+}
+
+/// Transfers sole pre-spawn ownership of an active update handoff barrier to the
+/// lifecycle start holding the per-installation operation guard. Dropping without
+/// `disarm()` aborts only this exact claimed barrier.
+pub(crate) struct HandoffLifecycleClaim {
+    handoff: crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator,
+    owner: String,
+    installation: String,
+    token: u64,
+    disarmed: bool,
+}
+
+impl HandoffLifecycleClaim {
+    pub(crate) fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HandoffLifecycleClaim {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.handoff.abort_handoff_for_token(
+                &self.owner,
+                &self.installation,
+                self.token,
+                "install_start_failed",
+            );
+        }
     }
 }
 

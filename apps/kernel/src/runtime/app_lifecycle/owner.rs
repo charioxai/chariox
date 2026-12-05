@@ -136,6 +136,14 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
         Ok(value) => value,
         Err(LifecycleError::CommitUnknown) => {
             let _ = context.store.fence_writer();
+            if let StartKind::First { request_id, .. } = &context.kind {
+                context.publisher.fence_handoff_storage_error(
+                    &context.owner,
+                    &context.installation,
+                    request_id,
+                    "install_claim_commit_unknown",
+                );
+            }
             return;
         }
         Err(error) => {
@@ -158,6 +166,12 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
                 match receipt {
                     Some(Err(InstallOperationError::CommitUnknown)) => {
                         let _ = context.store.fence_writer();
+                        context.publisher.fence_handoff_storage_error(
+                            &context.owner,
+                            &context.installation,
+                            request_id,
+                            "install_claim_receipt_commit_unknown",
+                        );
                         return;
                     }
                     Some(Err(error)) => crate::logging::warn_with_fields(
@@ -170,6 +184,21 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
                     ),
                     _ => {}
                 }
+            }
+            // Release the handoff barrier owned by this request on confirmed
+            // precommit exit even if no App writer slot is currently free.
+            if let StartKind::First {
+                request_id,
+                replace: true,
+                ..
+            } = &context.kind
+            {
+                context.publisher.abort_handoff_precommit(
+                    &context.owner,
+                    &context.installation,
+                    request_id,
+                    "install_claim_failed",
+                );
             }
             // The claim failed or was cancelled; no ActiveStartAdmission or
             // native process exists yet. A start stopped while queued for its
@@ -203,8 +232,17 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
     let uncertain = matches!(&outcome, Ok(Err(LifecycleError::CommitUnknown)));
     if uncertain {
         // Native owner/peer already dropped and reaped during error unwinding.
-        // Do not let an unconfirmed install trigger abort or a fresh admission.
+        // Fence the writer and wake held Opens with a typed storage error while
+        // keeping generation admission fenced until restart recovery.
         let _ = context.store.fence_writer();
+        if let StartKind::First { request_id, .. } = &context.kind {
+            context.publisher.fence_handoff_storage_error(
+                &context.owner,
+                &context.installation,
+                request_id,
+                "install_commit_unknown",
+            );
+        }
         return;
     }
     let (phase, failure) = match outcome {
@@ -254,7 +292,39 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
         );
         if matches!(result, Err(InstallOperationError::CommitUnknown)) {
             let _ = context.store.fence_writer();
+            if let StartKind::First { request_id, .. } = &context.kind {
+                context.publisher.fence_handoff_storage_error(
+                    &context.owner,
+                    &context.installation,
+                    request_id,
+                    "install_finish_commit_unknown",
+                );
+            }
+        } else if let StartKind::First {
+            request_id,
+            replace: true,
+            ..
+        } = &context.kind
+        {
+            context.publisher.abort_handoff_precommit(
+                &context.owner,
+                &context.installation,
+                request_id,
+                failure.as_deref().unwrap_or("install_precommit_failed"),
+            );
         }
+    } else if let StartKind::First {
+        request_id,
+        replace: true,
+        ..
+    } = &context.kind
+    {
+        context.publisher.abort_handoff_precommit(
+            &context.owner,
+            &context.installation,
+            request_id,
+            failure.as_deref().unwrap_or("install_precommit_failed"),
+        );
     }
 }
 fn serve(context: &Context, admission: &mut Admitted) -> Result<WorkerExit> {

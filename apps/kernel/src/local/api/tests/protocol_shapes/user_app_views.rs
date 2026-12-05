@@ -197,3 +197,30 @@ fn client_app_view_protocol_999_snapshot_and_hash() {
         "fe857b64eced3d14bab6152f551f1540112fc94bd65c4799dd022351180c3d98"
     );
 }
+
+#[test]
+fn app_view_handoff_protocol_1024_shapes_round_trip() {
+    let requests = serde_json::json!([
+        {"AppViewPrepareReady":{"installation_id":"todo","handoff_id":"handoff-1"}},
+        {"AppViewPrepareReady":{"installation_id":"todo","handoff_id":"handoff-1","view_id":"v1","draft_ref":{"ref_id":"draft-1","total_bytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000001","entity_id":"doc-1","base_revision":"rev-1"}}},
+        {"GetAppViewOperation":{"installation_id":"todo","scope_id":"v1","generation":1,"operation_id":"op-1"}},
+        {"CallUserAppView":{"view_id":"v1","method":"save","input":{"text":"hi"},"operation_id":"op-1","scope_id":"v1","prepare_save":true,"expected_state_revision":"rev-1"}}
+    ]);
+    for request in requests.as_array().unwrap() {
+        let parsed: LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *request);
+        let mut forged = request.clone();
+        forged.as_object_mut().unwrap().values_mut().next().unwrap()["owner_id"] =
+            serde_json::json!("foreign-owner");
+        assert!(serde_json::from_value::<LocalDaemonRequest>(forged).is_err());
+    }
+    let responses = serde_json::json!([
+        {"AppViewPrepareReadyAck":{"handoff_id":"handoff-1","remaining_views":0,"prepare_saves_closed":true}},
+        {"AppViewOperation":{"receipt":{"state":{"kind":"committed","result":{"ok":true}}}}},
+        {"UserAppViewsChanged":{"cursor":9,"views":[],"interactions":[],"handoffs":[{"kind":"prepare_update","installation_id":"todo","handoff_id":"handoff-1","from_generation":"1","next_generation":"2","deadline_ms":5000,"participants":["v1"]}]}}
+    ]);
+    for response in responses.as_array().unwrap() {
+        let parsed: LocalDaemonResponse = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *response);
+    }
+}

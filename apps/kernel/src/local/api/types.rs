@@ -714,4 +714,8 @@ pub use workspace::*;
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
 /// Local 1024: exposes App inbox backpressure overflow counters (`overflow_rejected`,
 /// `last_overflow_at_ms`) on `AppInboxRouteSummary`.
+/// Local 1024 (Apps v2 L18): exposes signed `window_mode` and `links` on App installation/release
+/// summaries, adds `AppViewPrepareReady` / `GetAppViewOperation` and `UserAppViewsChanged.handoffs`
+/// for pre-quiescence update handoff, routes `CallUserAppView` mutation admission/settlement, and
+/// allows `InspectAppView` to resolve mounted `client_native` Desktop views.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

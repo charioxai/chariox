@@ -56,6 +56,11 @@ impl KernelRuntimeState {
         };
         Some(match request {
             LocalDaemonRequest::InspectAppView(request) => {
+                if request.session_id.is_empty() && !command.is_terminal_caller() {
+                    return Some(Err(DaemonError::UserDomainRefused {
+                        reason: crate::error::UserDomainRefusalReason::NotGranted,
+                    }));
+                }
                 self.inspect_app_view(owner, request).await
             }
             LocalDaemonRequest::OpenAppView(request) => {
@@ -834,7 +839,35 @@ impl KernelRuntimeState {
         input: Value,
         tracked: &mut ViewCall,
     ) -> Result<Value, BrowserAppViewError> {
-        let unavailable = || view_error("APP_UNAVAILABLE", "The App is not running");
+        self.invoke_app_view_tool_classified(caller, binding, tool, input, tracked)
+            .await
+            .map_err(|classified| classified.error)
+    }
+
+    pub(super) async fn invoke_app_view_tool_classified(
+        &self,
+        caller: ViewCaller<'_>,
+        binding: &AppViewBinding,
+        tool: &str,
+        input: Value,
+        tracked: &mut ViewCall,
+    ) -> Result<Value, ClassifiedViewCallError> {
+        let unavailable = |disposition| ClassifiedViewCallError {
+            error: view_error("APP_UNAVAILABLE", "The App is not running"),
+            disposition,
+        };
+        let not_admitted = |error| ClassifiedViewCallError {
+            error,
+            disposition: ViewCallErrorDisposition::NotAdmitted,
+        };
+        let domain_refusal = |error| ClassifiedViewCallError {
+            error,
+            disposition: ViewCallErrorDisposition::DomainRefusal,
+        };
+        let ambiguous = |error| ClassifiedViewCallError {
+            error,
+            disposition: ViewCallErrorDisposition::AmbiguousExecution,
+        };
         // MP-08/MP-11: an agent's call needs its own App grant before any lease,
         // tool or host action (clipboard, links) runs.
         let authority = crate::runtime::app_view_authority::AppViewAuthority::new(
@@ -846,15 +879,15 @@ impl KernelRuntimeState {
                 .agent()
                 .map(|agent| self.app_binding_epoch(agent.id(), &binding.installation)),
         );
-        authority.check()?;
+        authority.check().map_err(domain_refusal)?;
         let cancelled = authority.clone();
         let operation_budget = tracked
             .operation_budget()
             .fork(move || cancelled.is_cancelled());
         let leased = tokio::select! {
             result = self.app_lease_on_demand(&binding.owner, &binding.installation) => result,
-            () = authority.cancelled() => return Err(agent_not_granted()),
-            () = tracked.cancelled() => return Err(view_error("CANCELLED", "The calling view went away")),
+            () = authority.cancelled() => return Err(domain_refusal(agent_not_granted())),
+            () = tracked.cancelled() => return Err(not_admitted(view_error("CANCELLED", "The calling view went away"))),
         };
         let lease = match leased {
             Ok(lease) => lease,
@@ -863,19 +896,22 @@ impl KernelRuntimeState {
                     .app_updating(&binding.owner, &binding.installation)
                     .await =>
             {
-                return Err(coded(app_call_errors::updating()));
+                return Err(not_admitted(coded(app_call_errors::updating())));
             }
-            Err(_) => return Err(unavailable()),
+            Err(_) => return Err(unavailable(ViewCallErrorDisposition::NotAdmitted)),
         };
         if tracked.is_cancelled() {
-            return Err(view_error("CANCELLED", "The calling view went away"));
+            return Err(not_admitted(view_error(
+                "CANCELLED",
+                "The calling view went away",
+            )));
         }
-        authority.check()?;
+        authority.check().map_err(domain_refusal)?;
         if lease.catalog().generation() != binding.generation {
-            return Err(view_error(
+            return Err(not_admitted(view_error(
                 "APP_VIEW_STALE",
                 "The App was updated; reopen its view",
-            ));
+            )));
         }
         if matches!(tool, "host.clipboard_write" | "host.open_link") {
             let result = crate::runtime::app_host_broker::AppHostBroker::new(
@@ -886,20 +922,33 @@ impl KernelRuntimeState {
             )
             .request_view(tool, input, authority.clone(), operation_budget)
             .await
-            .map_err(|error| view_error(&error.code, &error.message));
-            authority.check()?;
+            .map_err(|error| {
+                let err = view_error(&error.code, &error.message);
+                if error.code == "APP_BUSY" {
+                    not_admitted(err)
+                } else {
+                    domain_refusal(err)
+                }
+            });
+            authority.check().map_err(domain_refusal)?;
             return result;
         }
-        let tool = view_call_tool(lease.catalog(), binding.generation, tool)?;
+        let tool = view_call_tool(lease.catalog(), binding.generation, tool).map_err(|err| {
+            if err.code == "APP_VIEW_STALE" {
+                not_admitted(err)
+            } else {
+                domain_refusal(err)
+            }
+        })?;
         let slot = lease
             .reserve_call(Duration::from_secs(30))
-            .map_err(view_call_error)?;
+            .map_err(|error| not_admitted(view_call_error(error)))?;
         slot.validate_input(&tool, &input)
-            .map_err(|error| coded(app_call_errors::input_error(&error)))?;
+            .map_err(|error| domain_refusal(coded(app_call_errors::input_error(&error))))?;
         let permit = self
             .app_control()
             .try_admit()
-            .map_err(|_| coded(app_call_errors::admission_busy()))?;
+            .map_err(|_| not_admitted(coded(app_call_errors::admission_busy())))?;
         let store = self.owned.durable_state_store.clone();
         let turn = caller.agent().and_then(|agent| self.view_agent_turn(agent));
         let approved = matches!(caller, ViewCaller::ApprovedAgent(_));
@@ -914,35 +963,50 @@ impl KernelRuntimeState {
         let still_granted = authority.clone();
         let response = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            still_granted.enqueue(|| {
-                store
-                    .enqueue_app_tool(slot, &tool_name, input, caller, operation_budget)
-                    .map_err(|error| coded(app_call_errors::enqueue_error(&error)))
-            })
+            still_granted
+                .enqueue(|| {
+                    store
+                        .enqueue_app_tool(slot, &tool_name, input, caller, operation_budget)
+                        .map_err(|error| coded(app_call_errors::enqueue_error(&error)))
+                })
+                .map_err(|err| {
+                    if err.code == "NOT_GRANTED" {
+                        domain_refusal(err)
+                    } else {
+                        not_admitted(err)
+                    }
+                })
         })
         .await
-        .map_err(|_| unavailable())??;
+        .map_err(|_| unavailable(ViewCallErrorDisposition::AmbiguousExecution))??;
         // Dropping the pending reply makes the worker peer send `cancel`.
+        // From this point on, the worker received the call and may have acted.
         let reply = tokio::select! {
-            () = authority.cancelled() => return Err(agent_not_granted()),
+            () = authority.cancelled() => return Err(ambiguous(agent_not_granted())),
             reply = response.receive() => reply
-                .map_err(|error| coded(app_call_errors::worker_call_error(&error)))?,
+                .map_err(|error| ambiguous(coded(app_call_errors::worker_call_error(&error))))?,
             () = tracked.cancelled() => {
-                return Err(view_error("CANCELLED", "The calling view went away"));
+                return Err(ambiguous(view_error("CANCELLED", "The calling view went away")));
             }
         };
         let permit = self
             .app_control()
             .admit_reply(reply.remaining(crate::session::unix_epoch_ms()))
             .await
-            .map_err(|_| coded(app_call_errors::reply_unrecorded()))?;
+            .map_err(|_| ambiguous(coded(app_call_errors::reply_unrecorded())))?;
         let store = self.owned.durable_state_store.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            authority.commit(|| store.accept_app_tool_reply(reply).map_err(app_error))
+            authority
+                .commit(|| {
+                    Ok(store
+                        .accept_app_tool_reply(reply)
+                        .map_err(app_error_classified))
+                })
+                .unwrap_or_else(|err| Err(ambiguous(err)))
         })
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable(ViewCallErrorDisposition::AmbiguousExecution))?
     }
 
     /// The agent's running turn, when it has one the App context can carry.
@@ -1012,11 +1076,38 @@ pub(super) fn agent_not_granted() -> BrowserAppViewError {
     crate::runtime::app_view_authority::not_granted()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewCallErrorDisposition {
+    /// Refused before the App worker ever saw the call; zero effect, safe to retry.
+    NotAdmitted,
+    /// Rejected by input/method validation, grant check, or the App's own typed error.
+    DomainRefusal,
+    /// Failed or interrupted after dispatch/execution; side-effect completion is indeterminate.
+    AmbiguousExecution,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClassifiedViewCallError {
+    pub(super) error: BrowserAppViewError,
+    pub(super) disposition: ViewCallErrorDisposition,
+}
+
 /// The App's own error (e.g. CONFLICT from a stale edit) reaches its view;
 /// see `app_call_errors` for the kernel's codes.
-fn app_error(error: crate::durable_state::app_tools::AppToolsError) -> BrowserAppViewError {
+pub(super) fn app_error_classified(
+    error: crate::durable_state::app_tools::AppToolsError,
+) -> ClassifiedViewCallError {
+    use crate::durable_state::app_tools::AppToolsError;
+    use chariox_app_runtime::app_catalog::CatalogError;
+    let disposition = match &error {
+        AppToolsError::Catalog(CatalogError::Worker(_)) => ViewCallErrorDisposition::DomainRefusal,
+        _ => ViewCallErrorDisposition::AmbiguousExecution,
+    };
     let (code, message) = crate::runtime::app_call_errors::tool_call_error(&error);
-    view_error(&code, &message)
+    ClassifiedViewCallError {
+        error: view_error(&code, &message),
+        disposition,
+    }
 }
 
 /// One origin per owner and installation keeps each App's web storage apart.

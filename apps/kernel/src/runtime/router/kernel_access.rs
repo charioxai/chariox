@@ -27,7 +27,7 @@ impl CommandRouter {
         if !command.is_terminal_caller()
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
-            && matches!(
+            && (matches!(
                 request,
                 LocalDaemonRequest::OwnerView(_)
                     | LocalDaemonRequest::KernelBrowser(_)
@@ -42,8 +42,13 @@ impl CommandRouter {
                     | LocalDaemonRequest::GetUserAppViewFrontend(_)
                     | LocalDaemonRequest::CallUserAppView(_)
                     | LocalDaemonRequest::SubscribeUserAppViews(_)
+                    | LocalDaemonRequest::AppViewPrepareReady(_)
+                    | LocalDaemonRequest::GetAppViewOperation(_)
                     | LocalDaemonRequest::AnswerUserDomainInteraction(_)
-            )
+            ) || matches!(
+                request,
+                LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+            ))
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,

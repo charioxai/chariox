@@ -60,6 +60,8 @@ fn release(version: u32) -> ReleaseMetadata {
         view_digest: format!("sha256:{:064x}", 12),
         display_name: None,
         icon: None,
+        window_mode: None,
+        links: Vec::new(),
     }
 }
 fn approval() -> CapabilityDecision {
