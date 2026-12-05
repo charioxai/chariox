@@ -2149,3 +2149,214 @@ fn leased_projection_pump_settles_quiet_non_workflow_prompt() {
         .expect("active prompt should load")
         .is_none());
 }
+
+#[test]
+fn held_notification_completion_survives_pump_preserves_replay_and_does_not_settle_new_home_prompt()
+{
+    let mut config = DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let lease = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease(
+            "home-kernel",
+            "session-held-notif",
+            "agent-held-notif",
+            false,
+            "user-home",
+        )
+        .expect("execution lease should be created");
+    let leased_agent = RemoteLeaseRuntime::new(&mut app)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            Some("sonnet".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("leased agent should be created");
+
+    let first_context = crate::transport::relay_peer::RemoteGitTurnContext {
+        home_session_id: "session-held-notif".to_string(),
+        home_agent_id: "agent-held-notif".to_string(),
+        home_prompt_id: "home-prompt-1".to_string(),
+        home_turn_id: "home-prompt-1".to_string(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: Some(PromptOrigin::Chariox),
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "first turn".to_string(),
+    };
+    let (provider_run_id, outcome) = submit_leased_prompt_with_receipt(
+        &mut app,
+        &leased_agent.id,
+        "start background work\n",
+        first_context,
+    )
+    .expect("first leased prompt should submit");
+    assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+    app.fan_out_output_for_agent(
+        &leased_agent.backing_session_id,
+        &provider_run_id,
+        Some(&leased_agent.backing_agent_id),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("turn-1".to_string()),
+        vec![leased_agent.backing_attachment_id.clone()],
+        b"started background sleep",
+    );
+    app.complete_active_prompt(
+        &leased_agent.backing_session_id,
+        &leased_agent.backing_agent_id,
+        Some(&provider_run_id),
+    )
+    .expect("first backing prompt should settle");
+    let _ = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased_agent.id, &provider_run_id, false)
+        .expect("first drain should succeed")
+        .expect("first turn completion should drain");
+    assert_eq!(
+        RemoteLeaseRuntime::new(&mut app)
+            .leased_agent_snapshot_for_test(&leased_agent.id)
+            .and_then(|agent| agent.replayable_completion)
+            .and_then(|replay| replay.home_prompt_id),
+        Some("home-prompt-1".to_string())
+    );
+
+    // Follow-up notification turn runs on the worker after active_home_prompt_id cleared.
+    app.fan_out_output_for_agent(
+        &leased_agent.backing_session_id,
+        &provider_run_id,
+        Some(&leased_agent.backing_agent_id),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("follow-up".to_string()),
+        vec![leased_agent.backing_attachment_id.clone()],
+        b"WRELOAD",
+    );
+    let now = crate::session::unix_epoch_ms();
+    app.record_assistant_message_completion_for_agent(
+        &leased_agent.backing_session_id,
+        &provider_run_id,
+        Some(&leased_agent.backing_agent_id),
+        vec![leased_agent.backing_attachment_id.clone()],
+        "claude:s1:2",
+        now,
+    );
+    app.record_assistant_message_completion_for_agent(
+        &leased_agent.backing_session_id,
+        &provider_run_id,
+        Some(&leased_agent.backing_agent_id),
+        vec![leased_agent.backing_attachment_id.clone()],
+        &format!(
+            "{}{provider_run_id}:{now}",
+            crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+        ),
+        now,
+    );
+
+    // The best-effort relay event pump must not steal follow-up records from the home's
+    // authoritative held-run drain.
+    let pumped = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .expect("pump should succeed");
+    assert!(
+        pumped.is_empty(),
+        "best-effort pump must not consume held follow-up records ahead of authoritative drain: {pumped:?}"
+    );
+
+    let (_target, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased_agent.id, &provider_run_id, false)
+        .expect("authoritative held drain should succeed")
+        .expect("authoritative held drain should receive follow-up output and notification end");
+    let RelayPeerEvent::LeasedRuntimeProjection {
+        output_chunks,
+        completions,
+        ..
+    } = event;
+    assert!(
+        output_chunks.iter().any(|chunk| chunk.bytes == b"WRELOAD"),
+        "expected WRELOAD in drained output chunks: {output_chunks:?}"
+    );
+    assert!(
+        completions.iter().any(|c| c.is_notification_end()),
+        "expected notification-complete in drained completions: {completions:?}"
+    );
+    assert_eq!(
+        RemoteLeaseRuntime::new(&mut app)
+            .leased_agent_snapshot_for_test(&leased_agent.id)
+            .and_then(|agent| agent.replayable_completion)
+            .and_then(|replay| replay.home_prompt_id),
+        Some("home-prompt-1".to_string()),
+        "notification turn must not overwrite the last home prompt's replayable_completion"
+    );
+
+    // A notification-complete arriving while a second home prompt is active must drain without
+    // settling or clearing the active second home prompt.
+    let second_context = crate::transport::relay_peer::RemoteGitTurnContext {
+        home_session_id: "session-held-notif".to_string(),
+        home_agent_id: "agent-held-notif".to_string(),
+        home_prompt_id: "home-prompt-2".to_string(),
+        home_turn_id: "home-prompt-2".to_string(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: Some(PromptOrigin::Chariox),
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "second turn".to_string(),
+    };
+    let (second_run_id, second_outcome) = submit_leased_prompt_with_receipt(
+        &mut app,
+        &leased_agent.id,
+        "second home prompt\n",
+        second_context,
+    )
+    .expect("second leased prompt should submit");
+    assert!(matches!(
+        second_outcome,
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    let notif_ts = crate::session::unix_epoch_ms();
+    app.record_assistant_message_completion_for_agent(
+        &leased_agent.backing_session_id,
+        &second_run_id,
+        Some(&leased_agent.backing_agent_id),
+        vec![leased_agent.backing_attachment_id.clone()],
+        &format!(
+            "{}{second_run_id}:{}",
+            crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
+            notif_ts.saturating_sub(5)
+        ),
+        notif_ts.saturating_sub(5),
+    );
+    let (_target, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased_agent.id, &second_run_id, false)
+        .expect("drain during active second prompt should succeed")
+        .expect("notification-complete should drain immediately while second prompt runs");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+    assert!(
+        completions.iter().any(|c| c.is_notification_end()),
+        "notification-complete must not be deferred behind active second prompt: {completions:?}"
+    );
+    assert!(
+        app.prompt_owner_active_prompt_for_agent_snapshot(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+        )
+        .expect("active prompt should load")
+        .is_some(),
+        "notification-complete must not complete the active second backing prompt"
+    );
+    assert_eq!(
+        RemoteLeaseRuntime::new(&mut app)
+            .leased_agent_snapshot_for_test(&leased_agent.id)
+            .and_then(|agent| agent.active_home_prompt_id),
+        Some("home-prompt-2".to_string()),
+        "notification-complete must not clear active_home_prompt_id"
+    );
+}

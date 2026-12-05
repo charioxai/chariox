@@ -589,3 +589,106 @@ async fn a_projection_for_another_run_is_not_admitted_as_the_held_run() {
     assert!(working(&leased));
     assert!(child_finished(&leased.team).is_empty());
 }
+
+#[tokio::test]
+async fn a_held_projection_ignores_worker_prompts_and_delivers_follow_up_output_and_end() {
+    let leased = child_with_a_call_running("leased-hold-ignores-worker-prompt").await;
+    leased
+        .team
+        .runtime
+        .project_remote_runtime_projection_event(
+            authority(&leased, None, true),
+            RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: leased.team.room.clone(),
+                home_agent_id: leased.team.child.clone(),
+                provider_run_id: leased.worker_run.clone(),
+                provider_run: None,
+                prompts: vec![crate::transport::relay_peer::RelayProjectedPrompt {
+                    prompt_id: "worker-own-turn-prompt".into(),
+                    text: "Background command finished\n".into(),
+                }],
+                output_chunks: vec![],
+                notices: vec![],
+                completions: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let session = leased
+        .team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&leased.team.room)
+        .unwrap();
+    assert!(
+        leased
+            .team
+            .runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &leased.team.child)
+            .is_none(),
+        "a held projection must not open a phantom active prompt on the home"
+    );
+    assert!(
+        leased
+            .team
+            .runtime
+            .awaits_held_run(&leased.team.room, &leased.team.child),
+        "the home must keep draining the held run"
+    );
+
+    let mut ended = lifecycle("claude_background_finished");
+    ended["finished_at_ms"] = crate::session::unix_epoch_ms().into();
+    project(
+        &leased,
+        authority(&leased, None, true),
+        vec![tool(&ended), text("WRELOAD")],
+        vec![notification_end(&leased)],
+        None,
+    )
+    .await;
+    let events = child_finished(&leased.team);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["success"], true);
+    let excerpt = events[0].payload["public_answer"]["excerpt"]
+        .as_str()
+        .unwrap();
+    assert!(excerpt.contains("WRELOAD"), "{excerpt}");
+    assert!(
+        !leased
+            .team
+            .runtime
+            .awaits_held_run(&leased.team.room, &leased.team.child),
+        "held run must be released once notification ends"
+    );
+
+    let next = crate::app::KernelPreparedPromptSubmission {
+        session_id: leased.team.room.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "home-after-held",
+            leased.team.child_prompt.source_attachment_id(),
+            &leased.team.child,
+            "Next prompt after held turn",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submission = leased
+        .team
+        .runtime
+        .owned
+        .submit_remote_prepared_prompt(&next)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            submission.outcome,
+            crate::session::PromptSubmissionOutcome::Started { .. }
+        ),
+        "the next prompt must start immediately instead of queueing behind a phantom prompt: {:?}",
+        submission.outcome
+    );
+}
