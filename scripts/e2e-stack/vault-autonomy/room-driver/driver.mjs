@@ -2,8 +2,19 @@
 // Prompts dropped as ROOM_DIR/cmd/<agent-id>.<n>.prompt are submitted; provider output goes to events.jsonl,
 // Room cards (human handoffs) to interactions.jsonl, agent/task state changes to agentstate.jsonl.
 import {appendFile, mkdir, readdir, readFile, rename, writeFile} from 'node:fs/promises'
-import {connect} from './rpc.mjs'
+import path from 'node:path'
+import {fileURLToPath} from 'node:url'
 
+export function summarizeSessionState(session) {
+  return {
+    agents: session.agents.map(agent => [agent.alias, agent.state, agent.is_processing]),
+    prompt: session.active_prompt?.id ?? null,
+    tasks: (session.agent_work ?? []).filter(task => !['completed', 'cancelled'].includes(task.state)).map(task => [task.work_id, task.state]),
+  }
+}
+
+async function main() {
+const {connect} = await import('./rpc.mjs')
 const dir = process.env.ROOM_DIR, sessionId = process.env.ROOM_SESSION
 if (!dir || !sessionId) throw Error('Set ROOM_DIR (scratch outside the repository) and ROOM_SESSION')
 await mkdir(`${dir}/cmd`, {recursive: true}); await mkdir(`${dir}/done`, {recursive: true})
@@ -15,11 +26,7 @@ const open = new Map()
 let lastState
 async function track(peer) {
   const session = (await peer.send({ListSessions: {}})).SessionsListed.sessions.find(item => item.id === sessionId)
-  const state = JSON.stringify({
-    agents: session.agents.map(agent => [agent.alias, agent.state, agent.is_processing]),
-    prompt: session.active_prompt?.id ?? null,
-    tasks: (session.agent_work ?? []).filter(task => !['done', 'cancelled'].includes(task.state)).map(task => [task.task_id, task.state]),
-  })
+  const state = JSON.stringify(summarizeSessionState(session))
   if (state !== lastState) { lastState = state; await line('agentstate.jsonl', {state: JSON.parse(state)}) }
   const current = new Set()
   for (const card of session.active_interactions ?? []) {
@@ -59,4 +66,9 @@ for (;;) {
   } catch (error) { await log(`error ${error.message.slice(0, 200)}`) }
   try { peer?.close() } catch { /* already closed */ }
   await new Promise(resolve => setTimeout(resolve, 5000))
+}
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
 }

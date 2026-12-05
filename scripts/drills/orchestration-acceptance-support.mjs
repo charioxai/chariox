@@ -22,6 +22,82 @@ async function freePort() {
   await new Promise(r => server.close(r))
   return port
 }
+export function detectDriverUnit(cgroupText) {
+  const line = String(cgroupText ?? "").split("\n").find(l => l.includes("::")) ?? String(cgroupText ?? "").trim()
+  const pathPart = line.replace(/^[^:]*:[^:]*:/, "").trim()
+  const segments = pathPart.split("/").filter(Boolean)
+  for (let i = segments.length - 1; i >= 0; i--) {
+    if (/\.(service|scope)$/.test(segments[i])) return segments[i]
+  }
+  return null
+}
+
+export function buildScopeLaunchArgs({ scope, slice, driverUnit, binary, args }) {
+  const cmd = ["--scope", "--quiet", "--collect"]
+  if (slice) cmd.push(`--slice=${slice}`)
+  cmd.push("-p", "TimeoutStopSec=5")
+  if (driverUnit) {
+    cmd.push("-p", `PartOf=${driverUnit}`, "-p", `BindsTo=${driverUnit}`)
+  }
+  cmd.push(`--unit=${scope}`, binary, ...args)
+  return cmd
+}
+
+function parseSystemctlShow(stdout) {
+  const props = {}
+  for (const line of String(stdout ?? "").split("\n")) {
+    const idx = line.indexOf("=")
+    if (idx > 0) props[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+  }
+  return props
+}
+
+function verifyUnitStopped(unit, runSystemctl) {
+  const stop = runSystemctl(["stop", unit])
+  const show = runSystemctl(["show", "--property=ActiveState", "--property=LoadState", unit])
+  const props = parseSystemctlShow(show.stdout)
+  const loadState = props.LoadState ?? ""
+  const activeState = props.ActiveState ?? ""
+  const showOk = !show.error && show.status === 0 && loadState.length > 0 && activeState.length > 0
+  const stopErrored = Boolean(stop.error)
+  // A collected unit returns LoadState=not-found / ActiveState=inactive even if `stop` returned 5 (not loaded).
+  const confirmedGone = showOk && !stopErrored && (loadState === "not-found" || activeState === "inactive" || activeState === "failed")
+  const reason = confirmedGone
+    ? "stopped"
+    : stopErrored ? `stop error: ${stop.error.message ?? stop.error}`
+    : show.error ? `show error: ${show.error.message ?? show.error}`
+    : show.status !== 0 ? `show failed (exit ${show.status}): ${String(show.stderr ?? "").trim()}`
+    : `unit still ${activeState || "unknown"} (load=${loadState || "unknown"}, stop_exit=${stop.status})`
+  return {
+    unit,
+    confirmedStopped: confirmedGone,
+    stopStatus: stop.status ?? null,
+    showStatus: show.status ?? null,
+    loadState,
+    activeState,
+    reason,
+  }
+}
+
+export function stopAndVerifyScopes(scopes, { slice = null, runSystemctl = (args) => spawnSync("systemctl", args, { encoding: "utf8" }) } = {}) {
+  const units = [...scopes, ...(slice ? [slice] : [])]
+  const details = units.map(unit => verifyUnitStopped(unit, runSystemctl))
+  const unresolved = details.filter(d => !d.confirmedStopped)
+  const liveScopes = details.filter(d => scopes.includes(d.unit) && !d.confirmedStopped).map(d => d.unit)
+  return { liveScopes, unresolved, details }
+}
+
+export function finalizeTeardownState({ root, scopes, slice, runSystemctl, removeRoot = dir => rmSync(dir, { recursive: true, force: true }) }) {
+  const teardown = stopAndVerifyScopes(scopes, { slice, runSystemctl })
+  if (teardown.unresolved.length > 0) {
+    const names = teardown.unresolved.map(u => `${u.unit} (${u.reason})`).join(", ")
+    const error = new Error(`Refusing to remove ${root}: unresolved systemd units: ${names}`)
+    return { teardown, stateRemoved: false, error }
+  }
+  removeRoot(root)
+  return { teardown, stateRemoved: !existsSync(root), error: null }
+}
+
 export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true, accounts = true } = {}) {
   const required = key => { assert(flags.get(key), `${key} is required`); return resolve(flags.get(key)) }
   const stateRoot = required("--state-root"), evidence = required("--evidence-dir")
@@ -40,12 +116,16 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
   // handle is the process itself). Cleanup stops the scopes: everything a process left behind ends with
   // its scope, and no PID is ever signalled from a process listing.
   const scopes = []
+  const slice = `drill-${process.pid}-${randomBytes(3).toString("hex")}.slice`
+  const driverUnit = detectDriverUnit(existsSync("/proc/self/cgroup") ? readFileSync("/proc/self/cgroup", "utf8") : "")
+  const stopCommand = `systemctl stop ${slice}`
+  record("drill-slice", { slice, driverUnit, stopCommand })
   function start(binary, args, extra, label, cwd) {
     const fd = openSync(join(evidence, `${label}.log`), "a", 0o600)
     const scope = `drill-${process.pid}-${label}-${scopes.length + 1}.scope`
-    const child = spawn("systemd-run", ["--scope", "--quiet", "--collect", "-p", "TimeoutStopSec=5", `--unit=${scope}`, binary, ...args], { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
+    const child = spawn("systemd-run", buildScopeLaunchArgs({ scope, slice, driverUnit, binary, args }), { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
     assert(Number.isSafeInteger(child.pid) && child.pid > 1)
-    scopes.push(scope); processes.push(child); record("started", { label, pid: child.pid, scope }); return child
+    scopes.push(scope); processes.push(child); record("started", { label, pid: child.pid, scope, slice, driverUnit }); return child
   }
   let cloud, tui
   const cleanup = async () => {
@@ -66,10 +146,17 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       try { await until(() => p.exitCode !== null || p.signalCode !== null, `exit ${p.pid}`, 15000) }
       catch { p.kill("SIGKILL"); await until(() => p.exitCode !== null || p.signalCode !== null, `kill ${p.pid}`, 5000) }
     }
-    for (const scope of scopes) spawnSync("systemctl", ["stop", scope], { stdio: "ignore" })
     cloud?.closeAllConnections(); cloud?.close()
-    rmSync(root, { recursive: true, force: true })
-    record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid), liveScopes: scopes.filter(scope => spawnSync("systemctl", ["is-active", "--quiet", scope]).status === 0) })
+    const finalized = finalizeTeardownState({ root, scopes, slice })
+    record("cleanup", {
+      stateRemoved: finalized.stateRemoved,
+      liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid),
+      liveScopes: finalized.teardown.liveScopes,
+      unresolvedScopes: finalized.teardown.unresolved,
+      slice,
+      stopCommand,
+    })
+    if (finalized.error) throw finalized.error
     }
   }
   try {
@@ -108,7 +195,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
     }
     const a = await kernel("a"), b = await kernel("b")
     // A drill that only needs the two paired kernels (no provider account, no Room) stops here.
-    if (!accounts) return { a, b, root, evidence, record, save, cleanup }
+    if (!accounts) return { a, b, root, evidence, record, save, cleanup, slice, stopCommand }
     const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])
@@ -190,6 +277,6 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       await tui.send("ping"); save("tui-initial.json", await tui.send("snapshot")); record("tui-ready")
     }
     save("provenance.json", { source, provider, model, profile, profileB, room, other, kernelA: a.status.daemon_id, kernelB: b.status.daemon_id, kernelSha256: createHash("sha256").update(readFileSync(required("--kernel-binary"))).digest("hex"), relaySha256: createHash("sha256").update(readFileSync(required("--relay-binary"))).digest("hex"), controlPlane: "loopback owner enrollment fixture; real kernels, encrypted relay, provider CLI and account copy" })
-    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui }
+    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui, slice, stopCommand }
   } catch (e) { await cleanup(); throw e }
 }

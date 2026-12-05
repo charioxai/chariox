@@ -6,11 +6,34 @@
 //     --evidence-dir E --provider codex --codex-profile-path P [--cells spawn,cli,steer,cancel,reload,restart,card,delete]
 import { execFileSync } from "node:child_process"
 import { readdirSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
 import { listDescendantsRequest } from "../../packages/kernel-client/dist/ipc-agent-requests.js"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
+export function extractDirMarker(events, tag) {
+  const text = JSON.stringify(events ?? "")
+  const match = text.match(new RegExp(`${tag}=(/[^\\s"'\\\\,;)]+)`))
+  return match ? match[1].replace(/[.)]+$/, "") : null
+}
+
+export function evaluateRestartCell({ interruptedEnd, postEnd, freshMarker, originalWorkerDir, postNode }) {
+  if (!interruptedEnd || JSON.stringify(interruptedEnd).includes("RESTARTED")) return false
+  if (!postEnd || !freshMarker || !JSON.stringify(postEnd).includes(freshMarker)) return false
+  const postDir = extractDirMarker(postEnd, "POSTDIR")
+  return Boolean(originalWorkerDir && postDir && postDir === originalWorkerDir) && postNode?.state !== "unreachable"
+}
+
+export function evaluateDeleteChildCell({ w1RunningBeforeDelete, w1NodeAfterDelete, w1ProcessesAfterDelete, w2ProcessesAfterDelete }) {
+  return (w1RunningBeforeDelete?.length ?? 0) > 0
+    && !w1NodeAfterDelete
+    && (w1ProcessesAfterDelete?.length ?? 0) === 0
+    && (w2ProcessesAfterDelete?.length ?? 0) > 0
+}
+
+async function main() {
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 const wanted = new Set((flags.get("--cells") ?? "spawn,cli,steer,cancel,reload,restart,card,delete").split(","))
@@ -82,13 +105,14 @@ try {
   await parent("You are the parent in an acceptance drill. In every later turn do only what that prompt says. When you are woken by an event about a child, read your inbox, acknowledge the events and end your turn with the word NOTED. Never send a message to, prompt or steer any agent unless a prompt from me tells you to. Reply READY.", "setup")
   // (1) spawn on the worker: parent edge on the home, the run on the worker, hidden from the home agent list.
   const seq0 = lastSeq()
-  const spawned = await parent(run(`agent spawn w1 --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Reply W1READY as your final answer. Do not use tools."`), "spawn")
+  const spawned = await parent(run(`agent spawn w1 --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Run the shell command pwd once and reply with W1READY and W1DIR=<exact pwd output> as your final answer."`), "spawn")
   await until(async () => !!(await node("w1")), "w1 in the tree", 120000)
   const w1 = await node("w1"), id = w1.agent_id
   const listed = (await a.rpc({ ListAgents: { session_id: room.id } }).catch(e => ({ error: String(e) })))
   const end0 = await finished(id, seq0, "spawn")
-  cell("1-spawn-on-worker", w1.worker_kernel_id === B && w1.parent_agent_id === room.agent && !JSON.stringify(listed).includes(id), { node: w1, spawned: spawned.slice(0, 400) })
-  cell("2-child-finished-to-parent", !!end0 && JSON.stringify(end0).includes("W1READY"), { event: end0?.[0] })
+  const originalWorkerDir = extractDirMarker(end0, "W1DIR")
+  cell("1-spawn-on-worker", w1.worker_kernel_id === B && w1.parent_agent_id === room.agent && !JSON.stringify(listed).includes(id), { node: w1, spawned: spawned.slice(0, 400), originalWorkerDir })
+  cell("2-child-finished-to-parent", !!end0 && JSON.stringify(end0).includes("W1READY") && Boolean(originalWorkerDir), { event: end0?.[0], originalWorkerDir })
 
   if (wanted.has("steer")) {
     const t = await task("Run this shell command: sleep 70 . When it ends reply SLEPT as your final answer.", "steer-task", "sleep 70")
@@ -122,8 +146,17 @@ try {
     try { await until(async () => (seen = await node("w1"))?.state === "unreachable", "w1 unreachable", 180000) } catch {}
     cell("8a-worker-down-shows-unreachable", seen?.state === "unreachable", { node: seen })
     await startWorker()
-    const end = await finished(id, t.seq, "restart")
-    cell("8b-worker-back-turn-ends-and-parent-told", !!end, { event: end?.[0], node: await node("w1") })
+    const interruptedEnd = await finished(id, t.seq, "restart-interrupted")
+    const freshMarker = `RECONNECTED-${Date.now().toString(36)}`
+    const postPrompt = await task(`Run the shell command pwd once and reply with ${freshMarker} and POSTDIR=<exact pwd output> as your final answer.`, "restart-followup")
+    const postEnd = await finished(id, postPrompt.seq, "restart-followup")
+    const postNode = await node("w1")
+    const postDir = extractDirMarker(postEnd, "POSTDIR")
+    cell(
+      "8b-worker-back-turn-ends-and-parent-told",
+      evaluateRestartCell({ interruptedEnd, postEnd, freshMarker, originalWorkerDir, postNode }),
+      { interruptedEvent: interruptedEnd?.[0], postEvent: postEnd?.[0], freshMarker, originalWorkerDir, postDir, node: postNode },
+    )
   }
   if (wanted.has("card")) {
     const seq = lastSeq()
@@ -144,9 +177,18 @@ try {
   if (wanted.has("delete")) {
     await parent(run(`agent spawn w2 --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Run this shell command: sleep 900 . Then reply W2."`), "spawn-w2")
     await until(() => workerProcesses("sleep 900").length > 0, "w2 sleeping on the worker", 240000)
+    await task("Run this shell command: sleep 899 . When it ends reply W1SLEEP.", "delete-w1-busy", "sleep 899")
+    const w1RunningBeforeDelete = workerProcesses("sleep 899")
     await parent(run("agent delete w1"), "delete-w1")
-    await until(async () => !(await node("w1")), "w1 gone", 120000).catch(() => {})
-    cell("10a-delete-child-ends-it-home-and-worker", !(await node("w1")), { tree: await tree() })
+    await until(async () => !(await node("w1")) && workerProcesses("sleep 899").length === 0, "w1 gone on home and worker", 120000).catch(() => {})
+    const w1NodeAfterDelete = await node("w1")
+    const w1ProcessesAfterDelete = workerProcesses("sleep 899")
+    const w2ProcessesAfterDelete = workerProcesses("sleep 900")
+    cell(
+      "10a-delete-child-ends-it-home-and-worker",
+      evaluateDeleteChildCell({ w1RunningBeforeDelete, w1NodeAfterDelete, w1ProcessesAfterDelete, w2ProcessesAfterDelete }),
+      { w1RunningBeforeDelete, w1ProcessesAfterDelete, w2ProcessesAfterDelete, tree: await tree() },
+    )
     await a.rpc({ DestroyAgent: { session_id: room.id, agent_id: room.agent } }).catch(e => record("destroy parent", { error: String(e) }))
     try { await until(() => workerProcesses("sleep 900").length === 0, "w2 run stopped on worker", 180000) } catch {}
     cell("10b-parent-delete-cascades-to-worker-run", workerProcesses("sleep 900").length === 0, { left: workerProcesses("sleep 900") })
@@ -168,3 +210,9 @@ try {
   await drill.cleanup()
 }
 console.log(JSON.stringify(cells.map(c => `${c.name}: ${c.result}`)))
+if (cells.some(c => c.result !== "PASS")) process.exitCode = 1
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
+}

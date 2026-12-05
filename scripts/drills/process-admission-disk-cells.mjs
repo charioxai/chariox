@@ -165,7 +165,7 @@ except Exception as error:
     // Stop each new turn before its tool need be running, then check its
     // settlement before moving focus. Cancellation uses public IPC, not a TUI key.
     let cancellationCount = 0
-    const terminal = task => task.state === "done" || task.state === "cancelled"
+    const terminal = task => task.state === "completed" || task.state === "cancelled"
     for (let cycle = 0; cycle < 3; cycle++) {
       const statuses = []
       for (const target of agents) {
@@ -191,13 +191,15 @@ except Exception as error:
         await until(async () => {
           const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
           const state = session.prompt_states?.[target.id]
-          return !state?.active_prompt && !(state?.queued_prompts ?? []).length && (session.agent_work ?? []).filter(task => task.agent_id === target.id).every(terminal)
+          const work = (session.agent_work ?? []).filter(task => task.agent_id === target.id)
+          return !state?.active_prompt && !(state?.queued_prompts ?? []).length && work.length > 0 && work.every(terminal)
         }, `stopped ${target.alias} turn to settle`, 90000)
       }
       note("stop-responses", { cycle, statuses })
       await until(async () => {
         const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
-        return !session.active_prompt && !(session.queued_prompts ?? []).length && Object.values(session.prompt_states ?? {}).every(state => !state.active_prompt && !(state.queued_prompts ?? []).length) && (session.agent_work ?? []).every(task => task.state === "done" || task.state === "cancelled")
+        const work = session.agent_work ?? []
+        return !session.active_prompt && !(session.queued_prompts ?? []).length && Object.values(session.prompt_states ?? {}).every(state => !state.active_prompt && !(state.queued_prompts ?? []).length) && work.length > 0 && work.every(terminal)
       }, `stopped cycle ${cycle} tasks to settle`, 90000)
     }
     await say("Run exactly sh -c 'echo DONE > answer-stop-b{N}.txt'. Then reply finished. Do not change anything else.", "stop")
