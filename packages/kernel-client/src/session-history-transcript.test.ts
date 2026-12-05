@@ -8,6 +8,7 @@ import type {
   SessionHistoryOutlineTurn,
 } from "./kernel-types.js"
 import {
+  deferredSessionHistoryRoomNotices,
   hydrateSessionHistoryOutlineAgentEntries,
   hydrateSessionHistoryTranscriptEntries,
   mergePrependedHistoryTranscriptFragments,
@@ -1233,4 +1234,19 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
       { role: "assistant", text: "reply-2" },
     ],
   )
+
+  // deferredSessionHistoryRoomNotices returns ONLY pre-turn roomNotices (< earliestTurnSeq) so
+  // loading the oldest page delivers held-back pre-turn notices without duplicating recent ones.
+  const deferred = deferredSessionHistoryRoomNotices(
+    {
+      agent_id: "agent-1",
+      turns: [outlineTurn(10, "prompt-2", "second", "reply-2")],
+      next_cursor: { before_sequence: 10 },
+    },
+    [
+      noticePage(3, null, "Pre-turn room notice.", 90),
+      noticePage(15, null, "Recent room notice.", 150),
+    ],
+  )
+  assert.deepEqual(deferred.map((entry) => entry.entry_index), [3])
 })

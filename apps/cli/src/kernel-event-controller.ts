@@ -66,6 +66,7 @@ type KernelEventControllerDeps = {
   onWaitingRoomTransportClosed: () => void
   appendNotice: (message: string, tone?: "default" | "warning") => void
   consumeHydratedNotice?: (message: string) => boolean
+  finishHydratedNoticeCatchup?: () => void
   connectedStatusLine: string
   connectionDisplayTimer?: KernelConnectionDisplayTimer
   markAssistantMessageCompleted: (agentId: string | null | undefined) => void
@@ -286,6 +287,7 @@ export function createKernelEventController(deps: KernelEventControllerDeps) {
       }
       deps.appendNotice(notice.message)
     }
+    deps.finishHydratedNoticeCatchup?.()
   }
 
   const applyTransportClosed = (_message: string) => {

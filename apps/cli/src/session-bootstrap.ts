@@ -12,6 +12,7 @@ import { fallbackProviderCommandCatalogs, type ProviderCommandCatalogs } from ".
 import { selectAttachableSession, decideBootstrapAction } from "./sessions.js"
 import { settleAttachProviderRun, type AttachProviderRunSettlement } from "./attach-provider-run.js"
 import { sessionHistoryCursorForVisibleAgent } from "@chariox/kernel-client/session-history-outline"
+import { deferredSessionHistoryRoomNotices } from "@chariox/kernel-client/session-history-transcript"
 
 import type {
   AttachLaunch,
@@ -396,6 +397,12 @@ async function hydrateAttachedHistory(
     ),
   ]))
   const historyEntries = visibleAgentId ? agentEntries[visibleAgentId] ?? [] : []
+  const visibleOutlineAgent = visibleAgentId
+    ? outline.agents.find((agent) => agent.agent_id === visibleAgentId)
+    : undefined
+  const deferredRoomNotices = visibleOutlineAgent
+    ? deferredSessionHistoryRoomNotices(visibleOutlineAgent, outline.notices)
+    : []
   return {
     sessionId,
     visibleAgentId,
@@ -404,6 +411,7 @@ async function hydrateAttachedHistory(
     promptHistoryEntries,
     includesPromptHistory: !deferPromptHistory,
     nextHistoryCursor: sessionHistoryCursorForVisibleAgent(outline, visibleAgentId),
+    deferredRoomNotices,
   }
 }
 

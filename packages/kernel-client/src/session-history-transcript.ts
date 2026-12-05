@@ -285,6 +285,39 @@ export function hydrateSessionHistoryTranscriptEntries(
   return markDeferredHistoryTranscriptEntries(entries)
 }
 
+function earliestOutlineTurnSequence(agent: SessionHistoryOutlineAgent): number | null {
+  if (agent.next_cursor == null) {
+    return null
+  }
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  if (orderedTurns.length === 0) {
+    return null
+  }
+  const earliest = Math.min(
+    ...orderedTurns.flatMap((turn) => [
+      ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
+      ...(turn.entries ?? []).map((entry) => entry.entry_index),
+      ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
+    ]),
+  )
+  return Number.isFinite(earliest) ? earliest : null
+}
+
+/** Room-wide notices older than the earliest loaded turn on a paginated page; held until the oldest page loads. */
+export function deferredSessionHistoryRoomNotices(
+  agent: SessionHistoryOutlineAgent,
+  roomNotices?: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  if (!roomNotices?.length) {
+    return []
+  }
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  if (earliestTurnSeq === null) {
+    return []
+  }
+  return roomNotices.filter((entry) => entry.entry_index < earliestTurnSeq)
+}
+
 export function hydrateSessionHistoryOutlineAgentEntries(
   agent: SessionHistoryOutlineAgent & {
     /** Blob contents loaded with the outline: their rows replace the placeholders. */
@@ -301,16 +334,8 @@ export function hydrateSessionHistoryOutlineAgentEntries(
   let activeTurnId: number | null = null
 
   const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
-  const earliestTurnSeq = agent.next_cursor != null && orderedTurns.length > 0
-    ? Math.min(
-        ...orderedTurns.flatMap((turn) => [
-          ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
-          ...(turn.entries ?? []).map((entry) => entry.entry_index),
-          ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
-        ]),
-      )
-    : null
-  const scopedRoomNotices = earliestTurnSeq !== null && Number.isFinite(earliestTurnSeq)
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  const scopedRoomNotices = earliestTurnSeq !== null
     ? (options.roomNotices ?? []).filter((entry) => entry.entry_index >= earliestTurnSeq)
     : (options.roomNotices ?? [])
 

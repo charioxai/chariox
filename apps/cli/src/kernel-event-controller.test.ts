@@ -631,5 +631,30 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
   clock = 7_000
   assert.equal(timed.consume("Permission changed to yolo by you."), false)
 
+  // Event-stream path closes catch-up immediately after the first runtime_notices batch so a
+  // second genuine notice with matching text within the 5s window is not suppressed.
+  const streamDedup = createHydratedNoticeDeduplicator()
+  streamDedup.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 11 },
+  ])
+  const { deps: streamDeps, notices: streamNotices } = createDeps({
+    consumeHydratedNotice: (message: string) => streamDedup.consume(message),
+    finishHydratedNoticeCatchup: () => streamDedup.finishInitialCatchup(),
+  })
+  const streamController = createKernelEventController(streamDeps as never)
+  streamController.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(streamNotices, [], "initial catch-up batch deduplicates hydrated notice")
+  streamController.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    streamNotices.map((n) => n.message),
+    ["Permission changed to yolo by you."],
+    "subsequent live event-stream notice after catch-up is rendered",
+  )
+  streamController.disposeConnectionDisplay()
+
   controller.disposeConnectionDisplay()
 })

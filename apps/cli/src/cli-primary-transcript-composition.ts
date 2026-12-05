@@ -263,7 +263,19 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     )
   }
 
-  let pendingRoomNotices: import("@chariox/kernel-client/kernel-types").SessionHistoryPageEntry[] = []
+  const pendingRoomNoticesByKey = new Map<string, import("@chariox/kernel-client/kernel-types").SessionHistoryPageEntry[]>()
+  const setDeferredRoomNotices = (
+    sessionId: string,
+    agentId: string,
+    notices: import("@chariox/kernel-client/kernel-types").SessionHistoryPageEntry[],
+  ) => {
+    const key = `${sessionId}\u0000${agentId}`
+    if (notices.length > 0) {
+      pendingRoomNoticesByKey.set(key, [...notices])
+    } else {
+      pendingRoomNoticesByKey.delete(key)
+    }
+  }
 
   const loadOlderVisibleHistory = async () => {
     const cursorState = deps.nextHistoryCursor()
@@ -289,9 +301,13 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
           : null,
       )
       const reachedOldest = !outlineAgent?.next_cursor
-      const oldestRoomNotices = reachedOldest && pendingRoomNotices.length > 0
-        ? pendingRoomNotices.splice(0, pendingRoomNotices.length)
+      const deferredKey = `${session.id}\u0000${visibleAgentId}`
+      const oldestRoomNotices = reachedOldest
+        ? pendingRoomNoticesByKey.get(deferredKey)
         : undefined
+      if (reachedOldest) {
+        pendingRoomNoticesByKey.delete(deferredKey)
+      }
       const hydratedOlderEntries = outlineAgent
         ? hydrateSessionHistoryOutlineAgentEntries(
             outlineAgent,
@@ -325,10 +341,9 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     splitAgentResponseMode: deps.splitAgentResponseMode,
     maxAgentsPerScreen: deps.maxAgentsPerScreen,
     loadSessionHistoryOutline: async (sessionId, agentIds) => {
-      const outline = await getSessionHistoryOutline(deps.client, sessionId, agentIds, 4)
-      pendingRoomNotices = outline.notices ? [...outline.notices] : []
-      return outline
+      return getSessionHistoryOutline(deps.client, sessionId, agentIds, 4)
     },
+    setDeferredRoomNotices,
     setAgentPaneEntries: (agentId, nextEntries) => {
       deps.setAgentPaneEntries((current: any) => ({
         ...current,
@@ -375,6 +390,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
       deps.setPromptHistoryDraft(null)
     },
     setNextHistoryCursor: deps.setNextHistoryCursor,
+    setDeferredRoomNotices,
     setAgentPaneEntries: (agentId, nextEntries) => {
       deps.setAgentPaneEntries((current: any) => ({
         ...current,

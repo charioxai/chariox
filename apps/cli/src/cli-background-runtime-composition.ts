@@ -323,6 +323,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     updateSessionChrome: deps.updateSessionChrome,
     appendNotice: (message, tone) => deps.appendNotice(message, tone === "warning" ? "warning" : "muted"),
     ...(deps.consumeHydratedNotice ? { consumeHydratedNotice: deps.consumeHydratedNotice } : {}),
+    ...(deps.finishHydratedNoticeCatchup ? { finishHydratedNoticeCatchup: deps.finishHydratedNoticeCatchup } : {}),
     connectedStatusLine: DEFAULT_CONNECTED_STATUS,
     markAssistantMessageCompleted: deps.markAssistantMessageCompleted,
     handleExternalProviderHistoryUpdated: (agentId) => {

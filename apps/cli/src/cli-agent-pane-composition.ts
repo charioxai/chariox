@@ -244,7 +244,7 @@ export function createCliAgentPaneComposition(deps: CliAgentPaneCompositionDeps)
       const outline = await getSessionHistoryOutline(deps.client, sessionId, [agentId], 4, cursor)
       const outlineAgent = outline.agents.find((agent) => agent.agent_id === agentId)
       const includeRoomNotices = (cursor == null || outlineAgent?.next_cursor == null)
-        && agentId === deps.focusedAgentId()
+        && agentId === deps.visibleTranscriptAgentId()
         && Boolean(outline.notices?.length)
       return {
         entries: outlineAgent
