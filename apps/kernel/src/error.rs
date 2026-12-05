@@ -160,7 +160,7 @@ pub enum DaemonError {
     #[error("provider account copy failed: {message}")]
     ProviderAccountCopy {
         code: &'static str,
-        message: &'static str,
+        message: std::borrow::Cow<'static, str>,
         retryable: bool,
     },
     /// The sentence is the one the owner reads in the unlock popup.

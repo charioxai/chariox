@@ -70,6 +70,50 @@ pub(crate) fn kernel_handles_copy_of(provider: &str, capabilities: &[String]) ->
     }
 }
 
+/// Accept a receiving kernel at the same or newer relay peer protocol version;
+/// refuse an older receiver with the concrete protocol mismatch.
+pub(crate) fn check_target_peer_protocol(
+    expected_daemon_id: &str,
+    probe: &crate::transport::relay_peer::RelayPeerResponse,
+    required_peer_protocol: u32,
+) -> Result<(), crate::error::DaemonError> {
+    match probe {
+        crate::transport::relay_peer::RelayPeerResponse::Pong {
+            daemon_id,
+            relay_peer_protocol_version: Some(version),
+            ..
+        } if daemon_id == expected_daemon_id && *version >= required_peer_protocol => Ok(()),
+        crate::transport::relay_peer::RelayPeerResponse::Pong {
+            daemon_id,
+            relay_peer_protocol_version: Some(version),
+            ..
+        } if daemon_id == expected_daemon_id => Err(failure_with_message(
+            "provider_account_copy_unsupported",
+            format!(
+                "The target kernel uses relay peer protocol {version}, which is older than the required {required_peer_protocol}; upgrade the target kernel before retrying."
+            ),
+        )),
+        crate::transport::relay_peer::RelayPeerResponse::Pong {
+            daemon_id,
+            relay_peer_protocol_version: None,
+            ..
+        } if daemon_id == expected_daemon_id => Err(failure_with_message(
+            "provider_account_copy_unsupported",
+            format!(
+                "The target kernel did not report a relay peer protocol version (requires {required_peer_protocol} or newer); upgrade the target kernel before retrying."
+            ),
+        )),
+        crate::transport::relay_peer::RelayPeerResponse::Pong { .. } => Err(failure_with_message(
+            "provider_account_copy_unsupported",
+            "The target kernel ping returned a different kernel identity; retry the account copy.",
+        )),
+        _ => Err(failure_with_message(
+            "provider_account_copy_unsupported",
+            "The target kernel returned an unexpected response to the account copy compatibility probe; upgrade the target kernel before retrying.",
+        )),
+    }
+}
+
 pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 200
@@ -130,9 +174,16 @@ impl Drop for ProviderAccountCopyCredential {
 }
 
 pub(crate) fn failure(code: &'static str) -> crate::error::DaemonError {
+    failure_with_message(code, failure_message(code))
+}
+
+pub(crate) fn failure_with_message(
+    code: &'static str,
+    message: impl Into<std::borrow::Cow<'static, str>>,
+) -> crate::error::DaemonError {
     crate::error::DaemonError::ProviderAccountCopy {
         code,
-        message: failure_message(code),
+        message: message.into(),
         retryable: matches!(
             code,
             "provider_account_copy_unavailable"
@@ -299,6 +350,68 @@ mod tests {
             replace: false,
         };
         binding.validate().unwrap();
+    }
+
+    #[test]
+    fn target_peer_protocol_accepts_equal_or_newer_and_refuses_older_with_reason() {
+        let required = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let pong = |daemon_id: &str, version: Option<u32>| {
+            crate::transport::relay_peer::RelayPeerResponse::Pong {
+                value: "provider-account-copy".into(),
+                daemon_id: daemon_id.into(),
+                relay_peer_protocol_version: version,
+            }
+        };
+
+        // Equal and newer target peer protocols are accepted.
+        assert!(
+            check_target_peer_protocol("target", &pong("target", Some(required)), required).is_ok()
+        );
+        assert!(check_target_peer_protocol(
+            "target",
+            &pong("target", Some(required + 1)),
+            required
+        )
+        .is_ok());
+
+        // Older target peer protocol is refused with the real version mismatch.
+        let older =
+            check_target_peer_protocol("target", &pong("target", Some(required - 1)), required)
+                .expect_err("older target peer protocol must be refused");
+        match older {
+            crate::error::DaemonError::ProviderAccountCopy {
+                code,
+                message,
+                retryable,
+            } => {
+                assert_eq!(code, "provider_account_copy_unsupported");
+                assert!(!retryable);
+                assert!(
+                    message.contains(&format!("{}", required - 1))
+                        && message.contains(&format!("{required}")),
+                    "expected concrete peer protocol mismatch in message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Missing version and mismatched daemon_id are also refused with concrete reasons.
+        let missing = check_target_peer_protocol("target", &pong("target", None), required)
+            .expect_err("missing peer protocol must be refused");
+        assert!(
+            missing
+                .to_string()
+                .contains("did not report a relay peer protocol version"),
+            "unexpected message: {missing}"
+        );
+
+        let wrong_id =
+            check_target_peer_protocol("target", &pong("other", Some(required)), required)
+                .expect_err("mismatched daemon_id must be refused");
+        assert!(
+            wrong_id.to_string().contains("different kernel identity"),
+            "unexpected message: {wrong_id}"
+        );
     }
 }
 
