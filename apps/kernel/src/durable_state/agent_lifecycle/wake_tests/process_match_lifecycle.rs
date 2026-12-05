@@ -300,16 +300,24 @@ fn admitted_match_is_retired_on_refusal(
         assert!(!watch_row_kept(&f), "the cancelled wake's row is pruned");
     }
     let refused = if refusal == "start_failed" {
-        let Outcome::Event(e) = f.apply(Operation::StartFailed {
+        let Outcome::StartFailed {
+            mut events,
+            failure,
+        } = f.apply(Operation::StartFailed {
             room: "room".into(),
             agent: "agent".into(),
             sequence: matched.sequence,
             error: "the room directory does not exist".into(),
             waits_on_owner: false,
             now: 3_000,
-        }) else {
+        })
+        else {
             panic!("start failure")
         };
+        assert!(
+            failure.is_none(),
+            "a retired match alone has no start failure to retry"
+        );
         assert!(
             f.store
                 .agent_start_failure(matched.sequence)
@@ -317,7 +325,7 @@ fn admitted_match_is_retired_on_refusal(
                 .is_none(),
             "a retired match has no start to try again"
         );
-        e
+        events.remove(0)
     } else {
         receipt(&f, &matched, refusal)
     };

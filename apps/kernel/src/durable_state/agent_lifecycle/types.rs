@@ -1157,6 +1157,13 @@ pub(crate) enum Outcome {
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    /// A failed start settled the lead and any siblings sharing its prompt; `failure` is the
+    /// highest-attempt start failure among rows that returned to `pending` (none if every row
+    /// retired).
+    StartFailed {
+        events: Vec<InboxEvent>,
+        failure: Option<super::start_failures::StartFailure>,
+    },
     Settled {
         task: AgentTaskExecution,
         correction: bool,
