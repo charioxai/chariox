@@ -261,19 +261,23 @@ el('btn-delete').onclick = async () => {
 
 el('btn-toggle-read').onclick = async () => {
   if (!state.selectedMessage) return;
+  const markRead = Boolean(state.selectedMessage.unread);
   await callBackend('mail_flag', {
     messageIds: [state.selectedMessage.id],
-    read: state.selectedMessage.unread,
+    read: markRead,
   });
+  state.selectedMessage = { ...state.selectedMessage, unread: !markRead };
   await refreshAll();
 };
 
 el('btn-star').onclick = async () => {
   if (!state.selectedMessage) return;
+  const nextStarred = !state.selectedMessage.starred;
   await callBackend('mail_flag', {
     messageIds: [state.selectedMessage.id],
-    starred: !state.selectedMessage.starred,
+    starred: nextStarred,
   });
+  state.selectedMessage = { ...state.selectedMessage, starred: nextStarred };
   await refreshAll();
 };
 

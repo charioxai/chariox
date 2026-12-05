@@ -42,10 +42,7 @@ pub(crate) fn builtin_apps_dir() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("builtin-apps"),
-                dir.join("../share/chariox/apps"),
-            ] {
+            for candidate in [dir.join("builtin-apps"), dir.join("../share/chariox/apps")] {
                 if candidate.is_dir() {
                     return Some(candidate);
                 }
@@ -98,6 +95,63 @@ pub(crate) async fn ensure_builtin_apps_installed(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BuiltinState {
+    NotInstalled,
+    UninstalledByOwner,
+    UpToDate,
+    NeedsUpgrade {
+        installation_id: String,
+        expected_generation: u64,
+    },
+}
+
+fn classify_builtin_state(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    app_id: &str,
+    package_digest: &str,
+) -> Result<BuiltinState, String> {
+    let mut cursor: Option<String> = None;
+    let mut saw_uninstalled = false;
+    loop {
+        let page = store
+            .list_app_installations(owner, cursor.as_deref(), 100)
+            .map_err(|error| format!("list_app_installations failed: {error:?}"))?;
+        for inst in page.installations {
+            if inst.app_id != app_id {
+                continue;
+            }
+            if let Some(active) = inst.active {
+                if active.release.package_digest == package_digest {
+                    return Ok(BuiltinState::UpToDate);
+                }
+                return Ok(BuiltinState::NeedsUpgrade {
+                    installation_id: inst.installation_id,
+                    expected_generation: inst.generation,
+                });
+            }
+            if inst.retained.is_some() || inst.generation > 0 {
+                // An explicit owner uninstall always advances `generation` past 0 (and
+                // `ForgetData` clears `retained_json` without resetting `generation`).
+                // A failed first install leaves `generation == 0 && active == None &&
+                // retained == None` and is still retried on next boot.
+                saw_uninstalled = true;
+            }
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => {
+                return Ok(if saw_uninstalled {
+                    BuiltinState::UninstalledByOwner
+                } else {
+                    BuiltinState::NotInstalled
+                });
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 async fn install_one_builtin_app(
     store: &DurableKernelStateStore,
@@ -125,8 +179,8 @@ async fn install_one_builtin_app(
         public_key: verifying_key,
     };
 
-    let bytes = std::fs::read(archive_path)
-        .map_err(|error| format!("failed to read archive: {error}"))?;
+    let bytes =
+        std::fs::read(archive_path).map_err(|error| format!("failed to read archive: {error}"))?;
     let verified = chariox_app_package::verify_app(
         &bytes,
         &VerificationPolicy::new(LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher.clone()]),
@@ -138,63 +192,19 @@ async fn install_one_builtin_app(
 
     // Inspect existing installations for `(owner, app_id)` using registry max
     // page size 100:
-    // - No row: perform first install.
-    // - Existing row with `active == None`: owner explicitly uninstalled it;
-    //   never silently reinstall on reboot.
+    // - No row (or failed first install with generation == 0): perform first install.
+    // - Existing row with `active == None` and `retained.is_some() || generation > 0`:
+    //   owner explicitly uninstalled it (with or without `delete_data`); never silently
+    //   reinstall on reboot.
     // - Existing row with matching `package_digest`: already up to date.
     // - Existing row with older/different `package_digest`: stage & activate
     //   an in-place upgrade targeting `(installation_id, expected_generation)`.
-    enum BuiltinState {
-        NotInstalled,
-        UninstalledByOwner,
-        UpToDate,
-        NeedsUpgrade {
-            installation_id: String,
-            expected_generation: u64,
-        },
-    }
     let check_store = store.clone();
     let check_owner = owner.to_owned();
     let check_app_id = app_id.clone();
     let check_digest = package_digest.clone();
-    let builtin_state = tokio::task::spawn_blocking(move || -> Result<BuiltinState, String> {
-        let mut cursor: Option<String> = None;
-        let mut saw_uninstalled = false;
-        loop {
-            let page = check_store
-                .list_app_installations(&check_owner, cursor.as_deref(), 100)
-                .map_err(|error| format!("list_app_installations failed: {error:?}"))?;
-            for inst in page.installations {
-                if inst.app_id != check_app_id {
-                    continue;
-                }
-                if let Some(active) = inst.active {
-                    if active.release.package_digest == check_digest {
-                        return Ok(BuiltinState::UpToDate);
-                    }
-                    return Ok(BuiltinState::NeedsUpgrade {
-                        installation_id: inst.installation_id,
-                        expected_generation: inst.generation,
-                    });
-                }
-                if inst.retained.is_some() {
-                    // Only treat an explicit owner uninstall (which moves the active
-                    // release into `retained`) as uninstalled; a failed first install
-                    // leaves `active == None && retained == None` and must be retried.
-                    saw_uninstalled = true;
-                }
-            }
-            match page.next_cursor {
-                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => {
-                    return Ok(if saw_uninstalled {
-                        BuiltinState::UninstalledByOwner
-                    } else {
-                        BuiltinState::NotInstalled
-                    });
-                }
-            }
-        }
+    let builtin_state = tokio::task::spawn_blocking(move || {
+        classify_builtin_state(&check_store, &check_owner, &check_app_id, &check_digest)
     })
     .await
     .map_err(|_| "builtin check task panicked".to_owned())??;
@@ -204,10 +214,12 @@ async fn install_one_builtin_app(
         BuiltinState::NeedsUpgrade {
             installation_id,
             expected_generation,
-        } => Some(crate::durable_state::app_installation_operations::UpdateTarget {
-            installation_id,
-            expected_generation,
-        }),
+        } => Some(
+            crate::durable_state::app_installation_operations::UpdateTarget {
+                installation_id,
+                expected_generation,
+            },
+        ),
     };
 
     // Enroll built-in publisher trust for this owner if not yet enrolled.
@@ -250,7 +262,11 @@ async fn install_one_builtin_app(
     .await;
 
     // Upload the signed package via normal chunked upload.
-    let request_id = format!("builtin-{}-{:08x}", app_id.replace('.', "-"), rand::random::<u32>());
+    let request_id = format!(
+        "builtin-{}-{:08x}",
+        app_id.replace('.', "-"),
+        rand::random::<u32>()
+    );
     let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
         request_id: request_id.clone(),
         expected_size: bytes.len() as u64,
@@ -269,12 +285,13 @@ async fn install_one_builtin_app(
     let mut offset = 0u64;
     for chunk in bytes.chunks(CHUNK_SIZE) {
         let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-        let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
-            handle: upload.handle.clone(),
-            offset,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-            chunk_sha256: chunk_sha,
-        });
+        let put_req =
+            LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
+                handle: upload.handle.clone(),
+                offset,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                chunk_sha256: chunk_sha,
+            });
         let mut put_cmd = KernelCommand::from_local_request("builtin-chunk", None, None, &put_req);
         put_cmd.caller.user_id = Some(owner.to_owned());
         let _ = control.execute(&put_cmd, &put_req).await;
@@ -324,7 +341,12 @@ async fn install_one_builtin_app(
                 )
                 .map_err(|error| format!("reserve_app_install upgrade failed: {error:?}"))?;
             install_store
-                .complete_app_install_preparation(&install_owner, &install_req_id, candidate, budget())
+                .complete_app_install_preparation(
+                    &install_owner,
+                    &install_req_id,
+                    candidate,
+                    budget(),
+                )
                 .map_err(|error| format!("complete_app_install_preparation failed: {error:?}"))
         } else {
             install_store
@@ -372,4 +394,176 @@ async fn install_one_builtin_app(
     .map_err(|_| "builtin start task panicked".to_owned())??;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable_state::apps::AppRegistryOutcome;
+    use chariox_app_runtime::installation::ReleaseMetadata;
+
+    fn sample_release(digest: &str) -> ReleaseMetadata {
+        ReleaseMetadata {
+            app_id: "com.chariox.mail".into(),
+            version: "0.1.0".into(),
+            publisher_id: "chariox-builtin".into(),
+            package_digest: digest.into(),
+            schema_version: 1,
+            capabilities_digest: format!("sha256:{}", "1".repeat(64)),
+            catalog_digest: format!("sha256:{}", "2".repeat(64)),
+            view_digest: format!("sha256:{}", "3".repeat(64)),
+            display_name: Some("Mail".into()),
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn owner_uninstall_with_forget_data_stays_uninstalled_while_failed_first_install_retries() {
+        let root = crate::test_support::TestTempDir::new("builtin-uninstall-tombstone");
+        let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite"))
+            .expect("open durable store");
+        let owner = "owner-1";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let digest = digest.as_str();
+
+        // 1. Failed first install (staged + aborted before commit, generation == 0) must retry.
+        let staged = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::CreateAndStage {
+                    installation_id: "inst-failed".into(),
+                    release: sample_release(digest),
+                    now_ms: 100,
+                },
+            )
+            .expect("stage first install");
+        let token = match staged {
+            AppRegistryOutcome::Update(record) => record.token,
+            other => panic!("expected update record, got {other:?}"),
+        };
+        store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Abort {
+                    token,
+                    reason: "simulated first-boot failure".into(),
+                    now_ms: 101,
+                },
+            )
+            .expect("abort failed first install");
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", digest).unwrap(),
+            BuiltinState::NotInstalled
+        );
+
+        // 2. Successful install -> UpToDate.
+        let staged2 = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::CreateAndStage {
+                    installation_id: "inst-active".into(),
+                    release: sample_release(digest),
+                    now_ms: 200,
+                },
+            )
+            .expect("stage second install");
+        let token2 = match staged2 {
+            AppRegistryOutcome::Update(record) => record.token,
+            other => panic!("expected update record, got {other:?}"),
+        };
+        store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Decide {
+                    token: token2.clone(),
+                    decision: CapabilityDecision::Approved {
+                        approval: CapabilityApproval {
+                            decision_id: "dec-1".into(),
+                            authority_ref: "builtin".into(),
+                        },
+                    },
+                    now_ms: 201,
+                },
+            )
+            .expect("approve");
+        store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Quiesce {
+                    token: token2.clone(),
+                    now_ms: 202,
+                },
+            )
+            .expect("quiesce");
+        store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::MarkPrepared {
+                    token: token2.clone(),
+                    now_ms: 203,
+                },
+            )
+            .expect("prepare");
+        let committed = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Commit {
+                    token: token2,
+                    now_ms: 204,
+                },
+            )
+            .expect("commit");
+        let active_gen = match committed {
+            AppRegistryOutcome::Active(active) => active.generation,
+            other => panic!("expected active generation, got {other:?}"),
+        };
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", digest).unwrap(),
+            BuiltinState::UpToDate
+        );
+
+        // 3. Owner uninstall (keeping data) -> UninstalledByOwner.
+        let uninstalled = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Uninstall {
+                    installation_id: "inst-active".into(),
+                    expected_generation: active_gen,
+                    now_ms: 300,
+                },
+            )
+            .expect("uninstall");
+        let uninstalled_gen = match uninstalled {
+            AppRegistryOutcome::Installation(inst) => inst.generation,
+            other => panic!("expected installation, got {other:?}"),
+        };
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", digest).unwrap(),
+            BuiltinState::UninstalledByOwner
+        );
+
+        // 4. Owner deletes data (ForgetData clears retained_json = NULL while keeping generation > 0)
+        // -> MUST STILL be UninstalledByOwner so Mail never comes back on reboot!
+        let forgotten = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::ForgetData {
+                    installation_id: "inst-active".into(),
+                    expected_generation: uninstalled_gen,
+                },
+            )
+            .expect("forget data");
+        match forgotten {
+            AppRegistryOutcome::Installation(inst) => {
+                assert!(inst.active.is_none());
+                assert!(inst.retained.is_none());
+                assert!(inst.generation > 0);
+            }
+            other => panic!("expected installation, got {other:?}"),
+        }
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", digest).unwrap(),
+            BuiltinState::UninstalledByOwner
+        );
+    }
 }

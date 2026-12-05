@@ -393,6 +393,14 @@ pub(crate) enum NotificationOperation {
         at: u64,
     },
     Watcher(watcher::WatcherOperation),
+    PublishOutgoingAppEvent {
+        owner_id: String,
+        installation_id: String,
+        event_name: String,
+        occurrence_id: String,
+        payload: serde_json::Value,
+        now_ms: u64,
+    },
 }
 #[derive(Debug)]
 pub(crate) enum NotificationOutcome {
@@ -425,6 +433,7 @@ pub(crate) enum NotificationOutcome {
         generation: u64,
     },
     Swept,
+    Published(bool),
 }
 pub(super) struct NotificationRequest {
     operation: NotificationOperation,
@@ -596,6 +605,25 @@ fn apply(
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
+        NotificationOperation::PublishOutgoingAppEvent {
+            owner_id,
+            installation_id,
+            event_name,
+            occurrence_id,
+            payload,
+            now_ms,
+        } => {
+            let published = app_event::emit_outgoing_in(
+                tx,
+                &owner_id,
+                &installation_id,
+                &event_name,
+                &occurrence_id,
+                &payload,
+                now_ms,
+            )?;
+            Ok(NotificationOutcome::Published(published))
+        }
         NotificationOperation::EmitOwnerAction {
             source_id,
             occurrence_id,

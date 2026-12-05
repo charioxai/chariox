@@ -24,6 +24,11 @@ const sync = new MailSyncEngine({
   events,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
+  onReconnect: () => {
+    outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }).catch((err) => {
+      log.write('debug', 'reconnect outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));
+    });
+  },
 });
 
 const outbox = new MailOutboxService({
@@ -94,12 +99,16 @@ export default {
       for (const acc of accounts) {
         sync.startIdle(acc.id);
       }
+      outbox.startAutoReconcile();
+      sync.startPeriodicPoll();
       return { started: true, accounts: accounts.length };
     },
     async health_check() {
       return { status: 'ok', accounts: db.listAccounts().length };
     },
     async shutdown() {
+      outbox.stopAutoReconcile();
+      sync.stopPeriodicPoll();
       sync.stopAllIdle();
       db.close();
       return { stopped: true };

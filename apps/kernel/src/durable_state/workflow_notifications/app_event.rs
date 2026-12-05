@@ -108,21 +108,19 @@ impl crate::durable_state::DurableKernelStateStore {
         payload: &serde_json::Value,
         now_ms: u64,
     ) -> Result<bool, DaemonError> {
-        let mut connection = self
-            .lock_connection("durable_state.publish_outgoing_app_event")
-            .map_err(|_| error("durable state unavailable"))?;
-        let tx = connection.transaction().map_err(sql)?;
-        let published = emit_outgoing_in(
-            &tx,
-            owner_id,
-            installation_id,
-            event_name,
-            occurrence_id,
-            payload,
+        match self.notify(NotificationOperation::PublishOutgoingAppEvent {
+            owner_id: owner_id.to_owned(),
+            installation_id: installation_id.to_owned(),
+            event_name: event_name.to_owned(),
+            occurrence_id: occurrence_id.to_owned(),
+            payload: payload.clone(),
             now_ms,
-        )?;
-        tx.commit().map_err(sql)?;
-        Ok(published)
+        })? {
+            NotificationOutcome::Published(published) => Ok(published),
+            other => Err(error(format!(
+                "unexpected notification outcome for outgoing app event: {other:?}"
+            ))),
+        }
     }
 }
 

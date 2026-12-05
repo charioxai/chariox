@@ -546,6 +546,10 @@ export class MailDatabase {
 
     this.db.exec('BEGIN');
     try {
+      const existing = this.db
+        .prepare('SELECT id, occurrence_id FROM messages WHERE folder_id = ? AND uid = ?')
+        .get(msg.folderId, msg.uid);
+      const inserted = !existing;
       this.db
         .prepare(
           `INSERT INTO messages (
@@ -558,7 +562,7 @@ export class MailDatabase {
           ON CONFLICT(folder_id, uid) DO UPDATE SET
             modseq = excluded.modseq,
             flags_json = excluded.flags_json,
-            labels_json = excluded.labels_json,
+            labels_json = CASE WHEN excluded.labels_json != '[]' THEN excluded.labels_json ELSE messages.labels_json END,
             snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END,
             body_fetched = MAX(messages.body_fetched, excluded.body_fetched)`,
         )
@@ -591,10 +595,9 @@ export class MailDatabase {
           JSON.stringify(msg.listUnsubscribe ?? {}),
         );
 
-      const stored = this.db
-        .prepare('SELECT id FROM messages WHERE folder_id = ? AND uid = ?')
-        .get(msg.folderId, msg.uid);
+      const stored = existing ?? { id: msg.id, occurrence_id: msg.occurrenceId };
       const pk = stored.id;
+      const storedOccurrenceId = stored.occurrence_id;
 
       if (body) {
         this.db
@@ -646,7 +649,7 @@ export class MailDatabase {
 
       this.recomputeFolderCounts(msg.folderId);
       this.db.exec('COMMIT');
-      return pk;
+      return { id: pk, occurrenceId: storedOccurrenceId, inserted };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
@@ -1169,6 +1172,13 @@ export class MailDatabase {
     return Number(res.changes ?? 0) === 1;
   }
 
+  markPendingOpUndone(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'undone' WHERE id = ? AND status = 'done'")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
   cancelPendingOpAny(id) {
     const res = this.db
       .prepare("UPDATE pending_ops SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'running', 'undo_requested')")
@@ -1202,6 +1212,10 @@ export class MailDatabase {
     } else if (op.inverse.opType === 'restore_flags') {
       for (const item of op.inverse.items ?? []) {
         this.updateMessageFlags(item.messageId, item.flags ?? []);
+      }
+    } else if (op.inverse.opType === 'restore_labels') {
+      for (const item of op.inverse.items ?? []) {
+        this.updateMessageLabels(item.messageId, item.labels ?? []);
       }
     }
   }
