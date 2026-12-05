@@ -40,6 +40,51 @@ fn quoted(text: &str) -> String {
 }
 
 impl KernelRuntimeState {
+    /// The exact room command a holder runs to answer or pass an open `child_decision` event.
+    pub(in crate::runtime::state) fn child_decision_action_guidance(
+        &self,
+        room: &str,
+        event: &InboxEvent,
+        sender_room: Option<&str>,
+    ) -> String {
+        let Some(id) = event
+            .payload
+            .get("interaction_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return " It stays open until you answer or pass the decision.".to_owned();
+        };
+        let answer_arg = if event.payload["text_allowed"].as_bool() == Some(true) {
+            "<choice|text>"
+        } else {
+            "<choice>"
+        };
+        let card_room = self
+            .owned
+            .pending_interactions
+            .write()
+            .get(id)
+            .map(|pending| pending.session_id.clone())
+            .or_else(|| {
+                event
+                    .payload
+                    .get("room_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| sender_room.map(str::to_owned));
+        let answer_command = match card_room.as_deref() {
+            Some(other) if !other.is_empty() && other != room => {
+                format!("agent answer {id} {answer_arg} --room {other}")
+            }
+            _ => format!("agent answer {id} {answer_arg}"),
+        };
+        format!(
+            " It stays open until you answer or pass it via chariox.room.run_command: `{answer_command}`, or `agent pass {id}` to pass it up."
+        )
+    }
+
     /// `after` is the sequence the agent's inbox read starts behind.
     pub(super) fn inline_wake(
         &self,
@@ -71,7 +116,7 @@ impl KernelRuntimeState {
                 }
             }
             if ledger::needs_answer(event) {
-                block.push_str(" It stays open until you answer or pass the decision.");
+                block.push_str(&self.child_decision_action_guidance(room, event, sender.room_id()));
             } else if event.needs_handling() {
                 block.push_str(&format!(
                     " It stays open until you settle it: chariox.events.ack with sequence {}, handled true once you dealt with it.",

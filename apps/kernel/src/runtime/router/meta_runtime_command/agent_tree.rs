@@ -726,7 +726,8 @@ impl CommandRouter {
 }
 
 impl CommandRouter {
-    /// The holder answers or passes a child decision; `answer --room` uses owner room reach.
+    /// The holder answers or passes a child decision; `answer --room` uses the holder path when
+    /// the caller holds (or was offered) that room's decision, and owner room reach otherwise.
     /// Both routes settle the same kernel interaction.
     async fn dispatch_meta_child_decision_command(
         &self,
@@ -765,24 +766,28 @@ impl CommandRouter {
             ));
         }
         if let Some(room) = room {
-            let result = self.runtime_state.answer_owner_room_card(
+            if !self.runtime_state.caller_handles_room_child_decision(
+                session.id(),
                 caller.id(),
                 &room,
                 &args[0],
-                &args[1..].join(" "),
-            );
-            return Ok(match result {
-                Ok(status) => RuntimeToolResult {
-                    ok: status == ChildDecisionStatus::Answered,
-                    payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
-                },
-                Err(error) => meta_command_failure_result(command, error),
-            });
+            ) {
+                let result = self.runtime_state.answer_owner_room_card(
+                    caller.id(),
+                    &room,
+                    &args[0],
+                    &args[1..].join(" "),
+                );
+                return Ok(match result {
+                    Ok(status) => RuntimeToolResult {
+                        ok: status == ChildDecisionStatus::Answered,
+                        payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
+                    },
+                    Err(error) => meta_command_failure_result(command, error),
+                });
+            }
         }
-        let status = match (
-            tokens.get(1).map(String::as_str),
-            tokens.get(2..).unwrap_or_default(),
-        ) {
+        let status = match (tokens.get(1).map(String::as_str), args.as_slice()) {
             (Some("answer"), [interaction, answer @ ..]) if !answer.is_empty() => {
                 self.runtime_state
                     .answer_child_decision(
