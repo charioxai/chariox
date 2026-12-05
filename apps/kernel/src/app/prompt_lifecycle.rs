@@ -799,6 +799,7 @@ impl DaemonApp {
                                     prompt_id: retry_prompt_id,
                                     result: Ok(acknowledgement),
                                     settlement_retry_attempt,
+                                    failure_reported: false,
                                 },
                             );
                     }

@@ -275,6 +275,15 @@ impl<'a> ReplayState<'a> {
             self.prompt_state_owner.restore_session_state(&session);
             self.sessions.restore_session(session);
         }
+        for held in snapshot.ended_turns {
+            if restored_session_ids.contains(&held.session_id) {
+                self.prompt_state_owner.hold_ended_turn(
+                    &held.session_id,
+                    &held.agent_id,
+                    Some(held.ended_turn),
+                );
+            }
+        }
         let restored_slices = snapshot
             .slices
             .into_iter()
@@ -506,6 +515,12 @@ impl<'a> ReplayState<'a> {
                     prompt_state.queued_prompts,
                 )?;
                 self.prompt_state_owner.restore_session_state(&session);
+                // Startup settles it unless its settlement was published.
+                self.prompt_state_owner.hold_ended_turn(
+                    &prompt_state.session_id,
+                    &prompt_state.agent_id,
+                    prompt_state.ended_turn,
+                );
                 self.update_session_projection(session);
             }
             "workflow.runtime.updated" => {}

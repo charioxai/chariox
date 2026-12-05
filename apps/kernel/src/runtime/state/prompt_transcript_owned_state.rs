@@ -381,16 +381,7 @@ impl KernelRuntimeOwnedState {
         adapter_key: &str,
         error: &DaemonError,
     ) -> Option<crate::provider::TurnOutcome> {
-        let failure = match error {
-            DaemonError::ProviderRefusal { message } => {
-                let message = self.scrub_room_provider_diagnostic(session_id, message.clone());
-                Some(crate::provider::TurnOutcome::classify(
-                    adapter_key,
-                    &message,
-                ))
-            }
-            _ => None,
-        };
+        let failure = self.dispatch_failure_outcome(session_id, adapter_key, error);
         match &failure {
             Some(failure) => self.record_provider_failure_notice(
                 session_id,
@@ -406,6 +397,25 @@ impl KernelRuntimeOwnedState {
             ),
         }
         failure
+    }
+
+    /// The outcome a refused dispatch ends its turn with; a kernel-side error has none.
+    pub(super) fn dispatch_failure_outcome(
+        &self,
+        session_id: &str,
+        adapter_key: &str,
+        error: &DaemonError,
+    ) -> Option<crate::provider::TurnOutcome> {
+        match error {
+            DaemonError::ProviderRefusal { message } => {
+                let message = self.scrub_room_provider_diagnostic(session_id, message.clone());
+                Some(crate::provider::TurnOutcome::classify(
+                    adapter_key,
+                    &message,
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn append_provider_failure_entry(

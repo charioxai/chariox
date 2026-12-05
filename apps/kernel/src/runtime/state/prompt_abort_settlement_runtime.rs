@@ -535,8 +535,6 @@ impl KernelRuntimeState {
             &dispatch.provider_run_id,
             true,
         )?;
-        self.owned
-            .workflow_cancel_prompt(&dispatch.session_id, &prompt)?;
         let cancellation = match self
             .finalize_cancelled_prompt(
                 &dispatch.session_id,
@@ -610,9 +608,6 @@ impl KernelRuntimeState {
             &prompt,
             &dispatch.provider_run_id,
         );
-        let _ = self
-            .owned
-            .workflow_cancel_prompt(&dispatch.session_id, &prompt);
         let cancellation = self
             .finalize_cancelled_prompt(
                 &dispatch.session_id,

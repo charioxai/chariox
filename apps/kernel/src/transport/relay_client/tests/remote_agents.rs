@@ -2675,6 +2675,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
                 let durable = crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
                     &snapshot,
                     &remote_agent_id,
+                    &crate::runtime::prompt_state::PromptStateOwner::default(),
                 );
                 let encoded = serde_json::to_vec(&durable)
                     .expect("pre-send uncertainty should serialize into durable prompt state");

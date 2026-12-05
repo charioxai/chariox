@@ -12,7 +12,12 @@ const QUIET_PROVIDER_RECHECK_MS: u64 = 10 * 60 * 1000;
 
 enum FailedPromptResumePreparation {
     NotRequired,
-    Cleared(crate::runtime::prompt_state::PromptDeliverySettlementClaim),
+    Cleared {
+        claim: crate::runtime::prompt_state::PromptDeliverySettlementClaim,
+        /// The owner's cancellation reached the prompt before the refusal: the turn ends cancelled,
+        /// as the owner asked, and the stale thread is still retired.
+        cancelled_first: bool,
+    },
     Superseded,
 }
 
@@ -106,6 +111,15 @@ impl KernelRuntimeOwnedState {
             .provider_store
             .drain_finished_structured_prompt_submit_jobs()
         {
+            // The retry of a held turn's settlement: its delivery was handled before the removal.
+            if self
+                .prompt_state_owner
+                .held_ended_turn(&finished.session_id, &finished.agent_id)
+                .is_some_and(|ended_turn| ended_turn.prompt.id() == finished.prompt_id)
+            {
+                follow_ups.extend(self.settle_ended_structured_prompt_submit(finished));
+                continue;
+            }
             if matches!(
                 &finished.result,
                 Err(DaemonError::IdleProviderProcessExited { .. })
@@ -215,6 +229,7 @@ impl KernelRuntimeOwnedState {
                                         prompt_id: finished.prompt_id,
                                         result: Ok(acknowledgement),
                                         settlement_retry_attempt,
+                                        failure_reported: false,
                                     },
                                 );
                         }
@@ -274,6 +289,7 @@ impl KernelRuntimeOwnedState {
             return follow_ups;
         };
         let settlement_retry_attempt = finished.settlement_retry_attempt;
+        let failure_reported = finished.failure_reported;
         let Ok(session) = self.session_store.get_session(&finished.session_id) else {
             return follow_ups;
         };
@@ -282,10 +298,17 @@ impl KernelRuntimeOwnedState {
             .active_prompt_for_agent(&session, &finished.agent_id)
             .filter(|prompt| prompt.id() == finished.prompt_id)
         else {
-            return follow_ups;
+            return self.settle_ended_structured_prompt_submit(
+                crate::provider::FinishedProviderPromptSubmitJob {
+                    result: Err(error),
+                    ..finished
+                },
+            );
         };
         let provider_run = self.provider_store.get_run(&finished.provider_run_id).ok();
         let mut _settlement_claim = None;
+        let mut cancelled_first = false;
+        let diagnostic = format!("Provider prompt dispatch failed: {error}");
         if let Some(provider_run) = provider_run.as_ref() {
             match self.prepare_failed_prompt_resume_invalidation(
                 &finished.session_id,
@@ -293,10 +316,15 @@ impl KernelRuntimeOwnedState {
                 &finished.prompt_id,
                 provider_run,
                 &error,
+                &diagnostic,
             ) {
                 Ok(FailedPromptResumePreparation::NotRequired) => {}
-                Ok(FailedPromptResumePreparation::Cleared(claim)) => {
+                Ok(FailedPromptResumePreparation::Cleared {
+                    claim,
+                    cancelled_first: cancelled,
+                }) => {
                     _settlement_claim = Some(claim);
+                    cancelled_first = cancelled;
                 }
                 Ok(FailedPromptResumePreparation::Superseded) => {
                     crate::logging::warn_with_fields(
@@ -333,6 +361,7 @@ impl KernelRuntimeOwnedState {
                                     prompt_id: finished.prompt_id,
                                     result: Err(error),
                                     settlement_retry_attempt,
+                                    failure_reported: false,
                                 },
                             );
                     }
@@ -366,30 +395,34 @@ impl KernelRuntimeOwnedState {
                 self.provider_run_projection.update(outcome.into_run());
             }
         }
-        let diagnostic = format!("Provider prompt dispatch failed: {error}");
         if let Ok(run) = self
             .provider_store
             .record_terminal_diagnostic(&finished.provider_run_id, diagnostic.clone())
         {
             self.provider_run_projection.update(run);
         }
-        let failure = self.record_dispatch_failure_output(
-            &finished.session_id,
-            &finished.provider_run_id,
-            &finished.agent_id,
-            provider_run
-                .as_ref()
-                .map(|run| run.adapter_key())
-                .unwrap_or_default(),
-            &error,
-        );
+        let adapter_key = provider_run
+            .as_ref()
+            .map(|run| run.adapter_key())
+            .unwrap_or_default();
+        let failure = if failure_reported {
+            self.dispatch_failure_outcome(&finished.session_id, adapter_key, &error)
+        } else {
+            self.record_dispatch_failure_output(
+                &finished.session_id,
+                &finished.provider_run_id,
+                &finished.agent_id,
+                adapter_key,
+                &error,
+            )
+        };
         match self.settle_failed_local_prompt_without_advance(
             &finished.session_id,
             &finished.agent_id,
             &finished.prompt_id,
             &finished.provider_run_id,
             &diagnostic,
-            failure.clone(),
+            failure.clone().filter(|_| !cancelled_first),
         ) {
             Ok(Some(released_claim)) => {
                 self.record_failed_request(
@@ -421,8 +454,40 @@ impl KernelRuntimeOwnedState {
                         "error": settlement_error.to_string(),
                     }),
                 );
-                let _ = self.cancel_active_prompt_only(&finished.session_id, &finished.agent_id);
-                let _ = self.clear_prompt_activity(&finished.provider_run_id);
+                // A turn whose removal is durable failed, and its settlement's retry ends it and
+                // promotes the queue. Otherwise the turn keeps its prompt, claim and activity,
+                // and the kernel's durable mark for restart recovery; this same settlement runs
+                // again once its writes land, and its success arm promotes the queue.
+                if self.retry_held_turn_settlement(
+                    &finished.session_id,
+                    &finished.agent_id,
+                    &finished.prompt_id,
+                    &finished.provider_run_id,
+                    settlement_retry_attempt,
+                ) {
+                    self.record_failed_request(
+                        &finished.session_id,
+                        &finished.provider_run_id,
+                        &finished.agent_id,
+                        &failed_prompt,
+                        failure.as_ref(),
+                    );
+                } else if crate::durable_state::is_retryable_durable_write_error(&settlement_error)
+                {
+                    self.provider_store
+                        .schedule_finished_structured_prompt_submit_retry(
+                            crate::provider::FinishedProviderPromptSubmitJob {
+                                session_id: finished.session_id,
+                                provider_run_id: finished.provider_run_id,
+                                agent_id: finished.agent_id,
+                                prompt_id: finished.prompt_id,
+                                result: Err(error),
+                                settlement_retry_attempt,
+                                failure_reported: true,
+                            },
+                        );
+                    return follow_ups;
+                }
                 let _ = self.session_snapshot(&finished.session_id);
             }
         }
@@ -435,6 +500,94 @@ impl KernelRuntimeOwnedState {
             recipients,
             format!("Prompt dispatch failed after acknowledgement: {error}"),
         );
+        follow_ups
+    }
+
+    /// Hands a held turn's settlement to its retry, which ends the turn and promotes the agent's
+    /// queue however long storage takes; that queue waits until then. False when `prompt_id` is
+    /// not held.
+    pub(super) fn retry_held_turn_settlement(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        provider_run_id: &str,
+        settlement_retry_attempt: u32,
+    ) -> bool {
+        if self
+            .prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .is_none_or(|ended_turn| ended_turn.prompt.id() != prompt_id)
+        {
+            return false;
+        }
+        self.provider_store
+            .schedule_finished_structured_prompt_submit_retry(
+                crate::provider::FinishedProviderPromptSubmitJob {
+                    session_id: session_id.to_string(),
+                    provider_run_id: provider_run_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    prompt_id: prompt_id.to_string(),
+                    result: Err(DaemonError::LocalTransport {
+                        operation: "durable_state.settle_ended_turn",
+                        message: "the ended turn's settlement is not published yet".to_string(),
+                    }),
+                    settlement_retry_attempt,
+                    failure_reported: true,
+                },
+            );
+        true
+    }
+
+    /// The retry of a turn whose removal was written before its settlement finished (a failure
+    /// after that commit, or a restart): the settlement finishes from the removal's record, and the
+    /// queue is promoted as the first pass would have. It runs again while the turn is held.
+    fn settle_ended_structured_prompt_submit(
+        &self,
+        finished: crate::provider::FinishedProviderPromptSubmitJob,
+    ) -> WorkflowPromptDispatches {
+        let mut follow_ups = WorkflowPromptDispatches::default();
+        let ended_turn = match self.settle_ended_turn(
+            &finished.session_id,
+            &finished.agent_id,
+            &finished.prompt_id,
+        ) {
+            Ok(Some(ended_turn)) => ended_turn,
+            Ok(None) => return follow_ups,
+            Err(settlement_error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to finish the settlement of an ended prompt",
+                    serde_json::json!({
+                        "session_id": &finished.session_id,
+                        "agent_id": &finished.agent_id,
+                        "prompt_id": &finished.prompt_id,
+                        "provider_run_id": &finished.provider_run_id,
+                        "error": settlement_error.to_string(),
+                    }),
+                );
+                self.provider_store
+                    .schedule_finished_structured_prompt_submit_retry(finished);
+                return follow_ups;
+            }
+        };
+        // The first pass reported the failure when it handed the turn over.
+        if ended_turn.failure.is_some() {
+            let _ = self
+                .agent_store
+                .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
+        }
+        let released_claim = self.clear_prompt_activity(&finished.provider_run_id);
+        follow_ups
+            .project_queue_promotions
+            .push((finished.session_id.clone(), finished.agent_id.clone()));
+        if ended_turn.workflow_step.is_some() {
+            // Its step's end released the step's claim and may let its workflow go on.
+            follow_ups.extend(self.workflow_maybe_start_next_queued_prompt(&finished.session_id));
+            follow_ups.extend(self.workflow_retry_blocked_claims());
+        } else if released_claim {
+            follow_ups.extend(self.workflow_retry_blocked_claims());
+        }
         follow_ups
     }
 
@@ -501,6 +654,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
         provider_run: &crate::provider::RuntimeProviderRun,
         error: &DaemonError,
+        failure_reason: &str,
     ) -> Result<FailedPromptResumePreparation, DaemonError> {
         if crate::app::failed_provider_resume_state_replacement(provider_run, error).is_none() {
             return Ok(FailedPromptResumePreparation::NotRequired);
@@ -536,22 +690,24 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         };
-        if self
-            .compare_and_mark_active_prompt_delivery_failure(
-                session_id,
-                agent_id,
-                prompt_id,
-                provider_run.id(),
-                &stale_provider_session_id,
-                (
-                    active_prompt.status(),
-                    crate::session::PromptStatus::Cancelling,
-                ),
-            )?
-            .is_none()
-        {
+        let Some(marked) = self.compare_and_mark_active_prompt_delivery_failure(
+            session_id,
+            agent_id,
+            prompt_id,
+            provider_run.id(),
+            &stale_provider_session_id,
+            (
+                active_prompt.status(),
+                crate::session::PromptStatus::Cancelling,
+            ),
+            failure_reason,
+        )?
+        else {
             return Ok(FailedPromptResumePreparation::Superseded);
-        }
+        };
+        // The first mark decided whether the owner's cancellation came first; a retry after a
+        // failed resume-state write finds the turn cancelling by that mark, not by the owner.
+        let cancelled_first = marked.durable_delivery_failure_owner_cancelled();
         let cleared = self
             .agent_store
             .clear_provider_resume_state_durably_if_matches(
@@ -565,10 +721,13 @@ impl KernelRuntimeOwnedState {
         match cleared {
             crate::agent::ProviderResumeClearOutcome::Cleared => {}
             crate::agent::ProviderResumeClearOutcome::Required => {
-                return Ok(FailedPromptResumePreparation::NotRequired)
+                return Ok(FailedPromptResumePreparation::NotRequired);
             }
             crate::agent::ProviderResumeClearOutcome::AlreadyAbsent => {
-                return Ok(FailedPromptResumePreparation::Cleared(settlement_claim));
+                return Ok(FailedPromptResumePreparation::Cleared {
+                    claim: settlement_claim,
+                    cancelled_first,
+                });
             }
             crate::agent::ProviderResumeClearOutcome::Superseded {
                 current_provider_session_id,
@@ -596,7 +755,10 @@ impl KernelRuntimeOwnedState {
                     )
                 }),
         );
-        Ok(FailedPromptResumePreparation::Cleared(settlement_claim))
+        Ok(FailedPromptResumePreparation::Cleared {
+            claim: settlement_claim,
+            cancelled_first,
+        })
     }
 
     fn finish_structured_prompt_delivery(

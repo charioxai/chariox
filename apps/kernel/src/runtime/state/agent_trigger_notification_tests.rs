@@ -2754,6 +2754,7 @@ async fn r6_notification_deadline_survives_queue_recovery_and_blocks_promotion_a
                 crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
                     &room,
                     &rig.agent_id,
+                    &rig.runtime.owned.prompt_state_owner,
                 ),
             )
             .unwrap();
@@ -3682,7 +3683,7 @@ async fn a_persisted_steer_rejection_survives_recovery_without_its_provisional_l
     let (prepared, reservation) = rig.remote_steer_intent(&notification);
     let target = prepared.target_active_prompt_id.clone();
     // Only the durable rejection lands; nothing runs after it, as in a crash.
-    let (active, queued) = rig
+    let (_, queued) = rig
         .runtime
         .owned
         .prompt_state_owner
@@ -3692,7 +3693,7 @@ async fn a_persisted_steer_rejection_survives_recovery_without_its_provisional_l
         .expect("the reserved uncertain send");
     rig.runtime
         .owned
-        .mirror_prompt_owner_agent_state(&rig.session_id, &rig.agent_id, active, queued)
+        .mirror_prompt_owner_agent_state(&rig.session_id, &rig.agent_id)
         .unwrap();
     let mut restart_config = config.clone();
     let restart_path = config
