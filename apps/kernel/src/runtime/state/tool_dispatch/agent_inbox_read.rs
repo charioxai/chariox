@@ -62,6 +62,13 @@ pub(in crate::runtime::state) struct EventSender {
 }
 
 impl EventSender {
+    pub(in crate::runtime::state) fn room_id(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .map(|agent| agent.session_id())
+            .or_else(|| self.remote.as_ref().map(|stamp| stamp.room_id.as_str()))
+    }
+
     /// What `chariox.send_agent_message` needs to answer this sender, when its name is not enough:
     /// the sender is in another room or on another kernel.
     pub(in crate::runtime::state) fn reply_route(
@@ -307,13 +314,22 @@ impl KernelRuntimeState {
                 None => (None, None),
             },
         };
+        let needs_answer = self.decision_open(room, event);
+        let mut guidance = relation.guidance(name);
+        if needs_answer {
+            guidance.push_str(&self.child_decision_action_guidance(
+                room,
+                event,
+                sender_room.as_deref(),
+            ));
+        }
         let mut view = serde_json::json!({
             "sequence": event.sequence,
             "arrived_at_ms": event.arrived_at_ms,
             "state": event.state,
             "kind": event.kind,
             "urgent": event.urgent,
-            "needs_answer": self.decision_open(room, event),
+            "needs_answer": needs_answer,
             "reply_requested": event.reply_requested,
             "source": {
                 "kind": source_kind,
@@ -323,7 +339,7 @@ impl KernelRuntimeState {
                 "room": sender_room,
                 "relation": relation.name(),
             },
-            "guidance": relation.guidance(name),
+            "guidance": guidance,
             "summary": summary,
             "payload": window.value,
             "payload_bytes": window.total,
