@@ -279,6 +279,8 @@ pub(crate) struct KernelRuntimeState {
     file_transfers: Arc<crate::machine_files::TransferJobs>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
+    /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
+    ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
@@ -1078,6 +1080,7 @@ impl KernelRuntimeState {
             agent_moves,
             room_setup,
             provider_catalog_projection,
+            ui_surfaces,
         ) = {
             let started = Instant::now();
             loop {
@@ -1104,6 +1107,7 @@ impl KernelRuntimeState {
                         app.agent_moves.clone(),
                         app.room_setup.clone(),
                         app.provider_catalog_projection_store(),
+                        app.ui_surfaces(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1316,6 +1320,7 @@ impl KernelRuntimeState {
             file_transfers: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
+            ui_surfaces,
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             unlinked_kernels: Default::default(),

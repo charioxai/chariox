@@ -3222,6 +3222,9 @@ mod cold_restart;
 #[cfg(all(test, unix))]
 #[path = "claude_runtime/tests/handover_hooks.rs"]
 mod handover_hooks;
+#[cfg(all(test, unix))]
+#[path = "claude_runtime/tests/stop_then_prompt.rs"]
+mod stop_then_prompt;
 
 pub(crate) fn drain_stopped_claude_events(
     run: &RuntimeProviderRun,

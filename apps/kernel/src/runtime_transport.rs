@@ -2029,6 +2029,16 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 );
                 return;
             }
+            if subscription_scope.as_deref()
+                == Some(crate::runtime::ui_surface::UI_SURFACE_SUBSCRIPTION_SCOPE)
+            {
+                refuse(KernelTransportError {
+                    code: "ui_surface_relay_only".into(),
+                    message: "ui_surface subscriptions are served over the relay; a shell tab registers its UI on its relay link".into(),
+                    retryable: false,
+                });
+                return;
+            }
             if scope == KernelSubscriptionScope::KernelResources {
                 refuse(KernelTransportError {
                     code: "kernel_resources_relay_only".into(),

@@ -784,6 +784,22 @@ impl PromptStateOwner {
             .and_then(|state| state.active_prompt.clone())
     }
 
+    /// The agent's active prompt and the first one queued behind it, read without creating state.
+    pub(crate) fn turn_prompts_snapshot(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (Option<PromptQueueItem>, Option<PromptQueueItem>) {
+        let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner
+            .states
+            .get(&PromptStateKey::new(session_id, agent_id))
+            .map_or((None, None), |state| {
+                (state.active_prompt.clone(), state.queued_prompts.front().cloned())
+            })
+    }
+
     pub(crate) fn active_prompt_agent_id(&self, session: &RuntimeSession) -> Option<String> {
         let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner);

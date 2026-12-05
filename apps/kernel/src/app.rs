@@ -229,6 +229,7 @@ pub struct DaemonApp {
     agent_runtime_projection: AgentRuntimeProjectionStore,
     provider_catalog_projection: ProviderCatalogProjectionStore,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
+    ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
     provider_run_projection: ProviderRunProjectionStore,
     pending_agent_context_handoffs: crate::runtime::state::PendingAgentContextHandoffStore,
     provider_process_projection: ProviderProcessProjectionStore,
@@ -494,6 +495,7 @@ impl DaemonApp {
             agent_runtime_projection: AgentRuntimeProjectionStore::default(),
             provider_catalog_projection: ProviderCatalogProjectionStore::default(),
             kernel_resource_changes: Default::default(),
+            ui_surfaces: Default::default(),
             provider_run_projection: ProviderRunProjectionStore::default(),
             pending_agent_context_handoffs: Default::default(),
             provider_process_projection: ProviderProcessProjectionStore::default(),
@@ -775,6 +777,10 @@ impl DaemonApp {
         &self,
     ) -> crate::transport::kernel_resource_feed::KernelResourceChanges {
         self.kernel_resource_changes.clone()
+    }
+
+    pub(crate) fn ui_surfaces(&self) -> crate::runtime::ui_surface::UiSurfaces {
+        self.ui_surfaces.clone()
     }
 
     pub(crate) fn remote_relay_inventory_projection_store(

@@ -68,6 +68,7 @@ mod session_control;
 mod slice;
 mod terminal_command_catalog;
 mod terminal_interaction;
+mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
 mod watcher;
@@ -133,6 +134,7 @@ pub use session_control::*;
 pub use slice::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
+pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
 pub use watcher::*;
@@ -723,4 +725,7 @@ pub use workspace::*;
 /// Local 1024 (row 534/536): `AgentUsageSnapshot` carries optional `consumption`
 /// (`AgentConsumptionSummary`: per-agent total & burn rate in subscription window % or credit currency + tokens/h)
 /// and `ProviderUsageAccount` carries optional `summary` (`AccountUsageSummary`: aggregated account usage & burn rate).
+/// Local 1024 (C0 UI actions): agents act on the person's UI. A shell tab opens a `ui_surface` relay subscription and registers on it
+/// (`RegisterUiSurface` -> `UiSurfaceRegistered`, `UpdateUiState`, `AnswerUiAction`, `UnregisterUiSurface`); the kernel
+/// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;
