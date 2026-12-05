@@ -20,12 +20,19 @@ struct Fixture {
     _worktree: crate::test_support::TestWorktree,
     _router: CommandRouter,
     runtime: KernelRuntimeState,
+    terminals: crate::room_terminal::RoomTerminalService,
     session_id: String,
     challenge: ManagedKernelQuiescenceChallenge,
 }
 
 fn fixture(label: &str) -> Fixture {
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let terminals = app.room_terminals();
+    if std::path::Path::new("/bin/bash").is_file() {
+        // Use bash when available so shell integration emits an explicit OSC 133;D
+        // first-prompt mark once login profile scripts finish.
+        terminals.use_shell_for_test("/bin/bash");
+    }
     let worktree = crate::test_support::TestWorktree::new(label);
     let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
@@ -60,6 +67,7 @@ fn fixture(label: &str) -> Fixture {
         _worktree: worktree,
         _router: router,
         runtime,
+        terminals,
         challenge,
     }
 }
@@ -126,21 +134,12 @@ impl Fixture {
         }
     }
 
-    /// Open a login shell and wait until its profile scripts are done: while
-    /// they run, a child owns the foreground and the shell counts as work.
+    /// Open a login shell and wait for its explicit first-prompt signal and
+    /// idle foreground/session state instead of guessing with a wall-clock quiet window.
     async fn open_settled_shell(&self) -> String {
         let shell = self.open(None).await.expect("shell opens");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut idle_since = std::time::Instant::now();
-        loop {
-            if self.runtime.managed_working_agent_count() != 0 {
-                idle_since = std::time::Instant::now();
-            } else if idle_since.elapsed() >= std::time::Duration::from_millis(500) {
-                return shell;
-            }
-            assert!(std::time::Instant::now() < deadline, "shell never settled");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        self.terminals.wait_for_settled_shell_for_test(&shell).await;
+        shell
     }
 
     fn reserve(&self) -> bool {

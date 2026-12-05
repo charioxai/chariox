@@ -3460,6 +3460,113 @@ async fn live_terminal_state_contention_remains_managed_work() {
     service.end_scope("room-1");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_shell_state_lock_does_not_invent_managed_work() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    service
+        .wait_for_settled_shell_for_test(&terminal.terminal_id)
+        .await;
+    assert!(!service.has_running_work());
+    // A routine idle pump/persist lock must not turn an already-idle shell into managed work.
+    let owner = service.terminal_for_test(&terminal.terminal_id);
+    let state = owner.lock();
+    assert!(state.terminal.is_running());
+    assert!(
+        !service.has_running_work(),
+        "an idle shell became managed work solely because its state was locked"
+    );
+    drop(state);
+    service.end_scope("room-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_idle_sweep_does_not_clobber_concurrent_mark_busy() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    service
+        .wait_for_settled_shell_for_test(&terminal.terminal_id)
+        .await;
+    let owner = service.terminal_for_test(&terminal.terminal_id);
+    assert!(!service.has_running_work());
+
+    // Capture an idle sweep epoch while holding the state lock (as pump_terminal
+    // and has_running_work do before running session_sweep.has_jobs() unlocked).
+    let stale_epoch = {
+        let state = owner.lock();
+        assert!(state.terminal.is_running());
+        owner.work_epoch()
+    };
+
+    // A concurrent command submission marks the terminal busy while the sweep is
+    // still in flight outside the lock.
+    owner.mark_busy();
+
+    // The stale idle sweep finishes and attempts to clear busy with its old epoch.
+    assert!(
+        owner.record_sweep_work(stale_epoch, false),
+        "stale idle sweep must observe concurrent busy transition"
+    );
+
+    // Under lock contention (e.g. pump_terminal/snapshot holding owner.lock()),
+    // managed-Stop checks must still see the terminal as busy.
+    let state = owner.lock();
+    assert!(
+        service.has_running_work(),
+        "stale idle sweep clobbered concurrent mark_busy() under lock contention"
+    );
+    drop(state);
+
+    // Even when busy was already true when the idle sweep began, a newer
+    // mark_busy() must advance the epoch and block the stale clear.
+    let busy_epoch = {
+        let _state = owner.lock();
+        owner.work_epoch()
+    };
+    owner.mark_busy();
+    assert!(
+        owner.record_sweep_work(busy_epoch, false),
+        "stale idle sweep captured while busy must not clobber a newer mark_busy()"
+    );
+    let state = owner.lock();
+    assert!(
+        service.has_running_work(),
+        "stale idle sweep clobbered newer mark_busy() when already busy"
+    );
+    drop(state);
+
+    // A fresh sweep captured at the current epoch (with no intervening mark_busy())
+    // clears busy cleanly.
+    let fresh_epoch = {
+        let _state = owner.lock();
+        owner.work_epoch()
+    };
+    assert!(!owner.record_sweep_work(fresh_epoch, false));
+    let state = owner.lock();
+    assert!(
+        !service.has_running_work(),
+        "fresh idle sweep should clear busy when no newer mark_busy() occurred"
+    );
+    drop(state);
+
+    // An unlocked sweep that discovers background jobs marks busy and advances
+    // the epoch, so a sibling stale idle sweep at the same epoch cannot clear it.
+    assert!(owner.record_sweep_work(fresh_epoch, true));
+    assert!(owner.record_sweep_work(fresh_epoch, false));
+    let state = owner.lock();
+    assert!(
+        service.has_running_work(),
+        "background job detected by sweep must remain busy despite sibling idle sweep"
+    );
+    drop(state);
+
+    service.end_scope("room-1");
+}
+
 #[tokio::test]
 async fn small_live_writes_share_one_terminal_reply() {
     use base64::Engine as _;

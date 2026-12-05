@@ -555,6 +555,9 @@ impl RoomTerminalService {
         terminal
             .driver
             .record_write(actor, submitted_lines, input, now);
+        if submitted_lines > 0 || terminal.driver.has_submission() {
+            owner.mark_busy();
+        }
         let driver = terminal.driver.observe(at_prompt);
         drop(state);
         self.pump_soon(&owner);
@@ -1077,8 +1080,40 @@ impl RoomTerminalService {
     }
 
     #[cfg(test)]
-    pub(super) fn use_shell_for_test(&self, shell: &str) {
+    pub(crate) fn use_shell_for_test(&self, shell: &str) {
         *self.inner.shell_for_test.lock().unwrap() = Some(shell.to_string());
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_settled_shell_for_test(&self, id: &str) {
+        let owner = self.terminal_for_test(id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let notified = owner.output_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (ready, sweep, epoch) = {
+                let state = owner.lock();
+                let terminal = &state.terminal;
+                let prompt_ready =
+                    terminal.mark_tracking || terminal.first_prompt_deadline.is_none();
+                let idle = prompt_ready
+                    && !terminal.is_busy(&state.pty)
+                    && !terminal.driver.has_submission();
+                (idle, terminal.session_sweep, owner.work_epoch())
+            };
+            if ready
+                && !sweep.is_some_and(|sweep| sweep.has_jobs())
+                && !owner.record_sweep_work(epoch, false)
+            {
+                self.report_work();
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "shell never reached its first prompt");
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
     }
 
     #[cfg(test)]
