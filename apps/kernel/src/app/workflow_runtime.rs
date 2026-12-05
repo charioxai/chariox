@@ -563,18 +563,24 @@ pub(crate) fn start_workflow_provider_run_for_prompt_from_runtime(
         prompt.workflow_run_id(),
         prompt.workflow_node_run_id(),
     )?;
-    let run = if fresh_context {
-        crate::scheduler::runtime::start_fresh_workflow_provider_run_for_node(
-            app,
-            session_id,
-            agent_id,
-            prompt
-                .workflow_node_run_id()
-                .expect("workflow prompt must have a node run"),
-        )?
-    } else {
-        crate::scheduler::runtime::start_workflow_provider_run_for_agent(app, session_id, agent_id)?
-    };
+    // The prompt may still be queued: its turn is the one admission decides for.
+    let turn = crate::provider::TurnSubstitute::turn_of(prompt);
+    let run = app.with_admission_substitute(session_id, agent_id, Some(&turn), |app| {
+        if fresh_context {
+            crate::scheduler::runtime::start_fresh_workflow_provider_run_for_node(
+                app,
+                session_id,
+                agent_id,
+                prompt
+                    .workflow_node_run_id()
+                    .expect("workflow prompt must have a node run"),
+            )
+        } else {
+            crate::scheduler::runtime::start_workflow_provider_run_for_agent(
+                app, session_id, agent_id,
+            )
+        }
+    })?;
     Ok((run, fresh_context))
 }
 
