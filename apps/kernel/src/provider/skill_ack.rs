@@ -86,6 +86,7 @@ pub(crate) fn completed_tool_transcript(
         }
     } else if !tool.starts_with("chariox.")
         && !tool.starts_with("chariox_")
+        && !tool.starts_with("mcp_chariox_")
         && !tool.starts_with("mcp__chariox__")
     {
         return None;
@@ -254,5 +255,20 @@ mod tests {
             &serde_json::to_vec(&value).unwrap()
         )
         .is_none());
+
+        let agy_value = json!({
+            "id": "call-agy-1",
+            "tool": "mcp_chariox_chariox_load_skill",
+            "title": "chariox_load_skill",
+            "status": "completed",
+            "input": {"origin_prompt_id": "turn-1", "skill_id": "skill-1"},
+            "output": body().to_string(),
+        });
+        assert!(completed_tool_transcript(
+            "antigravity",
+            TerminalOutputKind::ProviderTool,
+            &serde_json::to_vec(&agy_value).unwrap()
+        )
+        .is_some());
     }
 }
