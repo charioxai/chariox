@@ -1763,13 +1763,13 @@ export class KernelBrowserHost {
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
       const navigated = await this.browser.navigate({ ...binding, url: targetUrl }, { signal });
-      this.webBotAuthRestoreUrls.delete(tab.tab_id);
-      this.quarantinedRestoreUrls.delete(tab.tab_id);
-      this.tabHistory.noteExplicitNavigate(tab.tab_id);
-      this.header.invalidate(tab.tab_id);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
+      const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.quarantinedRestoreUrls.delete(tab.tab_id);
+      this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred, targetUrl });
+      this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return this.observe(await this.reconcile(), null, scope);
