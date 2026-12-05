@@ -4,14 +4,19 @@ use super::*;
 /// A receipt or submission binding for one row settles every row of its
 /// batch: they share one prompt, so they share its exact outcome.
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
+    if let Operation::StartFailed {
+        room,
+        agent,
+        sequence,
+        error,
+        waits_on_owner,
+        now,
+    } = op
+    {
+        return apply_start_failed_batch(tx, &room, &agent, sequence, &error, waits_on_owner, now);
+    }
     let (room, agent, sequence) = match &op {
         Operation::Receipt {
-            room,
-            agent,
-            sequence,
-            ..
-        }
-        | Operation::StartFailed {
             room,
             agent,
             sequence,
@@ -48,21 +53,6 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 state,
                 now,
             },
-            Operation::StartFailed {
-                room,
-                agent,
-                error,
-                waits_on_owner,
-                now,
-                ..
-            } => Operation::StartFailed {
-                room,
-                agent,
-                sequence: member,
-                error,
-                waits_on_owner,
-                now,
-            },
             Operation::BindSubmission {
                 room,
                 agent,
@@ -87,6 +77,80 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         apply_row(tx, op)?;
     }
     Ok(lead)
+}
+
+fn apply_start_failed_row(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    sequence: u64,
+    error: &str,
+    waits_on_owner: bool,
+    now: u64,
+) -> Result<(InboxEvent, Option<super::start_failures::StartFailure>), DaemonError> {
+    let Outcome::Event(e) = apply_row(
+        tx,
+        Operation::Receipt {
+            room: room.into(),
+            agent: agent.into(),
+            sequence,
+            state: "rejected".into(),
+            now,
+        },
+    )?
+    else {
+        unreachable!()
+    };
+    let failure = if e.state == "pending" {
+        Some(super::start_failures::record(
+            tx,
+            e.sequence,
+            error,
+            waits_on_owner,
+            now,
+        )?)
+    } else {
+        None
+    };
+    Ok((e, failure))
+}
+
+fn apply_start_failed_batch(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    sequence: u64,
+    error: &str,
+    waits_on_owner: bool,
+    now: u64,
+) -> Result<Outcome, DaemonError> {
+    let members = siblings(tx, room, agent, sequence)?;
+    let (lead, mut worst) =
+        apply_start_failed_row(tx, room, agent, sequence, error, waits_on_owner, now)?;
+    let mut events = vec![lead];
+    for member in members {
+        let Some(row) = find_event(tx, room, agent, member)? else {
+            continue;
+        };
+        if !matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked") {
+            continue;
+        }
+        let (settled, failure) =
+            apply_start_failed_row(tx, room, agent, member, error, waits_on_owner, now)?;
+        events.push(settled);
+        if let Some(candidate) = failure {
+            if worst
+                .as_ref()
+                .is_none_or(|current| candidate.attempts > current.attempts)
+            {
+                worst = Some(candidate);
+            }
+        }
+    }
+    Ok(Outcome::StartFailed {
+        events,
+        failure: worst,
+    })
 }
 
 /// A message still waiting for its recipient's next turn: neither urgent nor read.
@@ -484,18 +548,19 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 )
                 .map_err(sql)?;
             }
-            e.state = if matches!(state.as_str(), "rejected" | "recovered") {
-                "pending".into()
+            let refused = matches!(state.as_str(), "rejected" | "recovered");
+            e.state = if refused {
+                super::wakes::requeued_state(&e).into()
             } else {
                 state
             };
-            if e.state == "pending" {
+            if refused {
                 if let Some(prompt) = e.prompt_id.as_deref() {
                     revert_refused_wake(tx, &e, prompt)?;
                 }
                 // Steering is a busy refusal even when its receipt arrives
                 // after the turn ends or the admitted attempt times out.
-                if e.target_prompt_id.is_none() {
+                if e.state == "pending" && e.target_prompt_id.is_none() {
                     tx.execute(
                         "INSERT INTO agent_inbox_refusals VALUES(?1,?2) ON CONFLICT(sequence) DO NOTHING",
                         params![sql_integer(e.sequence)?, sql_integer(now)?],
@@ -545,32 +610,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             Ok(Outcome::Event(e))
         }
-        Operation::StartFailed {
-            room,
-            agent,
-            sequence,
-            error,
-            waits_on_owner,
-            now,
-        } => {
-            let Outcome::Event(e) = apply_row(
-                tx,
-                Operation::Receipt {
-                    room,
-                    agent,
-                    sequence,
-                    state: "rejected".into(),
-                    now,
-                },
-            )?
-            else {
-                unreachable!()
-            };
-            if e.state == "pending" {
-                super::start_failures::record(tx, e.sequence, &error, waits_on_owner, now)?;
-            }
-            Ok(Outcome::Event(e))
-        }
+        Operation::StartFailed { .. } => unreachable!("handled in apply"),
         Operation::Ack {
             room,
             agent,

@@ -471,6 +471,56 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
     Ok(())
 }
 
+/// Marks a `process_output_matched` event whose watched process was cancelled after the match was
+/// admitted to a turn.
+pub(super) const PROCESS_CANCELLED: &str = "process_cancelled";
+
+/// What an admitted inbox event becomes when a transition hands it back to the queue (refusal,
+/// restart recovery, or a steered turn that ended without reading it): a match whose watched
+/// process was cancelled (`retire_process_matches`) expires, so none starts a turn after the
+/// cancel. The decision lives on the event itself, not on the wake row that history retention may
+/// drop before the event's receipt arrives.
+pub(super) fn requeued_state(e: &InboxEvent) -> &'static str {
+    if e.is_retired_process_match() {
+        "expired"
+    } else {
+        "pending"
+    }
+}
+
+/// A cancelled watched process retires its `process_output_matched` events the agent has not read:
+/// none of them starts a turn after the cancel. A queued match expires now; one already admitted
+/// to a turn keeps its attempt and carries the cancel, so whatever would hand it back to the queue
+/// retires it (`requeued_state`).
+fn retire_process_matches(tx: &Transaction<'_>, wake: &mut AgentWake) -> Result<(), DaemonError> {
+    if wake.kind != "process" {
+        return Ok(());
+    }
+    let open: Vec<i64> = tx
+        .prepare("SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.kind')='process_output_matched' AND json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')")
+        .and_then(|mut q| {
+            q.query_map(params![wake.room_id, wake.agent_id, wake.id], |r| r.get(0))?
+                .collect()
+        })
+        .map_err(sql)?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    for sequence in open {
+        let mut e = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+        if e.state == "pending" {
+            e.state = "expired".into();
+            save_event(tx, &e)?;
+            record_delivery(tx, &e)?;
+        } else {
+            e.payload[PROCESS_CANCELLED] = true.into();
+            save_event(tx, &e)?;
+        }
+    }
+    *wake = load_wake(tx, &wake.id)?;
+    Ok(())
+}
+
 fn cancel_settle(tx: &Transaction<'_>, wake: &mut AgentWake, now: u64) -> Result<(), DaemonError> {
     cancel_settle_because(tx, wake, now, None)
 }
@@ -496,7 +546,8 @@ fn cancel_settle_because(
         answer,
         now,
         false,
-    )
+    )?;
+    retire_process_matches(tx, wake)
 }
 
 fn fire_one(
@@ -979,6 +1030,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 if physical {
                     wake.state = "cancelling".into();
                     save_wake(tx, &wake)?;
+                    retire_process_matches(tx, &mut wake)?;
                 } else {
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
                     task = load(tx, &wake.task_id)?;
@@ -1051,6 +1103,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 t.revision += 1;
                 save(tx, &t)?;
                 save_wake(tx, &wake)?;
+                retire_process_matches(tx, &mut wake)?;
                 return Ok(Outcome::Wakes(vec![wake]));
             }
             wake.state = "cancelled".into();
@@ -1156,6 +1209,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     // A watched process settles on its physical exit.
                     wake.state = "cancelling".into();
                     save_wake(tx, &wake)?;
+                    retire_process_matches(tx, &mut wake)?;
                 } else {
                     cancel_settle(tx, &mut wake, now)?;
                 }
@@ -1215,9 +1269,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 if wake.state == "scheduled" {
                     cancel_settle(tx, &mut wake, now)?;
-                } else if wake.state != "cancelling" {
-                    wake.state = "cancelling".into();
-                    save_wake(tx, &wake)?;
+                } else {
+                    if wake.state != "cancelling" {
+                        wake.state = "cancelling".into();
+                        save_wake(tx, &wake)?;
+                    }
+                    retire_process_matches(tx, &mut wake)?;
                 }
                 retired.push(wake);
             }

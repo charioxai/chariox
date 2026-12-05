@@ -473,7 +473,9 @@ impl KernelRuntimeState {
                 .unwrap_or(false)
             {
                 self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
-                self.deliver_skipped_steer_again(room, agent, event.sequence, &dispatch, None);
+                if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
+                    self.deliver_skipped_steer_again(room, agent, pending, &dispatch, None);
+                }
                 return Ok(());
             }
 
@@ -512,15 +514,9 @@ impl KernelRuntimeState {
             self.record_agent_event_dispatch_result(&dispatch, &result)?;
             // The shared dispatch checks the target turn again at the native write: a turn that
             // ended in between took nothing, and the row is pending again.
-            if self.inbox_row_is_pending(room, agent, event.sequence)? {
+            if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
                 let error = result.err().map(|error| error.to_string());
-                self.deliver_skipped_steer_again(
-                    room,
-                    agent,
-                    event.sequence,
-                    &dispatch,
-                    error.as_deref(),
-                );
+                self.deliver_skipped_steer_again(room, agent, pending, &dispatch, error.as_deref());
                 return Ok(());
             }
             result?;
@@ -618,6 +614,47 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+    fn first_pending_in_batch(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &ledger::InboxEvent,
+        batch: &[ledger::InboxEvent],
+    ) -> Result<Option<u64>, DaemonError> {
+        for row in std::iter::once(lead).chain(batch) {
+            if self.inbox_row_is_pending(room, agent, row.sequence)? {
+                return Ok(Some(row.sequence));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every open row sharing `sequence`'s admitted prompt before a receipt clears `prompt_id`.
+    fn admitted_batch(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+    ) -> Result<Vec<ledger::InboxEvent>, DaemonError> {
+        let Some((lead, _)) = self.owned.durable_state_store.agent_inbox_event(sequence)? else {
+            return Ok(Vec::new());
+        };
+        let Some(prompt_id) = lead.prompt_id.as_deref() else {
+            return Ok(vec![lead]);
+        };
+        let batch: Vec<_> = self
+            .owned
+            .durable_state_store
+            .agent_events_for_prompt(room, agent, prompt_id)?
+            .into_iter()
+            .filter(|row| {
+                row.sequence == sequence
+                    || matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked")
+            })
+            .collect();
+        Ok(if batch.is_empty() { vec![lead] } else { batch })
+    }
+
     fn inbox_row_is_pending(
         &self,
         room: &str,
@@ -1015,33 +1052,34 @@ impl KernelRuntimeState {
                     ..
                 }
             );
-        let Outcome::Event(event) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::StartFailed {
-                    room: room.into(),
-                    agent: agent.into(),
-                    sequence,
-                    error: error.to_string(),
-                    waits_on_owner,
-                    now: crate::session::unix_epoch_ms(),
-                })?
+        let Outcome::StartFailed { events, failure } = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::StartFailed {
+                room: room.into(),
+                agent: agent.into(),
+                sequence,
+                error: error.to_string(),
+                waits_on_owner,
+                now: crate::session::unix_epoch_ms(),
+            })?
         else {
             unreachable!()
         };
-        self.owned.record_wake_refused(&event);
-        let failure = self
-            .owned
-            .durable_state_store
-            .agent_start_failure(sequence)?;
+        for event in &events {
+            self.owned.record_wake_refused(event);
+        }
+        // Every row in the attempt retired (for example, cancelled process matches): the agent is
+        // still there for the next delivery and no one waits on a retry.
+        let Some(failure) = failure else {
+            return Ok(true);
+        };
         let retried = waits_on_owner
-            || failure.as_ref().is_some_and(|failure| {
-                failure.attempts
-                    < crate::durable_state::agent_lifecycle::start_failures::START_ATTEMPTS
-            });
+            || failure.attempts
+                < crate::durable_state::agent_lifecycle::start_failures::START_ATTEMPTS;
         // The open unlock card was announced when it opened: a retry against the same card says
         // nothing more, or an owner who is away fills the pane with notices.
-        if let Some(failure) = failure.filter(|_| !waits_on_owner) {
+        if !waits_on_owner {
             self.owned.record_notice_for_agent(
                 room,
                 None,
@@ -1061,6 +1099,7 @@ impl KernelRuntimeState {
         sequence: u64,
         state: &str,
     ) -> Result<(), DaemonError> {
+        let batch = self.admitted_batch(room, agent, sequence)?;
         let Outcome::Event(event) =
             self.owned
                 .durable_state_store
@@ -1076,8 +1115,17 @@ impl KernelRuntimeState {
         };
         // A refused pre-I/O attempt remains retryable; only acceptance or an
         // uncertain receipt needs a client notice. Sweep surfaces bounded failures.
-        if event.state == "pending" {
+        // A refusal that retired a cancelled watch's match also reverted any woken wait,
+        // so reopen its wait row without posting a receipt notice.
+        if event.state == "pending"
+            || (event.state == "expired" && matches!(state, "rejected" | "recovered"))
+        {
             self.owned.record_wake_refused(&event);
+            for member in &batch {
+                if member.sequence != event.sequence {
+                    self.owned.record_wake_refused(member);
+                }
+            }
             return Ok(());
         }
         self.owned.record_notice_for_agent(
