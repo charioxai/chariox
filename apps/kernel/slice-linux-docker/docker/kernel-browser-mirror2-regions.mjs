@@ -27,6 +27,29 @@ export class Mirror2Regions {
       if (lease.mirror_subscription_id === stream.id) lease.endDirectLease?.();
     }
   }
+  // V1-scroll: before a viewer scroll_to runs on the main document, end direct leases up front
+  // for any region not yet proven scroll-stationary (strict MP-11 fence for in-flow regions),
+  // and return the active main-document region IDs so scrollTo re-measures them synchronously.
+  prepareScroll(stream) {
+    const watch = new Set();
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id !== stream.id || !lease.isAlive() || !lease.hasDisplay?.()) continue;
+      if (lease.region_id.includes(':') || !lease.isScrollPinned?.()) lease.endDirectLease?.();
+      if (!lease.region_id.includes(':')) watch.add(lease.region_id);
+    }
+    return [...watch];
+  }
+  // Reconcile each active region lease against the synchronous post-scroll boxes from scrollTo.
+  // Stationary sticky/fixed regions keep their direct lease and refresh publishCurrent; any region
+  // that moved, clipped, or un-stuck immediately ends its direct lease before the next frame.
+  reconcileScroll(stream, boxes, movedAt) {
+    const byId = new Map();
+    for (const box of boxes ?? []) if (box?.id) byId.set(box.id, box);
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id !== stream.id || !lease.hasDisplay?.()) continue;
+      lease.reconcileScrollBox?.(byId.get(lease.region_id), movedAt);
+    }
+  }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
     if (packet.reset || !stream.regionRecords) stream.regionRecords = new Map();
@@ -113,13 +136,14 @@ export class Mirror2Regions {
           return true;
         } catch { return false; }
       };
-      let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0;
+      let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0,scrollPinned=false;
       const validate=async()=>{
         if(!alive()){await retire();return false;}
         try {
           const now=await this.measure(stream,tab,request,scope);
           if(!alive()){await retire();return false;}
           if(!same(now,measured)){
+            scrollPinned=false;
             if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCrop==='function'){
               const moved=await display.moveRegionCrop(now);
               if(moved===true&&alive()){
@@ -133,6 +157,19 @@ export class Mirror2Regions {
           verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
           return true;
         } catch { await retire();return false; }
+      };
+      const reconcileScrollBox=(box,movedAt)=>{
+        if(!alive()||!box){scrollPinned=false;display?.endLease?.();return false;}
+        try {
+          const viewport=this.host.pageSize(tab.tab_id);
+          const now={box:box.box,rect:clipped(box.clip??box.box,viewport),viewport,composited:box.distorted||false};
+          if(same(now,measured)){
+            scrollPinned=true;
+            verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=movedAt;
+            return true;
+          }
+        } catch {}
+        scrollPinned=false;display?.endLease?.();return false;
       };
       // Steady-state frame publication skips per-frame CDP geometry round trips while the region's attributes and
       // scroll have not changed since the last live check (re-verifying at least 4 Hz); unrelated DOM text mutations
@@ -149,7 +186,7 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
