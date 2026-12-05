@@ -27,6 +27,12 @@ mod catalog;
 mod catalog_stream;
 #[cfg(test)]
 mod catalog_stream_tests;
+mod handover;
+#[cfg(unix)]
+pub(crate) use handover::write_adopted_tool_call_response;
+pub(crate) use handover::{
+    current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
+};
 mod lean_tools;
 pub(crate) use lean_tools::LeanLoads;
 mod terminal_pane;
@@ -95,21 +101,35 @@ pub(crate) async fn run_mcp_http_server_on_listener(
         let catalogs = Arc::clone(&catalogs);
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
+            #[cfg(unix)]
+            let conn_handover = {
+                use std::os::fd::AsRawFd as _;
+                Arc::new(McpConnectionHandover::new(stream.as_raw_fd()))
+            };
+            #[cfg(not(unix))]
+            let conn_handover = Arc::new(McpConnectionHandover::new());
             let io = TokioIo::new(stream);
             let mut stopped = shutdown.clone();
+            let service_handover = Arc::clone(&conn_handover);
             let service = service_fn(move |request| {
                 let router = Arc::clone(&router);
                 let catalogs = Arc::clone(&catalogs);
                 let shutdown = shutdown.clone();
-                async move { handle_http_request(router, catalogs, request, shutdown).await }
+                let conn_handover = Arc::clone(&service_handover);
+                async move {
+                    handle_http_request(router, catalogs, request, shutdown, conn_handover).await
+                }
             });
             let connection = http1::Builder::new().serve_connection(io, service);
+            let _invalidate_fd = ConnectionFdGuard::new(Arc::clone(&conn_handover));
             tokio::pin!(connection);
             tokio::select! {
                 _ = &mut connection => {},
                 _ = stopped.changed() => {
-                    connection.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection).await;
+                    if !conn_handover.is_handed_over() {
+                        connection.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection).await;
+                    }
                 }
             }
         });
@@ -121,14 +141,16 @@ async fn handle_http_request(
     catalogs: Arc<catalog::CatalogMonitor>,
     request: Request<Incoming>,
     shutdown: tokio::sync::watch::Receiver<()>,
+    conn_handover: Arc<McpConnectionHandover>,
 ) -> Result<Response<HttpBody>, Infallible> {
-    let response = match handle_http_request_inner(router, catalogs, request, shutdown).await {
-        Ok(response) => response,
-        Err(error) => text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("runtime MCP server error: {error}"),
-        ),
-    };
+    let response =
+        match handle_http_request_inner(router, catalogs, request, shutdown, conn_handover).await {
+            Ok(response) => response,
+            Err(error) => text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("runtime MCP server error: {error}"),
+            ),
+        };
     Ok(response)
 }
 
@@ -137,6 +159,7 @@ async fn handle_http_request_inner(
     catalogs: Arc<catalog::CatalogMonitor>,
     request: Request<Incoming>,
     shutdown: tokio::sync::watch::Receiver<()>,
+    conn_handover: Arc<McpConnectionHandover>,
 ) -> Result<Response<HttpBody>, DaemonError> {
     // Operators reverse-proxy only this public path. MCP retains its existing
     // bind address and authentication; directory discovery needs no run token.
@@ -200,7 +223,7 @@ async fn handle_http_request_inner(
                 shutdown,
             ))
         }
-        Method::POST => handle_json_rpc_request(router, request).await,
+        Method::POST => handle_json_rpc_request(router, request, conn_handover).await,
         Method::DELETE => Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED)),
         _ => Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED)),
     }
@@ -339,6 +362,7 @@ async fn handle_proxy_json_rpc_request(
 async fn handle_json_rpc_request(
     router: Arc<CommandRouter>,
     request: Request<Incoming>,
+    conn_handover: Arc<McpConnectionHandover>,
 ) -> Result<Response<HttpBody>, DaemonError> {
     let auth_token =
         parse_bearer_token(request.headers()).ok_or_else(|| DaemonError::LocalTransport {
@@ -368,13 +392,23 @@ async fn handle_json_rpc_request(
             operation: "runtime_mcp_parse_json",
             message: error.to_string(),
         })?;
-    handle_json_rpc_value(router, &auth_token, payload).await
+    handle_json_rpc_value_with_handover(router, &auth_token, payload, Some(conn_handover)).await
 }
 
+#[cfg(test)]
 async fn handle_json_rpc_value(
     router: Arc<CommandRouter>,
     auth_token: &str,
     payload: Value,
+) -> Result<Response<HttpBody>, DaemonError> {
+    handle_json_rpc_value_with_handover(router, auth_token, payload, None).await
+}
+
+async fn handle_json_rpc_value_with_handover(
+    router: Arc<CommandRouter>,
+    auth_token: &str,
+    payload: Value,
+    conn_handover: Option<Arc<McpConnectionHandover>>,
 ) -> Result<Response<HttpBody>, DaemonError> {
     if terminal_pane::is_dialog_answer(&payload) {
         terminal_pane::answer(router, auth_token, &payload).await;
@@ -542,11 +576,29 @@ async fn handle_json_rpc_value(
                         payload: lean.find(auth_token, &arguments, &catalog),
                     })
                 }
-                _ => {
-                    router
-                        .dispatch_authenticated_runtime_tool_call(auth_token, tool_name, arguments)
-                        .await
-                }
+                _ => match conn_handover {
+                    Some(connection) => {
+                        handover::CURRENT_MCP_CALL
+                            .scope(
+                                McpCallContext {
+                                    connection,
+                                    json_rpc_id: id.clone().unwrap_or(Value::Null),
+                                    tool_name: tool_name.to_owned(),
+                                },
+                                router.dispatch_authenticated_runtime_tool_call(
+                                    auth_token, tool_name, arguments,
+                                ),
+                            )
+                            .await
+                    }
+                    None => {
+                        router
+                            .dispatch_authenticated_runtime_tool_call(
+                                auth_token, tool_name, arguments,
+                            )
+                            .await
+                    }
+                },
             };
             match result {
                 // Claude Code's `--permission-prompt-tool` contract: the result

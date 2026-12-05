@@ -187,10 +187,18 @@ pub(super) struct CloseInteractionOnDrop {
     pub(super) state: KernelRuntimeState,
     pub(super) session_id: String,
     pub(super) interaction_id: String,
+    pub(super) handed_over: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Drop for CloseInteractionOnDrop {
     fn drop(&mut self) {
+        if self
+            .handed_over
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return;
+        }
         // No-op once the interaction was answered or timed out.
         let _ = self
             .state
@@ -469,6 +477,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: session_id.to_string(),
             interaction_id: interaction_id.clone(),
+            handed_over: None,
         };
         self.wait_for_vault_resolution(
             session_id,

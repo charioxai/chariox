@@ -275,6 +275,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: session_id.to_owned(),
             interaction_id: id.clone(),
+            handed_over: None,
         };
         self.resume_browser_region_cards();
         let state = self.clone();

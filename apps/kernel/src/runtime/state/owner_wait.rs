@@ -66,6 +66,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: wait.room.clone(),
             interaction_id: wait.card_id.clone(),
+            handed_over: None,
         };
         let in_call = wait.in_call.unwrap_or(wait.lifetime).min(wait.lifetime);
         if let Ok(resolution) = tokio::time::timeout(in_call, &mut receiver).await {
