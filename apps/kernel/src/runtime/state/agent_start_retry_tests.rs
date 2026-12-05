@@ -966,3 +966,140 @@ async fn a_mixed_batch_led_by_a_retired_process_match_reports_sibling_budget_exh
         f.notices()
     );
 }
+
+
+impl Fixture {
+    /// Row 619: the child armed a check-in every minute in a turn that then ended. The fire is
+    /// admitted to a turn, and the person cancels the schedule before that turn starts. Returns
+    /// the admitted fire.
+    fn admitted_fire_of_a_cancelled_schedule(&self) -> InboxEvent {
+        let store = &self.runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let Outcome::Task(task) = store
+            .agent_lifecycle(Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: "heartbeat-turn".into(),
+                run: Some("heartbeat-run".into()),
+                now,
+            })
+            .unwrap()
+        else {
+            panic!("task")
+        };
+        let timer: crate::durable_state::agent_lifecycle::AgentWake =
+            serde_json::from_value(serde_json::json!({
+                "id": "heartbeat", "task_id": task.task_id, "room_id": self.room,
+                "agent_id": self.child, "registration_id": "completion-heartbeat",
+                "kind": "timer", "label": "heartbeat", "state": "scheduled", "created_at_ms": now,
+                "verified_at_ms": null, "next_due_ms": now + 60_000, "interval_ms": 60_000,
+                "command": [], "match_text": null, "matched_at_ms": null, "pid": null,
+                "exit_code": null, "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+                "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+                "last_acknowledged_at_ms": null, "alerted_sequence": null
+            }))
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::CreateWake {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                wake: timer,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: "heartbeat-turn".into(),
+                run: "heartbeat-run".into(),
+                has_answer: true,
+                cancelled: false,
+                now: now + 1,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+            .unwrap();
+        let fire = self
+            .child_inbox()
+            .into_iter()
+            .find(|e| e.kind == "timer_fired")
+            .expect("the schedule fired");
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                sequence: fire.sequence,
+                prompt: format!("agent-event-{}-{}", self.child, fire.sequence),
+                target: None,
+                run: None,
+                now: now + 60_001,
+                work: None,
+                through: fire.sequence,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::CancelOwnerWake {
+                id: "heartbeat".into(),
+                room: self.room.clone(),
+                owner: self.owner.clone(),
+            })
+            .unwrap();
+        fire
+    }
+}
+
+/// Review P1 of #1889 (round 4): the person cancelled the child's schedule while its fire was
+/// admitted, and the child's start then failed. The fire is retired, and nothing failed for the
+/// parent waiting on the child: the child is still there for the parent's request.
+#[tokio::test]
+async fn a_refused_start_of_a_retired_fire_fails_no_one_waiting_on_the_agent() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let fire = f.admitted_fire_of_a_cancelled_schedule();
+    let request = f.message("awaiting-the-child", false, true);
+    let refused = crate::error::DaemonError::LocalTransport {
+        operation: "start_agent",
+        message: "the room directory does not exist".into(),
+    };
+    f.runtime
+        .record_refused_inbox_start(&f.room, &f.child, fire.sequence, &refused)
+        .unwrap();
+    assert_eq!(f.state_of(fire.sequence), "expired");
+    assert!(
+        f.replies().is_empty(),
+        "the parent is not told the child is gone: {:?}",
+        f.replies()
+    );
+    assert_eq!(f.state_of(request.sequence), "pending");
+    let parent = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&f.room), Some(&f.parent))
+        .unwrap();
+    assert!(
+        parent[0].obligations.iter().all(|o| o.status != "failed"),
+        "the parent's request stays open: {:?}",
+        parent[0].obligations
+    );
+    assert!(
+        f.notices().iter().all(|n| !n.contains("could not start")),
+        "a retired fire has no retry to announce: {:?}",
+        f.notices()
+    );
+}
+
+/// A busy refusal that retires a cancelled schedule's fire is the end of that fire, not a
+/// delivery the person has to reconcile: the pane gets no receipt notice for it.
+#[tokio::test]
+async fn a_busy_refusal_of_a_retired_fire_says_nothing_in_the_pane() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let fire = f.admitted_fire_of_a_cancelled_schedule();
+    let said = f.notices();
+    f.runtime
+        .record_agent_delivery_receipt(&f.room, &f.child, fire.sequence, "rejected")
+        .unwrap();
+    assert_eq!(f.state_of(fire.sequence), "expired");
+    assert_eq!(f.notices(), said, "no notice for a retired fire");
+}

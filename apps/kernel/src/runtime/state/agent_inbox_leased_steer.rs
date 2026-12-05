@@ -92,6 +92,7 @@ impl KernelRuntimeState {
                     target,
                     run,
                     submit_epoch: 0,
+                    before_send: false,
                     now: crate::session::unix_epoch_ms(),
                 })?;
         }
@@ -257,6 +258,7 @@ impl KernelRuntimeState {
                         target: Some(target),
                         run,
                         submit_epoch: 0,
+                        before_send: false,
                         now: crate::session::unix_epoch_ms(),
                     })?;
                 "accepted"

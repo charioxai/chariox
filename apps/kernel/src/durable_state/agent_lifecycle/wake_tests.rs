@@ -7,6 +7,7 @@ mod open_sources;
 mod owner_wait;
 mod process_match_lifecycle;
 mod stale_waits;
+mod timer_fire_lifecycle;
 mod unwaited_timers;
 mod wakeable_agents;
 struct Fixture {
@@ -1200,6 +1201,7 @@ fn recurring_timer_ack_only_passes_keep_running_after_six_wakes() {
             target: None,
             run: "run".into(),
             submit_epoch: 1,
+            before_send: true,
             now: now + 3,
         });
         f.apply(Operation::Receipt {
@@ -1526,9 +1528,13 @@ fn security_f1_recurring_fire_coalesces_until_handled() {
         now: 181001,
         reader: None,
     });
+    // Row 619: the intervals due while it was queued counted on it; reading it fires nothing
+    // late, and the next fire comes at its own time.
     f.apply(Operation::FireWakes { now: 181002 });
+    assert_eq!(f.wake("recurring").fire_count, 1);
+    assert_eq!(f.wake("recurring").missed_fires, 3);
+    f.apply(Operation::FireWakes { now: 241000 });
     assert_eq!(f.wake("recurring").fire_count, 2);
-    assert_eq!(f.wake("recurring").missed_fires, 2);
 }
 
 #[test]
@@ -2986,9 +2992,13 @@ mod driver_sources {
             now: 181001,
             reader: None,
         });
+        // Row 619: the intervals due while it was queued counted on it; reading it fires nothing
+        // late, and the next fire comes at its own time.
         f.apply(Operation::FireWakes { now: 181002 });
+        assert_eq!(f.wake("recurring").fire_count, 1);
+        assert_eq!(f.wake("recurring").missed_fires, 3);
+        f.apply(Operation::FireWakes { now: 241000 });
         assert_eq!(f.wake("recurring").fire_count, 2);
-        assert_eq!(f.wake("recurring").missed_fires, 2);
     }
 
     #[test]

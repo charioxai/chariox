@@ -885,6 +885,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::ReleaseQueuedMessage { .. }
         | Operation::CancelQueuedMessage { .. }
         | Operation::BindSubmission { .. }
+        | Operation::WithdrawRetiredSend { .. }
         | Operation::Receipt { .. }
         | Operation::StartFailed { .. }
         | Operation::Ack { .. }

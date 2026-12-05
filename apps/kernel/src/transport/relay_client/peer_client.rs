@@ -3,7 +3,7 @@
 use chariox_relay::protocol::canonical_peer_daemon_id;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
@@ -551,6 +551,8 @@ pub(crate) async fn enqueue_peer_request_via_connected_relay_authorized(
             public_key
         }
     };
+    // A request its caller refused at the last check says nothing about the peer's key.
+    let refused = AtomicBool::new(false);
     let waiter = match enqueue_peer_request_to_known_kernel_via_relay_authorized(
         config,
         state,
@@ -558,13 +560,15 @@ pub(crate) async fn enqueue_peer_request_via_connected_relay_authorized(
         &target_public_key,
         request,
         response_timeout,
-        authorize,
+        || authorize().inspect_err(|_| refused.store(true, Ordering::Relaxed)),
     )
     .await
     {
         Ok(waiter) => waiter,
         Err(error) => {
-            state.write().await.forget_peer_public_key(&target_ref);
+            if !refused.load(Ordering::Relaxed) {
+                state.write().await.forget_peer_public_key(&target_ref);
+            }
             return Err(error);
         }
     };

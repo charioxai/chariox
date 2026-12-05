@@ -338,7 +338,8 @@ async fn assert_home_handoff_scenario(
         submit_task
             .await
             .expect("prompt submission task should not panic")
-            .expect("prompt submission should succeed"),
+            .expect("prompt submission should succeed")
+            .expect("the prompt was relayed"),
         "provider-run-recreated-handoff"
     );
     let accepted = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
