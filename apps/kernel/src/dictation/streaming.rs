@@ -41,7 +41,9 @@ pub struct PartialHypothesis {
 
 #[derive(Debug, Clone)]
 struct PartialState {
+    generation: u64,
     last_processed_bytes: u64,
+    window_start_bytes: u64,
     previous_text: String,
     stable_prefix: String,
     language: String,
@@ -74,22 +76,30 @@ impl StreamingPartialTracker {
         &mut self,
         owner: &str,
         upload_id: &str,
+        generation: u64,
         total_bytes: u64,
     ) -> Option<PartialHypothesis> {
-        self.cached_if_fresh_at(owner, upload_id, total_bytes, Instant::now())
+        self.cached_if_fresh_at(owner, upload_id, generation, total_bytes, Instant::now())
     }
 
     pub(crate) fn cached_if_fresh_at(
         &mut self,
         owner: &str,
         upload_id: &str,
+        generation: u64,
         total_bytes: u64,
         now: Instant,
     ) -> Option<PartialHypothesis> {
         self.evict_expired(now);
         let key = (owner.to_string(), upload_id.to_string());
+        let stale = self.entries.get(&key).is_some_and(|entry| {
+            entry.generation != generation || total_bytes < entry.last_processed_bytes
+        });
+        if stale {
+            self.entries.remove(&key);
+        }
         if let Some(entry) = self.entries.get_mut(&key) {
-            let delta = total_bytes.saturating_sub(entry.last_processed_bytes);
+            let delta = total_bytes - entry.last_processed_bytes;
             if delta < MIN_PARTIAL_DELTA_BYTES as u64 {
                 entry.touched = now;
                 return Some(PartialHypothesis {
@@ -112,12 +122,48 @@ impl StreamingPartialTracker {
         None
     }
 
-    /// Records a new partial Whisper result, advances `stable_prefix` via LocalAgreement-2,
-    /// and returns the resulting [`PartialHypothesis`].
+    /// Returns the most recent cached hypothesis for `(owner, upload_id, generation)`
+    /// without enforcing [`MIN_PARTIAL_DELTA_BYTES`], or an empty hypothesis if none exists.
+    pub fn latest(&mut self, owner: &str, upload_id: &str, generation: u64) -> PartialHypothesis {
+        self.latest_at(owner, upload_id, generation, Instant::now())
+    }
+
+    pub(crate) fn latest_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        now: Instant,
+    ) -> PartialHypothesis {
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.touched = now;
+                return PartialHypothesis {
+                    text: entry.previous_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.last_processed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: String::new(),
+            processed_bytes: 0,
+        }
+    }
+
+    /// Records a new partial Whisper result, stitches rolling 30 s windows, advances
+    /// `stable_prefix` via LocalAgreement-2, and returns the resulting [`PartialHypothesis`].
     pub fn record(
         &mut self,
         owner: &str,
         upload_id: &str,
+        generation: u64,
         total_bytes: u64,
         text: &str,
         language: &str,
@@ -125,7 +171,7 @@ impl StreamingPartialTracker {
         self.record_at(
             owner,
             upload_id,
-            total_bytes,
+            (generation, total_bytes),
             text,
             language,
             Instant::now(),
@@ -136,7 +182,7 @@ impl StreamingPartialTracker {
         &mut self,
         owner: &str,
         upload_id: &str,
-        total_bytes: u64,
+        (generation, total_bytes): (u64, u64),
         text: &str,
         language: &str,
         now: Instant,
@@ -144,21 +190,53 @@ impl StreamingPartialTracker {
         self.evict_expired(now);
         let key = (owner.to_string(), upload_id.to_string());
         let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let window_start_bytes = total_bytes.saturating_sub(PARTIAL_WINDOW_BYTES as u64) & !1;
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            let stable_prefix =
-                stabilize_prefix(&entry.previous_text, &normalized, &entry.stable_prefix);
-            entry.last_processed_bytes = total_bytes;
-            entry.previous_text = normalized.clone();
-            entry.stable_prefix = stable_prefix.clone();
-            entry.language = language.to_string();
-            entry.touched = now;
-            return PartialHypothesis {
-                text: normalized,
-                stable_prefix,
-                language: language.to_string(),
-                processed_bytes: total_bytes,
-            };
+            if generation < entry.generation {
+                return PartialHypothesis {
+                    text: entry.previous_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.last_processed_bytes,
+                };
+            }
+            if entry.generation == generation {
+                if total_bytes <= entry.last_processed_bytes {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.previous_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.last_processed_bytes,
+                    };
+                }
+                let raw_full_text = if window_start_bytes == 0 && entry.window_start_bytes == 0 {
+                    normalized
+                } else {
+                    stitch_window_transcript(
+                        &entry.previous_text,
+                        &entry.stable_prefix,
+                        &normalized,
+                    )
+                };
+                let stable_prefix =
+                    stabilize_prefix(&entry.previous_text, &raw_full_text, &entry.stable_prefix);
+                let full_text = ensure_starts_with_stable(&raw_full_text, &stable_prefix);
+                entry.last_processed_bytes = total_bytes;
+                entry.window_start_bytes = window_start_bytes;
+                entry.previous_text = full_text.clone();
+                entry.stable_prefix = stable_prefix.clone();
+                entry.language = language.to_string();
+                entry.touched = now;
+                return PartialHypothesis {
+                    text: full_text,
+                    stable_prefix,
+                    language: language.to_string(),
+                    processed_bytes: total_bytes,
+                };
+            }
+            self.entries.remove(&key);
         }
 
         if self.entries.len() >= MAX_UPLOADS {
@@ -176,7 +254,9 @@ impl StreamingPartialTracker {
         self.entries.insert(
             key,
             PartialState {
+                generation,
                 last_processed_bytes: total_bytes,
+                window_start_bytes,
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
@@ -200,6 +280,115 @@ impl StreamingPartialTracker {
         self.entries
             .retain(|_, state| now.duration_since(state.touched) < UPLOAD_TTL);
     }
+}
+
+/// Aligns a trailing 30 s window transcript against the previously stitched full
+/// transcript using case-insensitive word overlap so committed leading words are
+/// never dropped past [`PARTIAL_WINDOW_BYTES`].
+fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &str) -> String {
+    let prev_words: Vec<&str> = prev_text.split_whitespace().collect();
+    let window_words: Vec<&str> = window_text.split_whitespace().collect();
+    if window_words.is_empty() {
+        return ensure_starts_with_stable(prev_text, stable_prefix);
+    }
+    if prev_words.is_empty() {
+        return ensure_starts_with_stable(window_text, stable_prefix);
+    }
+
+    let prev_lower: Vec<String> = prev_words.iter().map(|w| w.to_lowercase()).collect();
+    let window_lower: Vec<String> = window_words.iter().map(|w| w.to_lowercase()).collect();
+    let stable_lower: Vec<String> = stable_prefix
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+
+    let preserves_stable = |anchor: usize, overlap: usize| -> bool {
+        if stable_lower.is_empty() {
+            return true;
+        }
+        if anchor + window_lower.len() < stable_lower.len() {
+            return false;
+        }
+        for (idx, expected) in stable_lower.iter().enumerate() {
+            let actual = if idx < anchor + overlap {
+                &prev_lower[idx]
+            } else {
+                &window_lower[idx - anchor]
+            };
+            if actual != expected {
+                return false;
+            }
+        }
+        true
+    };
+
+    let max_overlap = prev_lower.len().min(window_lower.len());
+    let mut best_match: Option<(usize, usize)> = None;
+
+    // 1. Prefer the longest exact suffix of prev_words matching a prefix of window_words (>= 2 words).
+    for overlap in (2..=max_overlap).rev() {
+        let anchor = prev_lower.len() - overlap;
+        if prev_lower[anchor..] == window_lower[..overlap] && preserves_stable(anchor, overlap) {
+            best_match = Some((anchor, overlap));
+            break;
+        }
+    }
+
+    // 2. If Whisper revised 1-2 unstable trailing words at the right edge of prev_words,
+    //    align on the longest >= 2-word overlap ending within 2 words of prev_words' tail.
+    if best_match.is_none() && max_overlap >= 2 {
+        'outer: for overlap in (2..=max_overlap).rev() {
+            for anchor in (0..=(prev_lower.len() - overlap)).rev() {
+                let discarded_tail = prev_lower.len() - (anchor + overlap);
+                if discarded_tail > 2 {
+                    break;
+                }
+                if prev_lower[anchor..anchor + overlap] == window_lower[..overlap]
+                    && preserves_stable(anchor, overlap)
+                {
+                    best_match = Some((anchor, overlap));
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to a 1-word exact suffix match if only 1 word overlaps.
+    if best_match.is_none()
+        && prev_lower.last() == window_lower.first()
+        && preserves_stable(prev_lower.len() - 1, 1)
+    {
+        best_match = Some((prev_lower.len() - 1, 1));
+    }
+
+    let (anchor, overlap) = best_match.unwrap_or((prev_words.len(), 0));
+    let mut combined = Vec::with_capacity(anchor + window_words.len());
+    combined.extend_from_slice(&prev_words[..anchor + overlap]);
+    combined.extend_from_slice(&window_words[overlap..]);
+    ensure_starts_with_stable(&combined.join(" "), stable_prefix)
+}
+
+/// Ensures `text` starts case-insensitively with `stable_prefix` on word boundaries.
+fn ensure_starts_with_stable(text: &str, stable_prefix: &str) -> String {
+    let stable_words: Vec<&str> = stable_prefix.split_whitespace().collect();
+    if stable_words.is_empty() {
+        return text.to_string();
+    }
+    let text_words: Vec<&str> = text.split_whitespace().collect();
+    let starts_with_stable = text_words.len() >= stable_words.len()
+        && stable_words
+            .iter()
+            .zip(text_words.iter())
+            .all(|(stable, word)| stable.to_lowercase() == word.to_lowercase());
+    if starts_with_stable {
+        return text.to_string();
+    }
+    let mut combined = Vec::with_capacity(text_words.len().max(stable_words.len()));
+    combined.extend_from_slice(&stable_words);
+    if text_words.len() > stable_words.len() {
+        combined.extend_from_slice(&text_words[stable_words.len()..]);
+    }
+    combined.join(" ")
 }
 
 /// Computes the longest common case-insensitive word prefix between consecutive partial
@@ -284,6 +473,7 @@ pub struct BargeInDetector {
     speaking: bool,
     speech_streak: usize,
     silence_streak: usize,
+    pending_speech_ended: bool,
     pending: Vec<u8>,
 }
 
@@ -314,6 +504,7 @@ impl BargeInDetector {
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
+            pending_speech_ended: false,
             pending: Vec::new(),
         }
     }
@@ -322,6 +513,7 @@ impl BargeInDetector {
         self.speaking = false;
         self.speech_streak = 0;
         self.silence_streak = 0;
+        self.pending_speech_ended = false;
         self.pending.clear();
     }
 
@@ -330,28 +522,57 @@ impl BargeInDetector {
     }
 
     /// Feeds 16 kHz mono signed 16-bit little-endian PCM bytes in any chunk size and
+    /// returns all ordered barge-in transitions (`SpeechOnset`, `SpeechEnded`) observed
+    /// across the completed 20 ms frames in this chunk.
+    pub fn feed_pcm_events(&mut self, pcm_16khz_s16le: &[u8]) -> Vec<BargeInEvent> {
+        self.pending_speech_ended = false;
+        self.step_pcm_events(pcm_16khz_s16le)
+    }
+
+    /// Feeds 16 kHz mono signed 16-bit little-endian PCM bytes in any chunk size and
     /// returns the barge-in state transition observed across the completed 20 ms frames.
+    ///
+    /// If a single chunk triggers both `SpeechOnset` and `SpeechEnded` (ending silent),
+    /// this call returns `SpeechOnset` and defers `SpeechEnded` to the next `feed_pcm`
+    /// call unless speech starts again first.
     pub fn feed_pcm(&mut self, pcm_16khz_s16le: &[u8]) -> BargeInEvent {
-        let mut saw_onset = false;
-        let mut saw_ended = false;
+        let events = self.step_pcm_events(pcm_16khz_s16le);
+        let saw_onset = events.contains(&BargeInEvent::SpeechOnset);
+        let saw_ended = events.contains(&BargeInEvent::SpeechEnded);
+
+        if saw_onset {
+            self.pending_speech_ended = !self.speaking;
+            BargeInEvent::SpeechOnset
+        } else if saw_ended {
+            self.pending_speech_ended = false;
+            BargeInEvent::SpeechEnded
+        } else if self.pending_speech_ended {
+            self.pending_speech_ended = false;
+            BargeInEvent::SpeechEnded
+        } else if self.speaking {
+            BargeInEvent::Speaking
+        } else {
+            BargeInEvent::Silent
+        }
+    }
+
+    fn step_pcm_events(&mut self, pcm_16khz_s16le: &[u8]) -> Vec<BargeInEvent> {
+        let mut events = Vec::new();
         let mut input = pcm_16khz_s16le;
 
         if !self.pending.is_empty() {
             let needed = VAD_FRAME_BYTES - self.pending.len();
             if input.len() < needed {
                 self.pending.extend_from_slice(input);
-                return if self.speaking {
-                    BargeInEvent::Speaking
-                } else {
-                    BargeInEvent::Silent
-                };
+                return events;
             }
             self.pending.extend_from_slice(&input[..needed]);
             input = &input[needed..];
             let frame = std::mem::take(&mut self.pending);
             match self.step_frame(&frame) {
-                BargeInEvent::SpeechOnset => saw_onset = true,
-                BargeInEvent::SpeechEnded => saw_ended = true,
+                transition @ (BargeInEvent::SpeechOnset | BargeInEvent::SpeechEnded) => {
+                    events.push(transition);
+                }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
         }
@@ -359,8 +580,9 @@ impl BargeInDetector {
         let (frames, remainder) = input.as_chunks::<VAD_FRAME_BYTES>();
         for frame in frames {
             match self.step_frame(frame) {
-                BargeInEvent::SpeechOnset => saw_onset = true,
-                BargeInEvent::SpeechEnded => saw_ended = true,
+                transition @ (BargeInEvent::SpeechOnset | BargeInEvent::SpeechEnded) => {
+                    events.push(transition);
+                }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
         }
@@ -368,15 +590,7 @@ impl BargeInDetector {
             self.pending.extend_from_slice(remainder);
         }
 
-        if saw_onset {
-            BargeInEvent::SpeechOnset
-        } else if saw_ended {
-            BargeInEvent::SpeechEnded
-        } else if self.speaking {
-            BargeInEvent::Speaking
-        } else {
-            BargeInEvent::Silent
-        }
+        events
     }
 
     fn step_frame(&mut self, frame: &[u8]) -> BargeInEvent {

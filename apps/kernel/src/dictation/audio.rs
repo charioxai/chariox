@@ -20,12 +20,14 @@ pub(crate) enum AudioError {
 }
 
 struct Upload {
+    generation: u64,
     pcm: Vec<u8>,
     touched: Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct AudioUploads {
+    next_generation: u64,
     uploads: HashMap<(String, String), Upload>,
 }
 
@@ -38,7 +40,17 @@ impl AudioUploads {
         offset: u64,
         pcm_base64: &str,
     ) -> Result<u64, AudioError> {
-        let now = Instant::now();
+        self.append_at(owner, upload_id, offset, pcm_base64, Instant::now())
+    }
+
+    pub(crate) fn append_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        now: Instant,
+    ) -> Result<u64, AudioError> {
         self.uploads
             .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
         if upload_id.is_empty()
@@ -59,33 +71,101 @@ impl AudioUploads {
             return Err(AudioError::InvalidChunk);
         }
         let key = (owner.to_string(), upload_id.to_string());
-        if !self.uploads.contains_key(&key) && self.uploads.len() >= MAX_UPLOADS {
+        if let Some(upload) = self.uploads.get_mut(&key) {
+            if offset != upload.pcm.len() as u64 {
+                return Err(AudioError::OutOfOrder {
+                    held: upload.pcm.len() as u64,
+                });
+            }
+            if upload.pcm.len() + chunk.len() > DICTATION_MAX_AUDIO_BYTES {
+                self.uploads.remove(&key);
+                return Err(AudioError::TooLong);
+            }
+            upload.pcm.extend_from_slice(&chunk);
+            upload.touched = now;
+            return Ok(upload.pcm.len() as u64);
+        }
+        if self.uploads.len() >= MAX_UPLOADS {
             return Err(AudioError::Busy);
         }
-        let upload = self.uploads.entry(key.clone()).or_insert_with(|| Upload {
-            pcm: Vec::new(),
-            touched: now,
-        });
-        if offset != upload.pcm.len() as u64 {
-            return Err(AudioError::OutOfOrder {
-                held: upload.pcm.len() as u64,
-            });
+        if offset != 0 {
+            return Err(AudioError::OutOfOrder { held: 0 });
         }
-        if upload.pcm.len() + chunk.len() > DICTATION_MAX_AUDIO_BYTES {
-            self.uploads.remove(&key);
+        if chunk.len() > DICTATION_MAX_AUDIO_BYTES {
             return Err(AudioError::TooLong);
         }
-        upload.pcm.extend_from_slice(&chunk);
+        self.next_generation += 1;
+        let len = chunk.len() as u64;
+        self.uploads.insert(
+            key,
+            Upload {
+                generation: self.next_generation,
+                pcm: chunk,
+                touched: now,
+            },
+        );
+        Ok(len)
+    }
+
+    /// Evicts expired uploads, refreshes this upload's timestamp, and returns its
+    /// `(generation, total_bytes)` metadata without cloning PCM bytes.
+    pub(crate) fn meta(&mut self, owner: &str, upload_id: &str) -> Option<(u64, usize)> {
+        self.meta_at(owner, upload_id, Instant::now())
+    }
+
+    pub(crate) fn meta_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        now: Instant,
+    ) -> Option<(u64, usize)> {
+        self.uploads
+            .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
+        let upload = self
+            .uploads
+            .get_mut(&(owner.to_string(), upload_id.to_string()))?;
         upload.touched = now;
-        Ok(upload.pcm.len() as u64)
+        Some((upload.generation, upload.pcm.len()))
+    }
+
+    /// Evicts expired uploads, refreshes this upload's timestamp, and clones only the
+    /// trailing `<= max_bytes` PCM slice on a 2-byte sample boundary.
+    pub(crate) fn snapshot_window(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        max_bytes: usize,
+    ) -> Option<(u64, usize, Vec<u8>)> {
+        self.snapshot_window_at(owner, upload_id, max_bytes, Instant::now())
+    }
+
+    pub(crate) fn snapshot_window_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        max_bytes: usize,
+        now: Instant,
+    ) -> Option<(u64, usize, Vec<u8>)> {
+        self.uploads
+            .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
+        let upload = self
+            .uploads
+            .get_mut(&(owner.to_string(), upload_id.to_string()))?;
+        upload.touched = now;
+        let total_bytes = upload.pcm.len();
+        let bounded = max_bytes & !1;
+        let start = total_bytes.saturating_sub(bounded) & !1;
+        Some((upload.generation, total_bytes, upload.pcm[start..].to_vec()))
     }
 
     /// Evicts expired uploads, refreshes this upload's timestamp, and clones its held
     /// PCM bytes without consuming the upload.
+    #[cfg(test)]
     pub(crate) fn snapshot(&mut self, owner: &str, upload_id: &str) -> Result<Vec<u8>, AudioError> {
         self.snapshot_at(owner, upload_id, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot_at(
         &mut self,
         owner: &str,
@@ -100,11 +180,6 @@ impl AudioUploads {
             .ok_or(AudioError::Unknown)?;
         upload.touched = now;
         Ok(upload.pcm.clone())
-    }
-
-    pub(crate) fn contains(&self, owner: &str, upload_id: &str) -> bool {
-        self.uploads
-            .contains_key(&(owner.to_string(), upload_id.to_string()))
     }
 
     pub(crate) fn take(&mut self, owner: &str, upload_id: &str) -> Result<Vec<u8>, AudioError> {
