@@ -310,9 +310,9 @@ async function confirmationReference(host, scope, command) {
 // waiting for it on the new page (the person's step goes on across navigations); a verification
 // never rebinds: its proof belongs to one document.
 async function rebindCardRegion(host, command, scope, key) {
-  if (popupOpenerLost(host, command.tab_id)) return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
   if (!key || command.verification !== undefined || command.app_confirmation === true || command.release === true) throw new UserDomainRefusal('stale_reference');
   if (command.done_text !== undefined && (typeof command.done_text !== 'string' || !command.done_text.trim() || command.done_text.length > 200)) throw new UserDomainRefusal('stale_reference');
+  if (popupOpenerLost(host, command.tab_id)) return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
   const tab = await host.displayTarget({ tab_id: command.tab_id, generation: host.generation });
   const connection = await host.browser.ensureConnection();
   const sessionId = await host.browser.ensureTargetSession(connection, tab.target_id);
@@ -362,8 +362,9 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
   // Row 691: if this card was open on the opener of a popup that lost window.opener on cold restart,
   // interrupt the card plainly so the person/agent restarts the sign-in instead of following a dead popup.
   if (command.generation !== undefined && command.generation !== host.generation) {
-    if (command.app_confirmation !== true && host.interruptedPopupForOpener?.(command.tab_id)) {
+    if (command.app_confirmation !== true && host.interruptedPopupForOpener?.(command.tab_id, { generation: command.generation })) {
       if (anchor?.verification?.receipt?.result === 'accepted') return completion();
+      host.acknowledgeInterruptedOpener?.(command.tab_id);
       return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
     }
     return gone('Browser restarted');
