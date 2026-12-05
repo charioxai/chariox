@@ -19,7 +19,12 @@ use zeroize::Zeroizing;
 fn confirmation_input_pagination_preserves_multibyte_utf8_boundaries() {
     let store = AppConfirmationInputStore::default();
     let payload = "héllo 🌍 — ".repeat(200);
-    let _guard = store.insert("int-1".into(), "alice".into(), "sess-1".into(), payload.clone());
+    let _guard = store.insert(
+        "int-1".into(),
+        "alice".into(),
+        "sess-1".into(),
+        payload.clone(),
+    );
     let stored = store.get("int-1").unwrap();
     let mut rebuilt = String::new();
     let mut offset = 0u64;
@@ -44,15 +49,15 @@ fn tcp_policy_blocks_ssrf_and_unlisted_ports() {
         require_tls: true,
         allow_start_tls: true,
     };
-    let policy = AppTcpPolicy::with_test_tls(
-        access,
-        super::policy::build_tls_config().unwrap(),
-        false,
-    );
+    let policy =
+        AppTcpPolicy::with_test_tls(access, super::policy::build_tls_config().unwrap(), false);
     assert!(policy.check_port(993).is_ok());
     assert_eq!(policy.check_port(22).unwrap_err().0, "PORT_NOT_ALLOWED");
     assert_eq!(
-        policy.check_ip("127.0.0.1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        policy
+            .check_ip("127.0.0.1".parse::<IpAddr>().unwrap())
+            .unwrap_err()
+            .0,
         "HOST_BLOCKED"
     );
     assert_eq!(
@@ -80,17 +85,28 @@ fn tcp_policy_blocks_ssrf_and_unlisted_ports() {
         );
     }
     assert_eq!(
-        policy.check_ip("10.0.0.1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        policy
+            .check_ip("10.0.0.1".parse::<IpAddr>().unwrap())
+            .unwrap_err()
+            .0,
         "HOST_BLOCKED"
     );
     assert_eq!(
-        policy.check_ip("fc00::1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        policy
+            .check_ip("fc00::1".parse::<IpAddr>().unwrap())
+            .unwrap_err()
+            .0,
         "HOST_BLOCKED"
     );
-    assert!(policy.check_ip("93.184.216.34".parse::<IpAddr>().unwrap()).is_ok());
+    assert!(policy
+        .check_ip("93.184.216.34".parse::<IpAddr>().unwrap())
+        .is_ok());
     assert!(policy.check_srv_prefix("_imaps._tcp.example.com").is_ok());
     assert_eq!(
-        policy.check_srv_prefix("_ldap._tcp.example.com").unwrap_err().0,
+        policy
+            .check_srv_prefix("_ldap._tcp.example.com")
+            .unwrap_err()
+            .0,
         "DNS_SRV_FORBIDDEN"
     );
 }
@@ -120,8 +136,8 @@ async fn generic_secret_placeholder_substitution_and_read_scrubbing() {
     // 2. SASL PLAIN base64 substitution
     let ph_plain = base64::engine::general_purpose::STANDARD
         .encode(format!("\0{user}\0{placeholder}").as_bytes());
-    let expected_plain = base64::engine::general_purpose::STANDARD
-        .encode(format!("\0{user}\0{secret}").as_bytes());
+    let expected_plain =
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{secret}").as_bytes());
     let sub_plain = stream.substitute_outbound(format!("AUTH PLAIN {ph_plain}\r\n").as_bytes());
     assert_eq!(
         String::from_utf8_lossy(&sub_plain),
@@ -169,27 +185,52 @@ fn generate_localhost_tls(dir: &Path) -> (Arc<ServerConfig>, Arc<ClientConfig>) 
         assert!(status.success(), "openssl failed for args: {args:?}");
     };
     run_openssl(&[
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", ca_key.to_str().unwrap(),
-        "-out", ca_cert.to_str().unwrap(),
-        "-days", "1", "-subj", "/CN=Chariox Test CA",
-        "-addext", "basicConstraints=critical,CA:TRUE",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Chariox Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
     ]);
     run_openssl(&[
-        "req", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", leaf_key.to_str().unwrap(),
-        "-out", leaf_csr.to_str().unwrap(),
-        "-subj", "/CN=localhost",
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        leaf_key.to_str().unwrap(),
+        "-out",
+        leaf_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=localhost",
     ]);
     run_openssl(&[
-        "x509", "-req", "-in", leaf_csr.to_str().unwrap(),
-        "-CA", ca_cert.to_str().unwrap(),
-        "-CAkey", ca_key.to_str().unwrap(),
+        "x509",
+        "-req",
+        "-in",
+        leaf_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
         "-CAcreateserial",
-        "-out", leaf_cert.to_str().unwrap(),
-        "-days", "1",
-        "-extfile", leaf_ext.to_str().unwrap(),
+        "-out",
+        leaf_cert.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        leaf_ext.to_str().unwrap(),
     ]);
 
     let ca_pem = std::fs::read_to_string(&ca_cert).unwrap();
@@ -202,7 +243,10 @@ fn generate_localhost_tls(dir: &Path) -> (Arc<ServerConfig>, Arc<ClientConfig>) 
     let server_cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(cert_der), CertificateDer::from(ca_der.clone())],
+            vec![
+                CertificateDer::from(cert_der),
+                CertificateDer::from(ca_der.clone()),
+            ],
             PrivateKeyDer::Pkcs8(key_der.into()),
         )
         .unwrap();
@@ -358,22 +402,24 @@ async fn cancelled_tcp_read_releases_lock_and_does_not_swallow_post_starttls_rep
         StreamTransport::Plain(io),
     );
     // Read banner, send STARTTLS, read 220 go.
-    let _ = stream.read_some(128, std::time::Duration::from_secs(3)).await.unwrap();
+    let _ = stream
+        .read_some(128, std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
     stream.write_all(b"STARTTLS\r\n").await.unwrap();
-    let _ = stream.read_some(128, std::time::Duration::from_secs(3)).await.unwrap();
+    let _ = stream
+        .read_some(128, std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
 
     // Start an in-flight read (20 s timeout) just like BrokerSocket, then cancel it before upgrade_tls.
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let read_stream = Arc::clone(&stream);
     let inflight = tokio::spawn(async move {
         read_stream
-            .read_some_cancellable(
-                128,
-                std::time::Duration::from_secs(20),
-                async move {
-                    let _ = cancel_rx.await;
-                },
-            )
+            .read_some_cancellable(128, std::time::Duration::from_secs(20), async move {
+                let _ = cancel_rx.await;
+            })
             .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -429,7 +475,10 @@ async fn starttls_fails_closed_when_plaintext_is_buffered_before_upgrade() {
         StreamTransport::Plain(io),
     );
     // Read only the first 8 bytes ("220 go\r\n"), leaving "250 INJECTED\r\n" buffered.
-    let _ = stream.read_some(8, std::time::Duration::from_secs(3)).await.unwrap();
+    let _ = stream
+        .read_some(8, std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
     let err = stream
         .upgrade_tls(
             client_cfg,
@@ -460,12 +509,18 @@ async fn fence_account_streams_clears_substitutions_and_aborts_live_stream() {
         StreamTransport::Plain(io),
     );
     stream.bind_account_secret("__PH_FENCE__", "TopSecret99", Some("alice"));
-    assert_eq!(stream.substitute_outbound(b"__PH_FENCE__").as_slice(), b"TopSecret99");
+    assert_eq!(
+        stream.substitute_outbound(b"__PH_FENCE__").as_slice(),
+        b"TopSecret99"
+    );
     super::register_account_stream("alice-owner", "inst-mail", "work", &stream);
 
     super::fence_account_streams("alice-owner", "inst-mail", "work");
     // Substitution pairs cleared immediately: placeholder is no longer substituted.
-    assert_eq!(stream.substitute_outbound(b"__PH_FENCE__").as_slice(), b"__PH_FENCE__");
+    assert_eq!(
+        stream.substitute_outbound(b"__PH_FENCE__").as_slice(),
+        b"__PH_FENCE__"
+    );
     // Live read fails closed with STREAM_CLOSED.
     let err = stream
         .read_some(64, std::time::Duration::from_secs(2))

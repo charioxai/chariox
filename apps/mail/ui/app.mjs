@@ -347,7 +347,18 @@ el('btn-setup-discover').onclick = async () => {
   el('setup-result').textContent = 'Discovering…';
   try {
     const res = await callBackend('mail_setup_discover', { email });
-    el('setup-result').textContent = JSON.stringify(res, null, 2);
+    const lines = [];
+    if (res?.imap?.host && res?.smtp?.host) {
+      const acctSlug = email.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
+      lines.push(`Discovered IMAP ${res.imap.host}:${res.imap.port} & SMTP ${res.smtp.host}:${res.smtp.port}.`);
+      lines.push('Bind your Vault app-password entry with:');
+      lines.push(
+        `/app account grant <mail-installation-id> ${acctSlug} mail-secret <vault-entry-id> --allow write --auth-kind secret --tcp-endpoint ${res.imap.host}:${res.imap.port} --tcp-endpoint ${res.smtp.host}:${res.smtp.port}`,
+      );
+      lines.push('');
+    }
+    lines.push(JSON.stringify(res, null, 2));
+    el('setup-result').textContent = lines.join('\n');
   } catch (err) {
     el('setup-result').textContent = err?.message || 'Discovery failed';
   }

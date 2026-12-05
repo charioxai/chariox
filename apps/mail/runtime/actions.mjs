@@ -840,7 +840,6 @@ export class MailActions {
   mailFlag({ messageIds, read, starred }) {
     let updated = 0;
     const undoToken = `undo-${randomUUID().slice(0, 12)}`;
-    const inverseItems = [];
     const byFolder = new Map();
 
     for (const id of messageIds) {
@@ -865,7 +864,6 @@ export class MailActions {
         removeFlags.push('\\Flagged');
       }
       this.db.updateMessageFlags(msg.id, [...next]);
-      inverseItems.push({ messageId: msg.id, flags: prevFlags });
       const key = `${msg.accountId}::${msg.folder}`;
       if (!byFolder.has(key)) {
         const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
@@ -879,22 +877,25 @@ export class MailActions {
           pendingMessageIds: [],
           addFlags,
           removeFlags,
+          inverseItems: [],
         });
       }
+      const batch = byFolder.get(key);
+      batch.inverseItems.push({ messageId: msg.id, flags: prevFlags });
       if (Number(msg.uid) > 0) {
-        byFolder.get(key).uids.push(msg.uid);
+        batch.uids.push(msg.uid);
       } else {
-        byFolder.get(key).pendingMessageIds.push(msg.id);
+        batch.pendingMessageIds.push(msg.id);
       }
       updated += 1;
     }
 
-    for (const batch of byFolder.values()) {
+    for (const { inverseItems, ...payload } of byFolder.values()) {
       this.db.recordPendingOp({
         id: `op-${randomUUID().slice(0, 12)}`,
-        accountId: batch.accountId,
+        accountId: payload.accountId,
         opType: 'flag',
-        payload: batch,
+        payload,
         inverse: { opType: 'restore_flags', items: inverseItems },
         undoToken,
       });
@@ -908,7 +909,6 @@ export class MailActions {
     const undoToken = `undo-${randomUUID().slice(0, 12)}`;
     const addLabels = [...new Set((add ?? []).map((l) => String(l).trim()).filter(Boolean))];
     const removeLabels = [...new Set((remove ?? []).map((l) => String(l).trim()).filter(Boolean))];
-    const inverseItems = [];
     const byFolder = new Map();
 
     for (const id of messageIds) {
@@ -919,7 +919,6 @@ export class MailActions {
       for (const l of addLabels) set.add(l);
       for (const l of removeLabels) set.delete(l);
       this.db.updateMessageLabels(msg.id, [...set]);
-      inverseItems.push({ messageId: msg.id, labels: prevLabels });
       const key = `${msg.accountId}::${msg.folder}`;
       if (!byFolder.has(key)) {
         const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
@@ -933,23 +932,26 @@ export class MailActions {
           pendingMessageIds: [],
           addLabels,
           removeLabels,
+          inverseItems: [],
         });
       }
+      const batch = byFolder.get(key);
+      batch.inverseItems.push({ messageId: msg.id, labels: prevLabels });
       if (Number(msg.uid) > 0) {
-        byFolder.get(key).uids.push(msg.uid);
+        batch.uids.push(msg.uid);
       } else {
-        byFolder.get(key).pendingMessageIds.push(msg.id);
+        batch.pendingMessageIds.push(msg.id);
       }
       updated += 1;
     }
 
-    for (const batch of byFolder.values()) {
-      if (batch.addLabels.length === 0 && batch.removeLabels.length === 0) continue;
+    for (const { inverseItems, ...payload } of byFolder.values()) {
+      if (payload.addLabels.length === 0 && payload.removeLabels.length === 0) continue;
       this.db.recordPendingOp({
         id: `op-${randomUUID().slice(0, 12)}`,
-        accountId: batch.accountId,
+        accountId: payload.accountId,
         opType: 'label',
-        payload: batch,
+        payload,
         inverse: { opType: 'restore_labels', items: inverseItems },
         undoToken,
       });
@@ -1086,15 +1088,15 @@ export class MailActions {
           if (withMappedUid.length === 0) {
             return { undone: false, reason: 'UNDO_UID_UNAVAILABLE' };
           }
-          // Only reverse rows that are still in this move's target folder with either a temporary
-          // UID or the exact destination UID recorded from COPYUID — never touch relocated rows.
+          // Only reverse rows that are still in this move's target folder with the exact
+          // destination UID recorded from COPYUID — never touch relocated or newly-moved rows.
           const reversibleIds = [];
           for (const mid of withMappedUid) {
             const cur = this.db.getMessageById(mid);
             if (!cur) continue;
             if (targetFolderId && cur.folderId !== targetFolderId) continue;
             const expectedUid = Number(movedUids[mid]);
-            if (Number(cur.uid) > 0 && Number(cur.uid) !== expectedUid) continue;
+            if (Number(cur.uid) !== expectedUid) continue;
             reversibleIds.push(mid);
           }
           if (reversibleIds.length === 0) {
@@ -1103,14 +1105,6 @@ export class MailActions {
           // Atomically retire this completed op so the same undo token can never fire twice.
           if (!this.db.markPendingOpUndone(curOp.id)) {
             continue;
-          }
-          for (const mid of reversibleIds) {
-            const cur = this.db.getMessageById(mid);
-            if (cur && (!targetFolderId || cur.folderId === targetFolderId) && !(Number(cur.uid) > 0)) {
-              this.db.db
-                .prepare('UPDATE messages SET uid = ? WHERE id = ? AND folder_id = ? AND uid <= 0')
-                .run(Number(movedUids[mid]), mid, cur.folderId);
-            }
           }
           this.mailMove({
             messageIds: reversibleIds,

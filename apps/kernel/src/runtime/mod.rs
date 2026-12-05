@@ -54,8 +54,6 @@ pub(crate) mod app_wake_pump;
 pub(crate) mod app_worker;
 mod app_workspace_broker;
 pub(crate) mod bounded_process;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub(crate) mod builtin_apps;
 pub(crate) mod browser_artifact;
 pub(crate) mod browser_controller_action;
 pub(crate) mod browser_controller_app_view;
@@ -69,6 +67,8 @@ pub(crate) mod browser_controller_snapshot;
 pub(crate) mod browser_controller_tab;
 pub(crate) mod browser_import_admission;
 pub(crate) mod browser_import_payload;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod builtin_apps;
 pub mod capability_executor;
 pub(crate) mod capability_registry;
 pub(crate) mod card_action;

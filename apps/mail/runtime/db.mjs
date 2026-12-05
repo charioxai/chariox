@@ -1247,6 +1247,20 @@ export class MailDatabase {
     this.db.prepare('UPDATE pending_ops SET inverse_json = ? WHERE id = ?').run(JSON.stringify(inverse), id);
   }
 
+  requeuePendingOpWithPayload(id, payload) {
+    this.db
+      .prepare(
+        "UPDATE pending_ops SET payload_json = ?, status = 'pending' WHERE id = ? AND status = 'running'",
+      )
+      .run(JSON.stringify(payload), id);
+  }
+
+  markPendingOpUndoCompleted(id) {
+    this.db
+      .prepare("UPDATE pending_ops SET status = 'undone' WHERE id = ? AND status = 'undo_requested'")
+      .run(id);
+  }
+
   markPendingOpDone(id) {
     this.db
       .prepare("UPDATE pending_ops SET status = 'done' WHERE id = ? AND status IN ('pending', 'running', 'undo_requested')")

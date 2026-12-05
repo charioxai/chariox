@@ -453,7 +453,8 @@ impl RuntimeSecretService {
                 let allowed = credential.allowed_hosts.iter().any(|pattern| {
                     let pattern = pattern.trim().to_ascii_lowercase();
                     if let Some(suffix) = pattern.strip_prefix("*.") {
-                        normalized.ends_with(&format!(".{suffix}")) && normalized.len() > suffix.len() + 1
+                        normalized.ends_with(&format!(".{suffix}"))
+                            && normalized.len() > suffix.len() + 1
                     } else {
                         normalized == pattern
                     }

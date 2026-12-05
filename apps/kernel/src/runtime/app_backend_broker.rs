@@ -192,7 +192,13 @@ fn build(
             data.clone(),
             fence.clone(),
         ),
-        files: AppFilesBroker::new(store.clone(), owner.clone(), catalog.clone(), admission, data),
+        files: AppFilesBroker::new(
+            store.clone(),
+            owner.clone(),
+            catalog.clone(),
+            admission,
+            data,
+        ),
         publish_store: store,
         publish_owner: owner,
         publish_installation: catalog.installation_id().to_owned(),
@@ -307,7 +313,6 @@ async fn publish_outgoing_event(
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Params {
         event_name: String,
-        #[allow(dead_code)]
         event_version: u32,
         occurrence_id: String,
         occurred_at_ms: u64,
@@ -318,6 +323,13 @@ async fn publish_outgoing_event(
         message: "Invalid events.publish parameters".into(),
         retryable: Some(false),
     })?;
+    if params.event_version == 0 {
+        return Err(RemoteError {
+            code: "INVALID_ARGUMENT".into(),
+            message: "Invalid events.publish eventVersion".into(),
+            retryable: Some(false),
+        });
+    }
     let valid_id = {
         let mut parts = params.occurrence_id.split('.');
         let p0 = parts.next();
@@ -326,7 +338,9 @@ async fn publish_outgoing_event(
         p0 == Some("evt1")
             && p1 == Some(params.occurred_at_ms.to_string().as_str())
             && p2.is_some_and(|h| {
-                h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             && parts.next().is_none()
             && params.occurrence_id.len() <= 87

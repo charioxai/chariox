@@ -52,9 +52,7 @@ impl KernelRuntimeState {
         installation: String,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
-        let capabilities = self
-            .app_account_capabilities(&owner, &installation)
-            .await;
+        let capabilities = self.app_account_capabilities(&owner, &installation).await;
         let destinations = capabilities.as_ref().map(|caps| {
             caps.network
                 .iter()
@@ -155,13 +153,11 @@ impl KernelRuntimeState {
                     binding,
                 })
             }
-            LocalDaemonRequest::RevokeAppAccount(request) => {
-                Some(AccountCommand::Revoke {
-                    owner: owner.clone(),
-                    installation: installation.clone(),
-                    account: request.account,
-                })
-            }
+            LocalDaemonRequest::RevokeAppAccount(request) => Some(AccountCommand::Revoke {
+                owner: owner.clone(),
+                installation: installation.clone(),
+                account: request.account,
+            }),
             LocalDaemonRequest::ListAppAccounts(_) => None,
             _ => return Err(AppRequestErrorCode::InvalidRequest),
         };

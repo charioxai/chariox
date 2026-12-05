@@ -166,13 +166,20 @@ impl KernelRuntimeState {
             else {
                 return Some(failed(AppRequestErrorCode::NotFound));
             };
-            let authorized = self.owned.session_store.get_session(&stored.session_id).map_or_else(
-                |_| caller == stored.owner,
-                |session| {
-                    self.owned
-                        .acts_for_owner_in(session.owner_user_id(), &caller, &stored.owner)
-                },
-            );
+            let authorized = self
+                .owned
+                .session_store
+                .get_session(&stored.session_id)
+                .map_or_else(
+                    |_| caller == stored.owner,
+                    |session| {
+                        self.owned.acts_for_owner_in(
+                            session.owner_user_id(),
+                            &caller,
+                            &stored.owner,
+                        )
+                    },
+                );
             if !authorized {
                 return Some(failed(AppRequestErrorCode::Unauthorized));
             }
