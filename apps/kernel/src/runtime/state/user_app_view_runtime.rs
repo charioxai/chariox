@@ -1,4 +1,4 @@
-//! Owner-scoped native and kernel-browser views over shared request transport.
+//! Owner-scoped native user-domain App views over shared request transport.
 use super::{
     app_view_runtime::{origin_label, view_assets},
     KernelRuntimeState,
@@ -12,7 +12,7 @@ use crate::{
 };
 
 impl KernelRuntimeState {
-    // MD-APP/MD-4: choose the lane before allocating its browser/approval futures.
+    // MD-APP/MD-4: choose the lane before allocating its approval futures.
     pub(crate) fn execute_user_app_view_request<'a>(
         &'a self,
         command: &'a KernelCommand,
@@ -127,7 +127,7 @@ impl KernelRuntimeState {
                 if instances.get(owner, &request.view_id).is_none() {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
-                self.close_user_app_view(owner, &request.view_id).await;
+                self.close_user_app_view(owner, &request.view_id);
                 Ok(LocalDaemonResponse::UserAppViewClosed {
                     view_id: request.view_id.clone(),
                 })
@@ -136,13 +136,11 @@ impl KernelRuntimeState {
                 let Some((binding, view)) = instances.get(owner, &request.view_id) else {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 };
-                let (current, frontend) = match self
-                    .user_app_frontend(owner, &binding.installation, false)
-                    .await
-                {
-                    Ok(view) => view,
-                    Err(code) => return Ok(failed(code)),
-                };
+                let (current, frontend) =
+                    match self.user_app_frontend(owner, &binding.installation).await {
+                        Ok(view) => view,
+                        Err(code) => return Ok(failed(code)),
+                    };
                 if current.generation != binding.generation
                     || instances.get(owner, &request.view_id).is_none()
                 {
@@ -468,117 +466,76 @@ impl KernelRuntimeState {
         Ok(response)
     }
 
-    /// Open an instance of the installation's active release, optionally as a
-    /// Tab of the owner's kernel browser. Shared by Open and App Tab restore.
+    pub(super) fn close_user_app_view(&self, owner: &str, id: &str) {
+        let installation = self
+            .app_control()
+            .user_views()
+            .get(owner, id)
+            .map(|(binding, _)| binding.installation);
+        if let Some(installation_id) = installation.as_deref() {
+            if let Some(handoff) = self.app_control().handoff_handle().get_existing() {
+                let _ = handoff.unregister_open_view(owner, installation_id, id);
+            }
+        }
+        self.app_control().user_views().close(owner, id);
+        if let Some(installation) = installation {
+            self.app_control()
+                .client_view_vault()
+                .close_view(owner, &installation, id, true);
+        }
+        self.app_control().views().forget_session(id);
+        self.app_control().views().keep_pumping(id);
+    }
+
+    /// Open a client-rendered instance of the installation's active release.
     pub(super) async fn open_user_app_view(
         &self,
         owner: &str,
         installation: &str,
-        host: Option<UserAppViewHost>,
-    ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
-        self.open_user_app_view_selected(owner, installation, host, false)
-            .await
-    }
-
-    pub(super) async fn restore_user_app_view(
-        &self,
-        owner: &str,
-        installation: &str,
-    ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
-        self.open_user_app_view_selected(
-            owner,
-            installation,
-            Some(UserAppViewHost::KernelBrowser),
-            true,
-        )
-        .await
-    }
-
-    async fn open_user_app_view_selected(
-        &self,
-        owner: &str,
-        installation: &str,
-        host: Option<UserAppViewHost>,
-        restoring: bool,
+        _host: Option<UserAppViewHost>,
     ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
         let instances = self.app_control().user_views();
-        let _opening = if host == Some(UserAppViewHost::KernelBrowser) {
-            let opening = instances.opening(owner).await;
-            self.seed_user_app_tabs(owner);
-            Some(opening)
-        } else {
-            None
-        };
-        // An explicit Open that held the guard first already settled this restore.
-        if restoring
-            && !instances
-                .restore_batch(owner)
-                .iter()
-                .any(|a| a == installation)
-        {
-            return Ok(Err(AppRequestErrorCode::Conflict));
-        }
-        // Only the kernel browser is handed the files, inside the kernel: a reply never carries them.
-        let with_files = host == Some(UserAppViewHost::KernelBrowser);
-        let (binding, frontend, mut view) = loop {
-            let (binding, frontend) = match self
-                .user_app_frontend(owner, installation, with_files)
-                .await
-            {
+        let (binding, frontend, view) = loop {
+            let (binding, frontend) = match self.user_app_frontend(owner, installation).await {
                 Ok(view) => view,
                 Err(code) => return Ok(Err(code)),
             };
-            if host == Some(UserAppViewHost::KernelBrowser) && !restoring {
-                if let Some(view) =
-                    Box::pin(self.focus_user_app_browser(owner, &binding, &frontend)).await
-                {
-                    return Ok(Ok((view, without_files(frontend))));
-                }
-            }
-            let native_handoff = if host != Some(UserAppViewHost::KernelBrowser) {
-                let handoff = match self.app_control().handoff_handle().get_or_reopen() {
-                    Ok(handoff) => handoff,
-                    Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)),
-                };
-                if handoff
-                    .register_installation(owner, installation, binding.generation)
-                    .is_err()
-                {
-                    return Ok(Err(AppRequestErrorCode::StorageUnavailable));
-                }
-                match handoff.check_open_admission(owner, installation) {
-                    Ok(crate::runtime::client_app_view_handoff::OpenGate::Held {
-                        waiter, ..
-                    }) => {
-                        if waiter.wait().await.is_err() {
-                            return Ok(Err(AppRequestErrorCode::StorageUnavailable));
-                        }
-                        continue;
-                    }
-                    Ok(crate::runtime::client_app_view_handoff::OpenGate::Allowed { .. }) => {
-                        Some(handoff)
-                    }
-                    Err(err) => return Ok(Err(map_handoff_error(err))),
-                }
-            } else {
-                None
+            let handoff = match self.app_control().handoff_handle().get_or_reopen() {
+                Ok(handoff) => handoff,
+                Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)),
             };
+            if handoff
+                .register_installation(owner, installation, binding.generation)
+                .is_err()
+            {
+                return Ok(Err(AppRequestErrorCode::StorageUnavailable));
+            }
+            match handoff.check_open_admission(owner, installation) {
+                Ok(crate::runtime::client_app_view_handoff::OpenGate::Held {
+                    waiter, ..
+                }) => {
+                    if waiter.wait().await.is_err() {
+                        return Ok(Err(AppRequestErrorCode::StorageUnavailable));
+                    }
+                    continue;
+                }
+                Ok(crate::runtime::client_app_view_handoff::OpenGate::Allowed { .. }) => {}
+                Err(err) => return Ok(Err(map_handoff_error(err))),
+            }
             let view =
                 match instances.open(owner, binding.clone(), &origin_label(owner, installation)) {
                     Ok(view) => view,
                     Err(code) => return Ok(Err(code)),
                 };
-            if let Some(handoff) = native_handoff {
-                match handoff.register_open_view(owner, installation, &view.view_id) {
-                    Ok(_) => {}
-                    Err(crate::runtime::client_app_view_handoff::HandoffError::Conflict(_)) => {
-                        instances.close(owner, &view.view_id);
-                        continue;
-                    }
-                    Err(err) => {
-                        instances.close(owner, &view.view_id);
-                        return Ok(Err(map_handoff_error(err)));
-                    }
+            match handoff.register_open_view(owner, installation, &view.view_id) {
+                Ok(_) => {}
+                Err(crate::runtime::client_app_view_handoff::HandoffError::Conflict(_)) => {
+                    instances.close(owner, &view.view_id);
+                    continue;
+                }
+                Err(err) => {
+                    instances.close(owner, &view.view_id);
+                    return Ok(Err(map_handoff_error(err)));
                 }
             }
             break (binding, frontend, view);
@@ -586,32 +543,17 @@ impl KernelRuntimeState {
         self.app_control()
             .views()
             .register(&view.view_id, &view.view_id, binding.clone());
-        if host != Some(UserAppViewHost::KernelBrowser) {
-            instances.lease(owner, &view.view_id, Instant::now());
-            let state = self.clone();
-            let (owner, id) = (owner.to_owned(), view.view_id.clone());
-            tokio::spawn(async move { state.close_user_app_view_at_lapse(&owner, &id).await });
-        }
-        if host == Some(UserAppViewHost::KernelBrowser) {
-            match self
-                .open_user_app_browser(owner, &view, &frontend, restoring)
-                .await
-            {
-                Ok(opened) => view = opened,
-                Err(error) => {
-                    self.forget_user_app_view(owner, &view.view_id);
-                    return Err(error);
-                }
-            }
-        }
-        // Uninstall/update can commit while assets are read or the host opens.
+        instances.lease(owner, &view.view_id, Instant::now());
+        let state = self.clone();
+        let (lease_owner, id) = (owner.to_owned(), view.view_id.clone());
+        tokio::spawn(async move { state.close_user_app_view_at_lapse(&lease_owner, &id).await });
+        // Uninstall/update can commit while assets are read.
         if !self
             .user_app_generation_live(owner, installation, binding.generation)
             .await
             || instances.get(owner, &view.view_id).is_none()
         {
-            self.retire_user_app_browser(owner, &view.view_id, restoring)
-                .await;
+            self.close_user_app_view(owner, &view.view_id);
             return Ok(Err(AppRequestErrorCode::Conflict));
         }
         Ok(Ok((view, without_files(frontend))))
@@ -626,7 +568,7 @@ impl KernelRuntimeState {
                 .lease_deadline(id)
                 .is_some_and(|renewed| renewed <= Instant::now())
             {
-                self.close_user_app_view(owner, id).await;
+                self.close_user_app_view(owner, id);
                 break;
             }
         }
@@ -642,7 +584,7 @@ impl KernelRuntimeState {
         input: serde_json::Value,
         tracked: &mut crate::runtime::app_views::ViewCall,
         caller: super::app_view_runtime::ViewCaller<'_>,
-    ) -> Result<serde_json::Value, crate::runtime::browser_controller_app_view::BrowserAppViewError>
+    ) -> Result<serde_json::Value, AppViewChannelError>
     {
         self.invoke_user_app_view_call_classified(
             owner, view_id, binding, method, input, tracked, caller,
@@ -719,15 +661,13 @@ impl KernelRuntimeState {
         .unwrap_or(false)
     }
 
-    /// `with_files` is true only for the kernel browser, which is handed the files inside the
-    /// kernel. A client fetches and verifies its own view (`ClientAppViewRequest`): every reply
+    /// A client fetches and verifies its own view (`ClientAppViewRequest`): every reply
     /// names the entry and holds no files, so it stays within one relay reply whatever the size
     /// of the view.
     pub(super) async fn user_app_frontend(
         &self,
         owner: &str,
         installation: &str,
-        with_files: bool,
     ) -> Result<(AppViewBinding, AppFrontendBundle), AppRequestErrorCode> {
         if installation.is_empty() || installation.len() > 128 {
             return Err(AppRequestErrorCode::InvalidRequest);
@@ -736,11 +676,7 @@ impl KernelRuntimeState {
         let store = self.owned.durable_state_store.clone();
         let (view_owner, view_installation) = (owner.to_owned(), installation.to_owned());
         let assets = tokio::task::spawn_blocking(move || {
-            if with_files {
-                store.app_view_assets(&view_owner, &view_installation)
-            } else {
-                store.app_view_release_without_files(&view_owner, &view_installation)
-            }
+            store.app_view_release_without_files(&view_owner, &view_installation)
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?

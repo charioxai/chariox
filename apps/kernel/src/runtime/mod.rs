@@ -55,7 +55,6 @@ mod app_workspace_broker;
 pub(crate) mod bounded_process;
 pub(crate) mod browser_artifact;
 pub(crate) mod browser_controller_action;
-pub(crate) mod browser_controller_app_view;
 pub(crate) mod browser_controller_compatibility;
 pub(crate) mod browser_controller_event;
 pub(crate) mod browser_controller_file_transfer;

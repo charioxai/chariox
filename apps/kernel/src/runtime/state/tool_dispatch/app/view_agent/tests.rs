@@ -1,7 +1,6 @@
-//! The agent's side of an open View: every gate that comes before the page,
-//! through the real kernel state, grants and interactions. No browser
-//! controller is bound, so a call that passes every gate ends at
-//! `view_unavailable`; that is how these tests tell "refused" from "went on".
+//! The agent's side of a backend-served App view: every gate that comes before
+//! the backend, through the real kernel state, grants, standing permissions,
+//! confirmation cards, and secret scrubbing.
 use super::*;
 use crate::{
     agent::CreateAgentRequest, extension::ExtensionGrant, provider::LaunchProviderRequest,
@@ -14,7 +13,6 @@ mod confirmation;
 mod standing;
 
 const APP: &str = "installed";
-const TARGET: &str = "view-1";
 const GENERATION: u64 = 3;
 
 struct Rig {
@@ -33,14 +31,6 @@ impl Drop for Rig {
 
 fn rig() -> Rig {
     rig_with(true, false)
-}
-
-fn rig_with_installation(install_fixture: bool) -> Rig {
-    rig_with(install_fixture, false)
-}
-
-fn rig_for_catalog(with_tools: bool) -> Rig {
-    rig_with(true, with_tools)
 }
 
 fn rig_with(install_fixture: bool, with_tools: bool) -> Rig {
@@ -93,87 +83,6 @@ impl Rig {
             .unwrap();
     }
 
-    /// A Room view of the installed App. No worker runs in this rig, so a
-    /// test names the generation itself.
-    fn open_view(&self) -> u64 {
-        self.bind(&self.session, GENERATION);
-        GENERATION
-    }
-
-    fn bind(&self, session: &str, generation: u64) {
-        self.runtime.app_control().views().register(
-            session,
-            TARGET,
-            AppViewBinding {
-                owner: "alice".into(),
-                installation: APP.into(),
-                generation,
-                panel: Default::default(),
-                logical_tab: None,
-            },
-        );
-    }
-
-    /// The context an update-aware catalog would build once R4 signs `ui-actions`.
-    fn context(&self, declared: Vec<UiActionDeclaration>) -> ViewContext {
-        self.open_view();
-        let mut context = self.runtime.bound_view(&self.agent, TARGET).unwrap();
-        context.declared = declared;
-        context
-    }
-
-    fn tool_names(&self) -> Vec<String> {
-        self.runtime
-            .app_view_tool_specs(std::slice::from_ref(&self.run))
-            .into_iter()
-            .map(|spec| spec.name)
-            .collect()
-    }
-
-    fn installation_generation(&self) -> u64 {
-        self.runtime
-            .owned
-            .durable_state_store
-            .get_app_installation("alice", APP)
-            .unwrap()
-            .generation
-    }
-
-    fn open_user_view(&self, queue_generation: Option<u64>) -> String {
-        self.open_user_view_built_for(self.installation_generation(), queue_generation)
-    }
-
-    /// A view whose page was built for `generation`, as one opened before an update.
-    fn open_user_view_built_for(&self, generation: u64, queue_generation: Option<u64>) -> String {
-        let binding = AppViewBinding {
-            owner: "alice".into(),
-            installation: APP.into(),
-            generation,
-            panel: Default::default(),
-            logical_tab: None,
-        };
-        let views = self.runtime.app_control().user_views().clone();
-        let view = views.open("alice", binding.clone(), "test").unwrap();
-        views
-            .bind_browser(
-                "alice",
-                &view.view_id,
-                "registry-bound-browser-target".into(),
-                crate::local::UserAppViewBrowser {
-                    tab_id: "host-tab-native-test".into(),
-                    generation: 1,
-                },
-            )
-            .unwrap();
-        let mut queue_binding = binding;
-        queue_binding.generation = queue_generation.unwrap_or(generation);
-        self.runtime
-            .app_control()
-            .views()
-            .register(&view.view_id, &view.view_id, queue_binding);
-        view.view_id
-    }
-
     fn stage_signed_v2_fixture(&self) {
         use chariox_app_package::{verify, VerificationPolicy};
         use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
@@ -199,32 +108,232 @@ impl Rig {
             .unwrap();
     }
 
-    /// Starts the worker and waits until it can be leased: the start returns
-    /// while the worker still comes up on its own thread.
-    async fn start_signed_v2_fixture_worker(&self) {
-        self.runtime
-            .app_control()
-            .lifecycle()
-            .fixture_inbox_workers_with_mode(
-                chariox_app_runtime::worker_process::test_fixture::Mode::ToolEcho,
+    fn context(&self, declared: Vec<UiActionDeclaration>) -> ViewContext {
+        self.context_at(GENERATION, declared)
+    }
+
+    fn context_at(&self, generation: u64, declared: Vec<UiActionDeclaration>) -> ViewContext {
+        let authority = AppViewAuthority::new(
+            self.runtime.owned.agent_store.clone(),
+            Some(&self.agent),
+            APP,
+            None,
+            Some(self.runtime.app_binding_epoch(self.agent.id(), APP)),
+        );
+        ViewContext {
+            agent_id: self.agent.id().to_owned(),
+            session: self.session.clone(),
+            changes: false,
+            binding: AppViewBinding {
+                owner: "alice".into(),
+                installation: APP.into(),
+                generation,
+                panel: Default::default(),
+                logical_tab: None,
+            },
+            authority,
+            declared,
+            approved: false,
+        }
+    }
+
+    fn install_signed_v2_actions(
+        &self,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        update: bool,
+    ) -> u64 {
+        use crate::durable_state::{
+            app_installation_staging::AppVerifiedInstallationMutation,
+            app_publishers::AppPublisherMutation,
+            apps::{AppRegistryMutation, AppRegistryOutcome},
+        };
+        use chariox_app_package::{verify_app, Limits, TrustedPublisher, VerificationPolicy};
+        use chariox_app_runtime::{
+            installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+            publisher_trust::TrustDecision,
+            release_store::{ReleaseStore, StageBudget},
+        };
+        use ed25519_dalek::SigningKey;
+        use std::{collections::BTreeMap, path::Path};
+        use wit_component::{
+            dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding,
+        };
+        use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+        static COMPONENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let component = COMPONENT.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+            let mut resolve = Resolve::default();
+            resolve.push_dir(root.join("wit")).unwrap();
+            let source = std::fs::read_to_string(root.join("tests/fixtures/v1.wit")).unwrap();
+            let package = resolve.push_str("probe.wit", &source).unwrap();
+            let world = resolve.select_world(&[package], Some("probe")).unwrap();
+            let mut module = dummy_module(
+                &resolve,
+                world,
+                ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
             );
-        self.runtime
-            .app_control()
-            .lifecycle()
-            .start_active_blocking("alice", APP, tokio::runtime::Handle::current())
+            embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+                .unwrap();
+            ComponentEncoder::default()
+                .module(&module)
+                .unwrap()
+                .validate(true)
+                .encode()
+                .unwrap()
+        });
+
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example".into(),
+            key_id: "state-key".into(),
+            public_key: key.verifying_key(),
+        };
+        let manifest = serde_json::from_value(json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.state",
+            "version": version,
+            "publisher": {"id": "com.example", "keyId": "state-key", "name": "Developer"},
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "world": chariox_app_package::v2::APP_WORLD,
+            "requiredFeatures": ["wasm-component", "ui-actions"],
+            "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+            "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
+            "ui": {"entry": "ui/index.html"},
+            "uiActions": "schemas/ui-actions.json",
+            "capabilities": {}
+        }))
+        .unwrap();
+        let bytes = chariox_app_package::v2::pack(
+            &manifest,
+            &BTreeMap::from([
+                ("runtime/app.wasm".into(), component.clone()),
+                (
+                    "ui/index.html".into(),
+                    b"<!doctype html><title>v2 actions fixture</title>".to_vec(),
+                ),
+                (
+                    "schemas/ui-actions.json".into(),
+                    serde_json::to_vec(&json!({"uiActions": actions})).unwrap(),
+                ),
+            ]),
+            &key,
+            &[],
+            &Limits::default(),
+        )
+        .unwrap();
+        let verified = verify_app(
+            &bytes,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        let store = &self.runtime.owned.durable_state_store;
+        if !update {
+            store
+                .mutate_app_publisher(
+                    "alice",
+                    AppPublisherMutation::Enroll {
+                        publisher,
+                        expected_revision: 0,
+                        decision: TrustDecision {
+                            decision_id: "enroll".into(),
+                            authority_ref: "kernel-fixture-decision".into(),
+                        },
+                        now_ms: 1,
+                    },
+                )
+                .unwrap();
+        }
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &verified,
+                &bytes,
+                StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while self
-                .runtime
-                .app_control()
-                .active_app_lease("alice", APP)
-                .is_none()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let trust = store
+            .trusted_app_publisher("alice", "com.example", "state-key")
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+        let mutation = if update {
+            AppVerifiedInstallationMutation::Stage {
+                installation_id: APP.into(),
+                expected_generation: self.installation_generation(),
+                candidate,
+                now_ms: 10,
             }
-        })
-        .await
-        .expect("the fixture worker became leasable");
+        } else {
+            AppVerifiedInstallationMutation::CreateAndStage {
+                installation_id: APP.into(),
+                candidate,
+                now_ms: 1,
+            }
+        };
+        let AppRegistryOutcome::Update(record) = store
+            .mutate_verified_app_installation("alice", mutation)
+            .unwrap()
+        else {
+            panic!("expected stage");
+        };
+        for operation in [
+            AppRegistryMutation::Decide {
+                token: record.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "state-grant".into(),
+                        authority_ref: "kernel-fixture".into(),
+                    },
+                },
+                now_ms: 11,
+            },
+            AppRegistryMutation::Quiesce {
+                token: record.token.clone(),
+                now_ms: 12,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: record.token.clone(),
+                now_ms: 13,
+            },
+        ] {
+            store.mutate_app_installation("alice", operation).unwrap();
+        }
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::Commit {
+                    token: record.token,
+                    now_ms: 14,
+                },
+            )
+            .unwrap();
+        self.installation_generation()
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        self.runtime
+            .app_view_tool_specs(std::slice::from_ref(&self.run))
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect()
+    }
+
+    fn installation_generation(&self) -> u64 {
+        self.runtime
+            .owned
+            .durable_state_store
+            .get_app_installation("alice", APP)
+            .unwrap()
+            .generation
     }
 }
 
@@ -249,215 +358,6 @@ fn declared() -> Vec<UiActionDeclaration> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_user_app_view_uses_its_owner_bound_target_and_kernel_browser_host() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    let view_id = rig.open_user_view(None);
-    rig.start_signed_v2_fixture_worker().await;
-
-    let controller = rig.root.join("native-app-view-controller.sh");
-    let observed = rig.root.join("native-app-view-request.json");
-    std::fs::write(
-        &controller,
-        format!(
-            r#"#!/bin/sh
-while IFS= read -r request; do
-  id=${{request#*:}}; id=${{id%%,*}}
-  case "$request" in
-    *'"method":"health"'*) printf '{{"id":%s,"ok":true,"result":{{"state":"ready","process_id":%s,"diagnostic_code":null}}}}\n' "$id" "$$" ;;
-    *'"method":"browser.app.agent"'*) printf '%s\n' "$request" > '{}'; printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{{"native":true}}}}}}\n' "$id" ;;
-    *) printf '{{"id":%s,"ok":true,"result":{{}}}}\n' "$id" ;;
-  esac
-done
-"#,
-            observed.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let host = rig.runtime.kernel_browser_host_for_test();
-    host.install_fixture_backend("alice", &controller, &rig.root);
-    host.protected_request(
-        "alice",
-        None,
-        "host.browser",
-        json!({"op":"start"}),
-        json!({"values":[],"targets":[],"unknown":false}),
-    )
-    .unwrap();
-
-    let context = rig
-        .runtime
-        .view_context(&rig.agent, "host-tab-native-test")
-        .await
-        .unwrap();
-    assert_eq!(context.queue_session, view_id);
-    assert!(
-        matches!(&context.host, ViewHost::User { browser_target, .. }
-        if browser_target.as_deref() == Some("registry-bound-browser-target"))
-    );
-    assert_eq!(
-        rig.runtime
-            .view_call(&context, ViewAgentCallKind::State, None, None)
-            .await
-            .unwrap(),
-        json!({"native":true})
-    );
-    let request = std::fs::read_to_string(observed).unwrap();
-    assert!(
-        request.contains("registry-bound-browser-target"),
-        "{request}"
-    );
-    assert!(request.contains(rig.agent.id()), "{request}");
-}
-
-#[tokio::test]
-async fn native_user_app_view_requires_the_app_grant_and_current_queue_generation() {
-    let ungranted_rig = rig_for_catalog(true);
-    ungranted_rig.stage_signed_v2_fixture();
-    ungranted_rig.open_user_view(None);
-    assert_eq!(
-        ungranted_rig
-            .runtime
-            .view_context(&ungranted_rig.agent, "host-tab-native-test")
-            .await
-            .err()
-            .unwrap()
-            .code,
-        "unknown_view",
-        "an owner tab is not an App grant"
-    );
-
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    let generation = rig
-        .runtime
-        .owned
-        .durable_state_store
-        .get_app_installation("alice", APP)
-        .unwrap()
-        .generation;
-    rig.open_user_view(Some(generation + 1));
-    assert_eq!(
-        rig.runtime
-            .view_context(&rig.agent, "host-tab-native-test")
-            .await
-            .err()
-            .unwrap()
-            .code,
-        "APP_VIEW_STALE",
-        "a user view whose registered App generation changed is refused"
-    );
-}
-
-/// MP-08/MP-11 S1-11: an uninstall forgets the Room-side queue binding of an open
-/// user view; the reinstall reloads the same Tab onto the new generation, and the
-/// agent must be able to use that view again without opening it a second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_user_view_reloaded_after_uninstall_and_reinstall_is_usable_by_the_agent_again() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    let generation = rig.installation_generation();
-    let view_id = rig.open_user_view_built_for(generation - 1, None);
-    rig.start_signed_v2_fixture_worker().await;
-    let controller = rig.root.join("reinstall-view-controller.sh");
-    std::fs::write(
-        &controller,
-        r#"#!/bin/sh
-while IFS= read -r request; do
-  id=${request#*:}; id=${id%%,*}
-  case "$request" in
-    *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
-    *'"method":"browser.app.agent"'*) printf '{"id":%s,"ok":true,"result":{"ok":true,"value":{"native":true}}}\n' "$id" ;;
-    *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
-  esac
-done
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let host = rig.runtime.kernel_browser_host_for_test();
-    host.install_fixture_backend("alice", &controller, &rig.root);
-    host.protected_request(
-        "alice",
-        None,
-        "host.browser",
-        json!({"op":"start"}),
-        json!({"values":[],"targets":[],"unknown":false}),
-    )
-    .unwrap();
-
-    // Uninstall: the Room registry forgets the installation's views; the open Tab stays.
-    rig.runtime
-        .app_control()
-        .views()
-        .forget_installation("alice", APP);
-    // Reinstall: the poll reloads the retained view onto the new generation.
-    let listed = rig.runtime.app_control().user_views().list("alice");
-    let view = listed.iter().find(|v| v.view_id == view_id).unwrap();
-    rig.runtime
-        .reload_updated_user_app_view("alice", view)
-        .await;
-    let reloaded = rig
-        .runtime
-        .app_control()
-        .user_views()
-        .get("alice", &view_id);
-    assert_eq!(
-        reloaded.unwrap().0.generation,
-        generation,
-        "the Tab moved to the new generation"
-    );
-
-    let context = rig
-        .runtime
-        .view_context(&rig.agent, "host-tab-native-test")
-        .await
-        .expect("the agent reaches the reloaded view");
-    assert_eq!(context.binding.generation, generation);
-    assert_eq!(
-        rig.runtime
-            .view_call(&context, ViewAgentCallKind::State, None, None)
-            .await
-            .unwrap(),
-        json!({"native":true})
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_user_app_view_refuses_actions_absent_from_the_signed_declarations() {
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    rig.open_user_view(None);
-    rig.start_signed_v2_fixture_worker().await;
-    let context = rig
-        .runtime
-        .view_context(&rig.agent, "host-tab-native-test")
-        .await
-        .unwrap();
-    let error = rig
-        .runtime
-        .invoke_declared(
-            rig.run.id(),
-            &rig.agent,
-            &context,
-            "not_declared",
-            json!({}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "unknown_action");
-}
-
 async fn pending_approval(rig: &Rig) -> Option<crate::session::RuntimeInteraction> {
     for _ in 0..200 {
         let session = rig
@@ -478,6 +378,19 @@ async fn pending_approval(rig: &Rig) -> Option<crate::session::RuntimeInteractio
     None
 }
 
+async fn pending_approval_none(rig: &Rig) -> bool {
+    let session = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session)
+        .unwrap();
+    !session
+        .active_interactions()
+        .iter()
+        .any(|i| i.id().starts_with("app-view-action-"))
+}
+
 #[tokio::test]
 async fn the_view_tools_are_offered_only_to_an_agent_with_an_app_grant() {
     let mut rig = rig();
@@ -487,120 +400,76 @@ async fn the_view_tools_are_offered_only_to_an_agent_with_an_app_grant() {
 }
 
 #[tokio::test]
-async fn an_agent_reaches_only_its_own_rooms_views_and_only_for_an_app_it_holds() {
+async fn an_agent_reaches_only_granted_apps_in_view_context_and_catalog() {
     let mut rig = rig();
-    rig.open_view();
-    let not_granted = rig.runtime.bound_view(&rig.agent, TARGET).err().unwrap();
-    assert_eq!(not_granted.code, "AGENT_APP_NOT_GRANTED");
-    rig.grant().await;
-    assert!(rig.runtime.bound_view(&rig.agent, TARGET).is_ok());
     assert_eq!(
         rig.runtime
-            .bound_view(&rig.agent, "no-such-view")
+            .view_context(&rig.agent, APP)
+            .await
             .err()
             .unwrap()
             .code,
         "unknown_view"
     );
-    rig.runtime
-        .app_control()
-        .views()
-        .unbind(&rig.session, TARGET);
-    rig.bind("another-room", 1);
+    rig.grant().await;
     assert_eq!(
         rig.runtime
-            .bound_view(&rig.agent, TARGET)
+            .view_context(&rig.agent, "no-such-view")
+            .await
             .err()
             .unwrap()
             .code,
-        "unknown_view",
-        "another Room's view is not addressable"
+        "unknown_view"
     );
     let listed = rig.runtime.view_catalog(&rig.agent).await;
     assert_eq!(listed["views"].as_array().unwrap().len(), 1);
     assert_eq!(listed["views"][0]["app"], APP);
-    assert!(listed["views"][0].get("unavailable").is_some());
-    assert!(
-        listed["views"][0].get("state").is_none(),
-        "another Room's view is not opened or read"
+    assert_eq!(
+        listed["views"][0]["unavailable"]["code"],
+        "view_unavailable"
     );
 }
 
 #[tokio::test]
-async fn a_room_view_of_another_owners_installation_is_not_agent_authority() {
-    let mut rig = rig();
+async fn a_view_whose_release_changed_stops_the_call_before_the_backend() {
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let gen1 = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    rig.runtime.app_control().views().register(
-        &rig.session,
-        TARGET,
-        AppViewBinding {
-            owner: "bob".into(),
-            installation: APP.into(),
-            generation: GENERATION,
-            panel: Default::default(),
-            logical_tab: None,
-        },
-    );
-    for handle in [TARGET, APP] {
-        assert_eq!(
-            rig.runtime
-                .bound_view(&rig.agent, handle)
-                .err()
-                .unwrap()
-                .code,
-            "unknown_view"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_view_that_reloaded_onto_a_newer_generation_stops_the_call_before_the_page() {
-    let mut rig = rig();
-    rig.grant().await;
-    let context = rig.context(declared());
-    rig.bind(&rig.session.clone(), GENERATION + 1);
+    let context = rig.context_at(gen1, actions.clone());
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
+    let gen2 =
+        rig.install_signed_v2_actions("2.0.0", &[action("add_todo", UiActionEffect::Write)], true);
+    assert!(gen2 > gen1);
     let refused = rig
         .runtime
-        .invoke_declared(rig.run.id(), &rig.agent, &context, "add_todo", json!({}))
+        .invoke_declared(
+            rig.run.id(),
+            &rig.agent,
+            &context,
+            "add_todo",
+            json!({"text": "milk"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "APP_VIEW_STALE");
-}
-
-#[tokio::test]
-async fn the_catalog_lists_each_open_view_and_says_why_one_cannot_be_read() {
-    let mut rig = rig();
-    rig.grant().await;
-    rig.open_view();
-    let listed = rig.runtime.view_catalog(&rig.agent).await;
-    let view = &listed["views"][0];
-    assert_eq!(
-        (
-            view["view"].as_str(),
-            view["app"].as_str(),
-            view["generation"].as_u64()
-        ),
-        (Some(APP), Some(APP), Some(GENERATION))
-    );
-    assert_eq!(
-        view["unavailable"]["code"], "view_unavailable",
-        "a cached binding does not prove this rig has a running Room controller"
-    );
-}
-
-#[tokio::test]
-async fn the_catalog_lists_an_unopened_view_as_openable() {
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    rig.stage_signed_v2_fixture();
-    let listed = rig.runtime.view_catalog(&rig.agent).await;
-    let view = &listed["views"][0];
-    assert_eq!(view["app"], APP);
-    assert_eq!(view["openable"], true, "{view}");
-    assert!(
-        view.get("unavailable").is_none(),
-        "an unopened view is not unavailable: {view}"
-    );
+    // Even at the new generation, a context carrying the old signed action list is stale.
+    let stale_actions = rig.context_at(gen2, actions);
+    let refused_actions = rig
+        .runtime
+        .invoke_declared(
+            rig.run.id(),
+            &rig.agent,
+            &stale_actions,
+            "add_todo",
+            json!({"text": "milk"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused_actions.code, "APP_VIEW_STALE");
 }
 
 #[tokio::test]
@@ -639,10 +508,16 @@ async fn an_agent_whose_app_was_uninstalled_gets_a_definitive_tool_error() {
 }
 
 #[tokio::test]
-async fn an_undeclared_action_or_bad_input_is_refused_before_the_page() {
-    let mut rig = rig();
+async fn an_undeclared_action_or_bad_input_is_refused_before_the_backend() {
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(generation, actions);
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
     let run = |name: &'static str, input: Value| {
         let (runtime, agent, run) = (&rig.runtime, &rig.agent, &rig.run);
         let context = &context;
@@ -660,8 +535,8 @@ async fn an_undeclared_action_or_bad_input_is_refused_before_the_page() {
     );
     assert_eq!(
         run("add_todo", json!({"text": "milk"})).await.code,
-        "view_unavailable",
-        "a declared action with fitting input goes on to the page"
+        "APP_UNAVAILABLE",
+        "a declared action with fitting input passes validation and ensure_context_current and reaches backend dispatch"
     );
     assert!(
         pending_approval_none(&rig).await,
@@ -669,21 +544,8 @@ async fn an_undeclared_action_or_bad_input_is_refused_before_the_page() {
     );
 }
 
-async fn pending_approval_none(rig: &Rig) -> bool {
-    let session = rig
-        .runtime
-        .owned
-        .session_store
-        .get_session(&rig.session)
-        .unwrap();
-    !session
-        .active_interactions()
-        .iter()
-        .any(|i| i.id().starts_with("app-view-action-"))
-}
-
 #[tokio::test]
-async fn an_approval_action_asks_the_user_and_a_denial_never_reaches_the_page() {
+async fn an_approval_action_asks_the_user_and_a_denial_never_reaches_the_backend() {
     let mut rig = rig();
     rig.grant().await;
     let context = rig.context(declared());
@@ -706,10 +568,16 @@ async fn an_approval_action_asks_the_user_and_a_denial_never_reaches_the_page() 
 }
 
 #[tokio::test]
-async fn an_approved_action_goes_on_to_the_page() {
-    let mut rig = rig();
+async fn an_approved_action_goes_on_to_the_backend() {
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(generation, actions);
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
     let invoke = rig
         .runtime
         .invoke_declared(rig.run.id(), &rig.agent, &context, "wipe", json!({}));
@@ -720,11 +588,15 @@ async fn an_approved_action_goes_on_to_the_page() {
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "view_unavailable");
+    assert_eq!(
+        outcome.unwrap_err().code,
+        "APP_UNAVAILABLE",
+        "an approved action passes approval and ensure_context_current and reaches backend dispatch"
+    );
 }
 
 #[tokio::test]
-async fn a_revoked_grant_stops_the_call_before_the_page() {
+async fn a_revoked_grant_stops_the_call_before_the_backend() {
     let mut rig = rig();
     rig.grant().await;
     let context = rig.context(declared());
@@ -921,7 +793,6 @@ async fn action_approvals_keep_their_choice_action_and_generation_scope() {
         "approval_denied"
     );
     context.binding.generation += 1;
-    rig.bind(&rig.session, context.binding.generation);
     assert_eq!(
         decide_action_approval(&rig, &context, &wipe, "deny")
             .await
@@ -929,353 +800,6 @@ async fn action_approvals_keep_their_choice_action_and_generation_scope() {
             .code,
         "approval_denied"
     );
-}
-
-#[path = "installed.rs"]
-mod installed;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_a3_catalog_opens_granted_app_without_a_human_view() {
-    check_live_binding(LiveBindingCheck::Catalog).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_a3_page_panel_survives_agent_state_on_an_adopted_tab() {
-    check_live_binding(LiveBindingCheck::Panel).await;
-}
-
-// MP-08/MP-10/MP-11: page-controlled registration failures cross the same
-// observation boundary as action results, including the stable-handle probe.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_a3_registration_errors_are_scrubbed_on_every_agent_path() {
-    check_live_binding(LiveBindingCheck::RegistrationErrors).await;
-}
-
-// MP-08/MP-09/MP-10/MP-11: a failed idle close keeps the person's restore intent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_a3_failed_retirement_keeps_the_adopted_tabs_restore_intent() {
-    check_live_binding(LiveBindingCheck::FailedRetirement).await;
-}
-
-// MP-08/MP-09/MP-10/MP-11: retirement must settle bindings before the drain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_a3_successful_retirement_unbinds_the_old_adopted_tab_on_reopen() {
-    check_live_binding(LiveBindingCheck::SuccessfulRetirement).await;
-}
-
-#[derive(PartialEq)]
-enum LiveBindingCheck {
-    Catalog,
-    Panel,
-    RegistrationErrors,
-    FailedRetirement,
-    SuccessfulRetirement,
-}
-
-async fn check_live_binding(check: LiveBindingCheck) {
-    use crate::runtime::browser_controller_process::BrowserControllerProcessStore;
-    use chariox_app_package::{verify, VerificationPolicy};
-    use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
-    let mut rig = rig_for_catalog(true);
-    rig.grant().await;
-    let store = rig.runtime.owned.durable_state_store.clone();
-    let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
-    let package = verify(
-        &bytes,
-        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
-    )
-    .unwrap();
-    ReleaseStore::open_or_create(store.path())
-        .unwrap()
-        .stage(
-            &package,
-            &bytes,
-            StageBudget {
-                max_stage_bytes: 1024 * 1024,
-                reserved_bytes: 1024 * 1024,
-                host_reserve_bytes: 1024 * 1024,
-            },
-        )
-        .unwrap();
-    rig.runtime
-        .app_control()
-        .lifecycle()
-        .fixture_inbox_workers_with_mode(
-            chariox_app_runtime::worker_process::test_fixture::Mode::ToolEcho,
-        );
-    rig.runtime
-        .app_control()
-        .lifecycle()
-        .start_active_blocking("alice", APP, tokio::runtime::Handle::current())
-        .unwrap();
-    let directory =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("slice-linux-docker/docker");
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/runtime/state/app-view-actor.fixture.mjs");
-    let controllers = BrowserControllerProcessStore::new(
-        "node",
-        vec![
-            fixture.display().to_string(),
-            directory.display().to_string(),
-            rig.root.display().to_string(),
-        ],
-        std::time::Duration::from_secs(3),
-    );
-    controllers.acquire(&rig.session).unwrap();
-    rig.runtime
-        .set_browser_controller_process_store_for_test(controllers.clone());
-    let result = std::panic::AssertUnwindSafe(async {
-        let listed = rig.runtime.view_catalog(&rig.agent).await;
-        assert_eq!(
-            listed["views"].as_array().unwrap().len(),
-            1,
-            "a granted App opens with every viewer closed: {listed}"
-        );
-        let view = &listed["views"][0];
-        assert_eq!(view["app"], APP);
-        assert_eq!(
-            view["view"], APP,
-            "the installation is a stable handle: {listed}"
-        );
-        assert_eq!(
-            rig.runtime.app_control().views().bound_views(&rig.session)[0].0,
-            "actor-target",
-            "the production controller was reached"
-        );
-        assert!(
-            view.get("state").is_some(),
-            "the state bridge answered: {listed}"
-        );
-        assert!(
-            view["state"].get("unavailable").is_none(),
-            "the controller answered state: {listed}"
-        );
-        if check == LiveBindingCheck::RegistrationErrors {
-            const SECRET: &str = "registration-vault-value";
-            rig.runtime
-                .owned
-                .room_secret_observations
-                .register(&rig.session, SECRET)
-                .unwrap();
-            std::fs::write(rig.root.join("registration-error"), "").unwrap();
-            for (tool, arguments) in [
-                (STATE, json!({"view": APP})),
-                (CHANGES, json!({"view": APP})),
-                (BATCH, json!({"view": APP, "steps": []})),
-            ] {
-                let error = rig
-                    .runtime
-                    .app_view_tool(&rig.run, &rig.agent, tool, arguments)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code, "view_unavailable");
-                assert!(
-                    !error.message.contains(SECRET),
-                    "registration probe leaked a known secret through {tool}"
-                );
-            }
-            let catalog = rig
-                .runtime
-                .app_view_tool(&rig.run, &rig.agent, CATALOG, json!({}))
-                .await
-                .unwrap();
-            assert!(
-                !catalog.to_string().contains(SECRET),
-                "catalog probe leaked a known secret"
-            );
-            let context = rig.runtime.bound_view(&rig.agent, "actor-target").unwrap();
-            let error = rig
-                .runtime
-                .run_in_view(&context, "roundtrip", json!({}))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, "view_unavailable");
-            assert!(
-                !error.message.contains(SECRET),
-                "action registration check leaked a known secret"
-            );
-            return;
-        }
-        if matches!(
-            check,
-            LiveBindingCheck::Panel
-                | LiveBindingCheck::FailedRetirement
-                | LiveBindingCheck::SuccessfulRetirement
-        ) {
-            rig.runtime
-                .ensure_room_app_view(
-                    "alice",
-                    &rig.session,
-                    APP,
-                    crate::runtime::browser_controller_app_view::AppViewProjection::Human,
-                )
-                .await
-                .unwrap();
-            let views = rig.runtime.app_control().views();
-            assert!(views.request_panel(
-                &rig.session,
-                "actor-target",
-                crate::runtime::app_views::PanelRequest {
-                    placement: Some(crate::session::AppPanelPlacement::Bottom),
-                    size: Some(250),
-                }
-            ));
-            let before = views.layouts(&rig.session);
-            let state = rig
-                .runtime
-                .app_view_tool(&rig.run, &rig.agent, STATE, json!({"view": APP}))
-                .await
-                .unwrap();
-            assert_eq!(state, json!({"ready": true}));
-            assert_eq!(
-                views.layouts(&rig.session),
-                before,
-                "agent state preserves the adopted page's panel request"
-            );
-        }
-        if check == LiveBindingCheck::FailedRetirement {
-            std::fs::write(rig.root.join("fail-idle-close"), "").unwrap();
-            let context = rig.runtime.view_context(&rig.agent, APP).await.unwrap();
-            assert_eq!(
-                context.target, "actor-target",
-                "the failed close reuses the adopted document"
-            );
-            let views = rig.runtime.app_control().views();
-            views.suspend_for_cold_start(&rig.session);
-            let restoring = views.cold_start_views(&rig.session);
-            assert_eq!(
-                restoring.len(),
-                1,
-                "failed retirement must preserve the adopted Tab's restore intent"
-            );
-            assert_eq!(restoring[0].installation, APP);
-            return;
-        }
-        if check == LiveBindingCheck::SuccessfulRetirement {
-            let views = rig.runtime.app_control().views();
-            let old_tab = crate::session::EnvironmentTab {
-                tab_id: "retired-person-tab".into(),
-                url: "https://app.invalid/".into(),
-                title: "Old App".into(),
-                document_revision: 1,
-                focused: true,
-                app: None,
-            };
-            views.remember_logical_tab(&rig.session, "actor-target", old_tab.clone());
-            std::fs::write(rig.root.join("successful-idle-close"), "").unwrap();
-            let context = rig.runtime.view_context(&rig.agent, APP).await.unwrap();
-            assert_eq!(context.target, "actor-target-2");
-            assert!(
-                views.binding_state(&rig.session, "actor-target").is_none(),
-                "a successful close must unbind the old adopted Tab before the drain"
-            );
-            assert_eq!(views.bound_views(&rig.session).len(), 1);
-            let opened = || std::fs::read_to_string(rig.root.join("app-opens")).unwrap();
-            let before = opened();
-            assert!(views.request_panel(
-                &rig.session,
-                &context.target,
-                crate::runtime::app_views::PanelRequest {
-                    placement: Some(crate::session::AppPanelPlacement::Bottom),
-                    size: Some(275),
-                }
-            ));
-            assert!(views.first_call(&rig.session, &context.target));
-            let layouts = views.layouts(&rig.session);
-            let state = rig
-                .runtime
-                .app_view_tool(&rig.run, &rig.agent, STATE, json!({"view": APP}))
-                .await
-                .unwrap();
-            assert_eq!(state, json!({"ready": true}));
-            assert_eq!(opened(), before, "the next agent call sends no second Open");
-            assert_eq!(views.layouts(&rig.session), layouts);
-            assert!(!views.first_call(&rig.session, &context.target));
-            // The person adopts the replacement before the next drain. Browser
-            // loss must restore this document, never the successfully closed one.
-            rig.runtime
-                .ensure_room_app_view(
-                    "alice",
-                    &rig.session,
-                    APP,
-                    crate::runtime::browser_controller_app_view::AppViewProjection::Human,
-                )
-                .await
-                .unwrap();
-            let new_tab = crate::session::EnvironmentTab {
-                tab_id: "replacement-person-tab".into(),
-                ..old_tab
-            };
-            views.remember_logical_tab(&rig.session, &context.target, new_tab.clone());
-            views.suspend_for_cold_start(&rig.session);
-            let restoring = views.cold_start_views(&rig.session);
-            assert_eq!(restoring.len(), 1);
-            assert_eq!(restoring[0].logical_tab, Some(new_tab));
-            return;
-        }
-        let opens = || {
-            std::fs::read_to_string(rig.root.join("app-opens"))
-                .unwrap()
-                .lines()
-                .count()
-        };
-        let before = opens();
-        let repeated = rig.runtime.view_catalog(&rig.agent).await;
-        assert_eq!(opens(), before, "a live binding sends no second Open");
-        assert_eq!(repeated["views"][0]["view"], view["view"]);
-        assert_eq!(
-            rig.runtime
-                .app_control()
-                .views()
-                .bound_views(&rig.session)
-                .len(),
-            1
-        );
-        // The binding grants declared App work in this Room, never another Room's Tab.
-        assert!(rig
-            .runtime
-            .app_control()
-            .views()
-            .bound_views("unrelated-room")
-            .is_empty());
-        rig.runtime
-            .app_control()
-            .views()
-            .unbind(&rig.session, "actor-target");
-        // The controller retired a Tab; its drain has not pruned Rust's old
-        // binding yet. A stable handle must still resolve the actual target.
-        rig.runtime.app_control().views().register_projection(
-            &rig.session,
-            "retired-target",
-            AppViewBinding {
-                owner: "alice".into(),
-                installation: APP.into(),
-                generation: 1,
-                panel: Default::default(),
-                logical_tab: None,
-            },
-            true,
-        );
-        let reopened = rig.runtime.view_context(&rig.agent, APP).await.unwrap();
-        assert_eq!(reopened.target, "actor-target");
-        assert_eq!(reopened.binding.installation, APP);
-        assert_eq!(reopened.binding.generation, 1);
-    });
-    use futures_util::FutureExt;
-    let outcome = result.catch_unwind().await;
-    rig.runtime
-        .app_control()
-        .views()
-        .forget_session(&rig.session);
-    controllers.release(&rig.session).unwrap();
-    rig.runtime
-        .app_control()
-        .lifecycle()
-        .stop_blocking("alice", APP)
-        .unwrap();
-    if let Err(error) = outcome {
-        std::panic::resume_unwind(error);
-    }
 }
 
 #[tokio::test]

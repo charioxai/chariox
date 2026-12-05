@@ -292,7 +292,6 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
         RoomBrowserControllerCommand::RecoverUpload { .. } => "recover_upload",
         RoomBrowserControllerCommand::Permission { .. } => "permission",
         RoomBrowserControllerCommand::RecoverPermission { .. } => "recover_permission",
-        RoomBrowserControllerCommand::AppView { .. } => "app_view",
         RoomBrowserControllerCommand::PollEvents { .. } => "poll_events",
         RoomBrowserControllerCommand::Action { .. } => "action",
         RoomBrowserControllerCommand::RecoverAction { .. } => "recover_action",

@@ -101,11 +101,7 @@ mod app_host_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_pump_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod app_view_host;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_view_inspection;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod app_view_poll;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_view_runtime;
 mod computer_secret_input_runtime_state;
@@ -138,10 +134,6 @@ pub(super) use slice_home_pin::provisioned_slice_home;
 mod provider_login_vault;
 mod remote_jobs;
 mod sudo;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod user_app_view_browser;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod user_app_view_restore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
 mod vault_command;

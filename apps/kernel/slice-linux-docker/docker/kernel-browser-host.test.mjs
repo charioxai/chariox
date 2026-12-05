@@ -218,37 +218,6 @@ test("MP-08/MP-09/MP-10/MP-11 a dialog opening during a state read releases that
   assert.equal(host.stateSignal.waiters.size, 0);
 }));
 
-test("MP-08/MP-10 idle App bridge drains do not hold host input or replies", { timeout: 5000 }, () => using(async ({ host, sent }) => {
-  const opened = await host.request({ op: "open", url: "about:blank" });
-  const input = new PassThrough(), output = new PassThrough();
-  const lines = readline.createInterface({ input: output }), waiters = new Map();
-  lines.on("line", line => { const reply = JSON.parse(line); waiters.get(reply.id)?.resolve(reply); });
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const server = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest,
-    handleRequest: async (request, options) => {
-      if (request.method === "browser.app.calls") { entered.resolve(); await release.promise; return {id: request.id, ok: true, result: {calls: []}}; }
-      if (request.method === "browser.app.respond") return {id: request.id, ok: true, result: {delivered: true}};
-      return host.handle(request, options);
-    } });
-  const running = server.run();
-  const rpc = (id, method, params = {}) => {
-    const result = Promise.withResolvers(); waiters.set(id, result);
-    input.write(JSON.stringify({id, method, params}) + "\n"); return result.promise;
-  };
-  try {
-    const drain = rpc(1, "browser.app.calls"); await entered.promise;
-    const result = await Promise.race([Promise.all([
-      rpc(2, "host.browser", {op: "input", tab_id: opened.tab_id, generation: opened.generation,
-        document_id: opened.tabs[0].document_id, input: {kind: "text", text: "typed"}}),
-      rpc(3, "browser.app.respond"),
-    ]), new Promise(resolve => setTimeout(() => resolve(null), 200))]);
-    assert(result, "host input and App replies must finish while the idle drain is still held");
-    assert(result.every(reply => reply.ok));
-    assert(sent.some(call => call.method === "Input.insertText"));
-    release.resolve(); await drain;
-  } finally { release.resolve(); input.end(); await running; lines.close(); output.end(); }
-}));
-
 test('MP-08/MP-10/MP-11 agent wheel awaits Chromium even with an attached display',()=>using(async({host,connection})=>{
  const opened=await host.request({op:'open',url:'about:blank'}),tab=opened.tabs[0];
  host.displays.set('viewer',{tab_id:tab.tab_id,observed_by:'adapter',expires:Date.now()+60000,close:async()=>{}});
@@ -737,54 +706,6 @@ test("MD-3: bound capture carries the captured document and rejects a capture na
   await assert.rejects(host.request({ op: "screenshot", ...binding }), /moved away/);
 }));
 
-test("MP-08/MP-11: agents drive App tabs only with the kernel's App view claim; App tabs are not restored", () => using(async ({ host, sent }, root) => {
-  const opened = await host.request({op:"open",url:"https://app.a.invalid/"});
-  const target = host.tabs.get(opened.tab_id).target_id;
-  host.browser.appTabs = {apps:new Map([["app", {targetId:target, origin:"https://app.a.invalid"}]]), noteActivity() {},
-    async input(app, agent, dispatch) { assert.equal(agent, 'agent-7'); return dispatch(12345); }};
-  const agent = {focused_agent:true,_agent_input:true,observed_by:"agent:agent-7"};
-  const command = {op:"input",tab_id:opened.tab_id,generation:opened.generation,document_id:`doc-${target}`,input:{kind:"click",x:12,y:20}};
-  for (const op of ["input", "navigate", "close"]) {
-    await assert.rejects(host.request({...command,...agent,op,url:"https://app.a.invalid/"}), error => error.code === "user_domain_not_granted");
-  }
-  assert(!sent.some(call=>call.method==="Input.dispatchMouseEvent"));
-  const claimed = {...command,...agent,_app_view_tab:opened.tab_id};
-  await host.request(claimed);
-  assert(sent.some(call=>call.method==="Input.dispatchMouseEvent"));
-  await host.request({...command});
-  // The App page stays on its own origin, whoever navigates it.
-  await assert.rejects(host.request({...claimed,op:"navigate",url:"https://example.com/"}), error => error.code === "user_domain_not_granted");
-  await assert.rejects(host.request({...command,op:"navigate",url:"https://example.com/"}), error => error.code === "user_domain_not_granted");
-  await host.request({...claimed,op:"navigate",url:"https://app.a.invalid/list"});
-  await host.request({...command,op:"navigate",url:"https://app.a.invalid/"});
-  const {readFile} = await import("node:fs/promises");
-  assert.deepEqual(JSON.parse(await readFile(path.join(root,"tabs.json"),"utf8")).tabs, []);
-  await host.request({...claimed,op:"close"});
-  assert(!host.tabs.has(opened.tab_id));
-}));
-
-test("MD integration: stale-generation App drains cannot reach the new controller", () => using(async ({ host, sent }) => {
-  await host.start();
-  const before = sent.length;
-  const result = await host.handle({id:"stale",method:"browser.app.calls",params:{_host_generation:host.generation-1}});
-  assert.equal(result.ok,false);
-  assert.equal(sent.length,before);
-}));
-
-test("MD integration: generation-bound App calls never restart a stopped browser", () => using(async ({host,chromium}) => {
-  await host.start();
-  const generation=host.generation;
-  await host.stop();
-  for (const method of ["browser.app.calls","browser.app.respond","browser.app.close"]) {
-    const reply=await host.handle({id:method,method,params:{_host_generation:generation}});
-    assert.equal(reply.ok,false);
-    assert.equal(chromium.child,null);
-    assert.equal(host.generation,generation);
-  }
-}));
-
-
-
 test("human Enter carries Chromium's native text event; key-up never retypes it", () => using(async ({ host, sent }) => {
   const tab = await host.request({ op: "open", url: "about:blank" });
   await host.request({ op: "input", tab_id: tab.tab_id, generation: tab.generation, input: { kind: "key", key: "Enter" } });
@@ -1043,14 +964,6 @@ test("MP-08/MP-09/MP-10/MP-11 configures Web Bot Auth before an agent Vault fill
   assert.deepEqual(order, [["configure", tab.tab_id, host.tabs.get(tab.tab_id).target_id], ["fill"]]);
   assert.equal(signer.private_key, "");
   assert.equal(JSON.stringify(result).includes("A".repeat(43)), false);
-}));
-test('MP-11 agent native input cannot bypass App human-channel admission', () => using(async ({host}) => {
-  await host.request({op:'open',url:'https://example.com'});
-  host.browser.appTabs={apps:new Map([['app',{targetId:'target-1'}]])};
-  let calls=0;host.nativeComputer.execute=async()=>{calls++;return {};};
-  const result=await host.handle({id:'native-app-denial',method:'host.computer',params:{op:'input',surface_id:'s',generation:'g',input:{kind:'click',x:1,y:1},_agent_input:true,observed_by:'agent:a'}});
-  assert.equal(result.ok,false);assert.equal(calls,0);
-
 }));
 
 test('MP-08/MP-11 protected full captures cannot interrupt an in-flight pointer operation',()=>using(async({host,connection})=>{
@@ -2611,22 +2524,14 @@ test('group updates during restoration do not apply a partial native inventory',
  await host.syncTabGroups(groups,{restore:true});assert.equal(applied,1);host.restoring=false;
 }));
 
-// MP-08/MP-10: restoring the registry must retain selection, including a pending App.
-test('restart retains the active regular Tab and active App origin', () => using(async ({host}, root) => {
+// MP-08/MP-10: restoring the registry must retain selection.
+test('restart retains the active regular Tab', () => using(async ({host}, root) => {
   const first = await host.request({op:'open',url:'https://example.com/first'});
   await host.request({op:'open',url:'https://example.com/second'});
   host.activeTarget = host.tabs.get(first.tab_id).target_id;
   await host.save();
-  let saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
+  const saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
   assert.equal(saved.active_tab_id, first.tab_id);
-  const opened = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  const targetId = host.tabs.get(opened.tab_id).target_id;
-  host.browser.appTabs = {apps:new Map([['app',{targetId,origin:'https://app.todo.invalid'}]])};
-  host.activeTarget = targetId;
-  await host.save();
-  saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
-  assert.equal(saved.active_app_origin,'https://app.todo.invalid');
-  assert.equal(saved.tabs.some(tab=>tab.url.includes('app.todo.invalid')),false);
 }));
 
 test('MP-08/MP-10: active first Tab is selected after every saved Tab reopens', () => using(async ({host}, root) => {
@@ -2635,25 +2540,6 @@ test('MP-08/MP-10: active first Tab is selected after every saved Tab reopens', 
   host.activeTarget = host.tabs.get(first.tab_id).target_id;
   await host.save();await host.stop();await host.start();
   assert.equal(host.activeTarget, host.tabs.get(first.tab_id).target_id);
-}));
-
-test('MP-08/MP-10/MP-11: selection waits for all verified App rebindings', () => using(async ({host}, root) => {
-  const todo = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  const documents = await host.request({op:'open',url:'https://app.documents.invalid/'});
-  const app = (tab, origin) => ({targetId:host.tabs.get(tab.tab_id).target_id,origin,ready:true});
-  host.browser.appTabs = {apps:new Map([['todo',app(todo,'https://app.todo.invalid')],['documents',app(documents,'https://app.documents.invalid')]])};
-  host.activeTarget = host.tabs.get(todo.tab_id).target_id;await host.save();
-  await host.stop();await host.start();
-  const reboundTodo = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  host.browser.appTabs = {apps:new Map([['todo',app(reboundTodo,'https://app.todo.invalid')]])};
-  await host.reconcile();assert(host.pendingActive);
-  const reboundDocuments = await host.request({op:'open',url:'https://app.documents.invalid/'});
-  host.browser.appTabs.apps.set('documents',{...app(reboundDocuments,'https://app.documents.invalid'),ready:false});
-  await host.reconcile();assert(host.pendingActive,'an opening App may still take native focus');
-  host.browser.appTabs.apps.get('documents').ready=true;
-  await host.reconcile();
-  assert.equal(host.activeTarget,host.tabs.get(reboundTodo.tab_id).target_id);
-  assert.equal(host.pendingActive,null);
 }));
 
 // MP-08/MP-10/MP-11: mirrored input can target a page in a background Chrome window.
@@ -2754,20 +2640,7 @@ test('MP-08/MP-10 a popup adopted before the input acknowledgement keeps the for
  assert.equal(host.activeTarget,popup,'the new Tab is the active Tab');
 }));
 
-// MP-08/MP-10/MP-11: an input can publish before its focus reconciliation settles.
-test('pending human selection preserves every verified App restore barrier', () => using(async ({host},root) => {
- const todo=await host.request({op:'open',url:'https://app.todo.invalid/'});
- const docs=await host.request({op:'open',url:'https://app.documents.invalid/'});
- host.browser.appTabs={apps:new Map([['todo',{targetId:host.tabs.get(todo.tab_id).target_id,origin:'https://app.todo.invalid',ready:true}],['docs',{targetId:host.tabs.get(docs.tab_id).target_id,origin:'https://app.documents.invalid',ready:false}]])};
- host.pendingActive={tab_id:todo.tab_id,app_origin:'https://app.todo.invalid',apps:[],until:Date.now()};
- await host.save();let saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
- assert.deepEqual(new Set(saved.app_origins),new Set(['https://app.todo.invalid','https://app.documents.invalid']));
- host.pendingActive.apps=['https://app.todo.invalid','https://app.pending.invalid'];await host.save();saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
- assert.deepEqual(new Set(saved.app_origins),new Set(['https://app.todo.invalid','https://app.documents.invalid','https://app.pending.invalid']));
- assert.equal(saved.active_app_origin,'https://app.todo.invalid');
-}));
-
-// MP-08/MP-10/MP-11: App rebinding can focus a transient window before restore settles.
+// MP-08/MP-10/MP-11: pending restore selection keeps native selection unknown until it settles.
 test('native selection stays unknown while the saved App selection is pending', () => using(async ({host}) => {
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  try {
@@ -2898,30 +2771,6 @@ test('MP-08/MP-10/MP-11: a crash arriving during inventory does not cancel recov
   assert.equal(sent.filter(call => call.method === 'Page.reload').length, 0, 'pressure must hold recovery while close stays usable');
 }));
 
-test('MP-08 / MP-10 user-domain App open and bridge polling keep the native Chrome window', () => using(async ({host, sent}) => {
-  const params = {origin_label:'native-app',installation_id:'installation-1',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<canvas/>').toString('base64')}]};
-  const opened = await host.handle({id:1,method:'browser.app.open',params});
-  assert.equal(opened.ok,true,JSON.stringify(opened));
-  assert.equal(sent.find(call=>call.method==='Target.createTarget' && call.params.newWindow!==undefined)?.params.newWindow,false);
-  await host.handle({id:2,method:'browser.app.open',params});
-  await host.handle({id:3,method:'browser.app.calls',params:{wait_ms:0}});
-  assert(!sent.some(call=>call.method==='Browser.setWindowBounds' && call.params.bounds.windowState==='fullscreen'));
-}));
-
-test('MP-08 / MP-10 opening and reopening an App refresh its native window before exposure', () => using(async ({host}) => {
-  host.chromium.display = {};
-  let nativeTarget = null;
-  host.chromeWindows.resolve = async () => { nativeTarget = [...host.tabs.values()].at(-1)?.target_id ?? null };
-  const params = {origin_label:'native-app',installation_id:'installation-1',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<canvas/>').toString('base64')}]};
-  const first = await host.handle({id:1,method:'browser.app.open',params});
-  assert.equal(first.ok,true,JSON.stringify(first));
-  assert.equal(nativeTarget,first.result.target_id);
-  nativeTarget = 'retired-window';
-  const reopened = await host.handle({id:2,method:'browser.app.open',params});
-  assert.equal(reopened.ok,true,JSON.stringify(reopened));
-  assert.equal(nativeTarget,reopened.result.target_id);
-}));
-
 test('MP-08 / MP-10 a mirror stays inside the owned native page viewport', () => using(async ({host,chromium}) => {
   const previous=process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR='1';
@@ -2945,34 +2794,6 @@ test('MP-08 / MP-10 a mirror stays inside the owned native page viewport', () =>
     if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;else process.env.CHARIOX_KERNEL_BROWSER_MIRROR=previous;
   }
 }));
-
-test('MP-08 / MP-10 an App mirror applies its native cap through CDP before publication', () => using(async ({host,chromium,sent}) => {
-  const previous=process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
-  process.env.CHARIOX_KERNEL_BROWSER_MIRROR='1';
-  try {
-    const opened=await host.handle({id:1,method:'browser.app.open',params:{origin_label:'layout-app',installation_id:'layout-app',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<button style="position:fixed;right:0;bottom:0">Save</button>').toString('base64')}]}});
-    assert.equal(opened.ok,true,JSON.stringify(opened));
-    const tab=[...host.tabs.values()].find(tab=>tab.target_id===opened.result.target_id);
-    assert([...host.browser.appTabs.apps.values()].some(app=>app.targetId===tab.target_id));
-    chromium.desktop={};
-    host.browser.nativeViewport=async target=>({target_id:target,width:1272,height:709});
-    const applied=()=>sent.filter(call=>call.method==='Emulation.setDeviceMetricsOverride'&&call.session===`session-${tab.target_id}`).at(-1)?.params;
-    let publications=0;
-    host.mirror.v2.begin=()=>{
-      const size=host.pageSize(tab.tab_id),metrics=applied();
-      assert.deepEqual({width:metrics.width,height:metrics.height},size,'the App must be resized before the mirror starts');
-      publications++;
-    };
-    await host.request({op:'mirror_subscribe',tab_id:tab.tab_id,generation:host.generation,device_scale_factor:1,wire:2,layout_width:1920,layout_height:1080});
-    assert.equal(publications,1);
-    assert.deepEqual(host.pageSize(tab.tab_id),{width:1272,height:708});
-    await host.browser.setLayout(tab.target_id,null);
-    assert.deepEqual({width:applied().width,height:applied().height},{width:1280,height:800});
-  } finally {
-    delete chromium.desktop;
-    if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;else process.env.CHARIOX_KERNEL_BROWSER_MIRROR=previous;
-  }
-}, {realCdp:true}));
 
 test('MP-08/MP-10 protocol933 portable header follows Chromium without a native band', () => using(async ({host,connection}) => {
  const first=await host.request({op:'open',url:'https://example.com/first'}),second=await host.request({op:'open',url:'https://example.com/second'});

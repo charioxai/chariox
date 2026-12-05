@@ -186,18 +186,18 @@ export class BrowserCdpClient {
     return { promise, cancel: () => { waiters?.delete(wake); if (waiters?.size === 0 && this.commitWaiters.get(targetId) === waiters) this.commitWaiters.delete(targetId); } };
   }
 
-  canReconcileConcurrently(rawViewport, { browserBarVisible, appPanelCssWidth } = {}) {
+  canReconcileConcurrently(rawViewport, { browserBarVisible } = {}) {
     try {
       return this.connection?.isOpen() === true
-        && this.appliedViewport === appliedReconcileKey(canonicalViewport(rawViewport), browserBarVisible, appPanelCssWidth);
+        && this.appliedViewport === appliedReconcileKey(canonicalViewport(rawViewport), browserBarVisible);
     } catch { return false; }
   }
 
-  async reconcile(rawViewport, { browserBarVisible, appPanelCssWidth, visibleTargetId } = {}) {
+  async reconcile(rawViewport, { browserBarVisible, visibleTargetId } = {}) {
     const viewport = canonicalViewport(rawViewport);
     this.canonical = viewport;
     // A changed or failed viewport is never an observational preflight.
-    if (this.appliedViewport !== appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth)) {
+    if (this.appliedViewport !== appliedReconcileKey(viewport, browserBarVisible)) {
       this.appliedViewport = null;
     }
     try {
@@ -206,12 +206,6 @@ export class BrowserCdpClient {
       this.appliedViewport = null;
       throw error;
     }
-    // A kernel before the automatic App panel sends no width: App pages then
-    // get the whole viewport and no panel is drawn beside them.
-    this.appViewport = Number.isSafeInteger(appPanelCssWidth) && appPanelCssWidth > 0
-      && appPanelCssWidth < viewport.css_width
-      ? { viewport, panelCssWidth: appPanelCssWidth }
-      : null;
     const connection = await this.ensureConnection();
     try {
       const { targetInfos = [] } = await connection.send("Target.getTargets");
@@ -228,20 +222,17 @@ export class BrowserCdpClient {
       for (const targetId of this.sessionsByTarget.keys()) {
         if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId);
       }
-      // A Tab can close while it is inspected (App Tabs are swept when the
-      // browser connection is re-established): it drops out of this
+      // A Tab can close while it is inspected: it drops out of this
       // reconcile; a live Tab whose session went stale is attached again.
-      const appTargets = new Map([...(this.appTabs?.apps?.values() ?? [])].map((app) => [app.targetId, app]));
       const metricsFor = (target) => this.targetMetrics(target.targetId, viewport);
-      const projectedPages = pages.filter(target => !appTargets.get(target.targetId)?.background);
       // Window mode changes the available content area. Measure only after
       // Chromium has applied it, and retire page metrics when that mode changes.
       if (typeof browserBarVisible === "boolean") {
         const before = JSON.stringify([...this.browserBarApplied]);
-        await applyBrowserBar(connection, projectedPages, appTargets, browserBarVisible, this.browserBarApplied);
+        await applyBrowserBar(connection, pages, new Set(), browserBarVisible, this.browserBarApplied);
         if (before !== JSON.stringify([...this.browserBarApplied])) this.viewportByTarget.clear();
       }
-      const inspected = (await Promise.all(projectedPages.map(async (target) => {
+      const inspected = (await Promise.all(pages.map(async (target) => {
         try {
           const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
           this.wedgedTargets.delete(target.targetId);
@@ -277,7 +268,7 @@ export class BrowserCdpClient {
       );
       // A home kernel before protocol 379 sends no flag; a 379 worker behind it
       // defaults it to hidden (fullscreen), the new default.
-      this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth);
+      this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible);
       const focused = inspected.find((tab) => tab.focused)?.target_id ?? null;
       return {
         browser_generation: this.browserGeneration,
@@ -688,29 +679,14 @@ export class BrowserCdpClient {
     await this.frameSessions.removeTarget(targetId);
   }
 
-  // App pages are narrower than the canonical viewport: the trusted
-  // conversation panel takes the right of the desktop. Null without a panel.
-  appMetrics(page) {
-    if (!this.appViewport) return null;
-    const { viewport, panelCssWidth } = this.appViewport;
-    // The kernel sizes each App page beside its panel; before it does, the
-    // default panel takes the right of the page.
-    const size = validPage(page, viewport) ?? { width: viewport.css_width - panelCssWidth, height: viewport.css_height };
-    return { ...deviceMetricsFor(viewport, !!this.applyCanonicalDisplay), ...size };
-  }
-
-
   // The person's display sets the layout size of the Tab they view (a phone is narrower than the canonical desktop).
   layoutViewport(targetId, viewport) {
     const layout = this.viewportByTarget.get(targetId)?.metrics ?? this.layoutByTarget.get(targetId);
     return layout ? { ...viewport, css_width: layout.width, css_height: layout.height } : viewport;
   }
 
-  // What the Tab's page is configured with: beside the panel for an App Tab,
-  // the viewer layout for any other.
   targetMetrics(targetId, viewport) {
-    const app = [...(this.appTabs?.apps?.values() ?? [])].find((open) => open.targetId === targetId);
-    return (app && this.appMetrics(app.page)) || this.layoutMetrics(targetId, viewport);
+    return this.layoutMetrics(targetId, viewport);
   }
 
   layoutMetrics(targetId, viewport) {
@@ -752,8 +728,6 @@ export class BrowserCdpClient {
   async applyLayout(targetId) {
     const connection = this.connection;
     if (!this.canonical || !connection) return;
-    // Room Apps keep their panel-sized page; tabbed user-domain Apps use the viewer layout.
-    if (this.appViewport && [...(this.appTabs?.apps?.values() ?? [])].some((app) => app.targetId === targetId)) return;
     const sessionId = await this.ensureTargetSession(connection, targetId);
     const metrics = this.layoutMetrics(targetId, this.canonical);
     const key = JSON.stringify(metrics);
@@ -1006,12 +980,6 @@ export class BrowserCdpClient {
   }
 
   async configureWebBotAuth(tabId, signer, targetId = this.webBotAuthTargets.get(tabId)) {
-    const appOwnsFetch = typeof targetId === "string"
-      && [...(this.appTabs?.apps?.values() ?? [])].some((app) => app.targetId === targetId);
-    if (appOwnsFetch) {
-      this.webBotAuthTargets.delete(tabId);
-      return this.webBotAuth.configureIgnoredTab(tabId, signer);
-    }
     const result = await this.webBotAuth.configureTab(tabId, signer);
     if (signer === null) {
       this.webBotAuthTargets.delete(tabId);
@@ -1200,10 +1168,7 @@ export class BrowserCdpClient {
           ...result,
         };
       };
-      const app = this.appTabs && [...this.appTabs.apps.values()].find(app => app.targetId === targetId);
-      return app && rawRequest.agent_id
-        ? await this.appTabs.input(app, rawRequest.agent_id, dispatch)
-        : await dispatch();
+      return await dispatch();
     } catch (error) {
       throw normalizeControllerError(error);
     }
@@ -2063,15 +2028,8 @@ function utf8ByteLengthAtMost(value, limit) {
   return true;
 }
 
-function validPage(page, viewport) {
-  const fits = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
-  return fits(page?.width, viewport.css_width) && fits(page?.height, viewport.css_height)
-    ? { width: page.width, height: page.height }
-    : null;
-}
-
-function appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth) {
-  return JSON.stringify({ viewport, browserBarVisible, appPanelCssWidth });
+function appliedReconcileKey(viewport, browserBarVisible) {
+  return JSON.stringify({ viewport, browserBarVisible });
 }
 
 function deviceMetricsFor(viewport, physicalDisplay = false) {

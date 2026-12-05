@@ -39,48 +39,26 @@ impl KernelRuntimeState {
         let vault = self.app_control().client_view_vault();
         match answer {
             Ok(mut value) => {
-                match &context.host {
-                    ViewHost::User { owner, view_id, .. } => {
-                        let scope = VaultMaskScopeKey {
-                            owner_id: owner.clone(),
-                            installation_id: context.binding.installation.clone(),
-                            view_id: view_id.clone(),
-                        };
-                        vault.mask_json_for_model(&scope, &mut value);
-                    }
-                    ViewHost::Backend { .. } | ViewHost::Room => {
-                        vault.mask_json_for_installation(
-                            &context.binding.owner,
-                            &context.binding.installation,
-                            &mut value,
-                        );
-                    }
-                }
+                vault.mask_json_for_installation(
+                    &context.binding.owner,
+                    &context.binding.installation,
+                    &mut value,
+                );
                 Ok(value)
             }
             Err(error) => {
-                let message = match &context.host {
-                    ViewHost::User { owner, view_id, .. } => {
-                        let scope = VaultMaskScopeKey {
-                            owner_id: owner.clone(),
-                            installation_id: context.binding.installation.clone(),
-                            view_id: view_id.clone(),
-                        };
-                        vault.mask_vault_values_for_model(&scope, &error.message)
-                    }
-                    ViewHost::Backend { .. } | ViewHost::Room => vault.mask_text_for_installation(
-                        &context.binding.owner,
-                        &context.binding.installation,
-                        &error.message,
-                    ),
-                };
+                let message = vault.mask_text_for_installation(
+                    &context.binding.owner,
+                    &context.binding.installation,
+                    &error.message,
+                );
                 Err(ViewError { message, ..error })
             }
         }
     }
 
     /// The backend-served view of an App the agent holds, named by its installation id. `None`
-    /// when the App is not installed or its backend serves no view: the page path answers then.
+    /// when the App is not installed or its backend serves no view.
     pub(super) async fn backend_view(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -114,9 +92,7 @@ impl KernelRuntimeState {
         Ok(Some(ViewContext {
             agent_id: agent.id().to_owned(),
             session: agent.session_id().to_owned(),
-            queue_session: agent.session_id().to_owned(),
-            target: installation.to_owned(),
-            host: ViewHost::Backend { changes },
+            changes,
             binding: AppViewBinding {
                 owner: agent.owner_user_id().to_owned(),
                 installation: installation.to_owned(),
@@ -130,13 +106,10 @@ impl KernelRuntimeState {
         }))
     }
 
-    /// What the page would have answered, answered by the backend.
     pub(super) async fn backend_view_call(
         &self,
         context: &ViewContext,
-        kind: ViewAgentCallKind,
-        invoke: Option<(&str, Value)>,
-        changes: Option<(u64, u64)>,
+        call: BackendCall<'_>,
     ) -> Result<Value, ViewError> {
         let agent = self
             .owned
@@ -182,21 +155,19 @@ impl KernelRuntimeState {
                 () = context.authority.cancelled() => Err(app_view_authority::not_granted()),
             }
         };
-        let result = match (kind, invoke) {
-            (ViewAgentCallKind::Registrations, _) => {
-                run(ACTIONS_TOOL.to_owned(), json!({}), false).await
-            }
-            (ViewAgentCallKind::State, _) => run(STATE_TOOL.to_owned(), json!({}), false).await,
-            (ViewAgentCallKind::Invoke, Some((action, input))) => {
+        let result = match call {
+            BackendCall::Registrations => run(ACTIONS_TOOL.to_owned(), json!({}), false).await,
+            BackendCall::State => run(STATE_TOOL.to_owned(), json!({}), false).await,
+            BackendCall::Invoke(action, input) => {
+                #[cfg(test)]
+                if let Some(answer) =
+                    test_backend::answer(&context.session, action, &input, context.approved)
+                {
+                    return Ok(answer);
+                }
                 run(action.to_owned(), input, context.approved).await
             }
-            (ViewAgentCallKind::Invoke, None) => Err(failure(
-                "invalid_arguments",
-                "an action call names its action",
-            )),
-            // A backend-served view has no page to preview in: its own tool, the one the signed
-            // action names as its confirmation view, answers with the preview rows.
-            (ViewAgentCallKind::PrepareConfirmation, Some((action, input))) => {
+            BackendCall::PrepareConfirmation(action, input) => {
                 let preview_tool = context
                     .declared
                     .iter()
@@ -210,18 +181,13 @@ impl KernelRuntimeState {
                     })?;
                 run(preview_tool, input, false).await
             }
-            (ViewAgentCallKind::PrepareConfirmation, None) => {
-                Err(failure("invalid_arguments", "a preview names its action"))
-            }
-            (ViewAgentCallKind::ClearConfirmation, _) => Ok(Value::Null),
-            (ViewAgentCallKind::Changes, _) => {
-                let ViewHost::Backend { changes: true } = context.host else {
+            BackendCall::Changes(since, wait_ms) => {
+                if !context.changes {
                     return Err(failure(
                         "changes_unavailable",
                         "This App's backend keeps no change feed; read its state again with chariox.app_view_state",
                     ));
-                };
-                let (since, wait_ms) = changes.unwrap_or_default();
+                }
                 changes_after(since, wait_ms, |since| async move {
                     checked_feed(
                         run(CHANGES_TOOL.to_owned(), json!({ "since": since }), false).await?,

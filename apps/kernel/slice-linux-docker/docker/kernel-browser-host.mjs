@@ -1,6 +1,5 @@
 import { PaymentActions } from "./kernel-browser-payment.mjs";
 import { captureBackgroundRenderer } from './kernel-browser-background.mjs';
-import { AppTabs } from './browser-controller-apps.mjs';
 import { HostDownloads } from "./kernel-browser-downloads.mjs";
 import { BrowserHeaderState } from "./kernel-browser-header.mjs";
 import {resolveDisplayTarget,nativeStateObservationOptions} from './kernel-browser-display-document.mjs';
@@ -13,7 +12,6 @@ import {waitForPage} from './kernel-browser-wait.mjs';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import {captureVisiblePage,pngFallbackCommand,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
 import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs';
-import { appRestoreOrigin } from "./browser-app-restore.mjs";
 import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn} from './kernel-browser-geometry.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
@@ -29,7 +27,7 @@ import { hostErrorLabel, hostFailureMessage } from './kernel-browser-error-label
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
 import { BrowserCdpClient, isTrustedStaleReferenceError } from "./browser-controller-cdp.mjs";
-import { BrowserControllerStdioServer, handleBrowserControllerRequest } from "./browser-controller.mjs";
+import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import { NativeAccessibility } from './native-accessibility.mjs';
 import { NativeComputer } from './native-computer.mjs';
 import { HostChromium } from "./kernel-browser-process.mjs";
@@ -72,7 +70,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   // A state poll waits for every page's reconcile: once the viewport is applied
   // it only observes, so input does not queue behind it.
   // Ending a person's parked input never waits behind a browser operation: its authority is already gone.
-  return ['browser.app.calls','browser.app.respond','browser.app.agent','host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
+  return ['host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
     (request.params?.op === 'state' || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
@@ -242,7 +240,7 @@ export class KernelBrowserHost {
     const name = path.join(this.root, "tabs.json");
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     const data = { generation: this.generation, active_tab_id: active?.tab_id ?? null, groups: this.savedGroups,
-      tabs: [...this.tabs.values()].filter(tab => !this.browser?.appTabs?.apps || ![...this.browser.appTabs.apps.values()].some(app => app.targetId === tab.target_id)).slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
+      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
         const live = [...this.tabs.values()], restored = this.restoredOpeners.get(tab_id);
         const opener = live.find(other => other.target_id === opener_target_id)?.tab_id ?? (live.some(other => other.tab_id === restored) ? restored : undefined);
         const deferred = this.webBotAuthRestoreUrls.get(tab_id);
@@ -251,13 +249,7 @@ export class KernelBrowserHost {
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
         return { tab_id, url: safeUrl, ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}), ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}) };
       }) };
-    // App intent remains kernel-owned; only its origin selects the restored view.
-    data.app_origins = [...new Set([
-      ...[...(this.browser?.appTabs?.apps?.values() ?? [])].map(app => appRestoreOrigin(app.origin)).filter(Boolean),
-      ...(this.pendingActive?.apps ?? []),
-    ])].slice(0, TAB_LIMIT);
     data.active_tab_id = this.pendingActive?.tab_id ?? active?.tab_id ?? null;
-    data.active_app_origin = this.pendingActive?.app_origin ?? appRestoreOrigin(active?.url) ?? null;
     data.card_frames = [...this.cardFrames];
     data.window_layout = this.resizeSettled ? { width: this.resizeSettled.width, height: this.resizeSettled.height } : null;
     const serialized = JSON.stringify(data);
@@ -346,17 +338,14 @@ export class KernelBrowserHost {
     try{await this.nativeComputer.primeKeyboard();}catch(error){await this.chromium.stop(connection,{preserveDesktop});throw error;}
     assertNotCancelled(signal);
     this.browser = this.browserFactory(connection);
-    this.browser.appTabs = new AppTabs(this.browser, { windowMode: "tabbed" });
     this.browser.pageTiming = this.timing;
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
     this.browser.protectedValues = new Set(this.protection.values);
-    this.pendingActive = { tab_id: typeof saved.active_tab_id === 'string' ? saved.active_tab_id : null,
-      app_origin: appRestoreOrigin(saved.active_app_origin),
-      apps: Array.isArray(saved.app_origins) ? saved.app_origins.map(appRestoreOrigin).filter(Boolean).slice(0, TAB_LIMIT) : [],
-      until: Date.now() + 30_000 };
-    if (!this.pendingActive.tab_id && !this.pendingActive.app_origin) this.pendingActive = null;
+    this.pendingActive = typeof saved.active_tab_id === 'string'
+      ? { tab_id: saved.active_tab_id, until: Date.now() + 30_000 }
+      : null;
     this.generation = saved.generation + 1;
     this.chromeWindows.retire('browser_generation');
     // Publish the new generation before any restoration, so old references never revive.
@@ -841,8 +830,6 @@ export class KernelBrowserHost {
     if (this.windowLayout) for (const tab of [...this.tabs.values()]) { const l = this.layouts.get(tab.tab_id); if (l?.subscriptionId !== 'resize' || l.width !== this.windowLayout.width || l.height !== this.windowLayout.height) await this.setLayout(tab, 'resize', this.windowLayout); }
     const previous = this.activeTarget;
     const intent = this.pendingActive;
-    const boundOrigins = new Set([...(this.browser.appTabs?.apps?.values() ?? [])].filter(app => app.ready === true).map(app => app.origin));
-    const restoreReady = intent && (intent.apps.every(origin => boundOrigins.has(origin)) || Date.now() >= intent.until);
     const nativeActive = await this.tabGroups?.active?.().catch(() => null) ?? null;
     // A newer observation (Show tab, a navigation commit, a later reconcile) owns the active identity from here on.
     if (observation < this.observed) return this.tabState();
@@ -850,9 +837,7 @@ export class KernelBrowserHost {
     // the opener's input selection must not pull the foreground back over it.
     const openedByInput = intent?.known && nativeActive && !intent.known.has(nativeActive) && [...this.tabs.values()].some(tab => tab.target_id === nativeActive);
     if (openedByInput && this.pendingActive === intent) { this.pendingActive = null; this.adoptedByInput.add(intent); }
-    const restored = !openedByInput && !this.restoring && restoreReady && [...this.tabs.values()].find(tab => intent.app_origin
-      ? [...(this.browser.appTabs?.apps?.values() ?? [])].some(app => app.ready === true && app.targetId === tab.target_id && app.origin === intent.app_origin)
-      : tab.tab_id === intent.tab_id);
+    const restored = !openedByInput && !this.restoring && intent && [...this.tabs.values()].find(tab => tab.tab_id === intent.tab_id);
     if (restored) {
       if (this.pendingActive !== intent) return this.reconcile();
       if (nativeActive !== restored.target_id) {
@@ -1198,7 +1183,6 @@ export class KernelBrowserHost {
           typeof command.dialog_id !== "string" || !this.browser.dialogDefaults?.current(tab.target_id, command.dialog_id, command.document_id)) {
         throw new BrowserActionError("browser_dialog_invalid", "browser dialog is no longer pending; read the current browser state");
       }
-      this.appForInput(tab, command, true);
       await this.browser.handleDialog({ ...command, target_id: tab.target_id }, { signal });
       this.stateSignal.notify();
       return this.observe(this.tabState(), null, scope);
@@ -1306,11 +1290,6 @@ export class KernelBrowserHost {
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
     if (agentRequest) await this.holdBackground(tab).catch(() => {});
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
-    const app = this.appForInput(tab, command, ["input", "navigate", "close", "resize"].includes(command.op));
-    // The page stays on its origin.
-    if (app && command.op === "navigate" && new URL(navigationUrl(command.url)).origin !== app.origin) {
-      throw new UserDomainRefusal("not_granted");
-    }
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
     if (["navigate", "input"].includes(command.op)) this.downloads.bind(tab, command._download_session);
     const binding = { target_id: tab.target_id, document_id: tab.document_id };
@@ -1334,8 +1313,8 @@ export class KernelBrowserHost {
     }));
     if (command.op === "close") {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
-      const intent = this.pendingActive, origin = appRestoreOrigin(tab.url);
-      if (intent && (intent.tab_id === tab.tab_id || (origin && intent.app_origin === origin))) this.pendingActive = null;
+      const intent = this.pendingActive;
+      if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
       this.mirror.removeTab(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);
       for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
@@ -1375,7 +1354,6 @@ export class KernelBrowserHost {
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
     if (command.op === "navigate") {
-      if (app) this.browser.appTabs.noteActivity(tab.target_id);
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
       // Retire native claims before physical focus can show a different page.
       if(this.chromium.desktop&&!command._agent_input&&!command.focused_agent){
@@ -1412,7 +1390,6 @@ export class KernelBrowserHost {
       return this.observe({ generation: this.generation, snapshot, page_size: { css_width: page.width, css_height: page.height } }, tab, scope);
     }
     if (command.op === "input") {
-      if (app) this.browser.appTabs.noteActivity(tab.target_id);
       const observed = command.document_id ?? (command.focused_agent ? null : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       const at = timestamp();
@@ -1431,11 +1408,11 @@ export class KernelBrowserHost {
         if (agentRequest || command._agent_input || command.focused_agent) return;
         // A newer observation that adopted a popup retired this intent for good.
         if (selection && (this.pendingActive === selection || this.adoptedByInput.has(selection))) return;
-        const intent = this.pendingActive, origin = appRestoreOrigin(tab.url);
+        const intent = this.pendingActive;
         // The cached target can still match while a late native window fold
         // changed Chrome's selection. Reconcile checks the live native target
         // before activating, so ordinary keys do not refocus an active tab.
-        selection = {tab_id:tab.tab_id,app_origin:origin,apps:intent?.apps ?? [],until:intent?.until ?? Date.now(),known:selection?.known ?? new Set([...this.tabs.values()].map(known => known.target_id))};
+        selection = {tab_id:tab.tab_id,until:intent?.until ?? Date.now(),known:selection?.known ?? new Set([...this.tabs.values()].map(known => known.target_id))};
         if (!agentRequest) this.pendingActive = selection;
       };
       const onDispatch = () => {
@@ -1485,9 +1462,7 @@ export class KernelBrowserHost {
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
             return this.popupEvidence.capture(this.browser, tab, popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal) }));
           };
-          const result = app && agentRequest
-            ? await this.browser.appTabs.input(app, scope.startsWith('agent:') ? scope.slice(6) : null, dispatch)
-            : await dispatch();
+          const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
           rememberSelection();
           return result;
@@ -1548,21 +1523,12 @@ export class KernelBrowserHost {
     }
     throw new Error("MD-2: unsupported browser operation");
   }
-  // MP-08/MP-11: an agent drives an App Tab as itself, only after the kernel
-  // claimed that App view in the agent's own grant.
-  appForInput(tab, command, drives) {
-    const app = [...(this.browser.appTabs?.apps?.values() ?? [])].find(open => open.targetId === tab.target_id);
-    if (app && drives && (command.focused_agent || command._agent_input) && command._app_view_tab !== tab.tab_id) throw new UserDomainRefusal("not_granted");
-    return app;
-  }
   // VAUDIT S3: reveal and read in one call; the value goes to the kernel only.
   async captureSecret(params, { signal }) {
     await this.start({ signal });
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
     const tab = await this.target(params);
     if (tab.document_id !== params.document_id) throw new UserDomainRefusal("stale_reference");
-    const app = this.appForInput(tab, params, true);
-    if (app) this.browser.appTabs.noteActivity(tab.target_id);
     // Row 558: a QR capture is a picture (Page.captureScreenshot). A Tab behind the shown one renders only while it holds a background
     // lease, and the lease ends BACKGROUND_IDLE_MS after the agent's last call: without this the picture timed out and every retry failed.
     await this.holdBackground(tab).catch(() => {});
@@ -1647,10 +1613,6 @@ export class KernelBrowserHost {
           else if (this.browser.webBotAuth?.byTab.has(params.tab_id)) this.webBotAuthProjects.set(params.tab_id, webBotAuth.project_id);
           await this.resumeWebBotAuthRestore(params.tab_id, { allowUnsigned: disablesWebBotAuth(webBotAuth) });
         }
-        // MP-08/MP-11: a Vault fill is the agent's input to an App Tab too,
-        // recorded before the field's input/change handlers can run.
-        const app = this.appForInput(tab, params, true);
-        if (app) this.browser.appTabs.noteActivity(tab.target_id);
         if (params._vault_payment) this.paymentActions.register(tab, params._vault_payment);
         const action = { ...params.action, mask_code_input: codeInput, vault_factor_input: factorInput, plain_target: params.plain_target === true };
         const performed = await this.sampleLane(tab).run("input", () => this.browser.performAction({ target_id: tab.target_id, document_id: tab.document_id,
@@ -1660,7 +1622,6 @@ export class KernelBrowserHost {
       }
       if (request.method === "host.computer") {
         const observer=(request.params._subscription_owner ? request.params._subscription_owner+':' : '')+(request.params.observed_by??'terminal');
-        if(request.params._agent_input && this.browser?.appTabs?.apps?.size)throw new UserDomainRefusal('not_granted');
         await admitComputerMutation(this, request.params);
         const nativeParams={...request.params,observed_by:observer};
         if (request.params.op === 'display_subscribe') {
@@ -1767,26 +1728,6 @@ export class KernelBrowserHost {
           return { id: request.id, ok: true, result: redactObservation(result, this.protection.values) };
         }
         return { id: request.id, ok: true, result };
-      }
-      // Kernel-internal App adapter; no public raw CDP dispatch.
-      if (request.method.startsWith("browser.app.")) {
-        const { _host_generation: generation, ...params } = request.params ?? {};
-        // Bound ephemeral instances cannot start/restore a stopped or crashed
-        // browser. Only an explicit Open or ordinary tab request may start it.
-        if (generation !== undefined && (!this.browser || this.chromium.child?.exitCode !== null
-          || this.chromium.child?.signalCode !== null)) throw new Error("App host is no longer live");
-        await this.start({ signal });
-        if (generation !== undefined && generation !== this.generation) throw new UserDomainRefusal("stale_epoch");
-        const result = await handleBrowserControllerRequest({ ...request, params }, { browser: this.browser, signal });
-        if (result.ok) {
-          await this.reconcile();
-          if (request.method === "browser.app.open") {
-            await this.rebindWindows();
-            result.result.tab_id = [...this.tabs.values()].find(tab => tab.target_id === result.result.target_id)?.tab_id;
-            result.result.generation = this.generation;
-          }
-        }
-        return result;
       }
       throw new Error("MD-2: unsupported host method");
     } catch (error) {

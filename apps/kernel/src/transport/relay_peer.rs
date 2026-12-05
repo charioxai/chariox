@@ -271,7 +271,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// A worker that lost the leased agent mid-admission settles it as `NotReceived` before the provider run was
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 460;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 461;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -2366,7 +2366,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "5b40600930a6634e8f8d06dc92a5bd9c09ee90a1fbdac8c49b726a7a37097c84",
+            "243b2feb99139fd242b0427340f01cf7d01402b62ef4ff4a6c023d5d5aa002ec",
         );
     }
 

@@ -296,8 +296,6 @@ fn app_worker_control_and_automation_shapes_are_versioned_and_owner_free() {
 
 #[test]
 fn app_view_shapes_are_versioned_and_name_no_owner_or_asset() {
-    use crate::runtime::browser_controller_app_view::{BrowserAppViewError, BrowserAppViewRequest};
-    use crate::transport::room_browser_controller::RoomBrowserControllerCommand;
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
         crate::test_support::expected_local_protocol_version()
@@ -312,36 +310,19 @@ fn app_view_shapes_are_versioned_and_name_no_owner_or_asset() {
         origin: "https://a0.app.chariox.internal".into(),
         bound_agent_id: Some("agent-1".into()),
     };
-    let commands = vec![
-        RoomBrowserControllerCommand::AppView {
-            request: BrowserAppViewRequest::Calls,
-        },
-        RoomBrowserControllerCommand::AppView {
-            request: BrowserAppViewRequest::Respond {
-                target_id: "target-1".into(),
-                call_id: "1".into(),
-                result: None,
-                error: Some(BrowserAppViewError {
-                    code: "APP_ERROR".into(),
-                    message: "failed".into(),
-                }),
-            },
-        },
-    ];
     let encoded = serde_json::to_vec(&request).unwrap();
     assert_eq!(
         serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),
         request
     );
-    let snapshot =
-        serde_json::json!({"request": request, "response": response, "commands": commands});
+    let snapshot = serde_json::json!({"request": request, "response": response});
     let digest = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
     );
     assert_eq!(
         digest,
-        "f0edd46cd7fa68987b5d4c3ef166d2417d75d5f5dd8053d626ebbb323c4292b2"
+        "8b9cf870eb8455654f2fb9c2e9bd719d938f17cd0363108b511d96d973e63d7b"
     );
     assert!(
         serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
@@ -962,35 +943,6 @@ fn app_file_export_shapes_are_versioned_and_name_no_owner() {
             "SaveAppFileExport": {"session_id": "s", "operation_id": "o", "owner_id": "bob"}
         }))
         .is_err()
-    );
-}
-
-#[test]
-fn app_view_reload_shape_is_versioned_and_names_only_the_tab_and_assets() {
-    use crate::runtime::browser_controller_app_view::{BrowserAppViewAsset, BrowserAppViewRequest};
-    use crate::transport::room_browser_controller::RoomBrowserControllerCommand;
-    assert_eq!(
-        LOCAL_DAEMON_PROTOCOL_VERSION,
-        crate::test_support::expected_local_protocol_version()
-    );
-    let command = RoomBrowserControllerCommand::AppView {
-        request: BrowserAppViewRequest::Reload {
-            target_id: "target-1".into(),
-            entry: "index.html".into(),
-            assets: vec![BrowserAppViewAsset {
-                path: "index.html".into(),
-                content_type: "text/html".into(),
-                body_base64: "PHA+PC9wPg==".into(),
-            }],
-        },
-    };
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&command).unwrap())
-    );
-    assert_eq!(
-        digest,
-        "97ef3e3e7ed8e932428508ed50da700f43b86eb33b1a0be9c3d6f66ace074240"
     );
 }
 

@@ -312,7 +312,7 @@ pub use api::{
     RevokeAppAccountRequest, RevokeAppConnectionRequest, RevokeAppFileGrantsRequest,
     RevokeAppStandingRequest, SaveAppFileExportRequest, SetAppInboxRoutePausedRequest,
     SetAppViewPanelRequest, SubscribeUserAppViewsRequest, TestAppInboxRouteRequest,
-    UninstallAppRequest, UserAppView, UserAppViewBrowser, UserAppViewHost, UserAppViewRequest,
+    UninstallAppRequest, UserAppView, UserAppViewHost, UserAppViewRequest,
     APP_SET_SCHEMA,
 };
 pub use api::{
