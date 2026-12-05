@@ -606,8 +606,18 @@ async fn ordinary_vault_capture_retains_the_provider_command_mode() {
     ]);
     let failure = capture(&f, "plan-capture", argv, json!({"kind":"stdout"}))
         .await
-        .unwrap_err();
-    assert!(failure.to_string().contains("unrestricted build run"));
+        .unwrap_err()
+        .to_string();
+    assert!(
+        failure.contains("This Room cannot run this command")
+            && failure.contains("Plan mode")
+            && failure.contains("Build mode"),
+        "unexpected refusal: {failure}"
+    );
+    assert!(
+        !failure.contains("watched processes") && !failure.contains("unrestricted build run"),
+        "internal wording leaked: {failure}"
+    );
     assert!(!marker.exists());
     assert!(crate::credential::load_user_credentials()
         .unwrap()

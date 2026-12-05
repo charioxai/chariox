@@ -81,7 +81,16 @@ impl KernelRuntimeState {
         context: Option<&super::super::vault_use::VaultAgentContext>,
         request: KernelCommand,
     ) -> Result<KernelCommandOutput, DaemonError> {
-        let recheck = || context.map_or(Ok(()), |c| self.recheck_vault_command_context(c));
+        let privileged = matches!(request.launch, KernelLaunch::Privileged { .. });
+        let recheck = || {
+            context.map_or(Ok(()), |c| {
+                if privileged {
+                    self.recheck_privileged_command_context(c)
+                } else {
+                    self.recheck_vault_command_context(c)
+                }
+            })
+        };
         recheck()?;
         let failed = |e: &dyn std::fmt::Display| {
             crate::runtime::kernel_access::error(format!("command launch failed: {e}"))

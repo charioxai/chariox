@@ -223,8 +223,16 @@ impl KernelRuntimeState {
                     return Err(ledger::error("watched processes require Linux process-group ownership verification on this release"));
                 }
                 let Some(run) = run else {
+                    tracing::warn!(
+                        task_id = %task.task_id,
+                        room_id = %task.room_id,
+                        agent_id = %task.agent_id,
+                        "refused chariox.events.process: watched processes require an active unrestricted build agent"
+                    );
                     return Err(ledger::error(
-                        "watched processes require an active unrestricted build agent",
+                        super::super::agent_process_watch::inactive_build_turn_refusal(
+                            "this command",
+                        ),
                     ));
                 };
                 let run = self.watched_process_run(run.id())?;
@@ -477,6 +485,33 @@ mod security_tests {
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&shown).unwrap(),
             wake.command
+        );
+    }
+
+    #[tokio::test]
+    async fn process_wake_without_active_run_uses_plain_build_access_wording() {
+        let (state, _run, task, _worktree) = fixture("codex", false).await;
+        let refused = state
+            .dispatch_agent_wake_tool(
+                None,
+                "chariox.events.process",
+                &serde_json::json!({"label":"inactive", "argv":["/bin/true"]}),
+                &task,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        state.owned.agent_wakes.processes.shutdown();
+        assert!(
+            refused.contains("This Room cannot run this command")
+                && refused.contains("active Build turn")
+                && refused.contains("Build access"),
+            "unexpected refusal: {refused}"
+        );
+        assert!(
+            !refused.contains("watched processes")
+                && !refused.contains("active unrestricted build agent"),
+            "internal wording leaked: {refused}"
         );
     }
 }

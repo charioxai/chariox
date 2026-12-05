@@ -61,8 +61,23 @@ impl KernelRuntimeState {
         &self,
         context: &VaultAgentContext,
     ) -> Result<(), DaemonError> {
+        self.recheck_vault_command_context_for(context, "this command")
+    }
+
+    pub(in crate::runtime::state) fn recheck_privileged_command_context(
+        &self,
+        context: &VaultAgentContext,
+    ) -> Result<(), DaemonError> {
+        self.recheck_vault_command_context_for(context, "a privileged command")
+    }
+
+    fn recheck_vault_command_context_for(
+        &self,
+        context: &VaultAgentContext,
+        action: &str,
+    ) -> Result<(), DaemonError> {
         self.recheck_vault_agent(context)?;
-        self.watched_process_run(context.run.id())?;
+        self.command_execution_run(context.run.id(), action)?;
         Ok(())
     }
 }
@@ -75,8 +90,16 @@ async fn run_command(
 ) -> Result<super::agent_process_watch::KernelCommandOutput, DaemonError> {
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
+        let privileged = matches!(
+            command.launch,
+            super::agent_process_watch::KernelLaunch::Privileged { .. }
+        );
         if let Some(context) = &context {
-            state.recheck_vault_command_context(context)?;
+            if privileged {
+                state.recheck_privileged_command_context(context)?;
+            } else {
+                state.recheck_vault_command_context(context)?;
+            }
         }
         state.run_kernel_command(context.as_ref(), command)
     })
