@@ -720,4 +720,7 @@ pub use workspace::*;
 /// allows `InspectAppView` to resolve mounted `client_native` Desktop views.
 /// Local 1024: Desktop App Vault field registration and owner-authenticated fill delivery on
 /// `ClientAppView` (`RegisterVaultField` / `FillVaultField` -> `VaultFieldRegistered` / `VaultFieldFilled`).
+/// Local 1024 (row 534/536): `AgentUsageSnapshot` carries optional `consumption`
+/// (`AgentConsumptionSummary`: per-agent total & burn rate in subscription window % or credit currency + tokens/h)
+/// and `ProviderUsageAccount` carries optional `summary` (`AccountUsageSummary`: aggregated account usage & burn rate).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

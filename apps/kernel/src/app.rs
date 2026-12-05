@@ -395,10 +395,24 @@ impl DaemonApp {
             }),
         );
 
+        let history_for_usage_samples = operational_history.clone();
         let provider_account_profiles =
             crate::account_profile::ProviderAccountProfileRegistry::open(
                 config.account_profile_registry_path(),
-            )?;
+            )?
+            .with_usage_sample_observer(move |owner_user_id, usage| {
+                if let Err(error) =
+                    history_for_usage_samples.record_account_usage_snapshot(owner_user_id, usage)
+                {
+                    tracing::warn!(
+                        owner_user_id,
+                        provider = usage.provider.as_str(),
+                        profile_id = usage.profile_id.as_str(),
+                        %error,
+                        "could not record account usage sample"
+                    );
+                }
+            });
         crate::publication_provider_accounts::materialize_publication_provider_accounts(
             &provider_account_profiles,
             crate::session::DEFAULT_LOCAL_USER_ID,

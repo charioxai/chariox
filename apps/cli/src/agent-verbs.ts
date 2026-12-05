@@ -11,6 +11,7 @@ import { runKernelsCommand } from "./kernels-command.js"
 import { runNotificationSubscriptionCommand } from "./notification-subscription-command.js"
 import { runMachineCommand } from "./machine-command.js"
 import { runSecretCommand } from "./secret-command.js"
+import { runUsageCommand } from "./usage-command.js"
 
 /**
  * The verbs an outside agent calls: they print JSON over the kernel's unix socket and never
@@ -20,5 +21,5 @@ import { runSecretCommand } from "./secret-command.js"
 export const AGENT_VERB_NAMES = [...new Set(COMMANDS.map(({ name }) => name.split(" ", 1)[0]!))]
 
 export async function runAgentVerb(argv: readonly string[]): Promise<boolean> {
-  return (await runPrivilegedCommand(argv)) || (await runAgentSettingsCommand(argv)) || (await runAgentResumeCommand([...argv])) || (await runAgentParentCommand([...argv])) || (await runAgentDeleteCommand([...argv])) || (await runAgentDeadlineCommand([...argv])) || (await runAccessCommand([...argv])) || (await runSecretCommand([...argv])) || (await runInteractionCommand([...argv])) || (await runNotificationSubscriptionCommand([...argv])) || (await runMachineCommand([...argv])) || (await runKernelsCommand([...argv]))
+  return (await runPrivilegedCommand(argv)) || (await runAgentSettingsCommand(argv)) || (await runAgentResumeCommand([...argv])) || (await runAgentParentCommand([...argv])) || (await runAgentDeleteCommand([...argv])) || (await runAgentDeadlineCommand([...argv])) || (await runAccessCommand([...argv])) || (await runSecretCommand([...argv])) || (await runInteractionCommand([...argv])) || (await runNotificationSubscriptionCommand([...argv])) || (await runMachineCommand([...argv])) || (await runUsageCommand([...argv])) || (await runKernelsCommand([...argv]))
 }

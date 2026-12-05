@@ -349,8 +349,56 @@ export type QueuedPromptCancelledPayload = QueuedPromptSteeredPayload
 
 export type QueuedPromptUpdatedPayload = QueuedPromptSteeredPayload
 
+export type UsageUnitKind = "subscription" | "credit"
+
+export type AccountAgentUsageShare = {
+  session_id: string
+  session_alias?: string
+  agent_id: string
+  agent_label?: string
+  share_percent: number
+  window_percent?: number
+  spend_nanodollars?: string
+  total_tokens: number
+  tokens_per_hour: number
+}
+
+export type AccountUsageSummary = {
+  unit_kind: UsageUnitKind
+  meter_id?: string
+  meter_label?: string
+  used_percent?: number
+  percent_per_hour?: number
+  currency?: string
+  spend_nanodollars?: string
+  spend_nanodollars_per_hour?: string
+  total_tokens: number
+  tokens_per_hour: number
+  rate_window_secs: number
+  top_agents?: AccountAgentUsageShare[]
+}
+
+export type AgentConsumptionSummary = {
+  unit_kind: UsageUnitKind
+  account_profile?: string
+  account_label?: string
+  meter_id?: string
+  meter_label?: string
+  window_percent?: number
+  window_percent_per_hour?: number
+  currency?: string
+  cost_nanodollars?: string
+  cost_nanodollars_per_hour?: string
+  total_tokens: number
+  tokens_per_hour: number
+  rate_window_secs: number
+}
+
 /** Local protocol: read-only account identity and status, with no credential/profile locations. */
-export type ProviderUsageAccount = Pick<ProviderAccountProfile, "provider" | "profile_id" | "label" | "identity_summary" | "auth_state" | "services" | "usage"> & { account_id: string }
+export type ProviderUsageAccount = Pick<ProviderAccountProfile, "provider" | "profile_id" | "label" | "identity_summary" | "auth_state" | "services" | "usage"> & {
+  account_id: string
+  summary?: AccountUsageSummary
+}
 export type AgentModelUsage = {
   provider: string
   model: string
@@ -368,6 +416,7 @@ export type AgentUsageSnapshot = {
   context?: { used_tokens: number; limit_tokens?: number }
   models: AgentModelUsage[]
   route: { target: string; target_kernel_id: string; via?: string; via_kernel_id?: string }
+  consumption?: AgentConsumptionSummary
 }
 
 /** A kernel-owned Inbox action. Start the existing sign-in flow on kernel_id. */

@@ -9,6 +9,59 @@ pub struct GetAgentUsageSnapshotRequest {
     pub agent_id: String,
 }
 
+/// Account usage unit of an account's usage readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageUnitKind {
+    Subscription,
+    Credit,
+}
+
+/// One agent's attributed share of an account's usage window (Settings > Accounts breakdown, row 536).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountAgentUsageShare {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_alias: Option<String>,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    /// Share of attributed account usage across agents in the window (0..=100, sums to 100).
+    pub share_percent: f64,
+    /// Attributed percentage points of the subscription window meter (sums to the account's window use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_nanodollars: Option<String>,
+    pub total_tokens: u64,
+    pub tokens_per_hour: u64,
+}
+
+/// Aggregated usage and burn rate for a provider account (Settings > Accounts).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsageSummary {
+    pub unit_kind: UsageUnitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_nanodollars: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_nanodollars_per_hour: Option<String>,
+    pub total_tokens: u64,
+    pub tokens_per_hour: u64,
+    pub rate_window_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_agents: Vec<AccountAgentUsageShare>,
+}
+
 /// Usage references contain safe account identity, never profile locations or credentials.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderUsageAccount {
@@ -22,6 +75,35 @@ pub struct ProviderUsageAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_summary: Option<String>,
     pub usage: crate::account_profile::ProviderAccountUsageSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<AccountUsageSummary>,
+}
+
+/// Per-agent total consumption and burn rate in the account's account unit plus tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentConsumptionSummary {
+    pub unit_kind: UsageUnitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_percent_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_nanodollars: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_nanodollars_per_hour: Option<String>,
+    pub total_tokens: u64,
+    pub tokens_per_hour: u64,
+    pub rate_window_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +123,7 @@ pub struct AgentExecutionRoute {
     pub via_kernel_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentUsageSnapshot {
     pub session_id: String,
     pub agent_id: String,
@@ -49,6 +131,8 @@ pub struct AgentUsageSnapshot {
     pub context: Option<AgentContextUsage>,
     pub route: AgentExecutionRoute,
     pub models: Vec<AgentModelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumption: Option<AgentConsumptionSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,9 +10,46 @@ impl KernelRuntimeState {
     pub(crate) fn read_agent_settings(
         &self,
         caller_user_id: &str,
+        caller_agent_id: Option<&str>,
         request: crate::local::GetAgentSettingsRequest,
     ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
         let reference = request.agent.strip_prefix('@').unwrap_or(&request.agent);
+        if reference == "self" {
+            let Some(self_agent_id) = caller_agent_id else {
+                return Err(DaemonError::LocalTransport {
+                    operation: "read agent settings",
+                    message: "No calling agent for `self`. Specify an agent ID or alias, or run from an agent's shell."
+                        .to_string(),
+                });
+            };
+            let agent = self
+                .owned
+                .agent_store
+                .get_agent(self_agent_id)
+                .ok()
+                .filter(|agent| {
+                    request
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|room| room == agent.session_id())
+                        && !agent.archived()
+                        && !self
+                            .owned
+                            .session_store
+                            .is_ephemeral_session(agent.session_id())
+                        && self.owned.acts_for_owner(
+                            agent.session_id(),
+                            caller_user_id,
+                            agent.owner_user_id(),
+                        )
+                })
+                .ok_or_else(|| DaemonError::AgentNotFound {
+                    agent_id: request.agent.clone(),
+                })?;
+            return Ok(crate::local::LocalDaemonResponse::AgentSettings {
+                agent: (&agent).into(),
+            });
+        }
         let mut matches = self
             .owned
             .agent_store

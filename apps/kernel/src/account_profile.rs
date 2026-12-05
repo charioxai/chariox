@@ -1301,6 +1301,8 @@ impl Default for RegistryDocument {
     }
 }
 
+type UsageSampleObserver = Arc<dyn Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ProviderAccountProfileRegistry {
     path: PathBuf,
@@ -1316,6 +1318,8 @@ pub struct ProviderAccountProfileRegistry {
     auth_changes: Arc<discovery::AuthChanges>,
     /// Machine locations whose last probe found no usable login; memory only.
     probe_backoff: Arc<discovery::ProbeBackoff>,
+    /// Invoked after `update_usage` persists new provider meter observations.
+    usage_sample_observer: Option<UsageSampleObserver>,
 }
 
 type ProviderAccountUsageRefreshKey = (String, String, String);
@@ -1409,6 +1413,7 @@ impl ProviderAccountProfileRegistry {
             copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
             probe_backoff: Arc::default(),
+            usage_sample_observer: None,
         };
         if changed {
             let document = registry.read_document()?;
@@ -1442,6 +1447,14 @@ impl ProviderAccountProfileRegistry {
             registry.reconcile_materialized_replica_rollback(&owner, &provider, &profile_id)?;
         }
         Ok(registry)
+    }
+
+    pub(crate) fn with_usage_sample_observer(
+        mut self,
+        observer: impl Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync + 'static,
+    ) -> Self {
+        self.usage_sample_observer = Some(Arc::new(observer));
+        self
     }
 
     pub fn migrate_effective_defaults(
@@ -1988,6 +2001,10 @@ impl ProviderAccountProfileRegistry {
         profile.public.usage = usage;
         let result = profile.public.clone();
         self.persist_locked(&document)?;
+        drop(document);
+        if let Some(observer) = self.usage_sample_observer.as_ref() {
+            observer(&result.owner_user_id, &result.usage);
+        }
         Ok(result)
     }
 
