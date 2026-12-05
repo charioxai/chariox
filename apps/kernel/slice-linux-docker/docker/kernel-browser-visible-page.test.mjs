@@ -152,3 +152,89 @@ for(const failure of [null,'start','close'])test(`native page display owns rende
  }
  assert.equal(awake,false);assert.equal(host.browser.inputCapture.displayLeases.size,0);assert.equal(host.displays.size,0);assert(starts>0);
 });
+
+// Row 533: whole-page video start runs off the mutation lane (concurrent with resize/rebind). A window binding that
+// retires while resolving the page target or reading layout must end as a navigation race, never kernel-browser-visible-page.mjs:9:9.
+for(const stage of ['resolve','resolve-tab-retired','layout','layout-error','current-layout-error'])test(`Row 533: window retiring during whole-page video ${stage} logs no script error`,async()=>{
+ const {subscribeVisiblePage}=await import('./kernel-browser-page-display.mjs');
+ const {hostErrorLabel}=await import('./kernel-browser-error-label.mjs');
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
+ const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
+ try{
+  let current=true,layoutReads=0;
+  const tab={tab_id:'t',target_id:'target',document_id:'d'};
+  const window={...binding(),window_generation:2,browser_generation:1,pid:42,isCurrent:()=>current,isPageCurrent:async()=>current};
+  const connection={send:async method=>{
+   if(method==='Page.getLayoutMetrics'){
+    layoutReads++;
+    if(stage==='layout'){current=false;return {cssLayoutViewport:{clientWidth:1280,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}};}
+    if(stage==='layout-error'){current=false;throw Object.assign(Error('Page.getLayoutMetrics: Session with given id not found'),{code:'browser_cdp_command_failed'});}
+    if(stage==='current-layout-error'&&layoutReads===2){current=false;throw Object.assign(Error('Page.getLayoutMetrics: Session with given id not found'),{code:'browser_cdp_command_failed'});}
+    return {cssLayoutViewport:{clientWidth:1280,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}};
+   }
+   throw Error('unexpected CDP '+method);
+  }};
+  const tabs=new Map([['t',tab]]);
+  const browser={inputCapture:{hold:async()=>async()=>{}},resolvePageTarget:async()=>{
+   if(stage==='resolve')current=false;
+   if(stage==='resolve-tab-retired'){tabs.delete('t');throw Object.assign(Error('Target closed'),{code:'browser_cdp_command_failed'});}
+   return {connection,sessionId:'s'};
+  }};
+  const marks=[];
+  const host={generation:1,protection:{unknown:false},tabs,displays:new Map(),displayTarget:async()=>tab,
+   chromium:{display:{},scale:1,browserPid:42},chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
+   browser,timing:Object.assign(label=>marks.push(label),{event:()=>{}}),armDisplayExpiry:()=>{}};
+  const command={op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:8_000_000,device_scale_factor:1};
+  const error=await subscribeVisiblePage(host,command,'terminal:a',undefined,{Capture:VisiblePageCapture}).then(()=>null,e=>e);
+  assert(error,'retired whole-page subscribe must refuse');
+  assert.equal(error.code,'user_domain_stale_reference',`got ${hostErrorLabel(error)}`);
+  assert.equal(hostErrorLabel(error),'navigation_race region_retired');
+  assert(!hostErrorLabel(error).includes('kernel-browser-visible-page.mjs'));
+  if(stage==='resolve'||stage==='resolve-tab-retired')assert.equal(layoutReads,0,'retired binding skips layout read');
+  if(stage==='current-layout-error')assert.equal(layoutReads,2,'cold binding hits second layout read inside current()');
+  assert.equal(host.displays.size,0);
+  // Real host entry point: handleRequest records timing via hostErrorLabel and replies with user_domain_stale_reference.
+  if(stage==='layout'||stage==='current-layout-error'){
+   current=true;layoutReads=0;marks.length=0;
+   const realHost=Object.assign(Object.create(KernelBrowserHost.prototype),{
+    generation:1,start:async()=>{},protection:{unknown:false,values:[]},tabs:new Map([['t',tab]]),displays:new Map(),
+    displayTarget:async()=>tab,nativeComputer:{held:new Set()},recovery:{enabled:false},stateSignal:{notify(){}},
+    chromium:{display:{},desktop:{binding:()=>({})},scale:1,browserPid:42},
+    chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
+    browser,timing:Object.assign(label=>marks.push(label),{event:()=>{}}),armDisplayExpiry:()=>{},
+   });
+   const reply=await realHost.handleNow({id:'req-1',method:'host.browser',params:command});
+   assert.equal(reply.ok,false);
+   assert.equal(reply.error.code,'user_domain_stale_reference');
+   assert(!marks.some(m=>m.startsWith('host_error')||m.includes('kernel-browser-visible-page.mjs')),`unexpected script error mark: ${marks.join(', ')}`);
+   assert(marks.includes('navigation_race region_retired'),`expected navigation_race mark, got: ${marks.join(', ')}`);
+  }
+ }finally{if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY=previous;}
+});
+
+test('Row 533: cold-binding current() failure sets closed so pending layout retry stops',async()=>{
+ const {subscribeVisiblePage}=await import('./kernel-browser-page-display.mjs');
+ const tab={tab_id:'t',target_id:'target',document_id:'d'};
+ let layoutReads=0,rejectSlow;
+ const window={...binding(),window_generation:2,browser_generation:1,pid:42,isCurrent:()=>true,
+  isPageCurrent:async()=>{if(layoutReads>=2)throw Error('page_check_failed');return false;}};
+ const connection={send:async method=>{
+  if(method!=='Page.getLayoutMetrics')throw Error('unexpected CDP '+method);
+  layoutReads++;
+  if(layoutReads===1)return {cssLayoutViewport:{clientWidth:1280,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}};
+  if(layoutReads===2)return new Promise((_,reject)=>{rejectSlow=reject;});
+  return {cssLayoutViewport:{clientWidth:1280,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}};
+ }};
+ const browser={inputCapture:{hold:async()=>async()=>{}},resolvePageTarget:async()=>({connection,sessionId:'s'})};
+ const host={generation:1,protection:{unknown:false},tabs:new Map([['t',tab]]),displays:new Map(),displayTarget:async()=>tab,
+  layoutRetryMs:10,chromium:{display:{},scale:1,browserPid:42},chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
+  browser,timing:Object.assign(()=>{},{event:()=>{}}),armDisplayExpiry:()=>{}};
+ const command={op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:8_000_000,device_scale_factor:1};
+ await assert.rejects(subscribeVisiblePage(host,command,'terminal:a',undefined,{Capture:VisiblePageCapture}),{code:'user_domain_stale_reference'});
+ assert.equal(layoutReads,1);
+ await assert.rejects(subscribeVisiblePage(host,command,'terminal:a',undefined,{Capture:VisiblePageCapture}),/page_check_failed/);
+ assert.equal(layoutReads,2);
+ rejectSlow(Object.assign(Error('timeout'),{code:'browser_cdp_timeout'}));
+ await new Promise(resolve=>setTimeout(resolve,40));
+ assert.equal(layoutReads,2,'closed=true must prevent verify() from scheduling a retry read after current() throws');
+});
