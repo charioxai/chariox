@@ -124,6 +124,13 @@ pub fn app_voice_setup_plan_with_available(
     required: &[VoiceCapability],
     configured_provider_ids: Option<&[&str]>,
 ) -> AppVoiceSetupPlan {
+    if required.is_empty() {
+        return AppVoiceSetupPlan {
+            required: Vec::new(),
+            matching_provider_ids: Vec::new(),
+            setup_available: true,
+        };
+    }
     let matching_provider_ids: Vec<String> = providers_matching_capabilities(required)
         .into_iter()
         .filter(|provider| {
@@ -131,7 +138,7 @@ pub fn app_voice_setup_plan_with_available(
         })
         .map(|provider| provider.id.to_owned())
         .collect();
-    let setup_available = required.is_empty() || !matching_provider_ids.is_empty();
+    let setup_available = !matching_provider_ids.is_empty();
     AppVoiceSetupPlan {
         required: required.to_vec(),
         matching_provider_ids,
