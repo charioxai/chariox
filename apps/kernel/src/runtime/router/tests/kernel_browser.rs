@@ -596,6 +596,7 @@ async fn live_check() {
             &router,
             KernelBrowserCommand::Open {
                 url: "about:blank".into(),
+                mirror_subscribe: None,
             },
         )
         .await;

@@ -745,4 +745,6 @@ pub use workspace::*;
 /// Local 1032 (Host OAuth UI option (a), peer stays 460): adds optional `present_in_session_id` and
 /// `bind_on_complete` on `StartAppOAuthRequest`, `CancelAppOAuth` request, `binding_status`/`bound_account`
 /// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
+/// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
+/// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

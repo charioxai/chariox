@@ -166,6 +166,7 @@ pub(super) async fn handle_subscribe(
         }
     };
     let initial_credit = registration_credit(recover, &binding);
+    let paced = delivery_paced(recover, &binding);
     let (display_id, generation) = if recover {
         match resumed_delivery(&binding, &display_id) {
             Some(delivery) => delivery,
@@ -234,6 +235,7 @@ pub(super) async fn handle_subscribe(
         },
         generation,
         !recover,
+        paced,
         terminal_lease,
     )
     .await;
@@ -310,6 +312,7 @@ async fn register_delivery(
     route: super::display_pump::PumpRoute,
     generation: u64,
     takeover: bool,
+    paced: bool,
     terminal_lease: Option<crate::runtime::kernel_browser_host::TerminalLease>,
 ) -> Delivery {
     let route = Arc::new(route);
@@ -321,7 +324,8 @@ async fn register_delivery(
             Some(Delivery::Moved { pump, left })
         });
     let delivery = moved.unwrap_or_else(|| {
-        let pump = super::display_pump::DisplayPump::new(generation, &route.display_id);
+        let pump =
+            super::display_pump::DisplayPump::new_with_pacing(generation, &route.display_id, paced);
         super::display_pump::supersede(&route.key, &pump);
         pump.claim(route.clone());
         Delivery::Fresh(pump)
@@ -561,6 +565,27 @@ fn registration_credit(recover: bool, binding: &serde_json::Value) -> bool {
             == Some(true)
 }
 
+/// Only paced region delivery (matching `presenter.mjs` VideoSink pacing) receives 60fps
+/// receiver-pacing headroom in `DisplayPump`; Chrome UI bands and unpaced displays stay on
+/// the tighter wire allowance.
+fn delivery_paced(recover: bool, binding: &serde_json::Value) -> bool {
+    binding
+        .get("paced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            recover
+                && binding
+                    .get("source_kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("region")
+                && binding
+                    .get("target")
+                    .and_then(|target| target.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|kind| kind == "region")
+        })
+}
+
 // MP-08/MP-10/MP-11: metadata must retain the RPC's terminal actor.
 /// MP-11: a resumed (535) delivery is a new subscription id with its generation, marked resumed.
 fn resumed_delivery(binding: &serde_json::Value, previous: &str) -> Option<(String, u64)> {
@@ -792,6 +817,7 @@ mod pump_move_tests {
             route(&router, &relay, display, "relay-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -821,6 +847,7 @@ mod pump_move_tests {
             route(&router, &direct, display, "direct-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await;
@@ -889,6 +916,7 @@ mod pump_move_tests {
             route(&router, &relay, display, "relay-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -910,6 +938,7 @@ mod pump_move_tests {
             route(&router, &direct, display, "direct-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -949,6 +978,7 @@ mod pump_move_tests {
                 route(&router, carrier, display, "lane", viewer),
                 generation,
                 takeover,
+                false,
                 None,
             )
         };
@@ -971,6 +1001,76 @@ mod pump_move_tests {
         for pump in [&next, &resumed] {
             pump.stop();
         }
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mp10_delivery_paced_wiring_scopes_headroom_to_paced_regions() {
+        assert!(delivery_paced(false, &serde_json::json!({ "paced": true })));
+        assert!(!delivery_paced(
+            true,
+            &serde_json::json!({ "paced": false, "source_kind": "region" })
+        ));
+        assert!(delivery_paced(
+            true,
+            &serde_json::json!({ "source_kind": "region", "target": { "kind": "region" } })
+        ));
+        assert!(!delivery_paced(
+            true,
+            &serde_json::json!({ "source_kind": "region", "target": { "kind": "band" } })
+        ));
+        assert!(!delivery_paced(
+            false,
+            &serde_json::json!({ "source_kind": "region" })
+        ));
+        let (router, _work) = test_router("display-pump-paced-wiring");
+        let carrier = carrier();
+        let Delivery::Fresh(paced_pump) = register_delivery(
+            route(&router, &carrier, "display-paced", "lane-paced", "viewer"),
+            7,
+            true,
+            true,
+            None,
+        )
+        .await
+        else {
+            panic!("paced registration");
+        };
+        let Delivery::Fresh(unpaced_pump) = register_delivery(
+            route(
+                &router,
+                &carrier,
+                "display-unpaced",
+                "lane-unpaced",
+                "viewer",
+            ),
+            7,
+            true,
+            false,
+            None,
+        )
+        .await
+        else {
+            panic!("unpaced registration");
+        };
+        // At 62ms RTT and 17ms frame cadence, a 112ms in-flight age (50ms above floor) stays open
+        // on the paced region pump (~65ms gate allowance) and closes on the unpaced pump (~38ms).
+        assert!(
+            paced_pump.admits_at_60fps_after_delay(
+                Duration::from_millis(62),
+                Duration::from_millis(112),
+            ),
+            "paced registration must wire paced=true into DisplayPump"
+        );
+        assert!(
+            !unpaced_pump.admits_at_60fps_after_delay(
+                Duration::from_millis(62),
+                Duration::from_millis(112),
+            ),
+            "unpaced registration must keep DisplayPump on tighter wire allowance"
+        );
+        paced_pump.stop();
+        unpaced_pump.stop();
         router.runtime_state().shutdown_cleanup().await.unwrap();
     }
 }

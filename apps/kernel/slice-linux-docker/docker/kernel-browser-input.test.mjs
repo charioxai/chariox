@@ -545,3 +545,195 @@ test("row 553: a click anywhere inside the tab's own page size is accepted, and 
   await assert.rejects(inputHostTab(refused.browser, tab, { kind: "click", x: 640, y: 1324 }, { viewport }), /1280x1324/);
   assert(!refused.sent.some(({ method }) => method.startsWith("Input.")));
 });
+
+test('BrowserBack/BrowserForward reuse cached history without focus emulation or extra history round trip', async () => {
+  const { browser, sent } = fixture();
+  let captureCalls = 0;
+  browser.inputCapture.run = async (_c, _s, fn) => { captureCalls++; return fn(); };
+  browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }, { id: 30 }] }]]);
+  await inputHostTab(browser, tab, { kind: 'key', key: 'BrowserBack' });
+  assert.equal(captureCalls, 0, 'history navigation skips focus-emulation wrapper');
+  assert(!sent.some(x => x.method === 'Page.getNavigationHistory'), 'cached history skips extra Page.getNavigationHistory');
+  assert.deepEqual(sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 10 } }]);
+  assert.equal(browser.navigationHistoryByTarget.has(tab.target_id), false, 'cache entry is consumed on navigation');
+});
+
+test('BrowserBack returns target history_url only for known cross-document entries and omits pushState/hash/unknown entries', async () => {
+  const { browser } = fixture();
+  const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
+  // Record entry 10 as a prior different document and entry 15 as a same-document pushState path.
+  browser.historyEntryDocumentsByTarget = new Map([[wikiTab.target_id, new Map([
+    [10, 'doc-prev-mdn'],
+    [15, wikiTab.document_id],
+    [20, wikiTab.document_id],
+  ])]]);
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 0,
+    currentIndex: 1,
+    entries: [
+      { id: 10, url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+    ],
+  }]]);
+  const backRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
+  assert.deepEqual(backRes, { history_url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' });
+
+  // Same-document pushState between two different paths must NOT emit history_url.
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 1,
+    currentIndex: 1,
+    entries: [
+      { id: 15, url: 'https://en.wikipedia.org/wiki/Step_one_pushstate' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+      { id: 40, url: 'https://en.wikipedia.org/wiki/Unknown_unobserved_entry' },
+    ],
+  }]]);
+  const pushStateRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
+  assert.equal(pushStateRes, undefined, 'same-document pushState traversal between different paths must not emit history_url');
+
+  // Unknown document identity for destination entry must NOT emit history_url.
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 2,
+    currentIndex: 2,
+    entries: [
+      { id: 15, url: 'https://en.wikipedia.org/wiki/Step_one_pushstate' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+      { id: 40, url: 'https://en.wikipedia.org/wiki/Unknown_unobserved_entry' },
+    ],
+  }]]);
+  const unknownRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
+  assert.equal(unknownRes, undefined, 'unknown destination document identity must suppress speculative history_url');
+});
+
+test('cross-document BrowserForward propagates CDP failure and retries stale cached entry with live URL', async () => {
+  const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
+  // 1. Stale cached entryId rejected -> retries once live and returns the live entry's URL when document is known cross-document.
+  const r = fixture();
+  const { connection: rConn } = await r.browser.resolvePageTarget();
+  const rSend = rConn.send;
+  const navIds = [];
+  rConn.send = async (method, params) => {
+    if (method === 'Page.navigateToHistoryEntry') {
+      navIds.push(params.entryId);
+      if (params.entryId === 20) throw new Error('No entry with given id');
+      return {};
+    }
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 0, entries: [{ id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' }, { id: 99, url: 'https://en.wikipedia.org/wiki/Updated_dest' }] };
+    }
+    return rSend(method, params);
+  };
+  r.browser.historyEntryDocumentsByTarget = new Map([[wikiTab.target_id, new Map([[10, wikiTab.document_id], [99, 'doc-updated-dest']])]]);
+  r.browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 0,
+    currentIndex: 0,
+    entries: [
+      { id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Application_software' },
+    ],
+  }]]);
+  const rRes = await inputHostTab(r.browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
+  assert.deepEqual(navIds, [20, 99], 'invalid cached entryId falls back once to live history entry');
+  assert.deepEqual(rRes, { history_url: 'https://en.wikipedia.org/wiki/Updated_dest' });
+
+  // 2. Rejected cross-document traversal with real URLs propagates the error (never returns fake history_url).
+  const f = fixture();
+  const { connection: fConn } = await f.browser.resolvePageTarget();
+  const fSend = fConn.send;
+  fConn.send = async (method, params) => {
+    if (method === 'Page.navigateToHistoryEntry') throw Object.assign(new Error('timeout'), { code: 'browser_cdp_timeout' });
+    return fSend(method, params);
+  };
+  f.browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 0,
+    currentIndex: 0,
+    entries: [
+      { id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Application_software' },
+    ],
+  }]]);
+  await assert.rejects(inputHostTab(f.browser, wikiTab, { kind: 'key', key: 'BrowserForward' }), { code: 'browser_cdp_timeout' });
+});
+
+test('mirrored BrowserBack preserves resolved guard, stale revision reads live, and timeout never double-traverses', async () => {
+  // 1. Mirrored BrowserBack key runs after resolveMirror and enforces its guard.
+  const m = fixture();
+  let guarded = 0;
+  m.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 11 }, { id: 22 }] }]]);
+  await inputHostTab(m.browser, tab, { kind: 'mirror' }, { resolveMirror: async () => ({ input: { kind: 'key', key: 'BrowserBack' }, guard: async () => { guarded++; } }) });
+  assert.equal(guarded, 1);
+  assert.deepEqual(m.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 11 } }]);
+  assert(!m.sent.some(x => x.method === 'Input.dispatchKeyEvent'));
+
+  // 2. Stale historyRevision (same-document pushState) falls back to live Page.getNavigationHistory.
+  const s = fixture();
+  const { connection: sConn } = await s.browser.resolvePageTarget();
+  const sSend = sConn.send;
+  sConn.send = async (method, params) => method === 'Page.getNavigationHistory' ? { currentIndex: 2, entries: [{ id: 1 }, { id: 2 }, { id: 3 }] } : sSend(method, params);
+  s.browser.historyRevisionByTarget = new Map([[tab.target_id, 5]]);
+  s.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 4, currentIndex: 1, entries: [{ id: 1 }, { id: 2 }] }]]);
+  await inputHostTab(s.browser, tab, { kind: 'key', key: 'BrowserBack' });
+  assert.deepEqual(s.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 2 } }]);
+
+  // 3. Uncertain CDP timeout propagates without issuing a second Page.navigateToHistoryEntry.
+  const t = fixture();
+  const { connection: tConn } = await t.browser.resolvePageTarget();
+  const tSend = tConn.send;
+  let navCalls = 0;
+  tConn.send = async (method, params) => {
+    if (method === 'Page.navigateToHistoryEntry') { navCalls++; throw Object.assign(new Error('timeout'), { code: 'browser_cdp_timeout' }); }
+    return tSend(method, params);
+  };
+  t.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
+  await assert.rejects(inputHostTab(t.browser, tab, { kind: 'key', key: 'BrowserBack' }), { code: 'browser_cdp_timeout' });
+  assert.equal(navCalls, 1, 'timed-out history traversal must not retry a second traversal');
+
+  // 4. Same-document history push during first guard forces a live history re-read before dispatch.
+  const g = fixture();
+  const { connection: gConn } = await g.browser.resolvePageTarget();
+  const gSend = gConn.send;
+  let liveReads = 0, guardCalls = 0;
+  gConn.send = async (method, params) => {
+    if (method === 'Page.getNavigationHistory') {
+      liveReads++;
+      return { currentIndex: 2, entries: [{ id: 10 }, { id: 20 }, { id: 25 }] };
+    }
+    return gSend(method, params);
+  };
+  g.browser.historyRevisionByTarget = new Map([[tab.target_id, 0]]);
+  g.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
+  await inputHostTab(g.browser, tab, { kind: 'key', key: 'BrowserBack' }, {
+    inputGuard: async () => {
+      // Simulate a single Page.navigatedWithinDocument bumping the revision during the first guard wait.
+      if (++guardCalls === 1) {
+        const cur = g.browser.historyRevisionByTarget.get(tab.target_id) ?? 0;
+        g.browser.historyRevisionByTarget.set(tab.target_id, cur + 1);
+      }
+    },
+  });
+  assert.equal(liveReads, 1, 'must re-read live history when revision changes during guard admission');
+  assert.deepEqual(g.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 20 } }]);
+
+  // 5. Continuous history mutations across every guard refuse boundedly with zero stale dispatches.
+  const b = fixture();
+  const { connection: bConn } = await b.browser.resolvePageTarget();
+  const bSend = bConn.send;
+  bConn.send = async (method, params) => method === 'Page.getNavigationHistory' ? { currentIndex: 2, entries: [{ id: 10 }, { id: 20 }, { id: 25 }] } : bSend(method, params);
+  b.browser.historyRevisionByTarget = new Map([[tab.target_id, 0]]);
+  b.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
+  await assert.rejects(inputHostTab(b.browser, tab, { kind: 'key', key: 'BrowserBack' }, {
+    inputGuard: async () => {
+      const cur = b.browser.historyRevisionByTarget.get(tab.target_id) ?? 0;
+      b.browser.historyRevisionByTarget.set(tab.target_id, cur + 1);
+    },
+  }), { code: 'stale_document_reference' });
+  assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
+});

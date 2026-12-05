@@ -4,9 +4,14 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
 import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
+import { knownCrossDocumentHistoryUrl, liveCommittedDocumentId, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
   constructor() { super('stale_element_reference', 'App text target changed before insertion; observe it again and retry'); }
+}
+// History traversal holds no keys or mouse buttons; a definitive CDP refusal needs no browser reset.
+export class HistoryNavigationRefused extends BrowserActionError {
+  constructor(message = 'browser history entry could not be navigated') { super('browser_history_refused', message); }
 }
 const canonicalViewport = { css_width: geometry.width, css_height: geometry.height };
 // MP-08: Chromium uses virtual key codes for native caret/editing commands.
@@ -49,7 +54,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     if (input.kind === 'upload') return uploadHostFiles(browser, tab, input, { uploadRoots, signal, inputGuard, onDispatch });
     // MP-08/MP-11 protocol498: CDP bits Alt=1, Control=2, Meta=4, Shift=8.
     if (input.kind === 'key' && input.modifiers !== undefined && (!Number.isInteger(input.modifiers) || input.modifiers < 0 || input.modifiers > 15)) throw new Error('MP-11: invalid key modifiers');
-    const { connection, sessionId } = await slow('page_target', browser.resolvePageTarget(tab.target_id));
+    const cachedTarget = !browser.rendererRecovery?.crashed?.has?.(tab.target_id) ? browser.committedPageDocument?.(tab.target_id) : null;
+    const { connection, sessionId } = cachedTarget ?? await slow('page_target', browser.resolvePageTarget(tab.target_id));
     const cachedDocument = () => {
       if (!documentCurrent()) throw new BrowserActionError("stale_document_reference", "browser document retired before native input");
     };
@@ -100,8 +106,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     const guarded = guard => guard && (async () => { assertNotCancelled(signal); await slow('input_guard', guard()); assertNotCancelled(signal); });
     let mirrorGuard=guarded(inputGuard);
     const admitInput = async () => {
-      // CDP fallbacks retain their fresh document barriers; live mirror focus is the final fence.
-      await check(true);
+      // Ordered navigation events prove the current document without an extra Page.getFrameTree round trip;
+      // when no ordered event proof exists, check() falls back to assertCurrentDocument().
+      await check();
       await mirrorGuard?.();
     };
     const stamp = inputTimestamp === undefined ? {} : { timestamp: inputTimestamp };
@@ -124,6 +131,108 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       // MP-08/MP-10/MP-11: resolvers fence the document before their first
       // page call (point, ancestry, focus), so no separate query here.
       resolved=await resolveMirror(input);
+    }
+    // CDP page keys do not invoke Chromium's browser-level history shortcuts. The toolbar's explicit
+    // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
+    // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
+    // History navigation is browser-level and needs no focus-emulation wrap; reuse the header's cached
+    // history entry only when both loaderId and same-document historyRevision match, and never retry
+    // after an uncertain dispatch (such as a CDP timeout) that may already have moved the history index.
+    const dispatchHistoryKey = async key => {
+      const delta = key === "BrowserBack" ? -1 : 1;
+      const cache = browser.navigationHistoryByTarget;
+      const revisions = (browser.historyRevisionByTarget ??= new Map());
+      const readLive = async () => {
+        const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBefore && liveBefore !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed before reading history");
+        }
+        const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveAfter && liveAfter !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed while reading history");
+        }
+        const currentEntry = history.entries?.[history.currentIndex];
+        return {
+          currentEntryId: currentEntry?.id,
+          entry: history.entries?.[history.currentIndex + delta],
+          currentUrl: currentEntry?.url ?? tab.url,
+        };
+      };
+      const dispatch = async entryId => {
+        const endDispatch = onDispatch?.();
+        try {
+          const result = await connection.send("Page.navigateToHistoryEntry", { entryId }, sessionId);
+          assertNotCancelled(signal);
+          return result;
+        } finally { endDispatch?.(); }
+      };
+      // Fence every cached or live history read and every awaited guard against the same revision,
+      // re-reading live history up to a bounded retry count if same-document history mutates during
+      // guard admission or Chromium explicitly rejects a cached entryId.
+      let allowCache = true;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBefore && liveBefore !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed before history traversal");
+        }
+        const cached = allowCache ? cache?.get(tab.target_id) : undefined;
+        const revision = revisions.get(tab.target_id) ?? 0;
+        const hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
+        if (cached) cache.delete(tab.target_id);
+        const claimedRevision = revision + 1;
+        revisions.set(tab.target_id, claimedRevision);
+        const live = hit
+          ? { currentEntryId: cached.entries?.[cached.currentIndex]?.id, entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
+          : await readLive();
+        const entry = live?.entry;
+        const currentUrl = live?.currentUrl ?? tab.url;
+        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          allowCache = false;
+          continue;
+        }
+        const liveAfterRead = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveAfterRead && liveAfterRead !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed during history read");
+        }
+        recordHistoryEntryDocument(browser, tab.target_id, live?.currentEntryId, tab.document_id);
+        if (!entry) {
+          return;
+        }
+        await admitInput();
+        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          allowCache = false;
+          continue;
+        }
+        const liveBeforeDispatch = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBeforeDispatch && liveBeforeDispatch !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed during guard admission");
+        }
+        assertNotCancelled(signal);
+        try {
+          await dispatch(entry.id);
+          const historyUrl = knownCrossDocumentHistoryUrl(browser, tab.target_id, entry, currentUrl, tab.document_id);
+          return historyUrl ? { history_url: historyUrl } : undefined;
+        } catch (error) {
+          // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
+          const invalidEntry = /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+          if (hit && invalidEntry) {
+            allowCache = false;
+            continue;
+          }
+          // Definitive CDP refusal on history traversal holds no key or button; preserve the refusal without resetting Chromium.
+          if (invalidEntry || (error?.code === "browser_cdp_command_failed")) {
+            throw new HistoryNavigationRefused(error?.message);
+          }
+          throw error;
+        }
+      }
+      throw new BrowserActionError("stale_document_reference", "browser history changed during guard admission");
+    };
+    const effective = resolved && !resolved.perform ? resolved.input : input;
+    if (!resolved?.perform && effective.kind === "key" && (effective.key === "BrowserBack" || effective.key === "BrowserForward")) {
+      if (resolved) mirrorGuard = guarded(inputGuard ? async () => { await inputGuard(); await resolved.guard?.(); } : resolved.guard);
+      return await dispatchHistoryKey(effective.key);
     }
     // A wheel needs no page focus: it does not wait for the renderer to resume focus emulation.
     return browser.inputCapture.run(connection, sessionId, async () => {
@@ -172,15 +281,6 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(input.key)) throw new Error("MD-2: unsupported key");
         const modifiers = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
-        // CDP page keys do not invoke Chromium's browser-level history shortcuts. The toolbar's explicit
-        // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
-        // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
-        if (input.key === "BrowserBack" || input.key === "BrowserForward") {
-          const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-          const entry = history.entries?.[history.currentIndex + (input.key === "BrowserBack" ? -1 : 1)];
-          if (entry) await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id });
-          return;
-        }
         const chord = (modifiers & 7) !== 0;
         const name = shift ? input.key.slice(6) : ctrl ? input.key.slice(5) : input.key;
         const key = { key: name === "Space" ? " " : name, code: /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,
@@ -326,5 +426,5 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           assertNotCancelled(signal);
         } else throw new Error("MD-2: unsupported input");
       }
-    }, { resumeFocus: input.kind !== 'scroll' });
+    }, { resumeFocus: input.kind !== 'scroll', knownVisible: resolved?.visible === true });
   }

@@ -47,6 +47,16 @@ test('MP-11 async mirror geometry retirement precedes raster publication',async(
  source.subscribe(()=>{encoded++;});await source.publish();await source.close();
  assert.equal(checks,1);assert.equal(encoded,0);assert.equal(source.latest,null);assert.equal(releases,1);
 });
+test('MP-08/MP-10 region capture uses publishCurrent when provided instead of validateCurrent per frame',async()=>{
+ let validated=0,published=0,encoded=0;
+ const source=new NativeWindowRegionCapture({surface:'page',window:{id:42,width:1280,height:888},rect:{left:0,top:88,width:100,height:50},contentHeight:800,contentRect:{left:0,top:88,width:1280,height:800},scale:1,
+  tab:{tab_id:'t',document_id:'d'},isCurrent:()=>true,validateCurrent:async()=>{validated++;return true;},publishCurrent:async()=>{published++;return true;},connection:{},policy:{},allowed:()=>true});
+ source.valid=()=>!source.closed;source.attested=true;
+ source.regions={guard:{},beforeAt:0,regions:async()=>[],retire(){}};
+ source.pending={width:100,height:50,pixels:Buffer.alloc(100*50*4),captured_ms:1,serial:1,signature:'s1',release:()=>{}};
+ source.subscribe(()=>{encoded++;});await source.publish();await source.close();
+ assert.equal(validated,0);assert.equal(published,1);assert.equal(encoded,1);
+});
 
 test('MP-08/MP-10/MP-11 auxiliary producer consumes the owned whole-window binding at both densities',()=>{
  for(const scale of [1,2]){

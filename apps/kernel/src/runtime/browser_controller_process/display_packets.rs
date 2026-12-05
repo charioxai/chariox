@@ -108,6 +108,15 @@ impl DisplayPackets {
     }
 
     pub(super) fn create() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("TMPDIR").is_none() {
+            let shm = std::path::Path::new("/dev/shm");
+            if shm.is_dir() {
+                if let Ok(packets) = Self::create_in(shm) {
+                    return Ok(packets);
+                }
+            }
+        }
         Self::create_in(&std::env::temp_dir())
     }
 

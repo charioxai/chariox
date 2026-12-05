@@ -629,6 +629,33 @@ int cx_capture_read(struct Capture *c, uint8_t *out, int *bounds) {
     return 1;
 }
 
+/* Direct-leased video path: keeps identical X11 surface fences and exact
+ * byte-identical quiet detection, but early-exits the comparison on the first
+ * differing row and skips unused sparse-tile and scroll-shift scans. */
+int cx_capture_read_fast(struct Capture *c, uint8_t *out, int *bounds) {
+    c->tile_count=c->adjacent_count=-1;c->shift.valid=0;c->hash_last_valid=0;
+    c->motion_height=c->height;
+    memset(c->cpu,0,sizeof(c->cpu));double at=capture_cpu();
+    if (!surface_current(c) || !XShmGetImage(c->display,c->pixmap,c->image,c->xoffset,c->offset,AllPlanes)) return -1;
+    if (!surface_current(c)) return -1;
+    c->cpu[0]=capture_cpu()-at;at=capture_cpu();
+    size_t stride=(size_t)c->width*4, size=stride*c->height;
+    uint8_t *raw=(uint8_t *)c->image->data;
+    int changed=c->last==NULL;
+    for (int y=0;!changed&&y<c->height;y++) if (memcmp(raw+y*stride,c->last+y*stride,stride)) changed=1;
+    bounds[0]=0;bounds[1]=0;bounds[2]=c->width;bounds[3]=c->height;
+    c->cpu[1]=capture_cpu()-at;at=capture_cpu();
+    memcpy(out,raw,size);
+    if (!changed) {
+        c->motion_height=0;
+        if (!(c->initialized&&c->last==c->previous)) c->last=out;
+        c->cpu[2]=capture_cpu()-at;
+        return 0;
+    }
+    c->last=out;c->cpu[2]=capture_cpu()-at;
+    return 1;
+}
+
 /* MP-08/MP-10/MP-11: exact sparse damage, not the union's collateral pixels. */
 int cx_capture_tiles(struct Capture *c,int *out){if(c->tile_count>0)memcpy(out,c->tiles,c->tile_count*4*sizeof(int));return c->tile_count;}
 int cx_capture_adjacent_tiles(struct Capture *c,int *out){if(c->adjacent_count>0)memcpy(out,c->adjacent,c->adjacent_count*4*sizeof(int));return c->adjacent_count;}

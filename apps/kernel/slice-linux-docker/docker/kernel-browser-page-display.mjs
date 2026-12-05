@@ -62,7 +62,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const follows=command.tab_display===true&&typeof host.browser.committedPageDocument==='function';
   const documentCurrent=()=>{
    if(host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)return false;
-   if(follows){const committed=host.browser.committedPageDocument(tab.target_id);return committed?.connection===connection&&committed.sessionId===sessionId&&committed.document_id===document;}
+   if(follows){const committed=host.browser.committedPageDocument(tab.target_id);return committed?.connection===connection&&committed.sessionId===sessionId&&typeof committed.document_id==='string'&&committed.document_id.length>0;}
    return frameProof?host.browser.currentPageFrame?.(tab.target_id)===frameProof&&frameProof.frame.loaderId===document:host.tabs.get(tab.tab_id)?.document_id===document;
   };
   const browser=host.browser,metrics=browser.viewportByTarget?.get(tab.target_id);
