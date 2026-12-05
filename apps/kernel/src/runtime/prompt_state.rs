@@ -10,7 +10,8 @@ mod queue_promotion;
 mod skill_authority;
 pub(crate) use profile_transition::AgentProfileTransitionClaim;
 
-pub(crate) const PROMPT_QUEUE_LIMIT: usize = 128;
+#[doc(hidden)]
+pub const PROMPT_QUEUE_LIMIT: usize = 128;
 
 pub(crate) enum RemotePromptDelivery<'a> {
     Delivered(&'a str),
@@ -230,7 +231,8 @@ pub(crate) const TARGET_BUSY_MESSAGE: &str =
     "target agent is busy; retry when its provider is ready";
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PromptStateOwner {
+#[doc(hidden)]
+pub struct PromptStateOwner {
     state: Arc<StdMutex<PromptStateOwnerState>>,
     delivery_settlement_claims: Arc<StdMutex<BTreeSet<PromptStateKey>>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
@@ -765,11 +767,8 @@ impl PromptStateOwner {
             .collect()
     }
 
-    pub(crate) fn queued_prompt_count_for_agent(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-    ) -> usize {
+    #[doc(hidden)]
+    pub fn queued_prompt_count_for_agent(&self, session: &RuntimeSession, agent_id: &str) -> usize {
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ensure_agent_state(session, agent_id)
@@ -777,7 +776,8 @@ impl PromptStateOwner {
             .len()
     }
 
-    pub(crate) fn submit_prepared_prompt(
+    #[doc(hidden)]
+    pub fn submit_prepared_prompt(
         &self,
         session: &RuntimeSession,
         prompt: PromptQueueItem,

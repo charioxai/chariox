@@ -240,6 +240,8 @@ pub(crate) use runtime_run::{
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};
 pub(crate) use service::{ProviderRunLivenessReconciliation, ProviderRuntimeBinding};
+#[doc(hidden)]
+pub use service::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
 pub(crate) use termination::{
     provider_exit_before_delivery_message, provider_launch_failure_diagnostic,
     sanitize_provider_diagnostic,

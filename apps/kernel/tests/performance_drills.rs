@@ -1,24 +1,97 @@
-use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chariox_kernel::agent::CreateAgentRequest;
+use chariox_kernel::history::{
+    HistoryEventTurnContext, OperationalHistoryStore, SessionHistoryEntry,
+};
+use chariox_kernel::local::{
+    GetSessionHistoryBlobContentRequest, GetSessionHistoryOutlineRequest, LocalDaemonResponse,
+    SessionHistoryOutlineDeltaItem,
+};
+use chariox_kernel::provider::{LaunchProviderRequest, ProviderRunState};
+use chariox_kernel::runtime::history_requests::{
+    execute_session_history_blob_content_request, execute_session_history_outline_request,
+};
+use chariox_kernel::runtime::prompt_state::{PromptStateOwner, PROMPT_QUEUE_LIMIT};
+use chariox_kernel::session::{
+    unix_epoch_ms, CreateSessionRequest, ProjectId, PromptQueueItem, PromptStatus,
+    PromptSubmissionOutcome, RuntimeSession,
+};
+use chariox_kernel::terminal::{TerminalOutputKind, TerminalStreamService};
+use chariox_kernel::{DaemonApp, DaemonConfig};
 
 const HISTORY_BASELINE_AGENT_COUNT: usize = 6;
 const HISTORY_BASELINE_TURNS_PER_AGENT: usize = 24;
 const HISTORY_BASELINE_TOOLS_PER_TURN: usize = 4;
 const HISTORY_BASELINE_TOOL_BYTES: usize = 4_096;
 
+static DRILL_WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct DrillWorktree {
+    path: PathBuf,
+}
+
+impl DrillWorktree {
+    fn new(label: &str) -> Self {
+        let nonce = unix_epoch_ms();
+        let sequence = DRILL_WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::var_os("CHARIOX_TEST_WORKTREE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let temp = std::env::temp_dir();
+                if temp
+                    .components()
+                    .any(|component| component.as_os_str() == ".chariox")
+                {
+                    PathBuf::from("/var/tmp")
+                } else {
+                    temp
+                }
+            });
+        let path = root.join(format!(
+            "chariox-perf-worktree-{label}-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("drill worktree should be created");
+        let path = path.canonicalize().expect("drill worktree should resolve");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn session_request(&self) -> CreateSessionRequest {
+        let path = self.path.display().to_string();
+        CreateSessionRequest::new(path.clone(), path)
+    }
+}
+
+impl Drop for DrillWorktree {
+    fn drop(&mut self) {
+        if std::env::var_os("CHARIOX_KEEP_TEST_TEMP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn test_project_id() -> ProjectId {
+    ProjectId::new("project-test").expect("static test project id should be valid")
+}
+
 #[tokio::test]
 async fn performance_drill_session_history_outline() {
-    let root = std::env::temp_dir().join(format!(
-        "chariox-history-baseline-{}-{}",
-        std::process::id(),
-        crate::session::unix_epoch_ms()
-    ));
-    std::fs::create_dir_all(&root).expect("baseline root should be created");
-    let history_path = root.join("history.db");
+    let root = tempfile::Builder::new()
+        .prefix("chariox-history-baseline-")
+        .tempdir()
+        .expect("baseline root should be created");
+    let history_path = root.path().join("history.db");
     let operational_history =
-        crate::history::OperationalHistoryStore::open(history_path).expect("history should open");
-    let session = crate::session::RuntimeSession::new(
+        OperationalHistoryStore::open(history_path).expect("history should open");
+    let session = RuntimeSession::new(
         "session-history-baseline",
-        crate::session::ProjectId::test(),
+        test_project_id(),
         None,
         "workspace-1",
         "worktree-1",
@@ -34,9 +107,9 @@ async fn performance_drill_session_history_outline() {
         * HISTORY_BASELINE_TURNS_PER_AGENT
         * (2 + HISTORY_BASELINE_TOOLS_PER_TURN);
     let total_started = std::time::Instant::now();
-    let response = crate::runtime::history_requests::execute_session_history_outline_request(
+    let response = execute_session_history_outline_request(
         operational_history.clone(),
-        crate::local::GetSessionHistoryOutlineRequest {
+        GetSessionHistoryOutlineRequest {
             session_id: session.id().to_string(),
             after_sequence: None,
             include_prefetched_content: false,
@@ -51,7 +124,7 @@ async fn performance_drill_session_history_outline() {
         .expect("outline response should serialize")
         .len();
     let (returned_turns, returned_entries, returned_blobs, first_blob) = match &response {
-        crate::local::LocalDaemonResponse::SessionHistoryOutline { agents } => {
+        LocalDaemonResponse::SessionHistoryOutline { agents } => {
             let first_blob = agents.iter().find_map(|agent| {
                 agent.turns.iter().find_map(|turn| {
                     turn.blobs
@@ -79,9 +152,9 @@ async fn performance_drill_session_history_outline() {
     let blob_started = std::time::Instant::now();
     let blob_response = first_blob
         .map(|(agent_id, blob_id)| async {
-            crate::runtime::history_requests::execute_session_history_blob_content_request(
+            execute_session_history_blob_content_request(
                 operational_history.clone(),
-                crate::local::GetSessionHistoryBlobContentRequest {
+                GetSessionHistoryBlobContentRequest {
                     session_id: session.id().to_string(),
                     agent_id,
                     blob_id,
@@ -97,9 +170,7 @@ async fn performance_drill_session_history_outline() {
         .expect("blob response should serialize")
         .len();
     let blob_entry_count = match &blob_response {
-        crate::local::LocalDaemonResponse::SessionHistoryBlobContent { entries, .. } => {
-            entries.len()
-        }
+        LocalDaemonResponse::SessionHistoryBlobContent { entries, .. } => entries.len(),
         _ => 0,
     };
 
@@ -124,17 +195,15 @@ async fn performance_drill_session_history_outline() {
         "HISTORY_OUTLINE_METRICS {}",
         serde_json::to_string(&metrics).expect("metrics should serialize")
     );
-
-    std::fs::remove_dir_all(root).expect("baseline root should be removed");
 }
 
 #[tokio::test]
 async fn performance_drill_session_history_outline_delta() {
-    use crate::local::{GetSessionHistoryOutlineRequest, LocalDaemonResponse};
-    use crate::runtime::history_requests::execute_session_history_outline_request;
-
-    let dir = crate::test_support::TestTempDir::new("history-outline-delta");
-    let store = crate::history::OperationalHistoryStore::open(dir.join("history.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("chariox-history-outline-delta-")
+        .tempdir()
+        .expect("delta root should be created");
+    let store = OperationalHistoryStore::open(dir.path().join("history.db")).unwrap();
     let session_id = "session-history-baseline";
     seed_history_baseline(&store, session_id);
     let request = GetSessionHistoryOutlineRequest {
@@ -172,10 +241,9 @@ async fn performance_drill_session_history_outline_delta() {
     };
     let changes = agents[0].turn_deltas.as_ref().expect("expected a delta");
     assert_eq!(changes.len(), 2);
-    assert!(changes.iter().all(|turn| matches!(
-        turn.header,
-        crate::local::SessionHistoryOutlineDeltaItem::Retained(_)
-    )));
+    assert!(changes
+        .iter()
+        .all(|turn| matches!(turn.header, SessionHistoryOutlineDeltaItem::Retained(_))));
     assert!(
         delta_bytes < full_bytes,
         "{delta_bytes} delta bytes versus {full_bytes} full bytes"
@@ -183,26 +251,23 @@ async fn performance_drill_session_history_outline_delta() {
     println!("HISTORY_OUTLINE_DELTA_METRICS full_bytes={full_bytes} delta_bytes={delta_bytes}");
 }
 
-fn seed_history_baseline(
-    operational_history: &crate::history::OperationalHistoryStore,
-    session_id: &str,
-) {
+fn seed_history_baseline(operational_history: &OperationalHistoryStore, session_id: &str) {
     for turn_index in 0..HISTORY_BASELINE_TURNS_PER_AGENT {
         for agent_index in 0..HISTORY_BASELINE_AGENT_COUNT {
             let agent_id = format!("agent-{agent_index}");
             let prompt_id = format!("{agent_id}-prompt-{turn_index}");
             let provider_run_id = format!("{agent_id}-run");
-            let context = crate::history::HistoryEventTurnContext {
+            let context = HistoryEventTurnContext {
                 session_id: Some(session_id.to_string()),
                 agent_id: Some(agent_id.clone()),
                 turn_id: Some(prompt_id.clone()),
                 prompt_id: Some(prompt_id.clone()),
                 provider_run_id: Some(provider_run_id.clone()),
-                ..crate::history::HistoryEventTurnContext::default()
+                ..HistoryEventTurnContext::default()
             };
             operational_history
                 .append_transcript(
-                    &crate::history::SessionHistoryEntry::user_prompt(
+                    &SessionHistoryEntry::user_prompt(
                         session_id,
                         "attachment-1",
                         &agent_id,
@@ -221,7 +286,7 @@ fn seed_history_baseline(
                 });
                 operational_history
                     .append_transcript(
-                        &crate::history::SessionHistoryEntry::provider_output(
+                        &SessionHistoryEntry::provider_output(
                             session_id,
                             &provider_run_id,
                             Some(&agent_id),
@@ -235,7 +300,7 @@ fn seed_history_baseline(
             }
             operational_history
                 .append_transcript(
-                    &crate::history::SessionHistoryEntry::provider_output(
+                    &SessionHistoryEntry::provider_output(
                         session_id,
                         &provider_run_id,
                         Some(&agent_id),
@@ -252,10 +317,10 @@ fn seed_history_baseline(
 
 #[test]
 fn performance_drill_noisy_prompt_queue_is_bounded_per_agent() {
-    let owner = crate::runtime::prompt_state::PromptStateOwner::default();
-    let session = crate::session::RuntimeSession::new(
+    let owner = PromptStateOwner::default();
+    let session = RuntimeSession::new(
         "session-perf-queue",
-        crate::session::ProjectId::test(),
+        test_project_id(),
         None,
         "workspace-1",
         "worktree-1",
@@ -263,11 +328,11 @@ fn performance_drill_noisy_prompt_queue_is_bounded_per_agent() {
         "daemon-1",
     );
 
-    for index in 0..crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT {
+    for index in 0..PROMPT_QUEUE_LIMIT {
         let outcome = owner
             .submit_prepared_prompt(
                 &session,
-                crate::session::PromptQueueItem::new(
+                PromptQueueItem::new(
                     format!("prompt-{index}"),
                     "attachment-1",
                     "agent-1",
@@ -283,7 +348,7 @@ fn performance_drill_noisy_prompt_queue_is_bounded_per_agent() {
     let error = owner
         .submit_prepared_prompt(
             &session,
-            crate::session::PromptQueueItem::new(
+            PromptQueueItem::new(
                 "prompt-overflow",
                 "attachment-1",
                 "agent-1",
@@ -297,13 +362,13 @@ fn performance_drill_noisy_prompt_queue_is_bounded_per_agent() {
     assert!(error.to_string().contains("agent prompt queue overloaded"));
     assert_eq!(
         owner.queued_prompt_count_for_agent(&session, "agent-1"),
-        crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT
+        PROMPT_QUEUE_LIMIT
     );
 }
 
 #[test]
 fn performance_drill_high_output_terminal_stream_coalesces_records() {
-    let mut terminal = crate::terminal::TerminalStreamService::new();
+    let mut terminal = TerminalStreamService::new();
     let chunk = vec![b'x'; 32];
 
     for _ in 0..1_000 {
@@ -333,18 +398,16 @@ fn performance_drill_high_output_terminal_stream_coalesces_records() {
 
 #[test]
 fn performance_drill_many_agent_session_keeps_runs_isolated() {
-    let worktree = crate::test_support::TestWorktree::new(
-        "performance_drill_many_agent_session_keeps_runs_isolated",
-    );
+    let worktree = DrillWorktree::new("performance_drill_many_agent_session_keeps_runs_isolated");
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
-    let (session, default_agent) = crate::app::KernelSessionService::new(&mut app)
+    let (session, default_agent) = app
         .create_session(worktree.session_request())
         .expect("session should be created");
     let mut agent_ids = vec![default_agent.id().to_string()];
 
     for index in 0..31 {
-        let agent = crate::app::KernelSessionService::new(&mut app)
+        let agent = app
             .spawn_agent(
                 CreateAgentRequest::new(session.id(), "dev-stub")
                     .with_alias(format!("perf-{index}"))
@@ -383,12 +446,10 @@ fn performance_drill_many_agent_session_keeps_runs_isolated() {
 
 #[test]
 fn performance_drill_provider_park_resume_reuses_existing_run() {
-    let worktree = crate::test_support::TestWorktree::new(
-        "performance_drill_provider_park_resume_reuses_existing_run",
-    );
+    let worktree = DrillWorktree::new("performance_drill_provider_park_resume_reuses_existing_run");
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
-    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+    let (session, agent) = app
         .create_session(worktree.session_request())
         .expect("session should be created");
     let run = app
@@ -419,6 +480,6 @@ fn performance_drill_provider_park_resume_reuses_existing_run() {
             .get_run(run.id())
             .expect("run should still exist")
             .state(),
-        crate::provider::ProviderRunState::Running
+        ProviderRunState::Running
     );
 }
