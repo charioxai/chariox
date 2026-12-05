@@ -807,6 +807,20 @@ impl DaemonApp {
     }
 
     fn reconcile_restored_runtime_state_after_restart(&self) -> Result<(), DaemonError> {
+        // A stored state keeps the record of the turn it ended until a later state is stored. A
+        // turn whose outcome history already holds was finished before the exit: let it go, so
+        // only an unfinished one keeps its agent's queue waiting for its retry.
+        let history = self.operational_history_store();
+        for (session_id, agent_id, ended_turn) in self.prompt_state_owner.held_ended_turns() {
+            let prompt_id = ended_turn.prompt.id();
+            if matches!(
+                history.load_prompt_settlement_event(&session_id, &agent_id, prompt_id),
+                Ok(Some(_))
+            ) {
+                self.prompt_state_owner
+                    .release_ended_turn(&session_id, &agent_id, prompt_id);
+            }
+        }
         let session_ids = self
             .sessions
             .read()
@@ -844,6 +858,14 @@ impl DaemonApp {
                     .is_some_and(|intent| !intent.submitted)
                 {
                     admitted_entry_run_ids.insert(run.id().to_string());
+                }
+            }
+            // A held turn whose record ends its step still owns that step: its settlement's
+            // retry ends it as the record says, so the run is no orphan to stop.
+            for (session_id, _, ended_turn) in self.prompt_state_owner.held_ended_turns() {
+                if session_id == session.id() && ended_turn.workflow_step.is_some() {
+                    admitted_entry_run_ids
+                        .extend(ended_turn.prompt.workflow_run_id().map(str::to_string));
                 }
             }
             let reconciliation = session
@@ -971,6 +993,7 @@ impl DaemonApp {
                     &self.agents,
                     &self.slices,
                     &self.metaagent_events,
+                    &self.prompt_state_owner,
                 );
                 self.durable_state.save_snapshot(
                     sequence,
@@ -1526,7 +1549,11 @@ mod tests {
                 .end_session(session.id())
                 .expect("Room should end");
 
-            let mut late = DurablePromptStateEventPayload::capture(&session, agent.id());
+            let mut late = DurablePromptStateEventPayload::capture(
+                &session,
+                agent.id(),
+                &crate::runtime::prompt_state::PromptStateOwner::default(),
+            );
             late.active_prompt = Some(crate::session::PromptQueueItem::new(
                 "late-prompt",
                 "attachment-1",

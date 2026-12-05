@@ -90,6 +90,7 @@ pub(crate) fn prepare_follow_up(
             .mirror_agent_prompt_state(session_id, agent_id, active, queued.clone())
             .and_then(|session| {
                 durable.persist_workflow_prompt_transition(
+                    prompts,
                     &session,
                     agent_id,
                     "workflow_output_follow_up",

@@ -539,16 +539,10 @@ pub(super) fn persist_remote_prompt_reconciliation_pending(
             session_id: dispatch.session_id.clone(),
         });
     }
-    let (active_prompt, queued_prompts) = state
+    if let Err(error) = state
         .owned
-        .prompt_state_owner
-        .state_parts(&session, &dispatch.agent_id);
-    if let Err(error) = state.owned.mirror_prompt_owner_agent_state(
-        &dispatch.session_id,
-        &dispatch.agent_id,
-        active_prompt,
-        queued_prompts,
-    ) {
+        .mirror_prompt_owner_agent_state(&dispatch.session_id, &dispatch.agent_id)
+    {
         let _ = state
             .owned
             .prompt_state_owner

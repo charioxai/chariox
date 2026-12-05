@@ -125,6 +125,7 @@ async fn a02_r8_structured_receipt_follows_actual_replacement_run() {
                 "old run failed",
             )),
             settlement_retry_attempt: 0,
+            failure_reported: false,
         };
         reap_finished_submit(&runtime, app_reaper, stale).await;
         assert_eq!(

@@ -2566,10 +2566,15 @@ mod tests {
             "Work",
             crate::session::PromptStatus::Running,
         );
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", Some(prompt.clone()), Default::default())
-            .unwrap();
+        // The Room's turn as each mirror stores it.
+        let store = |active: Option<crate::session::PromptQueueItem>| {
+            let writes = runtime.owned.prompt_state_owner.lock_prompt_state_writes();
+            runtime
+                .owned
+                .commit_prompt_state_copy(&writes, &id, "agent", active, Default::default())
+                .unwrap();
+        };
+        store(Some(prompt.clone()));
         let started = runtime
             .owned
             .session_store
@@ -2578,10 +2583,7 @@ mod tests {
             .last_activity_at_ms();
         assert!(started > before);
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", Some(prompt), Default::default())
-            .unwrap();
+        store(Some(prompt));
         assert_eq!(
             runtime
                 .owned
@@ -2591,10 +2593,7 @@ mod tests {
                 .last_activity_at_ms(),
             started
         );
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", None, Default::default())
-            .unwrap();
+        store(None);
         let ended = runtime
             .owned
             .session_store

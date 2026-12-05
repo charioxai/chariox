@@ -355,8 +355,7 @@ impl KernelRuntimeState {
                 segment_open,
             } => (*prompt, binding, segment_open),
         };
-        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
-        owned.mirror_prompt_owner_agent_state(session_id, agent_id, active, queued)?;
+        owned.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         owned.note_prompt_started(provider_run_id);
         let started_at_ms = crate::session::unix_epoch_ms();
         match &binding {

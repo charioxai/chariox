@@ -1810,7 +1810,18 @@ async fn assert_structured_abort_receipt_ownership(cancelling: bool, stale: bool
         .session_store
         .get_session(session.id())
         .unwrap();
-    let current_run = snapshot.workflow_run(workflow_run.id()).unwrap();
+    // A stopped run with no turn left moves to the stored archive.
+    let current_run = snapshot
+        .workflow_run(workflow_run.id())
+        .cloned()
+        .unwrap_or_else(|| {
+            runtime
+                .owned
+                .durable_state_store
+                .resolve_workflow_run(session.host_daemon_id(), session.id(), workflow_run.id())
+                .unwrap()
+                .expect("the stopped run is archived")
+        });
     if stale {
         assert_eq!(
             current_run.status(),

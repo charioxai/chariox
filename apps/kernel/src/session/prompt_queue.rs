@@ -225,6 +225,14 @@ pub(crate) struct DurablePromptPrivateState {
     pub(crate) delivery_reconciliation_pending: bool,
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub(crate) delivery_failure_pending: bool,
+    /// The owner had cancelled the turn before its delivery failure was marked, so the
+    /// cancellation, not the failure, settles it; kept so a retried settlement decides the same.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub(crate) delivery_failure_owner_cancelled: bool,
+    /// Why the kernel's own mark fails this turn, so a settlement retried after a failed write
+    /// or a restart fails its workflow step and its turn with the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delivery_failure_reason: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub(crate) recovery_generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +281,8 @@ struct PromptPrivateMetadata {
     delivery_provider_session_id: Option<String>,
     delivery_reconciliation_pending: bool,
     delivery_failure_pending: bool,
+    delivery_failure_owner_cancelled: bool,
+    delivery_failure_reason: Option<String>,
     recovery_generation: u32,
     recovery_operation_id: Option<String>,
     recovery_phase: Option<DurablePromptDeliveryPhase>,
@@ -343,6 +353,8 @@ impl DurablePromptPrivateState {
             delivery_provider_session_id: metadata.delivery_provider_session_id,
             delivery_reconciliation_pending: metadata.delivery_reconciliation_pending,
             delivery_failure_pending: metadata.delivery_failure_pending,
+            delivery_failure_owner_cancelled: metadata.delivery_failure_owner_cancelled,
+            delivery_failure_reason: metadata.delivery_failure_reason,
             recovery_generation: metadata.recovery_generation,
             recovery_operation_id: metadata.recovery_operation_id,
             recovery_phase: metadata.recovery_phase,
@@ -1078,10 +1090,48 @@ impl PromptQueueItem {
             .is_some_and(|metadata| metadata.delivery_failure_pending)
     }
 
-    pub(crate) fn set_durable_delivery_failure_pending(&mut self, pending: bool) {
+    /// Whether the owner's cancellation, not the marked delivery failure, settles this turn.
+    pub(crate) fn durable_delivery_failure_owner_cancelled(&self) -> bool {
         self.private_metadata
-            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-            .delivery_failure_pending = pending;
+            .as_ref()
+            .is_some_and(|metadata| metadata.delivery_failure_owner_cancelled)
+    }
+
+    /// A Cancelling mark the kernel set itself: it marked the turn's delivery failure (a refused
+    /// resume) before any Stop. The turn ends with that failure, never as a person's stop.
+    pub(crate) fn cancelling_for_delivery_failure(&self) -> bool {
+        self.durable_delivery_failure_pending() && !self.durable_delivery_failure_owner_cancelled()
+    }
+
+    /// The reason the kernel's own mark fails this turn and its workflow step with.
+    pub(crate) fn delivery_failure_reason(&self) -> Option<&str> {
+        self.private_metadata
+            .as_ref()
+            .filter(|_| self.cancelling_for_delivery_failure())
+            .and_then(|metadata| metadata.delivery_failure_reason.as_deref())
+    }
+
+    /// Marks the delivery failure pending. Who owns its settlement, and the failure's reason,
+    /// are decided by the first mark: a retried mark finds the turn already cancelling by its
+    /// own hand.
+    pub(crate) fn mark_durable_delivery_failure(&mut self, owner_cancelled: bool, reason: &str) {
+        let metadata = self
+            .private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()));
+        if !metadata.delivery_failure_pending {
+            metadata.delivery_failure_owner_cancelled = owner_cancelled;
+            metadata.delivery_failure_reason = Some(reason.to_string());
+        }
+        metadata.delivery_failure_pending = true;
+    }
+
+    pub(crate) fn clear_durable_delivery_failure(&mut self) {
+        let metadata = self
+            .private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()));
+        metadata.delivery_failure_pending = false;
+        metadata.delivery_failure_owner_cancelled = false;
+        metadata.delivery_failure_reason = None;
     }
 
     pub(crate) fn question_wait_stopped(&self) -> bool {
@@ -1122,6 +1172,8 @@ impl PromptQueueItem {
         metadata.delivery_provider_session_id = provider_session_id;
         if phase == DurablePromptDeliveryPhase::Delivered {
             metadata.delivery_failure_pending = false;
+            metadata.delivery_failure_owner_cancelled = false;
+            metadata.delivery_failure_reason = None;
             metadata.delivery_reconciliation_pending = false;
         }
     }
@@ -1199,6 +1251,8 @@ impl PromptQueueItem {
             && private.delivery_phase.is_none()
             && !private.delivery_reconciliation_pending
             && !private.delivery_failure_pending
+            && !private.delivery_failure_owner_cancelled
+            && private.delivery_failure_reason.is_none()
             && private.recovery_operation_id.is_none()
             && private.source_client_id.is_none()
             && private.source_user_id.is_none()
@@ -1229,6 +1283,8 @@ impl PromptQueueItem {
             delivery_provider_session_id: private.delivery_provider_session_id.clone(),
             delivery_reconciliation_pending: private.delivery_reconciliation_pending,
             delivery_failure_pending: private.delivery_failure_pending,
+            delivery_failure_owner_cancelled: private.delivery_failure_owner_cancelled,
+            delivery_failure_reason: private.delivery_failure_reason.clone(),
             recovery_generation: private.recovery_generation,
             recovery_operation_id: private.recovery_operation_id.clone(),
             recovery_phase: private.recovery_phase,

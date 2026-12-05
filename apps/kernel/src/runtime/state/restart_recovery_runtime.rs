@@ -238,6 +238,7 @@ impl KernelRuntimeState {
                 }
             }
             state.resolve_stored_agent_models().await;
+            state.owned.settle_ended_turns_after_restart();
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(
@@ -504,16 +505,8 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        let (active_prompt, queued_prompts) = self
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, agent_id);
-        self.owned.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.owned
+            .mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let provider_run_id = self
             .owned
             .provider_store
@@ -527,7 +520,7 @@ impl KernelRuntimeState {
                 agent_id,
                 &prompt,
                 provider_run_id.as_deref(),
-                PromptEnding::Cancelled,
+                PromptEnding::HandedOff,
             )
             .await?;
         if queue_head_deferred {
@@ -605,16 +598,8 @@ impl KernelRuntimeState {
                 else {
                     return Ok(false);
                 };
-                let (active_prompt, queued_prompts) = self
-                    .owned
-                    .prompt_state_owner
-                    .state_parts(&session, &agent_id);
-                self.owned.mirror_prompt_owner_agent_state(
-                    &session_id,
-                    &agent_id,
-                    active_prompt,
-                    queued_prompts,
-                )?;
+                self.owned
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
                 self.finalize_cancelled_local_prompt_after_restart(
                     &session_id,
                     &agent_id,
@@ -1372,7 +1357,7 @@ impl KernelRuntimeState {
         {
             let agent = self.owned.agent_store.get_agent(agent_id)?;
             let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-            match self.clear_provider_resume_state_for_identity(
+            match self.owned.clear_provider_resume_state_for_identity(
                 session_id,
                 agent_id,
                 adapter_key,
@@ -1439,7 +1424,6 @@ impl KernelRuntimeState {
                         .map(str::to_string)
                 })
         };
-        self.owned.workflow_cancel_prompt(session_id, prompt)?;
         let queue_head_deferred = self
             .release_cancelled_local_prompt_after_restart(
                 session_id,
@@ -4471,13 +4455,9 @@ mod tests {
             .prompt_state_owner
             .begin_cancelling_active_prompt(&session, &agent_id)
             .expect("prompt should begin cancelling");
-        let (active_prompt, queued_prompts) = runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, &agent_id);
         runtime
             .owned
-            .mirror_prompt_owner_agent_state(&session_id, &agent_id, active_prompt, queued_prompts)
+            .mirror_prompt_owner_agent_state(&session_id, &agent_id)
             .expect("cancelling state should persist");
 
         let summary = runtime.recover_durable_runtime_after_restart().await;
@@ -4622,6 +4602,7 @@ mod tests {
                     &provider_run_id,
                     "codex-thread-failed-before-restart",
                     (active_status, PromptStatus::Cancelling),
+                    "Provider prompt dispatch failed: no rollout found",
                 )
                 .expect("failure intent should persist")
                 .expect("failure intent should match");
@@ -4658,6 +4639,11 @@ mod tests {
         assert_eq!(restored_prompt.id(), prompt_id);
         assert_eq!(restored_prompt.status(), PromptStatus::Cancelling);
         assert!(restored_prompt.durable_delivery_failure_pending());
+        assert_eq!(
+            restored_prompt.delivery_failure_reason(),
+            Some("Provider prompt dispatch failed: no rollout found"),
+            "the kernel's failure reason survives the restart"
+        );
 
         let summary = runtime.recover_durable_runtime_after_restart().await;
 
@@ -4990,6 +4976,7 @@ mod tests {
                 provider_run.id(),
                 "codex-thread-failed",
                 (active.status(), PromptStatus::Cancelling),
+                "Provider prompt dispatch failed: no rollout found",
             )
             .expect("failure intent should persist")
             .expect("failure intent should match the active prompt");

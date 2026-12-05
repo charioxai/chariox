@@ -75,6 +75,8 @@ mod turn_actions;
 
 mod account_read;
 #[cfg(unix)]
+mod gone_codex_thread;
+#[cfg(unix)]
 mod unknown_account;
 #[cfg(unix)]
 mod unknown_codex_account;

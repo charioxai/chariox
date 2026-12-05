@@ -1283,6 +1283,7 @@ impl KernelRuntimeState {
                             &dispatch.provider_run_id,
                             &expected_provider_session_id,
                             (dispatching_status, crate::session::PromptStatus::Cancelling),
+                            &crate::terminal::user_facing_dispatch_failure(&error),
                         )?
                         .is_none()
                     {
@@ -1392,13 +1393,14 @@ impl KernelRuntimeState {
             } else {
                 None
             };
+            let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
             let (should_advance, released_claim) = match owned
                 .settle_failed_local_prompt_without_advance(
                     &dispatch.session_id,
                     &dispatch.agent_id,
                     &dispatch.prompt_id,
                     &dispatch.provider_run_id,
-                    &crate::terminal::user_facing_dispatch_failure(&error),
+                    &shown_failure,
                     failure.clone(),
                 ) {
                 Ok(Some(released_claim)) => (true, released_claim),
@@ -1415,10 +1417,23 @@ impl KernelRuntimeState {
                             "error": settlement_error.to_string(),
                         }),
                     );
+                    // A turn whose removal is durable ended too; its settlement's retry finishes it.
                     let cancelled = failed_prompt_matches
-                        && owned
-                            .cancel_active_prompt_only(&dispatch.session_id, &dispatch.agent_id)
-                            .is_ok();
+                        && (owned
+                            .end_failed_delivery_turn_only(
+                                &dispatch.session_id,
+                                &dispatch.agent_id,
+                                failure.clone(),
+                                &shown_failure,
+                            )
+                            .is_ok()
+                            || owned.retry_held_turn_settlement(
+                                &dispatch.session_id,
+                                &dispatch.agent_id,
+                                &dispatch.prompt_id,
+                                &dispatch.provider_run_id,
+                                0,
+                            ));
                     let released_claim = if cancelled {
                         owned.clear_prompt_activity(&dispatch.provider_run_id)
                     } else {

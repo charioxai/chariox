@@ -57,9 +57,10 @@ impl KernelRuntimeOwnedState {
             .filter(is_run_step)
     }
 
-    /// A step whose provider failed blocked its task; the failed run already says why, so the
-    /// task ends as the agent's own instead of waiting for a decision nobody will be asked.
-    pub(super) fn end_blocked_task_of_failed_step(
+    /// A step that ended leaves its blocked task (a failed provider blocks it) to nobody: the run
+    /// already says why, so the task ends as the agent's own instead of waiting for a decision
+    /// nobody will be asked.
+    pub(super) fn end_blocked_task_of_ended_step(
         &self,
         room_id: &str,
         agent_id: &str,

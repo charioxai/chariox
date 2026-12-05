@@ -2197,6 +2197,7 @@ fn late_steer_rejection_retries_idle(timed_out: bool) {
             source: Box::new(error("target turn ended")),
         }),
         settlement_retry_attempt: 0,
+        failure_reported: false,
     };
     let receipt = finish_provider_event_submit(&f.store, 7, &finished)
         .unwrap()
@@ -3240,6 +3241,7 @@ fn a02_g02_provider_start_failure_after_the_fence_is_a_refusal() {
                 message: "failed to start Claude Code: No such file or directory".into(),
             }),
             settlement_retry_attempt: 0,
+            failure_reported: false,
         };
         finish_provider_event_submit(&f.store, 7, &finished).unwrap();
         assert_eq!(
