@@ -39,14 +39,21 @@ use crate::runtime::prompt_state::{
 /// What history shows where a turn the provider started on its own begins.
 const PROVIDER_OWN_TURN_TEXT: &str = "Background command finished";
 
-/// A held task whose notification turn left the record before it was adopted. It finishes once
-/// the batch that ended the turn is in history, so its answer holds the turn's output.
+/// A held task whose notification turn left the record before it was adopted, or a leased
+/// worker run whose own turn ended without running `settle_owned_provider_prompt`. It runs once
+/// the batch that ended the turn is in history, so the home receives the turn's output first.
 #[derive(Debug)]
-pub(super) struct HeldRelease {
-    agent_id: String,
-    provider_run_id: String,
-    prompt_id: String,
-    resume_prompt: Option<Box<crate::session::PromptQueueItem>>,
+pub(super) enum HeldRelease {
+    Local {
+        agent_id: String,
+        provider_run_id: String,
+        prompt_id: String,
+        resume_prompt: Option<Box<crate::session::PromptQueueItem>>,
+    },
+    LeasedNotification {
+        agent_id: String,
+        provider_run_id: String,
+    },
 }
 
 impl KernelRuntimeState {
@@ -107,6 +114,28 @@ impl KernelRuntimeState {
         let Some(agent_id) = run.agent_instance_id() else {
             return Ok(None);
         };
+        if owned
+            .provider_run_projection
+            .is_leased_provider_run(provider_run_id)
+        {
+            // A worker holds no task for a leased child: its home holds the task and waits for
+            // the follow-up turn's output and notification-complete record. Adopting a local
+            // prompt on the worker would project a phantom prompt to the home and suppress
+            // notification settlement. When Claude ends a notification turn while another prompt
+            // is already active/queued (prompt_completed == false) or with a terminal failure,
+            // emit the notification-end completion once this batch is flushed to history.
+            let ended_without_settlement = matches!(
+                batch.provider_own_turn,
+                ProviderOwnTurnSignal::Ended | ProviderOwnTurnSignal::StartedAndEnded
+            ) && (!batch.prompt_completed
+                || batch.terminal_failure.is_some());
+            return Ok(
+                ended_without_settlement.then(|| HeldRelease::LeasedNotification {
+                    agent_id: agent_id.to_string(),
+                    provider_run_id: provider_run_id.to_string(),
+                }),
+            );
+        }
         let session = owned.session_store.get_session(session_id)?;
         // Consume the recorded delivery edge before this batch's output. A prompt delivered
         // before the own turn began is not a fold into that turn.
@@ -219,7 +248,7 @@ impl KernelRuntimeState {
             }),
         );
         Ok(match binding {
-            OwnTurnBinding::Held { prompt_id } => Some(HeldRelease {
+            OwnTurnBinding::Held { prompt_id } => Some(HeldRelease::Local {
                 agent_id: agent_id.to_string(),
                 provider_run_id: pending_run,
                 prompt_id: prompt_id.clone(),
@@ -245,28 +274,44 @@ impl KernelRuntimeState {
         session_id: &str,
         release: HeldRelease,
     ) -> Result<(), DaemonError> {
-        if let Some(prompt) = release.resume_prompt {
-            // The notification's ending batch is now in its held segment. Restore the prompt
-            // written before or during it, so the following answer belongs to that prompt alone.
-            self.owned.append_resumed_prompt_history(
-                session_id,
-                prompt.source_attachment_id(),
-                &release.agent_id,
-                prompt.prompt(),
-                prompt.id(),
-                crate::session::unix_epoch_ms(),
-            )?;
-        }
-        for task in self.owned.held_tasks_after_notification(
-            session_id,
-            &release.agent_id,
-            &release.provider_run_id,
-        )? {
-            if task.prompt_id == release.prompt_id {
-                Box::pin(self.release_held_task(&task)).await?;
+        match release {
+            HeldRelease::LeasedNotification {
+                agent_id,
+                provider_run_id,
+            } => {
+                self.release_tasks_held_for_notification(session_id, &agent_id, &provider_run_id)
+                    .await
+            }
+            HeldRelease::Local {
+                agent_id,
+                provider_run_id,
+                prompt_id,
+                resume_prompt,
+            } => {
+                if let Some(prompt) = resume_prompt {
+                    // The notification's ending batch is now in its held segment. Restore the prompt
+                    // written before or during it, so the following answer belongs to that prompt alone.
+                    self.owned.append_resumed_prompt_history(
+                        session_id,
+                        prompt.source_attachment_id(),
+                        &agent_id,
+                        prompt.prompt(),
+                        prompt.id(),
+                        crate::session::unix_epoch_ms(),
+                    )?;
+                }
+                for task in self.owned.held_tasks_after_notification(
+                    session_id,
+                    &agent_id,
+                    &provider_run_id,
+                )? {
+                    if task.prompt_id == prompt_id {
+                        Box::pin(self.release_held_task(&task)).await?;
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// A settlement may have left the agent with no prompt while its provider runs a turn of
@@ -278,6 +323,12 @@ impl KernelRuntimeState {
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
+        if owned
+            .provider_run_projection
+            .is_leased_provider_run(provider_run_id)
+        {
+            return Ok(());
+        }
         let run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
         let Some(agent_id) = run.agent_instance_id() else {
             return Ok(());
