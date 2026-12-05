@@ -48,7 +48,8 @@ impl KernelRuntimeState {
                 "activity": activity,
                 "agent_work": tasks,
                 "pending_interactions": session.active_interactions().iter().filter(|interaction| {
-                    !interaction.provider_login_is_human_only()
+                    interaction.is_card()
+                        && !interaction.provider_login_is_human_only()
                         && interaction.agent_id().map_or(agent.owner_user_id() == session.owner_user_id(), |id| visible_ids.contains(id))
                 }).map(|interaction| serde_json::json!({ "id": interaction.id(), "agent_id": interaction.agent_id(), "kind": interaction.kind() })).collect::<Vec<_>>(),
             }),

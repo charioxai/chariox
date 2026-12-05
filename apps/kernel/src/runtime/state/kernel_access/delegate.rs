@@ -60,7 +60,7 @@ impl KernelRuntimeState {
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
-                if interaction.is_pane_status() {
+                if !interaction.is_card() {
                     return None;
                 }
                 let reply_choice = interaction.custom_choice().filter(|custom| {
