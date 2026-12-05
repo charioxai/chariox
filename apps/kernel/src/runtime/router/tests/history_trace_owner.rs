@@ -48,7 +48,7 @@ async fn a_private_member_cannot_read_another_users_agent_history() {
     .await;
     // A room view asks for every listed agent, so the outline keeps only what the member may see.
     assert!(
-        matches!(&outline, Ok(LocalDaemonResponse::SessionHistoryOutline { agents })
+        matches!(&outline, Ok(LocalDaemonResponse::SessionHistoryOutline { agents, .. })
             if agents.iter().all(|agent| agent.agent_id != owner_agent_id)),
         "a Private member read the room owner's agent history outline: {outline:?}"
     );
@@ -89,7 +89,7 @@ async fn a_private_member_cannot_read_another_users_agent_history() {
     let command = KernelCommand::from_local_request("owner-history", None, None, &request);
     let owner_outline = router.dispatch(command, request).await;
     assert!(
-        matches!(&owner_outline, Ok(LocalDaemonResponse::SessionHistoryOutline { agents })
+        matches!(&owner_outline, Ok(LocalDaemonResponse::SessionHistoryOutline { agents, .. })
             if agents.iter().any(|agent| agent.agent_id == owner_agent_id)),
         "the room owner must still read their agent's history outline: {owner_outline:?}"
     );
@@ -127,7 +127,7 @@ async fn the_owner_reads_the_history_outline_of_sub_agents_at_any_depth() {
     );
     let command = KernelCommand::from_local_request("sub-agent-history", None, None, &request);
     let outline = router.dispatch(command, request).await;
-    let Ok(LocalDaemonResponse::SessionHistoryOutline { agents }) = &outline else {
+    let Ok(LocalDaemonResponse::SessionHistoryOutline { agents, .. }) = &outline else {
         panic!("the owner's outline of their sub-agents failed: {outline:?}");
     };
     let mut read = agents

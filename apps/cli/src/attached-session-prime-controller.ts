@@ -9,8 +9,10 @@ import {
   sessionHistoryCursorForVisibleAgent,
 } from "@chariox/kernel-client/session-history-outline"
 import {
+  deferredSessionHistoryRoomNotices,
   hydrateSessionHistoryOutlineAgentEntries,
 } from "@chariox/kernel-client/session-history-transcript"
+import type { SessionHistoryPageEntry } from "@chariox/kernel-client/kernel-types"
 import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-preview"
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
 
@@ -22,6 +24,7 @@ export type AttachedSessionPrimeControllerDeps = {
   setAgentPanePreview: (agentId: string, preview: string) => void
   replaceTranscriptEntries: (entries: TranscriptEntry[], agentId: string | null) => void
   setNextHistoryCursor: (cursor: SessionHistoryCursorState) => void
+  setDeferredRoomNotices?: (sessionId: string, agentId: string, notices: SessionHistoryPageEntry[]) => void
 }
 
 export function createAttachedSessionPrimeController(
@@ -52,7 +55,15 @@ export function createAttachedSessionPrimeController(
     const entriesByAgent = new Map(outline.agents.map((agent) => {
       return [
         agent.agent_id,
-        reindexTranscriptEntries(hydrateSessionHistoryOutlineAgentEntries(agent), 0),
+        reindexTranscriptEntries(
+          hydrateSessionHistoryOutlineAgentEntries(
+            agent,
+            agent.agent_id === visibleAgentId && outline.notices?.length
+              ? { roomNotices: outline.notices }
+              : undefined,
+          ),
+          0,
+        ),
       ]
     }))
     for (const [agentId, entries] of entriesByAgent) {
@@ -60,6 +71,14 @@ export function createAttachedSessionPrimeController(
       deps.setAgentPanePreview(agentId, formatTranscriptPreview(entries))
     }
     const preparedEntries = entriesByAgent.get(visibleAgentId) ?? []
+    const visibleOutlineAgent = outline.agents.find((agent) => agent.agent_id === visibleAgentId)
+    deps.setDeferredRoomNotices?.(
+      session.id,
+      visibleAgentId,
+      visibleOutlineAgent
+        ? deferredSessionHistoryRoomNotices(visibleOutlineAgent, outline.notices)
+        : [],
+    )
 
     deps.replaceTranscriptEntries(cloneTranscriptEntries(preparedEntries), visibleAgentId)
     deps.setNextHistoryCursor(sessionHistoryCursorForVisibleAgent(outline, visibleAgentId))

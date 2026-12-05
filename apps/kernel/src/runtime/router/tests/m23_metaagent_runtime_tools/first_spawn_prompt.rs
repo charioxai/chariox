@@ -44,7 +44,7 @@ fn cross_room_spawn_admits_one_first_prompt() {
                     )
                     .await
                     .unwrap();
-                let LocalDaemonResponse::SessionHistoryOutline { agents } = outline else {
+                let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = outline else {
                     panic!("unexpected child history response");
                 };
                 if let Some(turn) = agents.first().and_then(|agent| agent.turns.first()) {

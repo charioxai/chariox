@@ -48,7 +48,7 @@ impl CommandRouter {
             }),
         )
         .await?;
-        let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
             return Err(DaemonError::LocalTransport {
                 operation: "read agent latest turn",
                 message: "history outline answered with another response".into(),

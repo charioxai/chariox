@@ -269,6 +269,7 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
             turn_deltas: None,
             agent_id: "agent-1".to_string(),
             prefetched_blobs: None,
+            notices: Vec::new(),
             turns: vec![crate::local::SessionHistoryOutlineTurn {
                 turn_id: "turn-1".to_string(),
                 prompt_id: Some("prompt-1".to_string()),
@@ -306,6 +307,7 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
                 before_sequence: 10,
             }),
         }],
+        notices: Vec::new(),
     };
     let blob_response = LocalDaemonResponse::SessionHistoryBlobContent {
         blob_id: "history:11:11".to_string(),
@@ -1250,6 +1252,6 @@ fn local_daemon_protocol_session_process_memory_outcomes_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "61f5c11c9da5fde80e9aa719f2e499a5f56fe8242a545b508608dbb36673ff4f"
+        "c8c1772f4c480218046a7c4a7c7f1f20758abb7505211fc3496821b808d79266"
     );
 }

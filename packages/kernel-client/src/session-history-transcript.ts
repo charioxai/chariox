@@ -285,18 +285,71 @@ export function hydrateSessionHistoryTranscriptEntries(
   return markDeferredHistoryTranscriptEntries(entries)
 }
 
+function earliestOutlineTurnSequence(agent: SessionHistoryOutlineAgent): number | null {
+  if (agent.next_cursor == null) {
+    return null
+  }
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  if (orderedTurns.length === 0) {
+    return null
+  }
+  const earliest = Math.min(
+    ...orderedTurns.flatMap((turn) => [
+      ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
+      ...(turn.entries ?? []).map((entry) => entry.entry_index),
+      ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
+    ]),
+  )
+  return Number.isFinite(earliest) ? earliest : null
+}
+
+/** Room-wide notices older than the earliest loaded turn on a paginated page; held until the oldest page loads. */
+export function deferredSessionHistoryRoomNotices(
+  agent: SessionHistoryOutlineAgent,
+  roomNotices?: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  if (!roomNotices?.length) {
+    return []
+  }
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  if (earliestTurnSeq === null) {
+    return []
+  }
+  return roomNotices.filter((entry) => entry.entry_index < earliestTurnSeq)
+}
+
 export function hydrateSessionHistoryOutlineAgentEntries(
   agent: SessionHistoryOutlineAgent & {
     /** Blob contents loaded with the outline: their rows replace the placeholders. */
     readonly loadedBlobs?: readonly SessionHistoryBlobContent[]
   },
+  options: {
+    /** Room-wide turn-less notices from SessionHistoryOutline.notices. */
+    readonly roomNotices?: readonly SessionHistoryPageEntry[]
+  } = {},
 ): SessionHistoryTranscriptEntry[] {
   const loadedBlobs = new Map((agent.loadedBlobs ?? []).map((content) => [content.blob_id, content.entries]))
   const entries: SessionHistoryTranscriptEntry[] = []
   let nextId = 0
   let activeTurnId: number | null = null
 
-  orderedSessionHistoryOutlineTurns(agent.turns).forEach((turn, turnIndex) => {
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  const scopedRoomNotices = earliestTurnSeq !== null
+    ? (options.roomNotices ?? []).filter((entry) => entry.entry_index >= earliestTurnSeq)
+    : (options.roomNotices ?? [])
+
+  const leadingNotices = deduplicateSortedNoticeEntries([
+    ...(agent.notices ?? []),
+    ...scopedRoomNotices,
+  ])
+  if (leadingNotices.length > 0) {
+    for (const entry of hydrateSessionHistoryTranscriptEntries(leadingNotices)) {
+      entries.push({ ...entry, id: ++nextId })
+    }
+  }
+
+  orderedTurns.forEach((turn, turnIndex) => {
     const turnId = sessionHistoryOutlineTurnDisplayId(turn, turnIndex)
     const completedAtMs = sessionHistoryOutlineTurnCompletedAtMs(turn)
     const lifecycle = sessionHistoryOutlineTurnLifecycle(turn)
@@ -348,6 +401,18 @@ export function hydrateSessionHistoryOutlineAgentEntries(
   })
 
   return applyTranscriptDisplayState(entries, [], activeTurnId) as SessionHistoryTranscriptEntry[]
+}
+
+function deduplicateSortedNoticeEntries(
+  entries: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  const bySequence = new Map<number, SessionHistoryPageEntry>()
+  for (const entry of entries) {
+    if (!bySequence.has(entry.entry_index)) {
+      bySequence.set(entry.entry_index, entry)
+    }
+  }
+  return [...bySequence.values()].sort((left, right) => left.entry_index - right.entry_index)
 }
 
 // Placeholders are keyed by blob id: entry ids are renumbered whenever an

@@ -104,7 +104,7 @@ impl CommandRouter {
         // Never return history outside the final caller-scoped state.
         if let (
             LocalDaemonResponse::SessionState { session, .. },
-            LocalDaemonResponse::SessionHistoryOutline { agents },
+            LocalDaemonResponse::SessionHistoryOutline { agents, .. },
         ) = (&state, &mut history)
         {
             agents.retain(|outline| {

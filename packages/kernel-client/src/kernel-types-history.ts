@@ -46,11 +46,13 @@ export type SessionHistoryPromptAttachment = {
 
 export type SessionHistoryOutline = {
   agents: SessionHistoryOutlineAgent[]
+  notices?: SessionHistoryPageEntry[]
 }
 
 export type SessionHistoryOutlineAgent = {
   agent_id: string
   turns: SessionHistoryOutlineTurn[]
+  notices?: SessionHistoryPageEntry[]
   delta_cursor?: SessionHistoryOutlineDeltaCursor
   turn_deltas?: SessionHistoryOutlineTurnDelta[]
   next_cursor?: SessionHistoryOutlineCursor | null

@@ -477,6 +477,7 @@ export type BootstrapDeferredState = {
     promptHistoryEntries: string[]
     includesPromptHistory?: boolean
     nextHistoryCursor: SessionHistoryCursorState
+    deferredRoomNotices?: SessionHistoryPageEntry[]
   }>
 }
 

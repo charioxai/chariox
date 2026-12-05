@@ -401,3 +401,56 @@ test("MP-08 / MP-10 OWNER-24 a superseded prime writes nothing after its history
   await priming
   assert.deepEqual(writes, [])
 })
+
+test("row325 attached session prime hydrates turn-less agent and room notices onto the visible pane once", async () => {
+  const noticePage = (entry_index: number, agent_id: string | null, text: string, timestamp_ms: number) => ({
+    entry_index,
+    fragment_start: 0,
+    fragment_end: text.length,
+    total_chars: text.length,
+    entry: {
+      provider_run_id: null,
+      agent_id,
+      source_attachment_id: null,
+      kind: "notice" as const,
+      text,
+      timestamp_ms,
+    },
+  })
+  const harness = primeHarness({
+    split: true,
+    outline: {
+      notices: [
+        noticePage(3, null, "Kernel storage has space again. The kernel is saving changes again.", 90),
+      ],
+      agents: [
+        {
+          agent_id: "agent-1",
+          notices: [
+            noticePage(4, "agent-1", "Chariox trusted /work/proj for Claude Code.", 100),
+          ],
+          turns: [],
+          next_cursor: null,
+        },
+        {
+          agent_id: "agent-2",
+          turns: [],
+          next_cursor: null,
+        },
+      ],
+    },
+  })
+  await harness.controller!.prime({
+    id: "session-1",
+    agents: [{ id: "agent-1" }, { id: "agent-2" }],
+    focused_agent_id: "agent-1",
+  } as never)
+  assert.deepEqual(
+    harness.agentPaneEntries["agent-1"]?.map((e) => ({ role: e.role, text: e.text })),
+    [
+      { role: "notice", text: "Kernel storage has space again. The kernel is saving changes again." },
+      { role: "notice", text: "Chariox trusted /work/proj for Claude Code." },
+    ],
+  )
+  assert.deepEqual(harness.agentPaneEntries["agent-2"], [])
+})
