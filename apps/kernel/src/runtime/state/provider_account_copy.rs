@@ -240,8 +240,14 @@ impl KernelRuntimeState {
         let probe = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
             &config, &self.owned.relay_state, target, &peer.public_key,
             RelayPeerRequest::Ping { value: "provider-account-copy".into() }, Duration::from_secs(10),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
-        crate::provider_account_copy::check_target_peer_protocol(
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                None,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
+        let target_peer_protocol = crate::provider_account_copy::check_target_peer_protocol(
             &binding.target_kernel_id,
             &probe,
             crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
@@ -258,7 +264,12 @@ impl KernelRuntimeState {
                 let key = key.clone();
                 async move {
                     state
-                        .read_copy_receipt_from_peer(&original, &binding, &key)
+                        .read_copy_receipt_from_peer(
+                            &original,
+                            &binding,
+                            &key,
+                            Some(target_peer_protocol),
+                        )
                         .await
                 }
             }
@@ -352,7 +363,13 @@ impl KernelRuntimeState {
                         ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None }, &public_key,
                         RelayPeerRequest::InstallProviderAccountCopy { binding, credential, resume_after_unlock },
                         Duration::from_secs(90),
-                    ).await.map_err(|_| failure("provider_account_copy_unavailable"))
+                    ).await.map_err(|error| {
+                        crate::provider_account_copy::peer_request_failure(
+                            &error,
+                            Some(target_peer_protocol),
+                            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                        )
+                    })
                 }
             }
         };
@@ -497,6 +514,7 @@ impl KernelRuntimeState {
         config: &crate::config::DaemonConfig,
         binding: &ProviderAccountCopyBinding,
         target_key: &str,
+        target_peer_protocol: Option<u32>,
     ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
         self.authorize_copy_receipt_source(config, binding, target_key)
             .await?;
@@ -505,7 +523,13 @@ impl KernelRuntimeState {
             ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None },
             target_key, RelayPeerRequest::ReadProviderAccountCopyReceipt { binding: binding.clone() },
             Duration::from_secs(10),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                target_peer_protocol,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
         self.authorize_copy_receipt_source(config, binding, target_key)
             .await?;
         match response {

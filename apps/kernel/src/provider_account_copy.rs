@@ -70,19 +70,20 @@ pub(crate) fn kernel_handles_copy_of(provider: &str, capabilities: &[String]) ->
     }
 }
 
-/// Accept a receiving kernel at the same or newer relay peer protocol version;
-/// refuse an older receiver with the concrete protocol mismatch.
+/// Accept a receiving kernel at the same or newer relay peer protocol version
+/// and return its reported peer protocol version; refuse an older receiver with
+/// the concrete protocol mismatch.
 pub(crate) fn check_target_peer_protocol(
     expected_daemon_id: &str,
     probe: &crate::transport::relay_peer::RelayPeerResponse,
     required_peer_protocol: u32,
-) -> Result<(), crate::error::DaemonError> {
+) -> Result<u32, crate::error::DaemonError> {
     match probe {
         crate::transport::relay_peer::RelayPeerResponse::Pong {
             daemon_id,
             relay_peer_protocol_version: Some(version),
             ..
-        } if daemon_id == expected_daemon_id && *version >= required_peer_protocol => Ok(()),
+        } if daemon_id == expected_daemon_id && *version >= required_peer_protocol => Ok(*version),
         crate::transport::relay_peer::RelayPeerResponse::Pong {
             daemon_id,
             relay_peer_protocol_version: Some(version),
@@ -112,6 +113,27 @@ pub(crate) fn check_target_peer_protocol(
             "The target kernel returned an unexpected response to the account copy compatibility probe; upgrade the target kernel before retrying.",
         )),
     }
+}
+
+/// Map a failed peer RPC in provider account copy: an undecodable reply means
+/// the peer was reachable and answered with a payload this kernel cannot decode
+/// (typically a newer Chariox release), so report `provider_account_copy_unsupported`
+/// naming the update instead of misleadingly saying the target is unavailable.
+pub(crate) fn peer_request_failure(
+    error: &crate::error::DaemonError,
+    peer_protocol: Option<u32>,
+    local_protocol: u32,
+) -> crate::error::DaemonError {
+    if crate::transport::relay_client::peer_reply_unreadable(error) {
+        let message = match peer_protocol {
+            Some(peer) if peer > local_protocol => format!(
+                "The peer kernel runs a newer Chariox release (relay peer protocol {peer} vs {local_protocol}) and returned an answer this kernel cannot decode; update this kernel before retrying."
+            ),
+            _ => "The peer kernel runs a newer Chariox release and returned an answer this kernel cannot decode; update this kernel before retrying.".to_owned(),
+        };
+        return failure_with_message("provider_account_copy_unsupported", message);
+    }
+    failure("provider_account_copy_unavailable")
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -412,6 +434,75 @@ mod tests {
             wrong_id.to_string().contains("different kernel identity"),
             "unexpected message: {wrong_id}"
         );
+    }
+
+    #[test]
+    fn undecodable_peer_reply_reports_newer_release_update_instead_of_unavailable() {
+        let local = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let newer_unknown = serde_json::json!({
+            "FutureProviderAccountCopyStatus": { "reason": "target_vault_locked" }
+        })
+        .to_string();
+        let decode_err = crate::transport::relay_peer::open_peer_plaintext::<
+            crate::transport::relay_peer::RelayPeerResponse,
+        >(newer_unknown.as_bytes())
+        .expect_err("unknown future variant must fail decode");
+        let transport_err = crate::error::DaemonError::LocalTransport {
+            operation: "decode relay peer response",
+            message: decode_err.to_string(),
+        };
+
+        let mapped = peer_request_failure(&transport_err, Some(local + 5), local);
+        match mapped {
+            crate::error::DaemonError::ProviderAccountCopy {
+                code,
+                message,
+                retryable,
+            } => {
+                assert_eq!(code, "provider_account_copy_unsupported");
+                assert!(!retryable);
+                assert!(
+                    message.contains("newer Chariox release")
+                        && message.contains("update this kernel")
+                        && message.contains(&format!("{}", local + 5))
+                        && !message.to_ascii_lowercase().contains("unavailable"),
+                    "unexpected decode failure message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Temporary peer connection decode failure without prior Ping version also names newer release.
+        let temp_decode_err = crate::error::DaemonError::LocalTransport {
+            operation: "decode temporary relay peer response",
+            message: "unknown variant".into(),
+        };
+        let mapped_temp = peer_request_failure(&temp_decode_err, None, local);
+        match mapped_temp {
+            crate::error::DaemonError::ProviderAccountCopy { code, message, .. } => {
+                assert_eq!(code, "provider_account_copy_unsupported");
+                assert!(message.contains("newer Chariox release"));
+                assert!(message.contains("update this kernel"));
+                assert!(!message.to_ascii_lowercase().contains("unavailable"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Genuine transport errors still map to retryable provider_account_copy_unavailable.
+        let net_err = crate::error::DaemonError::LocalTransport {
+            operation: "send relay peer request",
+            message: "connection reset".into(),
+        };
+        let mapped_net = peer_request_failure(&net_err, Some(local + 5), local);
+        match mapped_net {
+            crate::error::DaemonError::ProviderAccountCopy {
+                code, retryable, ..
+            } => {
+                assert_eq!(code, "provider_account_copy_unavailable");
+                assert!(retryable);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
 
