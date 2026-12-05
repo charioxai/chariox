@@ -329,14 +329,14 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(caller.session_id())?;
         let prompt = session
             .active_prompt_for_agent(caller.id())
-            .ok_or_else(|| ledger::error("no live creating turn"))?;
+            .ok_or_else(crate::runtime::room_dispatch_registration::no_kernel_turn)?;
         self.owned
             .durable_state_store
             .agent_tasks(Some(caller.session_id()), Some(caller.id()))?
             .into_iter()
             .find(|task| task.prompt_id == prompt.id())
             .map(|task| (task.task_id, prompt.id().to_owned()))
-            .ok_or_else(|| ledger::error("no live creating turn"))
+            .ok_or_else(crate::runtime::room_dispatch_registration::no_kernel_turn)
     }
 
     /// Followed side: a peer spawned for another kernel is followed by its creator from the start.
