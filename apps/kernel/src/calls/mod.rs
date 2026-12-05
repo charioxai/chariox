@@ -90,7 +90,7 @@ pub enum OutboundCallOutcome {
 
 struct CallServiceState {
     policy: CallPolicy,
-    active_calls: BTreeMap<String, ActiveCall>,
+    active_calls: BTreeMap<(String, String), ActiveCall>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -202,7 +202,9 @@ impl CallService {
         match decision {
             InboundDecision::Decline { reason } => {
                 self.backend.hangup_call(modem_id, call_id).await?;
-                self.lock().active_calls.remove(call_id);
+                self.lock()
+                    .active_calls
+                    .remove(&(modem_id.to_string(), call_id.to_string()));
                 Ok(IncomingCallOutcome::Declined {
                     call: CallRecord {
                         state: CallState::Terminated,
@@ -225,6 +227,34 @@ impl CallService {
         }
     }
 
+    async fn start_bridge_blocking(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+        let bridge = Arc::clone(&self.bridge);
+        let call_id = call_id.to_string();
+        tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id))
+            .await
+            .map_err(|error| {
+                refuse(
+                    "calls_audio_bridge_failed",
+                    format!("Audio bridge start task failed: {error}."),
+                    true,
+                )
+            })?
+    }
+
+    async fn stop_bridge_blocking(&self, call_id: &str) -> Result<(), DaemonError> {
+        let bridge = Arc::clone(&self.bridge);
+        let call_id = call_id.to_string();
+        tokio::task::spawn_blocking(move || bridge.stop_bridge(&call_id))
+            .await
+            .map_err(|error| {
+                refuse(
+                    "calls_audio_bridge_failed",
+                    format!("Audio bridge stop task failed: {error}."),
+                    true,
+                )
+            })?
+    }
+
     /// Accepts an incoming call on the modem and starts its audio bridge.
     pub async fn answer_call(
         &self,
@@ -235,7 +265,7 @@ impl CallService {
         validate_call_id(call_id)?;
 
         let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
-        let bridge = match self.bridge.start_bridge(call_id) {
+        let bridge = match self.start_bridge_blocking(call_id).await {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = self.backend.hangup_call(modem_id, call_id).await;
@@ -248,7 +278,7 @@ impl CallService {
         accepted.started_at_ms = Some(started_at_ms);
 
         self.lock().active_calls.insert(
-            call_id.to_string(),
+            (modem_id.to_string(), call_id.to_string()),
             ActiveCall {
                 modem_id: modem_id.to_string(),
                 call: accepted.clone(),
@@ -285,7 +315,7 @@ impl CallService {
                     .backend
                     .create_and_start_call(modem_id, &normalized)
                     .await?;
-                let bridge = match self.bridge.start_bridge(&call.id) {
+                let bridge = match self.start_bridge_blocking(&call.id).await {
                     Ok(handle) => handle,
                     Err(error) => {
                         let _ = self.backend.hangup_call(modem_id, &call.id).await;
@@ -298,7 +328,7 @@ impl CallService {
                 call.started_at_ms = Some(started_at_ms);
 
                 self.lock().active_calls.insert(
-                    call.id.clone(),
+                    (modem_id.to_string(), call.id.clone()),
                     ActiveCall {
                         modem_id: modem_id.to_string(),
                         call: call.clone(),
@@ -318,12 +348,23 @@ impl CallService {
     pub async fn hangup_call(&self, modem_id: &str, call_id: &str) -> Result<(), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
-        let backend_result = self.backend.hangup_call(modem_id, call_id).await;
-        let bridge_result = self.bridge.stop_bridge(call_id);
-        self.lock().active_calls.remove(call_id);
-        backend_result?;
-        bridge_result?;
-        Ok(())
+        let key = (modem_id.to_string(), call_id.to_string());
+        match self.backend.hangup_call(modem_id, call_id).await {
+            Ok(()) => {
+                let bridge_result = self.stop_bridge_blocking(call_id).await;
+                self.lock().active_calls.remove(&key);
+                bridge_result?;
+                Ok(())
+            }
+            Err(error) if is_call_already_gone_error(&error) => {
+                let removed = self.lock().active_calls.remove(&key).is_some();
+                if removed {
+                    let _ = self.stop_bridge_blocking(call_id).await;
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends validated DTMF tones (`[0-9A-D*#]`) on an active call.
@@ -368,5 +409,24 @@ impl CallService {
             return Err(error);
         }
         Ok(terminated)
+    }
+}
+
+fn is_call_already_gone_error(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::RelayTransport { code, message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            code == "calls_not_found"
+                || lower.contains("already terminated")
+                || lower.contains("does not exist")
+                || lower.contains("call not found")
+        }
+        DaemonError::LocalTransport { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("already terminated")
+                || lower.contains("does not exist")
+                || lower.contains("call not found")
+        }
+        _ => false,
     }
 }
