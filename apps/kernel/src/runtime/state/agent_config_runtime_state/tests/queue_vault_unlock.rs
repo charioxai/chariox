@@ -14,10 +14,24 @@ async fn agent_behind_a_locked_vault(
     String,
     String,
 ) {
+    agent_behind_a_locked_vault_with_room_tools(label, false).await
+}
+
+async fn agent_behind_a_locked_vault_with_room_tools(
+    label: &str,
+    room_agent_tools: bool,
+) -> (
+    crate::test_support::TestWorktree,
+    Arc<Mutex<DaemonApp>>,
+    KernelRuntimeState,
+    String,
+    String,
+) {
     let root = crate::test_support::TestWorktree::new(label);
     let vault = root.path().join("vault.json");
     crate::secret::create_chariox_encrypted_vault_for_test(&vault, "queue passphrase").unwrap();
     let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = room_agent_tools;
     config.user_config.credential_vault.backend =
         crate::config::CredentialVaultBackend::CharioxEncrypted;
     config.user_config.credential_vault.unlock_policy =
@@ -362,6 +376,228 @@ async fn a_cancelled_vault_unlock_fails_the_workflow_run_whose_step_was_queued()
         run.status(),
         crate::session::WorkflowRunStatus::Failed,
         "a workflow step whose unlock was cancelled fails its run, not hangs"
+    );
+    drop(app);
+}
+
+#[tokio::test]
+async fn a_cancelled_vault_unlock_ends_a_queued_plain_task_with_the_vault_reason() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault_with_room_tools("queue-vault-unlock-plain-task", true).await;
+    let prompt = crate::session::PromptQueueItem::new(
+        "plain-task-prompt",
+        "attachment-1",
+        &agent_id,
+        "needs the vault",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_durable_operation("op-plain-task-prompt", "fp-plain-task-prompt");
+    runtime
+        .owned
+        .admit_agent_task(&crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: prompt.clone(),
+            force_queue: true,
+            refresh_projection: false,
+        })
+        .unwrap();
+    queue_prompts(&runtime, &session_id, &agent_id, vec![prompt]);
+
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            runtime.advance_project_queued_prompt_after_settlement(&session_id, &agent_id),
+            cancel_unlock_cards(&runtime, &session_id, &agent_id, 1)
+        )
+    })
+    .await
+    .expect("a cancelled unlock ends the queued task prompt, not waits");
+
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&session_id, &agent_id, "plain-task-prompt")
+        .unwrap()
+        .expect("the admitted task stays recorded");
+    assert_eq!(
+        task.state,
+        ExecutionState::Cancelled,
+        "a plain queued task whose unlock was declined must not remain open"
+    );
+    assert!(
+        task.reason.contains("Vault unlock"),
+        "expected Vault refusal reason on ended task, got: {:?}",
+        task.reason
+    );
+    drop(app);
+}
+
+#[tokio::test]
+async fn a_cancelled_vault_unlock_ends_a_queued_catalog_continuation_with_the_vault_reason() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+
+    let (_root, app, runtime, session_id, agent_id) = agent_behind_a_locked_vault_with_room_tools(
+        "queue-vault-unlock-catalog-continuation",
+        true,
+    )
+    .await;
+    let source = crate::session::PromptQueueItem::new(
+        "catalog-source",
+        "attachment-1",
+        &agent_id,
+        "load tools",
+        crate::session::PromptStatus::Completed,
+    );
+    runtime
+        .owned
+        .admit_agent_task(&crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: source,
+            force_queue: false,
+            refresh_projection: false,
+        })
+        .unwrap();
+    let prepared = runtime
+        .owned
+        .prepare_catalog_continuation(&session_id, &agent_id, "catalog-source", "run-1")
+        .unwrap();
+    let continuation_id = prepared
+        .pending_prompt_id
+        .clone()
+        .expect("catalog continuation binds pending_prompt_id");
+    assert_eq!(continuation_id, "task-catalog:catalog-source");
+    queue_prompts(
+        &runtime,
+        &session_id,
+        &agent_id,
+        vec![crate::session::PromptQueueItem::new(
+            &continuation_id,
+            "attachment-1",
+            &agent_id,
+            "continue after tools loaded",
+            crate::session::PromptStatus::Queued,
+        )
+        .with_durable_operation(
+            &continuation_id,
+            format!("task:{}:{}", prepared.task_id, prepared.revision),
+        )],
+    );
+
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            runtime.advance_project_queued_prompt_after_settlement(&session_id, &agent_id),
+            cancel_unlock_cards(&runtime, &session_id, &agent_id, 1)
+        )
+    })
+    .await
+    .expect("a cancelled unlock ends the queued catalog continuation");
+
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&prepared.task_id)
+        .unwrap()
+        .expect("the catalog continuation task stays recorded");
+    assert_eq!(
+        task.state,
+        ExecutionState::Cancelled,
+        "a catalog continuation whose unlock was declined must end instead of staying open for restart"
+    );
+    assert_eq!(
+        task.pending_prompt_id, None,
+        "ending the catalog continuation clears its pending_prompt_id"
+    );
+    assert!(
+        task.reason.contains("Vault unlock"),
+        "expected Vault refusal reason on ended catalog continuation, got: {:?}",
+        task.reason
+    );
+    drop(app);
+}
+
+#[tokio::test]
+async fn a_cancelled_vault_unlock_blocks_a_queued_task_with_ledger_work_with_the_vault_reason() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault_with_room_tools("queue-vault-unlock-blocked-task", true).await;
+    let prompt = crate::session::PromptQueueItem::new(
+        "obligated-task-prompt",
+        "attachment-1",
+        &agent_id,
+        "needs the vault",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_durable_operation("op-obligated-task-prompt", "fp-obligated-task-prompt");
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    runtime
+        .owned
+        .admit_agent_task(&crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: prompt.clone(),
+            force_queue: true,
+            refresh_projection: false,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner,
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: prompt.id().to_string(),
+            run: None,
+            id: "ob-vault-1".into(),
+            kind: "delegate".into(),
+            resource: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    queue_prompts(&runtime, &session_id, &agent_id, vec![prompt]);
+
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            runtime.advance_project_queued_prompt_after_settlement(&session_id, &agent_id),
+            cancel_unlock_cards(&runtime, &session_id, &agent_id, 1)
+        )
+    })
+    .await
+    .expect("a cancelled unlock blocks the queued task with ledger work");
+
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&session_id, &agent_id, "obligated-task-prompt")
+        .unwrap()
+        .expect("the task stays recorded");
+    assert_eq!(
+        task.state,
+        ExecutionState::Blocked,
+        "a queued task with open obligations whose unlock was declined must block for its owner"
+    );
+    assert!(
+        task.blocked_revision > 0,
+        "blocking the task must advance blocked_revision"
+    );
+    assert!(
+        task.reason.contains("Vault unlock"),
+        "expected Vault refusal reason on blocked task, got: {:?}",
+        task.reason
+    );
+    assert!(
+        runtime.owned.blocked_task_is_open(&task).unwrap(),
+        "blocked task must be open for owner resume/cancel"
     );
     drop(app);
 }

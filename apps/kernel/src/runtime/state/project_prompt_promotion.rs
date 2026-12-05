@@ -260,22 +260,29 @@ impl KernelRuntimeState {
                     .owned
                     .end_queued_prompt_without_vault(session_id, agent_id, &prompt_id, &refusal)
                 {
-                    // A workflow step waits on its prompt: the run fails with the reason.
-                    Ok(Some(ended)) => match self.owned.workflow_fail_prompt_needing_help(
-                        session_id,
-                        &ended,
-                        &refusal.to_string(),
-                    ) {
-                        Ok(dispatches) => self.spawn_workflow_prompt_dispatches(dispatches),
-                        Err(error) => self.owned.record_notice(
+                    // End any admitted task (or catalog continuation) bound to the prompt, and fail
+                    // any workflow step waiting on it, with the Vault refusal reason.
+                    Ok(Some(ended)) => {
+                        self.end_queued_prompt_task_without_vault(
+                            session_id, agent_id, &ended, &refusal,
+                        )
+                        .await;
+                        match self.owned.workflow_fail_prompt_needing_help(
                             session_id,
-                            None,
-                            self.owned
-                                .attachment_store
-                                .list_session_attachment_ids(session_id),
-                            format!("The workflow step of an ended queued prompt was not settled: {error}"),
-                        ),
-                    },
+                            &ended,
+                            &refusal.to_string(),
+                        ) {
+                            Ok(dispatches) => self.spawn_workflow_prompt_dispatches(dispatches),
+                            Err(error) => self.owned.record_notice(
+                                session_id,
+                                None,
+                                self.owned
+                                    .attachment_store
+                                    .list_session_attachment_ids(session_id),
+                                format!("The workflow step of an ended queued prompt was not settled: {error}"),
+                            ),
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         self.owned.record_notice(
@@ -308,5 +315,85 @@ impl KernelRuntimeState {
                 }
             };
         }
+    }
+
+    async fn end_queued_prompt_task_without_vault(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        ended: &crate::session::PromptQueueItem,
+        refusal: &DaemonError,
+    ) {
+        if self.owned.config_projection.snapshot().room_agent_tools {
+            let reason = crate::secret_redaction::redact_secrets(&refusal.to_string()).into_owned();
+            let settlement = match self
+                .owned
+                .durable_state_store
+                .agent_turn_or_continuation_task(session_id, agent_id, ended.id())
+            {
+                Ok(Some(task)) => {
+                    match crate::durable_state::agent_lifecycle::end_failed_turn(
+                        &self.owned.durable_state_store,
+                        &task,
+                        reason.clone(),
+                    ) {
+                        Ok(Some(failed)) => Some((failed, false)),
+                        Ok(None) => None,
+                        Err(error) => {
+                            self.owned.record_notice(
+                                session_id,
+                                None,
+                                self.owned
+                                    .attachment_store
+                                    .list_session_attachment_ids(session_id),
+                                format!(
+                                    "The task of an ended queued prompt was not settled: {error}"
+                                ),
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    self.owned.record_notice(
+                        session_id,
+                        None,
+                        self.owned
+                            .attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!("The task of an ended queued prompt was not found: {error}"),
+                    );
+                    None
+                }
+            };
+            if let Some(settlement) = settlement {
+                let failure = crate::provider::TurnOutcome::new(
+                    crate::provider::TurnOutcomeKind::Other,
+                    false,
+                    &reason,
+                );
+                if let Err(error) = Box::pin(self.finish_failed_agent_task_settlement(
+                    Some(settlement),
+                    ended,
+                    Some(&failure),
+                ))
+                .await
+                {
+                    self.owned.record_notice(
+                        session_id,
+                        None,
+                        self.owned
+                            .attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!(
+                            "The task settlement of an ended queued prompt did not finish: {error}"
+                        ),
+                    );
+                }
+            }
+        }
+        self.owned
+            .release_unsent_agent_events(session_id, std::slice::from_ref(ended));
     }
 }
