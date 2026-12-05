@@ -1,0 +1,37 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { AppInstallPrompt } from "@chariox/kernel-client/kernel-types"
+import { appInstallSummary } from "./app-install-summary.js"
+
+function installPrompt(capabilities: Record<string, unknown>): AppInstallPrompt {
+  return {
+    request_id: "req-1",
+    operation: "install",
+    review: {
+      appId: "com.example.voice-assistant",
+      version: "0.1.0",
+      publisherName: "Example",
+      capabilities,
+    },
+  }
+}
+
+test("voice-only App renders declared voice capabilities instead of no-access fallback", () => {
+  const summary = appInstallSummary(installPrompt({ voice: ["duplex"] }))
+  assert.deepEqual(summary.access, ["Use live two-way voice (duplex)"])
+  assert.ok(!summary.access.includes("No access beyond its own data"))
+})
+
+test("listen, speak, and duplex voice capabilities render in plain English", () => {
+  const summary = appInstallSummary(installPrompt({ voice: ["listen", "speak", "duplex"] }))
+  assert.deepEqual(summary.access, [
+    "Listen to your voice (speech-to-text)",
+    "Speak aloud (text-to-speech)",
+    "Use live two-way voice (duplex)",
+  ])
+})
+
+test("App without capabilities still reports no access beyond its own data", () => {
+  const summary = appInstallSummary(installPrompt({}))
+  assert.deepEqual(summary.access, ["No access beyond its own data"])
+})

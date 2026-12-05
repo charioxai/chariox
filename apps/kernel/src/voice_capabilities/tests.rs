@@ -1,20 +1,21 @@
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chariox_app_package::v2::{Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2};
 use chariox_app_package::{Capabilities, Limits, Publisher, Ui, VoiceCapability};
 use chariox_app_runtime::installation::activation::AuthoritySet;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::duplex::{
-    AgentToolInvoker, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexSession,
-    DuplexToolCall, OpenAiRealtimeCodec, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME,
-    OPENAI_REALTIME_SAMPLE_RATE_HZ,
+    AgentToolInvoker, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport,
+    DuplexFrontUplink, DuplexSession, DuplexToolCall, DuplexUplink, OpenAiRealtimeCodec,
+    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ,
 };
 use super::{
     app_voice_setup_plan, app_voice_setup_plan_with_available, providers_matching_capabilities,
@@ -22,55 +23,74 @@ use super::{
 };
 use crate::error::DaemonError;
 
-struct MockDuplexTransport {
-    incoming: VecDeque<DuplexEvent>,
-    sent_audio: Vec<Vec<u8>>,
-    sent_tool_results: Vec<(String, String)>,
-    cancel_count: usize,
-    closed: bool,
+#[derive(Default)]
+struct MockUplinkState {
+    sent_audio: Mutex<Vec<Vec<u8>>>,
+    sent_tool_results: Mutex<Vec<(String, String)>>,
+    cancel_count: AtomicUsize,
+    closed: AtomicBool,
 }
 
-impl MockDuplexTransport {
-    fn new(events: Vec<DuplexEvent>) -> Self {
-        Self {
-            incoming: events.into(),
-            sent_audio: Vec::new(),
-            sent_tool_results: Vec::new(),
-            cancel_count: 0,
-            closed: false,
-        }
-    }
-}
-
-impl DuplexFrontTransport for MockDuplexTransport {
-    fn send_user_audio<'a>(&'a mut self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.sent_audio.push(pcm.to_vec());
+impl DuplexFrontUplink for MockUplinkState {
+    fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.sent_audio.lock().unwrap().push(pcm.to_vec());
         Box::pin(async { Ok(()) })
     }
 
     fn send_tool_result<'a>(
-        &'a mut self,
+        &'a self,
         call_id: &'a str,
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>> {
         self.sent_tool_results
+            .lock()
+            .unwrap()
             .push((call_id.to_owned(), output.to_owned()));
         Box::pin(async { Ok(()) })
     }
 
-    fn cancel_response<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.cancel_count += 1;
+    fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.cancel_count.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.closed.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct MockDuplexTransport {
+    incoming: mpsc::UnboundedReceiver<DuplexEvent>,
+    uplink: Arc<MockUplinkState>,
+}
+
+impl MockDuplexTransport {
+    fn channel() -> (
+        Self,
+        mpsc::UnboundedSender<DuplexEvent>,
+        Arc<MockUplinkState>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let uplink = Arc::new(MockUplinkState::default());
+        (
+            Self {
+                incoming: rx,
+                uplink: Arc::clone(&uplink),
+            },
+            tx,
+            uplink,
+        )
+    }
+}
+
+impl DuplexFrontTransport for MockDuplexTransport {
+    fn uplink(&self) -> DuplexUplink {
+        DuplexUplink::new(Arc::clone(&self.uplink) as Arc<dyn DuplexFrontUplink>)
     }
 
     fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<DuplexEvent>, DaemonError>> {
-        let next = self.incoming.pop_front();
-        Box::pin(async move { Ok(next) })
-    }
-
-    fn close<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.closed = true;
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { Ok(self.incoming.recv().await) })
     }
 }
 
@@ -93,6 +113,46 @@ impl AgentToolInvoker for RecordingAgentInvoker {
         ));
         let reply = self.reply.clone();
         Box::pin(async move { Ok(reply) })
+    }
+}
+
+struct GatedAgentInvoker {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    reply: String,
+}
+
+impl AgentToolInvoker for GatedAgentInvoker {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(reply)
+        })
+    }
+}
+
+struct FailingAgentInvoker {
+    message: String,
+}
+
+impl AgentToolInvoker for FailingAgentInvoker {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let message = self.message.clone();
+        Box::pin(async move { Err(DaemonError::ProviderRefusal { message }) })
     }
 }
 
@@ -160,6 +220,11 @@ fn app_manifest_declaring_duplex_requires_voice_feature_and_authority_atom() {
 
 #[test]
 fn setup_filters_to_only_providers_matching_declared_voice_capabilities() {
+    let empty_plan = app_voice_setup_plan(&Capabilities::default());
+    assert!(empty_plan.setup_available);
+    assert!(empty_plan.required.is_empty());
+    assert!(empty_plan.matching_provider_ids.is_empty());
+
     let duplex_caps = Capabilities {
         voice: vec![VoiceCapability::Duplex],
         ..Capabilities::default()
@@ -207,27 +272,22 @@ fn duplex_voice_front_calls_chariox_agent_as_tool_and_handles_barge_in() {
             calls: Mutex::new(Vec::new()),
             reply: "All 42 tests passed cleanly.".into(),
         });
-        let transport = MockDuplexTransport::new(vec![
-            DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "call-1".into(),
-                name: DUPLEX_AGENT_TOOL_NAME.into(),
-                arguments_json: r#"{"prompt":"Did the unit tests pass?"}"#.into(),
-            }),
-            DuplexEvent::AudioDelta {
-                pcm: vec![1, 2, 3, 4],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            },
-            DuplexEvent::BargeIn,
-            DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "call-2".into(),
-                name: "unauthorized_shell".into(),
-                arguments_json: "{}".into(),
-            }),
-        ]);
+        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
         let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker.clone());
 
         session.send_user_audio(&[9, 8, 7, 6]).await.unwrap();
+        assert_eq!(
+            uplink_state.sent_audio.lock().unwrap().as_slice(),
+            &[vec![9, 8, 7, 6]]
+        );
 
+        events_tx
+            .send(DuplexEvent::ToolCall(DuplexToolCall {
+                call_id: "call-1".into(),
+                name: DUPLEX_AGENT_TOOL_NAME.into(),
+                arguments_json: r#"{"prompt":"Did the unit tests pass?"}"#.into(),
+            }))
+            .unwrap();
         let action1 = session.step().await.unwrap().unwrap();
         assert_eq!(
             action1,
@@ -246,6 +306,12 @@ fn duplex_voice_front_calls_chariox_agent_as_tool_and_handles_barge_in() {
             )]
         );
 
+        events_tx
+            .send(DuplexEvent::AudioDelta {
+                pcm: vec![1, 2, 3, 4],
+                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+            })
+            .unwrap();
         let action2 = session.step().await.unwrap().unwrap();
         assert_eq!(
             action2,
@@ -254,11 +320,22 @@ fn duplex_voice_front_calls_chariox_agent_as_tool_and_handles_barge_in() {
                 sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
             }
         );
+        assert!(session.is_response_active());
 
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
         let action3 = session.step().await.unwrap().unwrap();
         assert_eq!(action3, DuplexAction::StopPlayback);
         assert!(session.is_interrupted());
+        assert!(!session.is_response_active());
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
 
+        events_tx
+            .send(DuplexEvent::ToolCall(DuplexToolCall {
+                call_id: "call-2".into(),
+                name: "unauthorized_shell".into(),
+                arguments_json: "{}".into(),
+            }))
+            .unwrap();
         let action4 = session.step().await.unwrap().unwrap();
         match action4 {
             DuplexAction::AgentToolCompleted { call_id, reply, .. } => {
@@ -269,6 +346,255 @@ fn duplex_voice_front_calls_chariox_agent_as_tool_and_handles_barge_in() {
         }
 
         session.close().await.unwrap();
+        assert!(uplink_state.closed.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn speech_started_only_cancels_when_response_is_active_and_recoverable_error_keeps_session_open() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let invoker = Arc::new(RecordingAgentInvoker {
+            calls: Mutex::new(Vec::new()),
+            reply: "ok".into(),
+        });
+        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
+        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
+
+        // 1. User's first turn (idle): speech_started must send 0 response.cancel frames.
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::StopPlayback)
+        );
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 0);
+        assert!(!session.is_response_active());
+
+        // 2. Response finishes, then user speaks again: still 0 response.cancel frames.
+        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
+        events_tx.send(DuplexEvent::ResponseFinished).unwrap();
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::StopPlayback)
+        );
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 0);
+        assert!(!session.is_response_active());
+
+        // 3. Recoverable race error keeps session open for subsequent frames.
+        let recoverable = OpenAiRealtimeCodec::parse_server_frame(
+            r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"Cancellation failed: no active response found"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(recoverable, DuplexEvent::RecoverableError { .. }));
+        events_tx.send(recoverable).unwrap();
+        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
+
+        // 4. speech_started while response IS active sends exactly one cancel_response and clears response_active.
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::StopPlayback)
+        );
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
+        assert!(!session.is_response_active());
+        assert!(session.is_interrupted());
+
+        // 5. A second speech_started immediately after does not cancel again.
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::StopPlayback)
+        );
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn concurrent_uplink_audio_succeeds_while_step_awaits_downlink() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let invoker = Arc::new(RecordingAgentInvoker {
+            calls: Mutex::new(Vec::new()),
+            reply: "ok".into(),
+        });
+        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
+        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
+        let uplink = session.uplink();
+
+        let step_task = tokio::spawn(async move {
+            let action = session.step().await.unwrap();
+            (session, action)
+        });
+
+        // Give step_task a chance to enter transport.next_event().await.
+        tokio::task::yield_now().await;
+        uplink.send_user_audio(&[11, 22, 33, 44]).await.unwrap();
+        assert_eq!(
+            uplink_state.sent_audio.lock().unwrap().as_slice(),
+            &[vec![11, 22, 33, 44]]
+        );
+
+        events_tx
+            .send(DuplexEvent::TranscriptDelta {
+                role: "user".into(),
+                text: "hello".into(),
+            })
+            .unwrap();
+        let (_session, action) = tokio::time::timeout(Duration::from_secs(2), step_task)
+            .await
+            .expect("step should finish once downlink event arrives")
+            .unwrap();
+        assert_eq!(
+            action,
+            Some(DuplexAction::Transcript {
+                role: "user".into(),
+                text: "hello".into(),
+            })
+        );
+    });
+}
+
+#[test]
+fn slow_agent_invoker_does_not_block_barge_in_or_other_downlink_events() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let invoker = Arc::new(GatedAgentInvoker {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            reply: "Slow agent finished.".into(),
+        });
+        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
+        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
+
+        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
+        events_tx
+            .send(DuplexEvent::ToolCall(DuplexToolCall {
+                call_id: "slow-1".into(),
+                name: DUPLEX_AGENT_TOOL_NAME.into(),
+                arguments_json: r#"{"prompt":"Run the full test suite"}"#.into(),
+            }))
+            .unwrap();
+        events_tx.send(DuplexEvent::BargeIn).unwrap();
+
+        // BargeIn must be processed immediately even while the agent turn is blocked on `release`.
+        let action = tokio::time::timeout(Duration::from_secs(2), session.step())
+            .await
+            .expect("step must not block on slow agent invoker")
+            .unwrap();
+        assert_eq!(action, Some(DuplexAction::StopPlayback));
+        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
+
+        // Wait until the background task is definitely running, then release it.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("background agent task should have started");
+        release.notify_one();
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), session.step())
+            .await
+            .expect("completed tool result should arrive once released")
+            .unwrap();
+        assert_eq!(
+            completed,
+            Some(DuplexAction::AgentToolCompleted {
+                call_id: "slow-1".into(),
+                prompt: "Run the full test suite".into(),
+                reply: "Slow agent finished.".into(),
+            })
+        );
+        assert_eq!(
+            uplink_state.sent_tool_results.lock().unwrap().as_slice(),
+            &[("slow-1".to_owned(), "Slow agent finished.".to_owned())]
+        );
+    });
+}
+
+#[test]
+fn malformed_tool_json_and_failing_invoker_send_error_output_without_stranding_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let invoker = Arc::new(FailingAgentInvoker {
+            message: "Agent worker is temporarily busy.".into(),
+        });
+        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
+        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
+
+        // 1. Malformed JSON arguments: must send error function_call_output and keep session open.
+        events_tx
+            .send(DuplexEvent::ToolCall(DuplexToolCall {
+                call_id: "bad-json".into(),
+                name: DUPLEX_AGENT_TOOL_NAME.into(),
+                arguments_json: "{not valid json".into(),
+            }))
+            .unwrap();
+        let action1 = session.step().await.unwrap().unwrap();
+        match action1 {
+            DuplexAction::AgentToolCompleted { call_id, reply, .. } => {
+                assert_eq!(call_id, "bad-json");
+                let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                assert!(parsed["error"].as_str().is_some_and(|s| !s.is_empty()));
+            }
+            other => panic!("expected error tool completion, got {other:?}"),
+        }
+
+        // 2. Failing invoker: must also send error function_call_output for call_id and keep session open.
+        events_tx
+            .send(DuplexEvent::ToolCall(DuplexToolCall {
+                call_id: "failed-run".into(),
+                name: DUPLEX_AGENT_TOOL_NAME.into(),
+                arguments_json: r#"{"prompt":"Check deployment status"}"#.into(),
+            }))
+            .unwrap();
+        let action2 = session.step().await.unwrap().unwrap();
+        match action2 {
+            DuplexAction::AgentToolCompleted {
+                call_id,
+                prompt,
+                reply,
+            } => {
+                assert_eq!(call_id, "failed-run");
+                assert_eq!(prompt, "Check deployment status");
+                let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(parsed["error"], "Agent worker is temporarily busy.");
+            }
+            other => panic!("expected error tool completion, got {other:?}"),
+        }
+
+        // Verify both tool calls were sent back over uplink (never stranded).
+        let sent = uplink_state.sent_tool_results.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, "bad-json");
+        assert_eq!(sent[1].0, "failed-run");
+
+        // Session is still healthy for subsequent events.
+        events_tx
+            .send(DuplexEvent::TranscriptDelta {
+                role: "assistant".into(),
+                text: "Let me try again.".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::Transcript {
+                role: "assistant".into(),
+                text: "Let me try again.".into(),
+            })
+        );
     });
 }
 
@@ -278,8 +604,25 @@ fn openai_realtime_codec_serializes_tool_and_parses_events() {
     let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
     assert_eq!(parsed["type"], "session.update");
     assert_eq!(
+        parsed["session"]["input_audio_transcription"]["model"],
+        "gpt-4o-mini-transcribe"
+    );
+    assert_eq!(
         parsed["session"]["tools"][0]["name"],
         DUPLEX_AGENT_TOOL_NAME
+    );
+
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.created"}"#),
+        Some(DuplexEvent::ResponseStarted)
+    );
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.done"}"#),
+        Some(DuplexEvent::ResponseFinished)
+    );
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.cancelled"}"#),
+        Some(DuplexEvent::ResponseFinished)
     );
 
     let audio_event = OpenAiRealtimeCodec::parse_server_frame(
@@ -309,9 +652,198 @@ fn openai_realtime_codec_serializes_tool_and_parses_events() {
             arguments_json: r#"{"prompt":"hi"}"#.into(),
         }))
     );
+
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(
+            r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"no active response"}}"#
+        ),
+        Some(DuplexEvent::RecoverableError {
+            code: "response_cancel_not_active".into(),
+            message: "no active response".into(),
+        })
+    );
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(
+            r#"{"type":"error","error":{"code":"conversation_already_has_active_response","message":"busy"}}"#
+        ),
+        Some(DuplexEvent::RecoverableError {
+            code: "conversation_already_has_active_response".into(),
+            message: "busy".into(),
+        })
+    );
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(
+            r#"{"type":"error","error":{"code":"invalid_request_error","message":"bad session"}}"#
+        ),
+        Some(DuplexEvent::SessionClosed {
+            reason: Some("bad session".into()),
+        })
+    );
 }
 
-async fn next_ws_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+#[test]
+fn openai_realtime_transport_supports_concurrent_uplink_downlink_and_ping_pong() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            // First frame must be session.update with input_audio_transcription.
+            let first = ws.next().await.unwrap().unwrap();
+            let text = first.into_text().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(parsed["type"], "session.update");
+            assert_eq!(
+                parsed["session"]["input_audio_transcription"]["model"],
+                "gpt-4o-mini-transcribe"
+            );
+
+            // Receive uplink audio while client is concurrently awaiting downlink.
+            let audio_frame = ws.next().await.unwrap().unwrap();
+            let audio_json: serde_json::Value =
+                serde_json::from_str(audio_frame.into_text().unwrap().as_str()).unwrap();
+            assert_eq!(audio_json["type"], "input_audio_buffer.append");
+
+            // Send Ping and verify Pong comes back cleanly.
+            ws.send(Message::Ping(b"ping-check".to_vec().into()))
+                .await
+                .unwrap();
+            let pong = ws.next().await.unwrap().unwrap();
+            assert_eq!(pong, Message::Pong(b"ping-check".to_vec().into()));
+
+            // Send response audio delta to unblock client step().
+            ws.send(Message::Text(
+                r#"{"type":"response.audio.delta","delta":"AQIDBA=="}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for client close frame.
+            let _ = ws.next().await;
+        });
+
+        let url = format!("ws://{addr}");
+        let transport =
+            OpenAiRealtimeTransport::connect_url(&url, "sk-test-key", "alloy", "Be concise.")
+                .await
+                .unwrap();
+        let invoker = Arc::new(RecordingAgentInvoker {
+            calls: Mutex::new(Vec::new()),
+            reply: "ok".into(),
+        });
+        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
+        let uplink = session.uplink();
+
+        let step_handle = tokio::spawn(async move {
+            let action = session.step().await.unwrap();
+            (session, action)
+        });
+
+        // Stream audio over uplink while step_handle is actively polling downlink.
+        uplink.send_user_audio(&[10, 20, 30, 40]).await.unwrap();
+
+        let (mut session, action) = tokio::time::timeout(Duration::from_secs(3), step_handle)
+            .await
+            .expect("full-duplex step should complete")
+            .unwrap();
+        assert_eq!(
+            action,
+            Some(DuplexAction::PlayAudio {
+                pcm: vec![1, 2, 3, 4],
+                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+            })
+        );
+        session.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("mock server should finish cleanly")
+            .unwrap();
+    });
+}
+
+#[test]
+fn openai_realtime_transport_maps_http_401_and_403_to_non_retryable_voice_bad_key() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for (status_line, code) in [("401 Unauthorized", 401u16), ("403 Forbidden", 403u16)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+
+            let url = format!("ws://{addr}");
+            let error = OpenAiRealtimeTransport::connect_url(&url, "sk-bad", "alloy", "Hi")
+                .await
+                .err()
+                .expect("HTTP auth rejection must fail connect");
+            match error {
+                DaemonError::RelayTransport {
+                    code: err_code,
+                    retryable,
+                    ..
+                } => {
+                    assert_eq!(
+                        err_code, "voice_bad_key",
+                        "HTTP {code} must map to voice_bad_key"
+                    );
+                    assert!(!retryable, "HTTP {code} must be non-retryable");
+                }
+                other => panic!("expected RelayTransport for HTTP {code}, got {other:?}"),
+            }
+            server.await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn openai_realtime_transport_rejects_non_wss_non_loopback_url() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let error = OpenAiRealtimeTransport::connect_url(
+            "ws://api.openai.com/v1/realtime",
+            "sk-test",
+            "alloy",
+            "Hi",
+        )
+        .await
+        .err()
+        .expect("plain ws:// to remote host must be rejected");
+        match error {
+            DaemonError::RelayTransport {
+                code, retryable, ..
+            } => {
+                assert_eq!(code, "voice_duplex_connect_failed");
+                assert!(!retryable);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    });
+}
+
+async fn next_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> serde_json::Value {
     while let Some(frame) = ws.next().await {
         match frame.expect("valid websocket frame") {
             Message::Text(text) => {
@@ -337,7 +869,7 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
         let (stream, _peer) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-        // 1. Client must register the ask_chariox_agent tool via session.update on connect.
+        // 1. Client registers ask_chariox_agent via session.update on connect.
         let session_update = next_ws_json(&mut ws).await;
         assert_eq!(session_update["type"], "session.update");
         assert_eq!(
@@ -349,9 +881,20 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
             "server_vad"
         );
 
-        // 2. Server invokes ask_chariox_agent over the real WebSocket.
+        // 2. Idle speech_started must NOT trigger a spurious response.cancel; uplink audio arrives cleanly.
+        ws.send(Message::Text(
+            serde_json::json!({ "type": "input_audio_buffer.speech_started" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let uplink_frame = next_ws_json(&mut ws).await;
+        assert_eq!(uplink_frame["type"], "input_audio_buffer.append");
+
+        // 3. Server invokes ask_chariox_agent over the real WebSocket.
         let tool_call_start = Instant::now();
-        let tool_call_frame = json!({
+        let tool_call_frame = serde_json::json!({
             "type": "response.function_call_arguments.done",
             "call_id": "fc_vo07_1",
             "name": DUPLEX_AGENT_TOOL_NAME,
@@ -361,7 +904,7 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
             .await
             .unwrap();
 
-        // 3. Client must return conversation.item.create + response.create with agent reply.
+        // 4. Client returns conversation.item.create + response.create with agent reply.
         let item_create = next_ws_json(&mut ws).await;
         assert_eq!(item_create["type"], "conversation.item.create");
         assert_eq!(item_create["item"]["type"], "function_call_output");
@@ -372,9 +915,9 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
         assert_eq!(response_create["type"], "response.create");
         let tool_roundtrip_us = tool_call_start.elapsed().as_micros();
 
-        // 4. Server streams PCM audio delta, then signals user speech barge-in.
+        // 5. Server streams PCM audio delta, then signals user speech barge-in.
         let encoded_pcm = base64::engine::general_purpose::STANDARD.encode(&server_audio_pcm);
-        let audio_frame = json!({
+        let audio_frame = serde_json::json!({
             "type": "response.audio.delta",
             "delta": encoded_pcm,
         });
@@ -383,14 +926,14 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
             .unwrap();
 
         let barge_in_start = Instant::now();
-        let speech_started = json!({
+        let speech_started = serde_json::json!({
             "type": "input_audio_buffer.speech_started",
         });
         ws.send(Message::Text(speech_started.to_string().into()))
             .await
             .unwrap();
 
-        // 5. Client must send response.cancel over the real WebSocket on barge-in.
+        // 6. Client sends response.cancel over the real WebSocket on active barge-in.
         let cancel_frame = next_ws_json(&mut ws).await;
         assert_eq!(cancel_frame["type"], "response.cancel");
         let barge_in_cancel_us = barge_in_start.elapsed().as_micros();
@@ -413,6 +956,12 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
     .unwrap();
     let connect_us = connect_start.elapsed().as_micros();
     let mut session = DuplexSession::new("room-vo07", "agent-vo07", transport, invoker.clone());
+    let uplink = session.uplink();
+
+    // Idle speech_started stops playback locally without sending response.cancel, and uplink sends concurrently.
+    let idle_barge = session.step().await.unwrap().unwrap();
+    assert_eq!(idle_barge, DuplexAction::StopPlayback);
+    uplink.send_user_audio(&[9, 8, 7, 6]).await.unwrap();
 
     let tool_action = session.step().await.unwrap().unwrap();
     assert_eq!(
