@@ -10,6 +10,7 @@ pub mod app;
 pub mod artifacts;
 pub mod attachment;
 pub(crate) mod blocking_io;
+pub mod calls;
 pub mod capability;
 pub mod config;
 pub mod connector;
