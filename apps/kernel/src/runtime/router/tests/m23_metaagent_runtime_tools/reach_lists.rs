@@ -261,3 +261,50 @@ async fn docs() {
         "the list says its own room is not valid for spawn: {room_list:?}"
     );
 }
+
+#[test]
+fn room_command_search_returns_only_exact_command_for_name_or_alias() {
+    run_large_stack_async_test("reach-search-exact", search_exact);
+}
+
+async fn search_exact() {
+    let world = world("reach-search-exact").await;
+    let token = &world.tokens["a"];
+
+    for (query, expected) in [("agent spawn", "agent spawn"), ("agent ls", "agent list")] {
+        let result = world
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                token,
+                "chariox.commands.search",
+                serde_json::json!({ "query": query }),
+            )
+            .await
+            .expect("room command search should dispatch");
+        assert!(result.ok, "{query}: {result:?}");
+        let commands = result.payload["commands"]
+            .as_array()
+            .expect("commands array");
+        assert_eq!(
+            commands.len(),
+            1,
+            "exact query `{query}` should return only 1 command: {commands:?}"
+        );
+        assert_eq!(commands[0]["name"], expected, "{commands:?}");
+    }
+
+    let fuzzy = world
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            token,
+            "chariox.commands.search",
+            serde_json::json!({ "query": "agent" }),
+        )
+        .await
+        .expect("fuzzy room command search should dispatch");
+    assert!(fuzzy.ok, "{fuzzy:?}");
+    let fuzzy_commands = fuzzy.payload["commands"]
+        .as_array()
+        .expect("commands array");
+    assert_eq!(fuzzy_commands.len(), 5, "{fuzzy_commands:?}");
+}

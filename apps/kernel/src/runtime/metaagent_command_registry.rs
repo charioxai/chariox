@@ -116,8 +116,19 @@ fn meta_commands() -> impl Iterator<Item = &'static MetaCommandDoc> {
 const MAX_SEARCH_RESULTS: usize = 5;
 
 pub(crate) fn search_commands(args: MetaCommandSearchArgs) -> Vec<serde_json::Value> {
+    let filtered =
+        filtered_commands(args.tag, args.scope, args.mutates, args.policy).collect::<Vec<_>>();
     let terms = args.query.as_deref().map(search_terms).unwrap_or_default();
-    let mut matches = filtered_commands(args.tag, args.scope, args.mutates, args.policy)
+    if let Some(exact) = args
+        .query
+        .as_deref()
+        .and_then(|query| find_exact_command_in(&filtered, query))
+    {
+        let score = score_command(exact, &terms).unwrap_or(100);
+        return vec![command_search_summary(exact, score)];
+    }
+    let mut matches = filtered
+        .into_iter()
         .filter_map(|command| score_command(command, &terms).map(|score| (command, score)))
         .collect::<Vec<_>>();
     if !terms.is_empty() {
@@ -136,15 +147,17 @@ pub(crate) fn search_commands(args: MetaCommandSearchArgs) -> Vec<serde_json::Va
                 .unwrap_or(MAX_SEARCH_RESULTS)
                 .clamp(1, MAX_SEARCH_RESULTS),
         )
-        .map(|(command, score)| {
-            serde_json::json!({
-                "name": command.name,
-                "routed": command.routed,
-                "metaagent_policy": command.policy.as_str(),
-                "search_score": score,
-            })
-        })
+        .map(|(command, score)| command_search_summary(command, score))
         .collect()
+}
+
+fn command_search_summary(command: &MetaCommandDoc, score: i64) -> serde_json::Value {
+    serde_json::json!({
+        "name": command.name,
+        "routed": command.routed,
+        "metaagent_policy": command.policy.as_str(),
+        "search_score": score,
+    })
 }
 
 pub(crate) fn list_commands(args: MetaCommandListArgs) -> Vec<serde_json::Value> {
@@ -422,10 +435,50 @@ fn find_command(command: &str) -> Option<&'static MetaCommandDoc> {
 }
 
 fn find_exact_command(command: &str) -> Option<&'static MetaCommandDoc> {
-    let normalized = command.to_lowercase();
-    meta_commands().find(|candidate| {
-        candidate.name == normalized || candidate.aliases.iter().any(|alias| *alias == normalized)
-    })
+    let commands = meta_commands().collect::<Vec<_>>();
+    find_exact_command_in(&commands, command)
+}
+
+fn find_exact_command_in(
+    commands: &[&'static MetaCommandDoc],
+    query: &str,
+) -> Option<&'static MetaCommandDoc> {
+    let normalized = normalize_exact_command_query(query);
+    if normalized.is_empty() {
+        return None;
+    }
+    commands
+        .iter()
+        .copied()
+        .find(|command| command.name.eq_ignore_ascii_case(&normalized))
+        .or_else(|| {
+            commands
+                .iter()
+                .copied()
+                .filter(|command| {
+                    command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&normalized))
+                })
+                .min_by(|left, right| {
+                    right
+                        .routed
+                        .cmp(&left.routed)
+                        .then_with(|| left.policy.as_str().cmp(right.policy.as_str()))
+                        .then_with(|| left.name.cmp(right.name))
+                })
+        })
+}
+
+fn normalize_exact_command_query(query: &str) -> String {
+    query
+        .trim()
+        .trim_start_matches(['/', ':'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn command_match_len(command: &MetaCommandDoc, normalized: &str) -> Option<usize> {

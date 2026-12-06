@@ -543,3 +543,110 @@ fn row275_agent_move_is_discoverable_routed_and_admitted() {
         assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
     }
 }
+
+#[test]
+fn search_commands_returns_only_exact_match_for_name_and_alias() {
+    let search = |query: Option<&str>| {
+        search_commands(MetaCommandSearchArgs {
+            query: query.map(str::to_string),
+            tag: None,
+            scope: None,
+            mutates: None,
+            policy: None,
+            limit: Some(5),
+        })
+    };
+
+    for (query, expected_name) in [
+        ("agent spawn", "agent spawn"),
+        ("agent list", "agent list"),
+        ("mcp revoke", "mcp revoke"),
+        ("mcp update-json", "mcp update-json"),
+        ("workflow list", "workflow list"),
+        ("workflow node add", "workflow node add"),
+        ("agent ls", "agent list"),
+        ("agent create", "agent spawn"),
+        ("  AGENT   DESTROY  ", "agent delete"),
+        ("/agent name", "agent alias"),
+        (":workflow start", "workflow run"),
+        ("move-agent-to-kernel", "agent move"),
+    ] {
+        let matches = search(Some(query));
+        assert_eq!(
+            matches.len(),
+            1,
+            "exact query `{query}` should return only `{expected_name}`, got: {matches:?}"
+        );
+        assert_eq!(
+            matches[0].get("name").and_then(serde_json::Value::as_str),
+            Some(expected_name),
+            "exact query `{query}` returned wrong command: {matches:?}"
+        );
+        assert!(
+            matches[0]
+                .get("search_score")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|score| score > 5),
+            "exact query `{query}` should include a positive search_score: {matches:?}"
+        );
+    }
+
+    // Filters exclude the exact match rather than returning a command that violates them.
+    let excluded_by_mutates = search_commands(MetaCommandSearchArgs {
+        query: Some("agent spawn".to_string()),
+        tag: None,
+        scope: None,
+        mutates: Some(false),
+        policy: None,
+        limit: Some(5),
+    });
+    assert!(
+        excluded_by_mutates
+            .iter()
+            .all(|command| command["name"] != "agent spawn"),
+        "mutates=false filter must exclude `agent spawn`: {excluded_by_mutates:?}"
+    );
+
+    let excluded_by_tag = search_commands(MetaCommandSearchArgs {
+        query: Some("agent ls".to_string()),
+        tag: Some("workflow".to_string()),
+        scope: None,
+        mutates: None,
+        policy: None,
+        limit: Some(5),
+    });
+    assert!(
+        excluded_by_tag
+            .iter()
+            .all(|command| command["name"] != "agent list"),
+        "tag=workflow filter must exclude `agent list`: {excluded_by_tag:?}"
+    );
+
+    // When a filter excludes the canonical name, an exact alias inside the filtered set still wins.
+    let filtered_alias = search_commands(MetaCommandSearchArgs {
+        query: Some("agent list".to_string()),
+        tag: Some("session".to_string()),
+        scope: None,
+        mutates: None,
+        policy: None,
+        limit: Some(5),
+    });
+    assert_eq!(filtered_alias.len(), 1, "{filtered_alias:?}");
+    assert_eq!(filtered_alias[0]["name"], "session overview");
+
+    // Non-exact fuzzy and empty queries preserve multi-result ranked search.
+    let fuzzy_agent = search(Some("agent"));
+    assert_eq!(fuzzy_agent.len(), 5, "{fuzzy_agent:?}");
+
+    let fuzzy_phrase = search(Some("spawn child"));
+    assert!(fuzzy_phrase.len() > 1, "{fuzzy_phrase:?}");
+    assert!(fuzzy_phrase
+        .iter()
+        .any(|command| command["name"] == "agent spawn"));
+
+    let empty_query = search(None);
+    assert_eq!(empty_query.len(), 5, "{empty_query:?}");
+    assert!(empty_query
+        .iter()
+        .all(|command| command["search_score"] == 0));
+}
