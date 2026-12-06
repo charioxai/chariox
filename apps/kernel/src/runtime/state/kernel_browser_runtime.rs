@@ -196,6 +196,11 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.profile_root(user)
     }
 
+    pub(crate) async fn purge_kernel_browser_profiles(&self) {
+        let host = self.owned.kernel_browser_host.clone();
+        let _ = tokio::task::spawn_blocking(move || host.purge_profiles()).await;
+    }
+
     pub(crate) async fn kernel_browser_terminal_request(
         &self,
         caller: &crate::runtime::command::KernelCommand,

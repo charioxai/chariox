@@ -361,6 +361,142 @@ fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_n
     drop(harness);
 }
 
+#[test]
+fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-router");
+    std::env::set_var("CHARIOX_HOME", root.path());
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-row61".into();
+    config.host_machine_id = "machine-row61".into();
+    config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let profile = serde_json::json!({
+        "email": "owner@example.test",
+        "accountId": "account-61",
+        "userId": "owner-61",
+        "accountSlug": "fixture",
+        "realmId": "realm-61",
+        "relayUrl": "wss://relay.example.test",
+        "issuerId": "fixture",
+        "kernelId": "kernel-row61",
+        "machineId": "machine-row61",
+        "publicKeyThumbprint": key
+    });
+    let harness = LocalRouterTestHarness::with_config(config);
+    let fixture = serve_cloud(
+        listener,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                serde_json::json!({"status":"approved", "profile":profile, "kernelCredential":"synthetic-grant-61"}),
+            ),
+            ("/kernels/unlink", "200 OK", serde_json::json!({"ok":true})),
+        ],
+    );
+
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .unwrap();
+
+    let browser_profile = harness
+        .runtime_state()
+        .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
+    fs::create_dir_all(&browser_profile).unwrap();
+    fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
+
+    // 1. Reversible Pending removal preserves the browser profile for Undo Remove.
+    let persisted = harness
+        .with_app(|app| app.config().cloud_relay.clone())
+        .expect("enrolled cloud profile");
+    harness
+        .block_on(harness.runtime_state().mark_cloud_kernel_removal(
+            persisted.clone(),
+            crate::config::CloudKernelRemoval::Pending,
+        ))
+        .unwrap();
+    assert!(
+        browser_profile.exists(),
+        "pending removal must preserve browser profile for Undo Remove"
+    );
+
+    // 2. Explicit LogoutCloudRelay (/cloud unlink) purges the browser profile.
+    harness
+        .dispatch(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .unwrap();
+    assert!(
+        !browser_profile.exists(),
+        "LogoutCloudRelay must remove kernel browser profile directory"
+    );
+
+    // 3. Stale/mismatched Permanent removal does NOT purge the active account's browser profile.
+    fs::create_dir_all(&browser_profile).unwrap();
+    fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
+    harness
+        .block_on(
+            harness
+                .runtime_state()
+                .persist_cloud_relay_profile(Some(persisted.clone())),
+        )
+        .unwrap();
+    let mut stale = persisted.clone();
+    stale.kernel_credential = Some("stale-grant".into());
+    harness
+        .block_on(
+            harness
+                .runtime_state()
+                .mark_cloud_kernel_removal(stale, crate::config::CloudKernelRemoval::Permanent),
+        )
+        .unwrap();
+    assert!(
+        browser_profile.exists(),
+        "stale/mismatched Permanent removal must not purge active browser profile"
+    );
+
+    // 4. Matching Permanent remote removal purges the browser profile on disk.
+    harness
+        .block_on(
+            harness
+                .runtime_state()
+                .mark_cloud_kernel_removal(persisted, crate::config::CloudKernelRemoval::Permanent),
+        )
+        .unwrap();
+    assert!(
+        !browser_profile.exists(),
+        "Permanent kernel removal must remove kernel browser profile directory"
+    );
+
+    let _ = fixture.join().unwrap();
+    drop(harness);
+}
+
 fn device_start() -> serde_json::Value {
     serde_json::json!({"deviceCode":"synthetic-device", "userCode":"SAFE-CODE", "verificationUrl":"https://cloud.example.test/device", "expiresAt":"2099-01-01T00:00:00Z", "intervalSeconds":1})
 }

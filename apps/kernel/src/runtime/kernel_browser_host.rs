@@ -1715,6 +1715,7 @@ mod native_input_tests;
 
 mod person_input;
 mod presence;
+mod profile_cleanup;
 mod terminal_lease;
 pub(crate) use terminal_lease::TerminalLease;
 #[cfg(test)]
