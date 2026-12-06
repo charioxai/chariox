@@ -142,6 +142,7 @@ fn inspect_parent(parent: u32) -> io::Result<Option<ProcessIdentity>> {
         // A user's kernel can't inspect another user's process (an sshd or login
         // above the user's shell): the chain the kernel's user owns ends there.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(invalid()),
         Err(error) => Err(error),
     }
 }
@@ -168,16 +169,12 @@ fn inspect_parent(parent: u32) -> io::Result<Option<ProcessIdentity>> {
                 Err(invalid())
             }
         }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && proc_entry_absent(parent) => {
-            Ok(None)
-        }
+        // An absent `/proc/{parent}` must fail closed as unconfirmed rather than
+        // truncating the chain or reporting the live peer as gone: under `/proc`
+        // `hidepid=2`, same-UID non-dumpable children of the kernel also answer ENOENT.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(invalid()),
         Err(error) => Err(error),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn proc_entry_absent(pid: u32) -> bool {
-    std::fs::metadata(format!("/proc/{pid}")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 #[cfg(target_os = "linux")]
@@ -209,14 +206,10 @@ fn unreadable_boundary(first_pid: u32, first_parent: u32, first_start: u64) -> i
                 reached_boundary = true;
                 break;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && proc_entry_absent(pid) => {
-                // Under `/proc` `hidepid`, a root-owned parent like `sshd-session [priv]`
-                // disappears with ENOENT while its child still reports it as PPID. A
-                // genuinely exited-and-reaped parent has already reparented its child,
-                // which the recheck below rejects; a zombie still has `/proc/{pid}`.
-                reached_boundary = true;
-                break;
-            }
+            // Do not treat ENOENT as an external boundary: under `/proc` `hidepid=2`,
+            // same-UID non-dumpable processes also disappear with ENOENT. Map it to
+            // `invalid()` so callers report `Unconfirmed` rather than peer-exited.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(invalid()),
             Err(error) => return Err(error),
         }
     }
@@ -226,12 +219,14 @@ fn unreadable_boundary(first_pid: u32, first_parent: u32, first_start: u64) -> i
     // Recheck every non-dumpable link so PID reuse or reparenting during traversal
     // fails closed.
     for &(pid, start, expected_parent) in &seen {
-        match inspect_linux(pid)? {
-            Inspected::UnreadableExe {
+        match inspect_linux(pid) {
+            Ok(Inspected::UnreadableExe {
                 parent,
                 start: current_start,
-            } if current_start == start && parent == expected_parent => {}
-            _ => return Err(invalid()),
+            }) if current_start == start && parent == expected_parent => {}
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(invalid()),
+            Err(error) => return Err(error),
         }
     }
     Ok(true)
@@ -865,6 +860,55 @@ mod tests {
             ancestry(&child).is_err(),
             "a non-dumpable process with an inspectable user ancestor above it must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_fails_closed_when_parent_proc_entry_is_absent_under_hidepid2() {
+        // A genuinely absent `/proc/<pid>` must never truncate ancestry as an external
+        // boundary: under `/proc` `hidepid=2`, same-UID non-dumpable children of the
+        // kernel also disappear with ENOENT.
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let absent_pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        let err = inspect_parent(absent_pid)
+            .expect_err("absent /proc/<parent> must fail closed, never return Ok(None)");
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::NotFound,
+            "absent parent must report unconfirmed rather than peer-exited"
+        );
+
+        let tree = NonDumpableTree::start("hidepid2-hidden-parent");
+        let child = inspect(tree.child).unwrap().0;
+
+        // Simulate `/proc` `hidepid=2` returning ENOENT for the same-UID non-dumpable
+        // `tree.session` sitting between `tree.priv_parent` (under the kernel) and `child`.
+        {
+            let _hidden_session = fault::inject(tree.session, libc::ENOENT);
+            let err = ancestry(&child)
+                .expect_err("hidepid=2 hidden non-dumpable parent must fail closed");
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "hidden parent must fail closed as unconfirmed, not NotFound"
+            );
+        }
+
+        // Simulate `/proc` `hidepid=2` returning ENOENT for an ancestor above a
+        // non-dumpable session process.
+        {
+            let _exe_guard = tree.ensure_unreadable_exe();
+            let _hidden_parent = fault::inject(tree.priv_parent, libc::ENOENT);
+            let err = ancestry(&child).expect_err(
+                "hidepid=2 hidden ancestor above non-dumpable process must fail closed",
+            );
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "hidden ancestor above non-dumpable process must fail closed as unconfirmed"
+            );
+        }
     }
 }
 

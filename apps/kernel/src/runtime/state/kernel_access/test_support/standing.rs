@@ -407,3 +407,55 @@ async fn ssh_session_non_dumpable_ancestor_does_not_fail_as_unconfirmed() {
         Some(Refusal::Unconfirmed)
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hidepid2_non_dumpable_kernel_child_fails_closed_as_unconfirmed() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("access-hidepid2-nondumpable");
+    let tree = process::NonDumpableTree::start("standing-hidepid2-nondumpable");
+    let shell = process::inspect(tree.shell).unwrap().0;
+    let requester = process::inspect(tree.child).unwrap().0;
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &shell.executable);
+    list_standing(&root, "claude", &shell.executable);
+    let router = reopen_kernel(&root);
+    let state = router.runtime_state();
+
+    // Simulate `/proc` `hidepid=2` hiding the same-UID non-dumpable `tree.session`
+    // (between the kernel/priv_parent and shell/requester) with ENOENT. Access checks
+    // and standing-grant admission must fail closed as `Unconfirmed`.
+    {
+        let _hidden_session = process::fault::inject(tree.session, libc::ENOENT);
+        assert_eq!(
+            state.access_grants_for(&requester).err(),
+            Some(Refusal::Unconfirmed)
+        );
+        let err = state
+            .request_kernel_access(
+                requester.clone(),
+                RequestKernelAccessRequest {
+                    reason: None,
+                    holder_pid: Some(shell.pid),
+                    no_wait: false,
+                    term: Some(KernelAccessTerm::UntilHolderExits),
+                },
+            )
+            .await
+            .expect_err("hidepid=2 hidden non-dumpable child must not admit a standing grant");
+        assert!(
+            err.to_string().contains("could not confirm"),
+            "expected unconfirmed refusal, got: {err}"
+        );
+    }
+
+    // Also fail closed as `Unconfirmed` when an ancestor above `tree.session` disappears
+    // with ENOENT under `hidepid=2`.
+    {
+        let _exe_guard = tree.ensure_unreadable_exe();
+        let _hidden_parent = process::fault::inject(tree.priv_parent, libc::ENOENT);
+        assert_eq!(
+            state.access_grants_for(&requester).err(),
+            Some(Refusal::Unconfirmed)
+        );
+    }
+}
