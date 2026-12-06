@@ -620,11 +620,12 @@ impl RoomExecService {
     /// it says the launch runs: held there, it reads as held with that wait; not yet confirmed (no
     /// answer yet, or still starting there), it reads as starting, never as running. One list asks
     /// the other kernels within one bound, at most a few at a time, the launches asked least
-    /// recently first; a launch is asked by one list at a time, a list that finds it being asked
-    /// uses that answer, and every answer stays with its launch, so each list, from any caller,
-    /// names the latest one known.
+    /// recently first; a launch is asked by one list at a time, a list asks free launches without
+    /// blocking on another list's slow asks, waits on other lists' in-flight asks only until the
+    /// first usable answer (never past its own bound), and every answer stays with its launch.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
         use futures_util::StreamExt as _;
+        use placement::AskOutcome;
         let listed_at = std::time::Instant::now();
         let mut execs = self.list(session_id);
         let mut unconfirmed = execs
@@ -651,11 +652,24 @@ impl RoomExecService {
             .iter()
             .map(|(_, _, placed)| placed.clone())
             .collect::<Vec<_>>();
-        futures_util::stream::iter(asks)
-            .map(|placed| async move { placed.ask(listed_at, deadline).await })
+        let outcomes = futures_util::stream::iter(asks)
+            .map(|placed| async move { placed.try_ask(listed_at, deadline).await })
             .buffer_unordered(PLACED_STATE_ASKS)
-            .collect::<Vec<()>>()
+            .collect::<Vec<_>>()
             .await;
+        let mut got_answer = false;
+        let mut in_flight = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                AskOutcome::Answered => got_answer = true,
+                AskOutcome::Unresolved => {}
+                AskOutcome::InFlight(ask) => in_flight.push(ask),
+            }
+        }
+        if !got_answer {
+            placement::wait_for_first_usable(in_flight, listed_at, deadline, PLACED_STATE_ASKS)
+                .await;
+        }
         for (_, row, placed) in unconfirmed {
             match placed.last_seen_there() {
                 Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
@@ -909,20 +923,16 @@ impl RoomExecService {
         // Not queued any more: the held launch must not start here, and it
         // reads as starting until the other kernel reports it running.
         *state = ExecState::Starting;
-        record.place.send_replace(Some(Arc::new(placement::Placed {
-            target,
-            attributed_agent: record
-                .intent
-                .acting_agent
-                .as_ref()
-                .map(|agent| format!("{origin_kernel}/{agent}")),
-            remote_id: Default::default(),
-            started_there: Default::default(),
-            asked_at: Default::default(),
-            asking: Default::default(),
-            there: Default::default(),
-            answered_at: Default::default(),
-        })));
+        record
+            .place
+            .send_replace(Some(Arc::new(placement::Placed::new(
+                target,
+                record
+                    .intent
+                    .acting_agent
+                    .as_ref()
+                    .map(|agent| format!("{origin_kernel}/{agent}")),
+            ))));
         record.changed.notify_waiters();
         Ok(())
     }

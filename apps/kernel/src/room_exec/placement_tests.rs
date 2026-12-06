@@ -746,3 +746,268 @@ async fn a_start_confirmed_while_a_list_waits_for_an_ask_is_not_asked_again() {
     );
     assert_eq!(target.asks.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// Row 842 (interleaved CLI lookup): one list has `PLACED_STATE_ASKS` silent placements in flight
+/// while a second list (and a third) looks up a ninth responsive placement under a caller deadline
+/// shorter than the silent probes. Both overlapping lists return promptly with the ninth hold
+/// instead of blocking on the first list's silent asks.
+#[tokio::test]
+async fn overlapping_list_returns_responsive_hold_without_waiting_on_silent_peers() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = (0..=PLACED_STATE_ASKS)
+        .map(|_| open_held(&first, home.path(), "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(&first, id).await;
+    }
+    ids.sort();
+    let responsive = ids.pop().unwrap();
+    let mut silent_targets = Vec::new();
+    for silent_id in &ids {
+        let target = Arc::new(Counted {
+            inner: Arc::new(SecondKernel {
+                service: limited(0, u64::MAX / 2),
+                cwd: away.path().to_path_buf(),
+                refuse: false,
+                silent: true,
+            }),
+            asks: Default::default(),
+            delay: Duration::ZERO,
+        });
+        first
+            .place("room", silent_id, "kernel-a", target.clone())
+            .unwrap();
+        silent_targets.push(target);
+    }
+    let answering = Arc::new(Counted {
+        inner: Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: false,
+        }),
+        asks: Default::default(),
+        delay: Duration::ZERO,
+    });
+    first
+        .place("room", &responsive, "kernel-a", answering.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !answering
+            .inner
+            .service
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || silent_targets.iter().any(|target| {
+                !target
+                    .inner
+                    .service
+                    .list("room")
+                    .iter()
+                    .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            })
+            || first
+                .list("room")
+                .iter()
+                .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is held by its other kernel");
+
+    let bg_service = first.clone();
+    let slow_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while silent_targets
+            .iter()
+            .any(|target| target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first list started all silent probes");
+
+    // Second list (CLI's final lookup with a shorter deadline than the silent probes):
+    // must learn and return the ninth responsive hold without waiting on the eight silent asks.
+    let second = tokio::time::timeout(Duration::from_secs(1), first.list_with_placed("room"))
+        .await
+        .expect("second list returned within caller deadline");
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list missed the responsive hold: {second:?}"
+    );
+
+    // Third overlapping list while the first list's silent probes are still pending:
+    // even though the responsive launch now has a newer `asked_at` than the eight silent peers,
+    // the third list must still probe it without blocking on the occupied silent slots.
+    let third = tokio::time::timeout(Duration::from_secs(1), first.list_with_placed("room"))
+        .await
+        .expect("third list returned within caller deadline");
+    assert!(
+        third.iter().any(|exec| {
+            exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "third list missed the responsive hold: {third:?}"
+    );
+
+    slow_list.abort();
+    let _ = slow_list.await;
+}
+
+/// Row 842: when every unconfirmed placement is already being asked by another list (7 silent +
+/// 1 delayed responsive), an overlapping list waits only until the first usable answer instead of
+/// staying open for the remaining silent probes.
+#[tokio::test]
+async fn overlapping_list_waits_on_in_flight_asks_only_until_first_usable_answer() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = (0..PLACED_STATE_ASKS)
+        .map(|_| open_held(&first, home.path(), "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(&first, id).await;
+    }
+    ids.sort();
+    let responsive = ids.pop().unwrap();
+    let mut silent_targets = Vec::new();
+    for silent_id in &ids {
+        let target = Arc::new(Counted {
+            inner: Arc::new(SecondKernel {
+                service: limited(0, u64::MAX / 2),
+                cwd: away.path().to_path_buf(),
+                refuse: false,
+                silent: true,
+            }),
+            asks: Default::default(),
+            delay: Duration::ZERO,
+        });
+        first
+            .place("room", silent_id, "kernel-a", target.clone())
+            .unwrap();
+        silent_targets.push(target);
+    }
+    let answering = Arc::new(Counted {
+        inner: Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: false,
+        }),
+        asks: Default::default(),
+        delay: Duration::from_millis(300),
+    });
+    first
+        .place("room", &responsive, "kernel-a", answering.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !answering
+            .inner
+            .service
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || silent_targets.iter().any(|target| {
+                !target
+                    .inner
+                    .service
+                    .list("room")
+                    .iter()
+                    .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            })
+            || first
+                .list("room")
+                .iter()
+                .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is held by its other kernel");
+
+    let bg_service = first.clone();
+    let slow_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while answering.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+            || silent_targets
+                .iter()
+                .any(|target| target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first list started all probes");
+
+    let second = tokio::time::timeout(Duration::from_millis(1500), first.list_with_placed("room"))
+        .await
+        .expect("second list returned as soon as the first usable answer arrived");
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list missed the shared responsive hold: {second:?}"
+    );
+    assert_eq!(
+        answering.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "shared the first list's in-flight ask instead of probing twice"
+    );
+
+    slow_list.abort();
+    let _ = slow_list.await;
+}
+
+/// Row 842: if a list drops its in-flight ask before receiving an answer, a second list waiting on
+/// that ask takes over and reads the hold within its own budget.
+#[tokio::test]
+async fn overlapping_list_takes_over_when_in_flight_ask_is_dropped() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let placed = placed_held_there(
+        &first,
+        home.path(),
+        away.path(),
+        1,
+        Duration::from_millis(250),
+    )
+    .await;
+    let (id, target) = &placed[0];
+
+    let bg_service = first.clone();
+    let cancelled_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first list started its probe");
+
+    let second_service = first.clone();
+    let second_list = tokio::spawn(async move { second_service.list_with_placed("room").await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancelled_list.abort();
+    let _ = cancelled_list.await;
+
+    let listed = tokio::time::timeout(Duration::from_millis(1500), second_list)
+        .await
+        .expect("second list took over within caller deadline")
+        .unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|exec| &exec.exec_id == id && matches!(exec.state, ExecState::Queued { .. })),
+        "second list missed the hold after takeover: {listed:?}"
+    );
+}
