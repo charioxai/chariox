@@ -61,7 +61,11 @@ impl KernelRuntimeState {
             .background_holds
             .leased_run_of_agent(session_id, agent_id)
             .is_some();
-        if held || outcome.notification_ended || outcome.run_ended {
+        if held
+            || outcome.notification_ended
+            || outcome.notification_failed.is_some()
+            || outcome.run_ended
+        {
             crate::logging::debug_with_fields(
                 "daemon.agent_lifecycle",
                 "a worker projection reached a leased agent's held task",
@@ -72,6 +76,7 @@ impl KernelRuntimeState {
                     "held": held,
                     "worked": outcome.worked,
                     "notification_ended": outcome.notification_ended,
+                    "notification_failed": outcome.notification_failed.is_some(),
                     "run_ended": outcome.run_ended,
                 }),
             );
@@ -81,6 +86,11 @@ impl KernelRuntimeState {
             self.owned
                 .background_holds
                 .note_output_of_run(projected_run, None);
+        }
+        if let Some(reason) = outcome.notification_failed.as_deref() {
+            return self
+                .end_held_leased_tasks(session_id, agent_id, reason)
+                .await;
         }
         if outcome.notification_ended {
             return self
@@ -209,12 +219,14 @@ impl KernelRuntimeState {
 }
 
 /// What one drained projection said about the run a task is held on.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct HeldProjection {
     /// The provider did work of a turn: its follow-up turn is executing.
     pub(super) worked: bool,
-    /// The follow-up turn ended on the worker.
+    /// The follow-up turn ended cleanly on the worker.
     pub(super) notification_ended: bool,
+    /// The follow-up turn ended with a terminal failure on the worker.
+    pub(super) notification_failed: Option<String>,
     /// The worker's run ended.
     pub(super) run_ended: bool,
 }

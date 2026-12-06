@@ -1014,6 +1014,10 @@ impl KernelRuntimeState {
         {
             self.flush_provider_history(provider_run_id).await?;
         }
+        let leased_notification_released = matches!(
+            held_release,
+            Some(super::provider_turn_adoption::HeldRelease::LeasedNotification { .. })
+        );
         if let Some(release) = held_release {
             self.release_held_after_own_turn(session_id, release)
                 .await?;
@@ -1091,11 +1095,14 @@ impl KernelRuntimeState {
             .reconcile_provider_run_exit_for_output(session_id, provider_run_id)
             .await?
         {
+            let settle_completed = prompt_completed
+                && !(leased_notification_released
+                    && !owned.provider_run_has_bound_prompt(session_id, provider_run_id)?);
             let _ = self
                 .settle_owned_provider_prompt(
                     session_id,
                     provider_run_id,
-                    prompt_completed,
+                    settle_completed,
                     saw_settlement_blocking_activity,
                     false,
                 )

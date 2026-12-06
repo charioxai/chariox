@@ -693,3 +693,59 @@ async fn a_held_projection_ignores_worker_prompts_and_delivers_follow_up_output_
         submission.outcome
     );
 }
+
+#[tokio::test]
+async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settling_it_done() {
+    let leased = child_with_a_call_running("leased-hold-notif-failed").await;
+    assert!(working(&leased));
+    let failed_notif = RelayProjectedCompletion {
+        model_usage: Vec::new(),
+        background_notifications: Vec::new(),
+        message_id: format!(
+            "{}worker:failed-1",
+            crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX
+        ),
+        completed_at_ms: crate::session::unix_epoch_ms(),
+        home_prompt_id: None,
+        provider_termination: None,
+        failure: Some(crate::provider::TurnOutcome {
+            kind: crate::provider::TurnOutcomeKind::Other,
+            reason: "notification turn hit provider error".to_string(),
+            retryable: false,
+            answered_in_turn: None,
+        }),
+    };
+    project(
+        &leased,
+        authority(&leased, None, true),
+        vec![],
+        vec![failed_notif],
+        None,
+    )
+    .await;
+
+    let task = leased
+        .team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&leased.team.task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        task.state,
+        ExecutionState::Cancelled,
+        "a failed leased notification turn must settle the held task as Cancelled/failed, not Done: {task:?}"
+    );
+    let events = child_finished(&leased.team);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["success"], false);
+    assert!(
+        events[0]
+            .payload
+            .to_string()
+            .contains("notification turn hit provider error"),
+        "parent must receive the failed notification reason: {}",
+        events[0].payload
+    );
+}

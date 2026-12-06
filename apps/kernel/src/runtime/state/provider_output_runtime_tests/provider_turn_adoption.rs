@@ -749,3 +749,136 @@ async fn a_leased_worker_run_reports_notification_end_while_a_new_prompt_is_acti
         "a leased worker run must still emit LEASED_NOTIFICATION_COMPLETION_PREFIX when prompt_completed is false"
     );
 }
+
+#[tokio::test]
+async fn a_leased_worker_run_reports_notification_failure_instead_of_success_on_terminal_failure() {
+    let team = team_with("own-turn-leased-failed-notif", None, false).await;
+    team.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    let recipients = team
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&team.room);
+    for attachment in &recipients {
+        let _ = team
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_completion_records(&team.room, attachment);
+    }
+
+    apply(
+        &team,
+        ProviderPromptSignalBatch {
+            provider_own_turn: ProviderOwnTurnSignal::Ended,
+            prompt_completed: true,
+            terminal_failure: Some("upstream rate limit on notification turn".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let records: Vec<_> = recipients
+        .iter()
+        .flat_map(|attachment| {
+            team.runtime
+                .owned
+                .terminal_stream
+                .drain_completion_records(&team.room, attachment)
+        })
+        .filter(|record| record.provider_run_id == team.child_run)
+        .collect();
+    assert!(
+        records.iter().any(|record| {
+            record.message_id.starts_with(
+                crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX,
+            )
+        }),
+        "failed leased notification turn must emit LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX: {records:?}"
+    );
+    assert!(
+        !records.iter().any(|record| {
+            record
+                .message_id
+                .starts_with(crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX)
+                && !record.message_id.starts_with(
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX,
+                )
+        }),
+        "failed leased notification turn must not emit a success notification completion: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_leased_worker_run_does_not_drop_notification_end_when_output_publication_is_pending() {
+    let team = team_with("own-turn-leased-pending-pub", None, false).await;
+    team.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    // Settle the initial prompt so no prompt is active when the notification turn finishes.
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, true)
+        .await
+        .unwrap();
+    let recipients = team
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&team.room);
+    for attachment in &recipients {
+        let _ = team
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_completion_records(&team.room, attachment);
+    }
+
+    // Passing settle_prompt = false exercises the same early return as output_publication_pending
+    // so settle_owned_provider_prompt is skipped while prompt_completed is true.
+    team.runtime
+        .publish_prepared_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                provider_own_turn: ProviderOwnTurnSignal::Ended,
+                prompt_completed: true,
+                chunks: vec![ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"WPENDING".to_vec(),
+                }],
+                ..Default::default()
+            },
+            &mut None,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let notif_ids: std::collections::BTreeSet<String> = recipients
+        .iter()
+        .flat_map(|attachment| {
+            team.runtime
+                .owned
+                .terminal_stream
+                .drain_completion_records(&team.room, attachment)
+        })
+        .filter(|record| {
+            record.provider_run_id == team.child_run
+                && record.message_id.starts_with(
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
+                )
+        })
+        .map(|record| record.message_id)
+        .collect();
+    assert_eq!(
+        notif_ids.len(),
+        1,
+        "notification-end must be emitted exactly once even when output_publication_pending skips prompt settlement: {notif_ids:?}"
+    );
+}

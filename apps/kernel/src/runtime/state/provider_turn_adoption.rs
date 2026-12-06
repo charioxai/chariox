@@ -53,6 +53,7 @@ pub(super) enum HeldRelease {
     LeasedNotification {
         agent_id: String,
         provider_run_id: String,
+        failed: bool,
     },
 }
 
@@ -121,20 +122,18 @@ impl KernelRuntimeState {
             // A worker holds no task for a leased child: its home holds the task and waits for
             // the follow-up turn's output and notification-complete record. Adopting a local
             // prompt on the worker would project a phantom prompt to the home and suppress
-            // notification settlement. When Claude ends a notification turn while another prompt
-            // is already active/queued (prompt_completed == false) or with a terminal failure,
-            // emit the notification-end completion once this batch is flushed to history.
-            let ended_without_settlement = matches!(
+            // notification settlement. Emit the notification-end record (preserving failure when
+            // `terminal_failure` is present) once this batch is flushed to history, regardless of
+            // whether `settle_owned_provider_prompt` runs later.
+            let own_turn_ended = matches!(
                 batch.provider_own_turn,
                 ProviderOwnTurnSignal::Ended | ProviderOwnTurnSignal::StartedAndEnded
-            ) && (!batch.prompt_completed
-                || batch.terminal_failure.is_some());
-            return Ok(
-                ended_without_settlement.then(|| HeldRelease::LeasedNotification {
-                    agent_id: agent_id.to_string(),
-                    provider_run_id: provider_run_id.to_string(),
-                }),
             );
+            return Ok(own_turn_ended.then(|| HeldRelease::LeasedNotification {
+                agent_id: agent_id.to_string(),
+                provider_run_id: provider_run_id.to_string(),
+                failed: batch.terminal_failure.is_some(),
+            }));
         }
         let session = owned.session_store.get_session(session_id)?;
         // Consume the recorded delivery edge before this batch's output. A prompt delivered
@@ -295,9 +294,19 @@ impl KernelRuntimeState {
             HeldRelease::LeasedNotification {
                 agent_id,
                 provider_run_id,
+                failed,
             } => {
-                self.release_tasks_held_for_notification(session_id, &agent_id, &provider_run_id)
+                if failed {
+                    self.report_leased_notification_failure(session_id, &provider_run_id);
+                    Ok(())
+                } else {
+                    self.release_tasks_held_for_notification(
+                        session_id,
+                        &agent_id,
+                        &provider_run_id,
+                    )
                     .await
+                }
             }
             HeldRelease::Local {
                 agent_id,
