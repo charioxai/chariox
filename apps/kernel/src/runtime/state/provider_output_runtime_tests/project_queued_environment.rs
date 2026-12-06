@@ -36,13 +36,14 @@ async fn run_case_cases() {
 }
 
 async fn run_case(case: Case) {
+    crate::test_support::isolated_env_test!();
     use std::os::unix::fs::PermissionsExt;
     #[cfg(test)]
     let _env = crate::env_lock::lock();
     let workspace = crate::test_support::TestWorktree::new("queued-project-native-refresh");
+    let fixture_dir = crate::test_temp_dir::TestTempDir::new("queued-project-codex-fixture");
     let mut config = crate::config::DaemonConfig::for_tests();
-    let fixture = config.private_runtime_state_root().join("codex-fixture.py");
-    std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+    let fixture = fixture_dir.path().join("codex-fixture.py");
     std::fs::write(
         &fixture,
         include_str!("project_queued_environment_fixture.py"),
@@ -53,6 +54,7 @@ async fn run_case(case: Case) {
     std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
     let vault_path = config
         .private_runtime_state_root()
+        .join("vault")
         .join("project-vault.json");
     if matches!(case, Case::VaultCancellation | Case::PromotionRetry) {
         config.user_config.credential_vault.path = vault_path.to_string_lossy().into_owned();

@@ -1484,6 +1484,7 @@ async fn a_job_is_marked_and_one_without_a_live_run_has_no_credential() {
 /// kernel in its process environment, which the tools of its shell read.
 #[test]
 fn a_claude_run_launched_for_an_agent_gets_its_agent_cli_credential() {
+    crate::test_support::isolated_env_test!();
     let _environment = crate::env_lock::lock();
     let fixture = std::env::temp_dir().join(format!("agent-cli-claude-{}", std::process::id()));
     std::fs::write(&fixture, "#!/bin/sh\nsleep 60\n").unwrap();

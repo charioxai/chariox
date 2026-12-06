@@ -839,6 +839,7 @@ mod tests {
 
     #[test]
     fn queued_workflow_prompt_preserves_agent_runtime_context() {
+        crate::test_support::isolated_env_test!();
         let worktree = crate::test_support::TestWorktree::new("workflow-runtime-queued-context");
         let mut app = crate::test_support::bootstrap_authenticated_app(
             crate::config::DaemonConfig::for_tests(),
