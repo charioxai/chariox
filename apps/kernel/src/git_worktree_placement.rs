@@ -447,6 +447,17 @@ pub(crate) fn checked_out_branch(directory: impl AsRef<Path>) -> Option<String> 
     Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
 }
 
+/// The commit checked out in `directory`; none when HEAD is unborn or it is no git worktree.
+pub(crate) fn checked_out_commit(directory: impl AsRef<Path>) -> Option<String> {
+    let commit = run_git(
+        directory.as_ref(),
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        "agent.spawn",
+    )
+    .ok()?;
+    Some(commit.trim().to_string()).filter(|commit| !commit.is_empty())
+}
+
 pub(crate) fn is_git_worktree(base_directory: impl AsRef<Path>) -> bool {
     crate::process_spawn::command("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -570,6 +581,10 @@ pub(crate) struct PreparedWorktree {
     repo_root: PathBuf,
     /// Set only when this checkout created the branch, so a branch that was already there is kept.
     created_branch: Option<String>,
+    /// The base ref a newly created branch or detached checkout started from.
+    pub(crate) base_ref: Option<String>,
+    /// The commit checked out in the new worktree.
+    pub(crate) base_commit: Option<String>,
 }
 
 impl PreparedWorktree {
@@ -650,7 +665,10 @@ pub(crate) fn prepare_git_worktree_checked(
         });
     }
 
-    let from_ref = placement.from_ref.as_deref().unwrap_or("HEAD");
+    let from_ref = match placement.from_ref.as_deref() {
+        Some(explicit) => explicit.to_string(),
+        None => default_worktree_base_ref(&repo_root, operation),
+    };
     let target_directory = placement
         .target_directory
         .as_deref()
@@ -664,7 +682,7 @@ pub(crate) fn prepare_git_worktree_checked(
             repo_root.parent().unwrap_or_else(|| Path::new(".")).join(
                 default_worktree_directory_base(
                     repo_name,
-                    placement.branch.as_deref().unwrap_or(from_ref),
+                    placement.branch.as_deref().unwrap_or(&from_ref),
                 ),
             )
         });
@@ -673,6 +691,7 @@ pub(crate) fn prepare_git_worktree_checked(
     let target = target_directory.display().to_string();
     preflight_working_directory(&target_directory, operation, true, &[])?;
     let mut created_branch = None;
+    let mut base_ref = None;
     let args = if let Some(branch) = placement.branch.as_deref() {
         if git_branch_exists(&repo_root, branch, operation)? {
             vec![
@@ -683,29 +702,37 @@ pub(crate) fn prepare_git_worktree_checked(
             ]
         } else {
             created_branch = Some(branch.to_string());
+            base_ref = Some(from_ref.clone());
             vec![
                 "worktree".to_string(),
                 "add".to_string(),
                 "-b".to_string(),
                 branch.to_string(),
                 target.clone(),
-                from_ref.to_string(),
+                from_ref.clone(),
             ]
         }
     } else {
+        base_ref = Some(from_ref.clone());
         vec![
             "worktree".to_string(),
             "add".to_string(),
+            "--detach".to_string(),
             target.clone(),
-            from_ref.to_string(),
+            from_ref.clone(),
         ]
     };
     let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     run_git_for(&repo_root, &arg_refs, operation, Work::Mutation)?;
-    let prepared = |path| PreparedWorktree {
-        path,
-        repo_root: repo_root.clone(),
-        created_branch: created_branch.clone(),
+    let prepared = |path: String| {
+        let base_commit = checked_out_commit(&path);
+        PreparedWorktree {
+            path,
+            repo_root: repo_root.clone(),
+            created_branch: created_branch.clone(),
+            base_ref: base_ref.clone(),
+            base_commit,
+        }
     };
     match resolve_existing_worktree(&target, Path::new("."), operation) {
         Ok(path) => Ok(prepared(path)),
@@ -790,6 +817,53 @@ fn git_branch_exists(
             }
         }
     }
+}
+
+fn git_commit_exists(repo_root: &Path, git_ref: &str, operation: &'static str) -> bool {
+    run_git(
+        repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{git_ref}^{{commit}}"),
+        ],
+        operation,
+    )
+    .is_ok()
+}
+
+/// Resolve the default base ref for a new worktree when the caller did not pass `--base`/`--from`.
+/// Prefers the repository's default branch (`origin/HEAD`, then `origin/main`, `origin/master`,
+/// local `main`, local `master`) so a parent working on a feature branch does not silently carry
+/// unrelated feature commits into a child worktree; falls back to `HEAD` when none exist.
+fn default_worktree_base_ref(repo_root: &Path, operation: &'static str) -> String {
+    if let Ok(origin_head) = run_git(
+        repo_root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        operation,
+    ) {
+        let candidate = origin_head.trim();
+        if !candidate.is_empty() && git_commit_exists(repo_root, candidate, operation) {
+            return candidate.to_string();
+        }
+    }
+    for (full_ref, short_ref) in [
+        ("refs/remotes/origin/main", "origin/main"),
+        ("refs/remotes/origin/master", "origin/master"),
+        ("refs/heads/main", "main"),
+        ("refs/heads/master", "master"),
+    ] {
+        if git_commit_exists(repo_root, full_ref, operation) {
+            return short_ref.to_string();
+        }
+    }
+    "HEAD".to_string()
 }
 
 fn run_git(cwd: &Path, args: &[&str], operation: &'static str) -> Result<String, DaemonError> {
@@ -1659,6 +1733,91 @@ mod tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
+    }
+
+    #[test]
+    fn prepare_git_worktree_defaults_to_local_main_and_supports_detached_checkouts() {
+        let _env = crate::env_lock::lock();
+        let _isolated = IsolatedWorkingDirectoryEnvironment::new();
+        let root = crate::test_support::TestTempDir::new("worktree-default-base");
+        let repository = root.path().join("repo");
+        std::fs::create_dir_all(&repository).expect("repository directory should exist");
+        run_test_git(&repository, &["init", "-b", "main"]);
+        run_test_git(
+            &repository,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "main base",
+            ],
+        );
+        let main_commit = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repository)
+                .output()
+                .expect("git rev-parse")
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // A detached checkout with no --base succeeds even while `main` is checked out in parent.
+        let detached = super::prepare_git_worktree_checked(
+            &GitWorktreePlacement {
+                target_directory: Some(root.path().join("detached").display().to_string()),
+                branch: None,
+                from_ref: None,
+            },
+            &repository,
+            None,
+            "prepare detached checkout",
+            |_| Ok(()),
+        )
+        .expect("detached checkout should succeed");
+        assert_eq!(detached.base_ref.as_deref(), Some("main"));
+        assert_eq!(detached.base_commit.as_deref(), Some(main_commit.as_str()));
+
+        // Switch parent onto a feature branch with an extra commit; child without --base still
+        // starts at `main`, not the parent's feature HEAD.
+        run_test_git(&repository, &["checkout", "-b", "feature/parent"]);
+        run_test_git(
+            &repository,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "feature work",
+            ],
+        );
+        let child = super::prepare_git_worktree_checked(
+            &GitWorktreePlacement {
+                target_directory: Some(root.path().join("child").display().to_string()),
+                branch: Some("feat/child".to_string()),
+                from_ref: None,
+            },
+            &repository,
+            None,
+            "prepare child checkout",
+            |_| Ok(()),
+        )
+        .expect("child checkout should succeed");
+        assert_eq!(child.base_ref.as_deref(), Some("main"));
+        assert_eq!(child.base_commit.as_deref(), Some(main_commit.as_str()));
+        assert_eq!(
+            super::checked_out_commit(&child.path).as_deref(),
+            Some(main_commit.as_str())
+        );
     }
 
     fn run_test_git(directory: &std::path::Path, args: &[&str]) {

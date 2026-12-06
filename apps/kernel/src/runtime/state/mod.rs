@@ -283,6 +283,8 @@ pub(crate) struct KernelRuntimeState {
     unknown_peer_follows: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     /// Peer spawns this kernel life is creating, by sending kernel and request id.
     peer_spawns_in_flight: peer_agent_inbound::PeerSpawnsInFlight,
+    /// Base ref and commit recorded when a local spawn created a new git worktree.
+    spawned_worktree_bases: spawned_agent_facts::SpawnedWorktreeBases,
     /// File transfers whose destination is this kernel.
     file_transfers: Arc<crate::machine_files::TransferJobs>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
@@ -1313,6 +1315,7 @@ impl KernelRuntimeState {
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             unknown_peer_follows: Default::default(),
             peer_spawns_in_flight: Default::default(),
+            spawned_worktree_bases: Default::default(),
             file_transfers: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,

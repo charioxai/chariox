@@ -22,21 +22,33 @@ impl KernelRuntimeState {
         let mut checkouts = Vec::new();
         if requests.iter().all(|request| request.kernel_ref.is_none()) {
             let mut prepared = Vec::new();
+            let mut per_agent_checkouts = Vec::with_capacity(requests.len());
             for request in requests {
                 match self.prepare_local_agent_worktree_placement(request) {
                     Ok((request, checkout)) => {
                         prepared.push(request);
-                        checkouts.extend(checkout);
+                        per_agent_checkouts.push(checkout);
                     }
                     Err(error) => {
-                        return Err(self.discard_unused_checkouts(checkouts, error));
+                        return Err(self.discard_unused_checkouts(
+                            per_agent_checkouts.into_iter().flatten(),
+                            error,
+                        ));
                     }
                 }
             }
-            return self
-                .owned
-                .spawn_agents(prepared)
-                .map_err(|error| self.discard_unused_checkouts(checkouts, error));
+            return match self.owned.spawn_agents(prepared) {
+                Ok(agents) => {
+                    for (agent, checkout) in agents.iter().zip(per_agent_checkouts.iter()) {
+                        self.record_spawned_worktree_base(agent.id(), checkout.as_ref());
+                    }
+                    Ok(agents)
+                }
+                Err(error) => {
+                    Err(self
+                        .discard_unused_checkouts(per_agent_checkouts.into_iter().flatten(), error))
+                }
+            };
         }
 
         let mut ordered_agents = vec![None; requests.len()];
