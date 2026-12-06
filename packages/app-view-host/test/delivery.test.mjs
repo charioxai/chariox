@@ -84,6 +84,7 @@ for (const [name, tier] of [
   ['nothing', undefined],
   ['an unknown kind', { kind: 'chariox' }],
   ['an extra field', { kind: 'untrusted', allowed_origins: [] }],
+  ['no origin list', { kind: 'trusted', extra: [] }],
   ['policy injection', { kind: 'trusted', allowed_origins: ["https://a.example.com; script-src *"] }],
   ['a plain http origin', { kind: 'trusted', allowed_origins: ['http://a.example.com'] }],
   ['a wildcard', { kind: 'trusted', allowed_origins: ['https://*.example.com'] }],

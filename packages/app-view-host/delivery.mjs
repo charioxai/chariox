@@ -36,7 +36,7 @@ export class AppViewCache {
 // The kernel decides the tier from the package signer; a client only follows it.
 function tierOf(value) {
   if (value?.kind === 'untrusted' && Object.keys(value).length === 1) return { kind: 'untrusted' };
-  if (value?.kind === 'trusted' && Object.keys(value).length === 2) return { kind: 'trusted', allowedOrigins: allowedOriginsOf(value.allowed_origins) };
+  if (value?.kind === 'trusted' && Object.keys(value).length === 2 && Array.isArray(value.allowed_origins)) return { kind: 'trusted', allowedOrigins: allowedOriginsOf(value.allowed_origins) };
   throw new Error('Invalid App trust tier');
 }
 
