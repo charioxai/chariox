@@ -8183,6 +8183,352 @@ mod tests {
         }
     }
 
+    /// Queued-workflow recovery (`workflow_ensure_provider_run` +
+    /// `spawn_detached_workflow_provider_launch_after_retiring`) sets the Room's active run first
+    /// and holds its handshake; a concurrent ordinary recovery starts next while both handshakes
+    /// are held. Verifies `active_run_generation` propagation and `publish_launched_provider_run`
+    /// behavior in both completion orders, both with and without user focus on the workflow agent.
+    async fn relaunch_held_queued_workflow_then_ordinary_turns(
+        ordinary_first: bool,
+        focus_workflow: bool,
+    ) -> (Option<String>, String, String, String, u64, u64) {
+        use base64::Engine as _;
+
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let workspace = std::env::current_dir().expect("test workspace should resolve");
+        let (session, workflow_agent) = KernelSessionService::new(&mut app)
+            .create_session(
+                CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                    .with_agent_defaults(crate::session::SessionAgentDefaults {
+                        provider: "dev-stub".into(),
+                        ..Default::default()
+                    }),
+            )
+            .expect("session should create");
+        let ordinary_agent = KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub"))
+            .expect("ordinary agent should spawn");
+        let mut session_with_agents = session.clone();
+        session_with_agents.set_agents(vec![workflow_agent.clone(), ordinary_agent.clone()]);
+        app.sessions_mut().restore_session(session_with_agents);
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "attachment-queued-workflow-focus-race",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+
+        let (workflow_run_id, node_run_id) =
+            start_restart_workflow_node(&mut app, session.id(), &workflow_agent, false);
+        let workflow_prompt = PromptQueueItem::new(
+            "queued-workflow-recovery-prompt",
+            crate::scheduler::runtime::workflow_prompt_source_attachment_id(&workflow_run_id),
+            workflow_agent.id(),
+            "recover queued workflow turn",
+            PromptStatus::Queued,
+        )
+        .with_workflow_context(&workflow_run_id, &node_run_id)
+        .with_durable_operation("queued-workflow-op", "queued-workflow-op");
+        let workflow_outcome = app
+            .prompt_owner_submit_prepared_prompt(session.id(), workflow_prompt, true)
+            .expect("queued workflow prompt should be admitted");
+        let crate::session::PromptSubmissionOutcome::Queued {
+            prompt: workflow_prompt,
+        } = workflow_outcome
+        else {
+            panic!("workflow prompt should remain queued for restart recovery");
+        };
+
+        let ordinary_prompt = PromptQueueItem::new(
+            "accepted-ordinary-recovery-prompt",
+            attachment.id(),
+            ordinary_agent.id(),
+            "recover accepted ordinary turn",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("accepted-ordinary-op", "accepted-ordinary-op");
+        let ordinary_outcome = app
+            .prompt_owner_submit_prepared_prompt(session.id(), ordinary_prompt, false)
+            .expect("ordinary prompt should start");
+        let crate::session::PromptSubmissionOutcome::Started {
+            prompt: ordinary_prompt,
+        } = ordinary_outcome
+        else {
+            panic!("ordinary prompt should start");
+        };
+        app.mark_active_prompt_delivery(
+            session.id(),
+            ordinary_agent.id(),
+            ordinary_prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Accepted,
+            None,
+            None,
+        )
+        .expect("accepted delivery should persist");
+
+        let session_id = session.id().to_string();
+        let workflow_agent_id = workflow_agent.id().to_string();
+        let ordinary_agent_id = ordinary_agent.id().to_string();
+        let attachment_id = attachment.id().to_string();
+        let workflow_prompt_id = workflow_prompt.id().to_string();
+        let ordinary_prompt_id = ordinary_prompt.id().to_string();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let runtime = router.runtime_state();
+
+        let workflow_hold = crate::provider::ProviderInitializationHold::install(
+            &workflow_agent_id,
+            std::time::Duration::from_secs(10),
+        );
+        let ordinary_hold = crate::provider::ProviderInitializationHold::install(
+            &ordinary_agent_id,
+            std::time::Duration::from_secs(10),
+        );
+
+        let empty = BTreeSet::new();
+        let queued_workflow_targets = BTreeSet::from([(
+            session_id.clone(),
+            workflow_agent_id.clone(),
+            workflow_prompt_id.clone(),
+        )]);
+        let workflow_summary = runtime
+            .recover_durable_runtime_after_restart_targets(&empty, &queued_workflow_targets)
+            .await;
+        assert_eq!(
+            workflow_summary.failed_reconciliations, 0,
+            "{workflow_summary:?}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !workflow_hold.holding() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            workflow_hold.holding(),
+            "queued workflow detached launch should wait in its handshake"
+        );
+        let workflow_run = runtime
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(&session_id, &workflow_agent_id)
+            .expect("workflow agent has a launched run");
+        let (_, workflow_start_gen) = runtime
+            .owned
+            .session_store
+            .get_session_with_active_run_generation(&session_id)
+            .unwrap();
+        let active_run = || {
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            active_run().as_deref(),
+            Some(workflow_run.id()),
+            "queued workflow launch sets the Room's active run before ordinary recovery starts"
+        );
+
+        let ordinary_targets = BTreeSet::from([(
+            session_id.clone(),
+            ordinary_agent_id.clone(),
+            ordinary_prompt_id.clone(),
+        )]);
+        let ordinary_recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .recover_durable_runtime_after_restart_targets(&ordinary_targets, &empty)
+                    .await
+            })
+        };
+        while !ordinary_hold.holding() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            ordinary_hold.holding(),
+            "ordinary launch should wait in its handshake"
+        );
+        let ordinary_run = runtime
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(&session_id, &ordinary_agent_id)
+            .expect("ordinary agent has a launched run");
+
+        if focus_workflow {
+            runtime
+                .focus_agent(
+                    &session_id,
+                    &workflow_agent_id,
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
+                .await
+                .expect("the person focuses the workflow agent");
+            assert_eq!(
+                active_run().as_deref(),
+                Some(workflow_run.id()),
+                "the focus keeps the workflow run active"
+            );
+        }
+
+        let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+        let mut gen_after_workflow_finish = workflow_start_gen;
+        if ordinary_first {
+            ordinary_hold.release();
+            while state_of(ordinary_run.id()) != crate::provider::ProviderRunState::Running
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state_of(ordinary_run.id()),
+                crate::provider::ProviderRunState::Running,
+                "ordinary launch should go live first"
+            );
+            workflow_hold.release();
+        } else {
+            workflow_hold.release();
+            while state_of(workflow_run.id()) != crate::provider::ProviderRunState::Running
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // Wait until the detached workflow launch task finishes `finish_provider_launch`.
+            while runtime
+                .detached_workflow_provider_launches
+                .lock()
+                .unwrap()
+                .contains(workflow_run.id())
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state_of(workflow_run.id()),
+                crate::provider::ProviderRunState::Running,
+                "workflow launch should go live first"
+            );
+            let (_, gen_now) = runtime
+                .owned
+                .session_store
+                .get_session_with_active_run_generation(&session_id)
+                .unwrap();
+            gen_after_workflow_finish = gen_now;
+            ordinary_hold.release();
+        }
+
+        let ordinary_summary = ordinary_recovery
+            .await
+            .expect("ordinary recovery should finish");
+        assert_eq!(
+            ordinary_summary.accepted_local_redispatched, 1,
+            "ordinary_first {ordinary_first}: {ordinary_summary:?}"
+        );
+        while runtime
+            .detached_workflow_provider_launches
+            .lock()
+            .unwrap()
+            .contains(workflow_run.id())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state_of(workflow_run.id()),
+            crate::provider::ProviderRunState::Running,
+            "queued workflow launch should finish running"
+        );
+
+        let payload = "row-860-queued-workflow-terminal-input\n";
+        runtime
+            .send_terminal_input(
+                &session_id,
+                &attachment_id,
+                None,
+                &base64::engine::general_purpose::STANDARD.encode(payload),
+            )
+            .await
+            .expect("terminal input without a run id should route to the active run");
+        let routed_run_id = runtime
+            .owned
+            .terminal_stream
+            .input_records()
+            .into_iter()
+            .rev()
+            .find(|record| record.bytes == payload.as_bytes())
+            .expect("terminal input should be recorded")
+            .provider_run_id;
+
+        (
+            active_run(),
+            routed_run_id,
+            workflow_run.id().to_owned(),
+            ordinary_run.id().to_owned(),
+            workflow_start_gen,
+            gen_after_workflow_finish,
+        )
+    }
+
+    /// Row 860 review follow-up: queued-workflow restart recovery uses the owned-state detached
+    /// launch path (`workflow_ensure_provider_run` -> `spawn_detached_workflow_provider_launch_after_retiring`
+    /// -> `finish_provider_launch_success`). Focusing the workflow run while both handshakes are
+    /// pending keeps it active whichever finishes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_focus_on_queued_workflow_recovery_survives_ordinary_recovery_whichever_answers_first(
+    ) {
+        for ordinary_first in [true, false] {
+            let (active, routed_input_run, workflow_run, _, _, _) =
+                relaunch_held_queued_workflow_then_ordinary_turns(ordinary_first, true).await;
+            assert_eq!(
+                active.as_deref(),
+                Some(workflow_run.as_str()),
+                "ordinary_first {ordinary_first}: the focused queued-workflow run must stay active"
+            );
+            assert_eq!(
+                routed_input_run, workflow_run,
+                "ordinary_first {ordinary_first}: terminal input without a run id must reach the focused queued-workflow run"
+            );
+        }
+    }
+
+    /// Row 860 review follow-up: without focus, a concurrent ordinary recovery started after a
+    /// queued-workflow recovery takes the Room in both completion orders, and the queued-workflow
+    /// launch claims its own generation when it completes uncontested.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ordinary_recovery_after_queued_workflow_recovery_takes_the_room_without_focus() {
+        for ordinary_first in [true, false] {
+            let (
+                active,
+                routed_input_run,
+                _,
+                ordinary_run,
+                workflow_start_gen,
+                gen_after_workflow_finish,
+            ) = relaunch_held_queued_workflow_then_ordinary_turns(ordinary_first, false).await;
+            if !ordinary_first {
+                assert!(
+                    gen_after_workflow_finish > workflow_start_gen,
+                    "queued-workflow launch must claim its captured active_run_generation on completion ({workflow_start_gen} -> {gen_after_workflow_finish})"
+                );
+            }
+            assert_eq!(
+                active.as_deref(),
+                Some(ordinary_run.as_str()),
+                "ordinary_first {ordinary_first}: the newer ordinary launch should take the Room"
+            );
+            assert_eq!(
+                routed_input_run, ordinary_run,
+                "ordinary_first {ordinary_first}: terminal input without a run id should reach the newer ordinary launch"
+            );
+        }
+    }
+
     /// Review P1 on #1854: three workflow agents of one Room relaunch after a restart while their
     /// handshakes are held, and the middle launch fails. Its cleanup leaves the Room to the later
     /// launch that took it over: the other two turns reach their providers, on their own processes.

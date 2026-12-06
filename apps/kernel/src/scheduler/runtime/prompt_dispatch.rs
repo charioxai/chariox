@@ -168,9 +168,14 @@ fn launch_workflow_provider_run_for_agent(
         if run.workflow_tools_enabled() {
             let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
             // A started run becomes the session's active run once its handshake is applied.
+            // Reusing an already-ready run only fills an empty session pointer so promoting a
+            // queued workflow turn does not displace a newer launch or a focused run.
             if let PromptProviderRun::Ready(provider_run_id) = &run {
-                app.sessions_mut()
-                    .set_active_provider_run(session_id, Some(provider_run_id.clone()))?;
+                app.sessions_mut().hand_back_active_provider_run(
+                    session_id,
+                    None,
+                    Some(provider_run_id.clone()),
+                )?;
             }
             return Ok(run);
         }

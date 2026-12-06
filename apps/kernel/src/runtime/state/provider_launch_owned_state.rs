@@ -2902,4 +2902,224 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn owned_state_provider_launch_completion_respects_active_run_generation() {
+        crate::test_support::isolated_env_test!();
+        let workspace =
+            std::env::temp_dir().join(format!("owned-launch-generation-{}", rand::random::<u64>()));
+        std::fs::create_dir(&workspace).expect("workspace");
+
+        let make_fixture = || async {
+            let mut app =
+                crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+                    .expect("daemon bootstrap");
+            let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(
+                    crate::session::CreateSessionRequest::new(
+                        workspace.to_string_lossy(),
+                        workspace.to_string_lossy(),
+                    )
+                    .with_agent_defaults(
+                        crate::session::SessionAgentDefaults {
+                            provider: "dev-stub".into(),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .expect("session");
+            let agent_b = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_alias("agent-b"),
+                )
+                .expect("agent b");
+            let agent_c = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_alias("agent-c"),
+                )
+                .expect("agent c");
+            let app = Arc::new(Mutex::new(app));
+            let runtime = owned_runtime_state(&app).await;
+            (
+                app,
+                runtime,
+                session.id().to_string(),
+                agent_a,
+                agent_b,
+                agent_c,
+            )
+        };
+
+        // Without focus: concurrent owned-state launch A and detached launch B resolve to B
+        // in both completion orders.
+        for owned_first in [true, false] {
+            let (app, runtime, session_id, agent_a, agent_b, _) = make_fixture().await;
+            let request_a = crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent_a.id());
+            let started_a = runtime
+                .owned
+                .start_provider_launch(request_a)
+                .expect("owned-state launch A should start");
+            let request_b = crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent_b.id());
+            let started_b = app
+                .lock()
+                .await
+                .start_detached_provider_launch(request_b, false)
+                .expect("detached launch B should start");
+
+            if owned_first {
+                runtime.finish_provider_launch(&started_a, None).await;
+                app.lock()
+                    .await
+                    .finish_detached_provider_launch(&started_b, Ok(None))
+                    .expect("detached launch B should finish");
+            } else {
+                app.lock()
+                    .await
+                    .finish_detached_provider_launch(&started_b, Ok(None))
+                    .expect("detached launch B should finish");
+                runtime.finish_provider_launch(&started_a, None).await;
+            }
+            assert_eq!(
+                runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .active_provider_run_id(),
+                Some(started_b.run.id()),
+                "owned_first {owned_first}: newer detached launch B must take and keep the Room"
+            );
+        }
+
+        // With focus on A while both handshakes are pending: A stays active in both orders.
+        for owned_first in [true, false] {
+            let (app, runtime, session_id, agent_a, agent_b, _) = make_fixture().await;
+            let request_a = crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent_a.id());
+            let started_a = runtime
+                .owned
+                .start_provider_launch(request_a)
+                .expect("owned-state launch A should start");
+            let request_b = crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent_b.id());
+            let started_b = app
+                .lock()
+                .await
+                .start_detached_provider_launch(request_b, false)
+                .expect("detached launch B should start");
+            runtime
+                .focus_agent(
+                    &session_id,
+                    agent_a.id(),
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
+                .await
+                .expect("focus on agent A should succeed");
+
+            if owned_first {
+                runtime.finish_provider_launch(&started_a, None).await;
+                app.lock()
+                    .await
+                    .finish_detached_provider_launch(&started_b, Ok(None))
+                    .expect("detached launch B should finish");
+            } else {
+                app.lock()
+                    .await
+                    .finish_detached_provider_launch(&started_b, Ok(None))
+                    .expect("detached launch B should finish");
+                runtime.finish_provider_launch(&started_a, None).await;
+            }
+            assert_eq!(
+                runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .active_provider_run_id(),
+                Some(started_a.run.id()),
+                "owned_first {owned_first}: focused run A must remain active"
+            );
+        }
+
+        // If another agent's run becomes active while owned-state launch A is still in its
+        // handshake, completing A must not overwrite the session's active run back to A.
+        let (_app, runtime, session_id, agent_a, _, agent_c) = make_fixture().await;
+        let started_a = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    &session_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(agent_a.id()),
+            )
+            .expect("owned-state launch A should start");
+        let started_c = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    &session_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(agent_c.id()),
+            )
+            .expect("owned-state launch C should start");
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_c.run.id()),
+            "launch C should hold the Room before A completes"
+        );
+        runtime.finish_provider_launch(&started_a, None).await;
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_c.run.id()),
+            "completing owned-state launch A must not overwrite active run C"
+        );
+
+        std::fs::remove_dir_all(&workspace).expect("remove test workspace");
+    }
 }

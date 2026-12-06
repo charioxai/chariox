@@ -1828,6 +1828,9 @@ impl KernelRuntimeState {
             let mut provider_credential_env = state
                 .owned
                 .take_pending_provider_launch_credentials(&provider_run_id);
+            let active_run_generation = state
+                .owned
+                .take_pending_provider_launch_active_run_generation(&provider_run_id);
             let launch_run = current_starting_workflow_provider_run(
                 &state.owned.provider_store,
                 &provider_run_id,
@@ -1855,7 +1858,7 @@ impl KernelRuntimeState {
                                     &crate::app::StartedProviderLaunch {
                                         run: launch_run,
                                         previous_active_run_id: None,
-                                        active_run_generation: 0,
+                                        active_run_generation,
                                         older_launches: Vec::new(),
                                         provider_credential_env,
                                     },
@@ -1907,7 +1910,7 @@ impl KernelRuntimeState {
                         let started = crate::app::StartedProviderLaunch {
                             run,
                             previous_active_run_id: None,
-                            active_run_generation: 0,
+                            active_run_generation,
                             older_launches: Vec::new(),
                             provider_credential_env,
                         };
@@ -1919,7 +1922,7 @@ impl KernelRuntimeState {
             let started = crate::app::StartedProviderLaunch {
                 run: run.clone(),
                 previous_active_run_id: None,
-                active_run_generation: 0,
+                active_run_generation,
                 older_launches: Vec::new(),
                 provider_credential_env,
             };

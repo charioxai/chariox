@@ -25,6 +25,7 @@ impl WorkflowProgression {
         app: &mut DaemonApp,
         session_id: &str,
         workflow: &WorkflowDefinition,
+        entry_agent_id: Option<&str>,
     ) -> Result<(), DaemonError> {
         if workflow.flush_agent_context_before_run() {
             let mut seen_agents = BTreeSet::new();
@@ -45,6 +46,8 @@ impl WorkflowProgression {
             return Ok(());
         }
         let mut seen_agents = BTreeSet::new();
+        let mut entry_provider_run_id = None;
+        let mut first_provider_run_id = None;
         for node in workflow.nodes() {
             if !seen_agents.insert(node.agent_id().to_string()) {
                 continue;
@@ -53,7 +56,17 @@ impl WorkflowProgression {
             if agent.remote_execution().is_some() {
                 continue;
             }
-            Self::ensure_provider_run(app, session_id, node.agent_id())?;
+            let run_id = Self::ensure_provider_run(app, session_id, node.agent_id())?;
+            if first_provider_run_id.is_none() {
+                first_provider_run_id = Some(run_id.clone());
+            }
+            if entry_agent_id == Some(node.agent_id()) {
+                entry_provider_run_id = Some(run_id);
+            }
+        }
+        if let Some(active_run_id) = entry_provider_run_id.or(first_provider_run_id) {
+            app.sessions_mut()
+                .set_active_provider_run(session_id, Some(active_run_id))?;
         }
         Ok(())
     }
@@ -399,7 +412,12 @@ impl DaemonApp {
     ) -> Result<WorkflowLaunchOutcome, DaemonError> {
         if let Err(error) = WorkflowProgression::validate_agents(self, session_id, &workflow)
             .and_then(|()| {
-                WorkflowProgression::preflight_local_provider_runs(self, session_id, &workflow)
+                WorkflowProgression::preflight_local_provider_runs(
+                    self,
+                    session_id,
+                    &workflow,
+                    workflow_run.node_runs().first().map(|node| node.agent_id()),
+                )
             })
         {
             self.fail_claimed_workflow_run(session_id, &workflow_run, &error);

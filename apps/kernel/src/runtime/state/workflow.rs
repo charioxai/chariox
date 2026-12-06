@@ -39,6 +39,28 @@ impl KernelRuntimeOwnedState {
             .unwrap_or_default()
     }
 
+    pub(super) fn retain_pending_provider_launch_active_run_generation(
+        &self,
+        provider_run_id: &str,
+        active_run_generation: u64,
+    ) {
+        self.pending_provider_launch_active_run_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_run_id.to_string(), active_run_generation);
+    }
+
+    pub(super) fn take_pending_provider_launch_active_run_generation(
+        &self,
+        provider_run_id: &str,
+    ) -> u64 {
+        self.pending_provider_launch_active_run_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(provider_run_id)
+            .unwrap_or(0)
+    }
+
     pub(super) fn workflow_agent_has_prompt_work(
         &self,
         session_id: &str,
@@ -202,8 +224,10 @@ impl KernelRuntimeOwnedState {
                     return Ok((resumed.id().to_string(), None));
                 }
                 if run.state() != crate::provider::ProviderRunState::Ended {
-                    self.session_store
-                        .set_active_provider_run(session_id, Some(run.id().to_string()))?;
+                    if run.state() == crate::provider::ProviderRunState::Running {
+                        self.session_store
+                            .set_active_provider_run(session_id, Some(run.id().to_string()))?;
+                    }
                     return Ok((run.id().to_string(), None));
                 }
             } else if matches!(
@@ -215,8 +239,10 @@ impl KernelRuntimeOwnedState {
                 // An ordinary provider with an active prompt owns the session until that
                 // prompt settles. The workflow prompt remains FIFO-queued and the normal
                 // settlement path will replace this run before it is promoted.
-                self.session_store
-                    .set_active_provider_run(session_id, Some(run.id().to_string()))?;
+                if run.state() == crate::provider::ProviderRunState::Running {
+                    self.session_store
+                        .set_active_provider_run(session_id, Some(run.id().to_string()))?;
+                }
                 return Ok((run.id().to_string(), None));
             }
             if run.state() != crate::provider::ProviderRunState::Ended {
@@ -266,6 +292,7 @@ impl KernelRuntimeOwnedState {
             self.record_notice(session_id, None, attachments.clone(), notice);
         }
         let provider_run_id = started.run.id().to_string();
+        let active_run_generation = started.active_run_generation;
         let provider_credential_env = started.provider_credential_env;
         // The owned workflow admission path is synchronous, so it cannot use the async app
         // launch helper. Enable the workflow tool surface before the detached launch is spawned;
@@ -282,6 +309,10 @@ impl KernelRuntimeOwnedState {
         };
         self.provider_run_projection.update(run.clone());
         self.retain_pending_provider_launch_credentials(&provider_run_id, provider_credential_env);
+        self.retain_pending_provider_launch_active_run_generation(
+            &provider_run_id,
+            active_run_generation,
+        );
         Ok((provider_run_id, retired_provider_run_id))
     }
 
