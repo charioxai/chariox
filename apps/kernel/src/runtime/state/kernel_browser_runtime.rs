@@ -1018,7 +1018,7 @@ impl KernelRuntimeState {
                 .await?
         };
         if let Some(find) = find {
-            payload = super::kernel_browser_find::project(payload, find)?;
+            payload = super::kernel_browser_find::project(payload, find, acting_tab.as_deref())?;
         }
         payload = super::kernel_browser_reply::slim_for_agent(
             agent.id(),
