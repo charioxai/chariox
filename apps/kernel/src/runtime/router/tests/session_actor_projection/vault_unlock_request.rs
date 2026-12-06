@@ -1635,6 +1635,48 @@ async fn an_owner_unlock_upgrades_a_single_use_lease_and_rejects_a_wrong_passphr
 }
 
 #[tokio::test]
+async fn an_owner_unlock_upgrades_a_claimed_single_use_lease_and_prevents_guard_relock() {
+    let f = Fixture::locked();
+    f.unlock_for(PASSPHRASE, VaultUnlockDuration::Once)
+        .await
+        .unwrap();
+    let crate::secret::VaultGuardClaim::SingleUse(generation) =
+        crate::secret::claim_chariox_vault_unlock_for_guard(&f.vault, "holder-a").unwrap()
+    else {
+        panic!("expected single-use guard claim");
+    };
+    // Simulate a carry-hold extending the claimed single-use lease to 10 minutes.
+    let carry_until_ms = crate::session::unix_epoch_ms().saturating_add(10 * 60_000);
+    crate::secret::hold_chariox_vault_unlock_until(&f.vault, carry_until_ms).unwrap();
+
+    // Once claimed, public status reports single_use=false, yet another holder cannot use it.
+    let claimed_status = f.status().await;
+    assert!(claimed_status.unlocked);
+    assert!(!claimed_status.single_use);
+    assert!(crate::secret::chariox_vault_held_for_another(&f.vault, Some("holder-b")).unwrap());
+
+    // Even a 1-minute timed unlock (shorter than the 10m carry-hold expiry) must upgrade the
+    // claimed single-use lease so other callers can proceed and dropping the guard won't relock.
+    let LocalDaemonResponse::CredentialVaultUnlocked { status, action } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 1 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "extended");
+    assert!(status.unlocked);
+    assert!(!status.single_use);
+    assert!(!crate::secret::chariox_vault_held_for_another(&f.vault, Some("holder-b")).unwrap());
+
+    // Dropping the old single-use guard must not relock the upgraded timed lease.
+    assert!(
+        !crate::secret::lock_chariox_encrypted_vault_if_generation(&f.vault, generation).unwrap()
+    );
+    assert!(f.status().await.unlocked);
+}
+
+#[tokio::test]
 async fn a_vault_locked_refusal_names_why_the_vault_locked_after_expiry_or_manual_lock() {
     let f = Fixture::locked();
     f.unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 15 })

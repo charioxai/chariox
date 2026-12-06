@@ -64,11 +64,13 @@ pub(crate) fn vault_locked_error_for_path(path: &Path) -> DaemonError {
     refusal(LOCKED, message, true)
 }
 
-/// Whether `lease` strictly extends an already-unlocked Vault status (e.g. upgrading single-use
-/// to timed/persistent, extending a timed lease by more than a brief repeat margin, or upgrading
-/// to `UntilKernelStops`). Shorter or immediate repeat requests keep the existing lease.
+/// Whether `lease` strictly extends an already-unlocked Vault status (e.g. upgrading an unclaimed
+/// or actively claimed single-use unlock to timed/persistent, extending a timed lease by more than
+/// a brief repeat margin, or upgrading to `UntilKernelStops`). Shorter or immediate repeat
+/// requests keep the existing lease.
 fn vault_lease_extends(
     status: &crate::secret::CharioxVaultUnlockStatus,
+    single_use_scoped: bool,
     lease: crate::secret::VaultUnlockLease,
     now_ms: u64,
 ) -> bool {
@@ -76,13 +78,13 @@ fn vault_lease_extends(
     if !status.unlocked {
         return true;
     }
-    if status.expires_at_ms.is_none() && !status.single_use {
+    if status.expires_at_ms.is_none() && !single_use_scoped {
         return false;
     }
     match lease {
         VaultUnlockLease::KernelShutdown => true,
         VaultUnlockLease::TtlMinutes(minutes) => {
-            if status.single_use {
+            if single_use_scoped {
                 return true;
             }
             let requested_expires_at_ms = now_ms.saturating_add(minutes.saturating_mul(60_000));
@@ -90,7 +92,8 @@ fn vault_lease_extends(
                 .expires_at_ms
                 .is_some_and(|existing| requested_expires_at_ms > existing.saturating_add(15_000))
         }
-        VaultUnlockLease::SingleUse | VaultUnlockLease::Operation => false,
+        VaultUnlockLease::SingleUse => !status.single_use && single_use_scoped,
+        VaultUnlockLease::Operation => false,
     }
 }
 
@@ -171,9 +174,10 @@ impl KernelRuntimeState {
         }
         let _mutation = vault_unlock_request_lock(&path).lock_owned().await;
         let lease = request.duration.lease(&config, false);
-        let status = crate::secret::chariox_encrypted_vault_status(&path)?;
+        let (status, single_use_scoped) =
+            crate::secret::chariox_encrypted_vault_unlock_snapshot(&path)?;
         let now_ms = crate::session::unix_epoch_ms();
-        if status.unlocked && !vault_lease_extends(&status, lease, now_ms) {
+        if status.unlocked && !vault_lease_extends(&status, single_use_scoped, lease, now_ms) {
             return Ok((status, "already_unlocked"));
         }
         let was_unlocked = status.unlocked;

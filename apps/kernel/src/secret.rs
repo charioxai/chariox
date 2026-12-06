@@ -25,6 +25,7 @@ mod vault_activity;
 pub(crate) use http_boundary::HttpSecretBoundary;
 use http_boundary::{decode_http_response, http_error};
 mod vault;
+pub(crate) use vault::chariox_encrypted_vault_unlock_snapshot;
 pub(crate) use vault::chariox_vault_held_for_another;
 pub(crate) use vault::chariox_vault_lock_reason;
 pub(crate) use vault::chariox_vault_single_use_claim_active;

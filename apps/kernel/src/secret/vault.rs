@@ -550,12 +550,10 @@ pub(crate) fn expire_chariox_encrypted_vault_for_test(path: &Path) {
 
 pub fn lock_chariox_encrypted_vault(path: impl AsRef<Path>) -> Result<(), DaemonError> {
     let path = normalize_vault_path(path.as_ref().to_path_buf());
-    let was_unlocked = unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .remove(&path)
-        .is_some();
-    if was_unlocked {
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    if unlocked.remove(&path).is_some() {
         record_vault_locked(&path, VaultLockReason::ManualLock);
     }
     Ok(())
@@ -780,12 +778,25 @@ pub fn extend_chariox_encrypted_vault(
         vault.relock_when_claims_empty = false;
         vault.active_claims.clear();
     }
+    let expires_at_ms = vault.expires_at_ms;
+    let single_use = vault.single_use;
+    clear_vault_lock_reason(&path);
+    crate::logging::info_with_fields(
+        "credential_vault",
+        "Chariox vault unlocked",
+        serde_json::json!({
+            "transition": "extended",
+            "path": path.display().to_string(),
+            "expires_at_ms": expires_at_ms,
+            "single_use": single_use,
+        }),
+    );
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
-        expires_at_ms: vault.expires_at_ms,
-        single_use: vault.single_use,
+        expires_at_ms,
+        single_use,
     })
 }
 
@@ -951,31 +962,47 @@ pub fn process_memory_vault_status(_path: impl AsRef<Path>) -> CharioxVaultUnloc
     }
 }
 
-pub fn chariox_encrypted_vault_status(
+/// Atomically inspects the live unlock status and whether the current lease is scoped to a
+/// single-use operation (unclaimed or actively claimed by a single-use guard).
+pub(crate) fn chariox_encrypted_vault_unlock_snapshot(
     path: impl AsRef<Path>,
-) -> Result<CharioxVaultUnlockStatus, DaemonError> {
+) -> Result<(CharioxVaultUnlockStatus, bool), DaemonError> {
     let path = normalize_vault_path(path.as_ref().to_path_buf());
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
     let now_ms = crate::session::unix_epoch_ms();
-    let (is_unlocked, expires_at_ms, single_use) = match unlocked.get(&path) {
-        Some(vault) if !vault.is_expired(now_ms) => (true, vault.expires_at_ms, vault.single_use),
+    let (is_unlocked, expires_at_ms, single_use, single_use_scoped) = match unlocked.get(&path) {
+        Some(vault) if !vault.is_expired(now_ms) => (
+            true,
+            vault.expires_at_ms,
+            vault.single_use,
+            vault.single_use || vault.relock_when_claims_empty || vault.held_by.is_some(),
+        ),
         Some(vault) => {
             let expired_at_ms = vault.expires_at_ms.unwrap_or(now_ms);
             unlocked.remove(&path);
             record_vault_locked(&path, VaultLockReason::TtlExpired { expired_at_ms });
-            (false, None, false)
+            (false, None, false, false)
         }
-        None => (false, None, false),
+        None => (false, None, false, false),
     };
-    Ok(CharioxVaultUnlockStatus {
-        awaiting_passphrase: !path.exists(),
-        path,
-        unlocked: is_unlocked,
-        expires_at_ms,
-        single_use,
-    })
+    Ok((
+        CharioxVaultUnlockStatus {
+            awaiting_passphrase: !path.exists(),
+            path,
+            unlocked: is_unlocked,
+            expires_at_ms,
+            single_use,
+        },
+        single_use_scoped,
+    ))
+}
+
+pub fn chariox_encrypted_vault_status(
+    path: impl AsRef<Path>,
+) -> Result<CharioxVaultUnlockStatus, DaemonError> {
+    chariox_encrypted_vault_unlock_snapshot(path).map(|(status, _)| status)
 }
 
 /// The live unlocks as bytes for a hot reload to carry into the next program
@@ -1068,6 +1095,9 @@ pub(crate) fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
         ));
     }
     let count = adopted.len();
+    let mut unlocked = unlocked_vaults()
+        .lock()
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
     for (path, vault) in &adopted {
         clear_vault_lock_reason(path);
         crate::logging::info_with_fields(
@@ -1081,18 +1111,15 @@ pub(crate) fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
             }),
         );
     }
-    unlocked_vaults()
-        .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .extend(adopted);
+    unlocked.extend(adopted);
     Ok(count)
 }
 
 pub fn clear_all_chariox_encrypted_vault_unlocks() -> Result<(), DaemonError> {
-    unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .clear();
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    unlocked.clear();
     if let Ok(mut reasons) = vault_lock_reasons().lock() {
         reasons.clear();
     }
@@ -2078,10 +2105,34 @@ fn remember_transferred_vault_key(
     path: PathBuf,
     key: Zeroizing<[u8; KEY_LEN]>,
 ) -> Result<(), DaemonError> {
-    unlocked_vaults()
+    install_direct_unlocked_vault(path, key, None, false)
+}
+
+pub(super) fn install_direct_unlocked_vault(
+    path: PathBuf,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    expires_at_ms: Option<u64>,
+    single_use: bool,
+) -> Result<(), DaemonError> {
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(path, UnlockedVault::new(key, None, false));
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    let was_unlocked = unlocked
+        .get(&path)
+        .is_some_and(|vault| !vault.is_expired(now_ms));
+    clear_vault_lock_reason(&path);
+    crate::logging::info_with_fields(
+        "credential_vault",
+        "Chariox vault unlocked",
+        serde_json::json!({
+            "transition": if was_unlocked { "extended" } else { "unlocked" },
+            "path": path.display().to_string(),
+            "expires_at_ms": expires_at_ms,
+            "single_use": single_use,
+        }),
+    );
+    unlocked.insert(path, UnlockedVault::new(key, expires_at_ms, single_use));
     Ok(())
 }
 
