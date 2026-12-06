@@ -85,6 +85,7 @@ pub(crate) mod room_setup;
 pub(crate) mod skill_reset;
 mod skill_reset_startup;
 pub(crate) mod storage_full;
+pub(crate) mod storage_maintenance;
 mod sync_timing;
 pub(crate) mod worker_prompt_receipts;
 pub(crate) mod worker_steer_receipts;
@@ -271,6 +272,7 @@ enum DurableWriterRequest {
     AppBinding(Box<app_bindings::AppBindingRequest>),
     AppAutomation(Box<app_automations::AppAutomationRequest>),
     AgentLifecycle(Box<agent_lifecycle::Request>),
+    StorageMaintenance(Box<storage_maintenance::StorageMaintenanceRequest>),
     WorkflowNotification(Box<workflow_notifications::NotificationRequest>),
     WorkflowGate(Box<workflow_gate::Request>),
     AppActivation(Box<app_activation::AppActivationRequest>),
@@ -1571,44 +1573,7 @@ impl DurableKernelStateStore {
                 operation: "durable_state.configure_incremental_reclaim",
                 message: error.to_string(),
             })?;
-        let auto_vacuum = connection
-            .query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_incremental_reclaim_mode",
-                message: error.to_string(),
-            })?;
-        let free_pages_before = connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_free_pages",
-                message: error.to_string(),
-            })?
-            .max(0) as u64;
-        if auto_vacuum != 2 || free_pages_before == 0 || max_pages == 0 {
-            return Ok(DurableIncrementalReclaimOutcome {
-                supported: auto_vacuum == 2,
-                free_pages_before,
-                free_pages_after: free_pages_before,
-            });
-        }
-        connection
-            .execute_batch(&format!("PRAGMA incremental_vacuum({max_pages});"))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.incremental_reclaim",
-                message: error.to_string(),
-            })?;
-        let free_pages_after = connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_reclaimed_free_pages",
-                message: error.to_string(),
-            })?
-            .max(0) as u64;
-        Ok(DurableIncrementalReclaimOutcome {
-            supported: true,
-            free_pages_before,
-            free_pages_after,
-        })
+        reclaim_unused_pages_on_connection(&connection, max_pages)
     }
 
     pub(crate) fn writer_health_snapshot(&self) -> DurableWriterHealthSnapshot {
@@ -1637,6 +1602,68 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })
     }
+}
+
+fn reclaim_unused_pages_on_connection(
+    connection: &Connection,
+    max_pages: u32,
+) -> Result<DurableIncrementalReclaimOutcome, DaemonError> {
+    let auto_vacuum = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_incremental_reclaim_mode",
+            message: error.to_string(),
+        })?;
+    let free_pages_before = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_free_pages",
+            message: error.to_string(),
+        })?
+        .max(0) as u64;
+    if auto_vacuum != 2 || free_pages_before == 0 || max_pages == 0 {
+        return Ok(DurableIncrementalReclaimOutcome {
+            supported: auto_vacuum == 2,
+            free_pages_before,
+            free_pages_after: free_pages_before,
+        });
+    }
+    // PRAGMA incremental_vacuum(N) yields one row per reclaimed page; stepping
+    // once via execute_batch would reclaim at most a single page.
+    {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?;
+        while rows
+            .next()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?
+            .is_some()
+        {}
+    }
+    let free_pages_after = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_reclaimed_free_pages",
+            message: error.to_string(),
+        })?
+        .max(0) as u64;
+    Ok(DurableIncrementalReclaimOutcome {
+        supported: true,
+        free_pages_before,
+        free_pages_after,
+    })
 }
 
 impl DurableStateWriter {
@@ -1975,6 +2002,10 @@ fn run_durable_writer_with(
                     health.stopped_uncertain.store(true, Ordering::Release);
                     break;
                 }
+                continue;
+            }
+            DurableWriterRequest::StorageMaintenance(request) => {
+                storage_maintenance::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::WorkflowNotification(request) => {
