@@ -671,6 +671,7 @@ fn row534_subscription_agent_and_account_summary_report_percent_burn_rate_and_to
                 "p1",
                 "r1",
                 "claude",
+                crate::session::DEFAULT_LOCAL_USER_ID,
                 Some(&profile.profile_id),
                 t0 + 10 * 60_000,
                 &[ModelTurnUsage {
@@ -754,6 +755,7 @@ fn row534_credit_agent_reports_currency_cost_and_token_rate() {
                 "p1",
                 "r1",
                 "codex",
+                crate::session::DEFAULT_LOCAL_USER_ID,
                 Some("api-key-profile"),
                 now.saturating_sub(15 * 60_000),
                 &[ModelTurnUsage {
@@ -950,6 +952,7 @@ fn row534_idle_default_account_agent_retains_subscription_unit_kind() {
                 "p1",
                 "r1",
                 "claude",
+                crate::session::DEFAULT_LOCAL_USER_ID,
                 Some(&default_profile.profile_id),
                 t0 + 10 * 60_000,
                 &[ModelTurnUsage {
@@ -1148,6 +1151,7 @@ fn row536_three_active_agents_provider_usage_snapshot_lists_top_agents_with_labe
                     "p1",
                     "r1",
                     "claude",
+                    crate::session::DEFAULT_LOCAL_USER_ID,
                     Some(&profile.profile_id),
                     t0 + 10 * 60_000,
                     &[ModelTurnUsage {
@@ -1192,4 +1196,235 @@ fn row536_three_active_agents_provider_usage_snapshot_lists_top_agents_with_labe
     assert_eq!(top_agents[2]["share_percent"], 20.0);
     assert_eq!(top_agents[2]["window_percent"], 6.0);
     let _ = sessions;
+}
+
+#[test]
+fn row536_account_usage_turns_and_labels_are_scoped_by_owner_user_id() {
+    use crate::account_profile::ProviderAccountAuthState;
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("usage-row536-owner-scope");
+    let harness = LocalRouterTestHarness::new();
+    let now = crate::session::unix_epoch_ms();
+    let mut req = worktree.session_request();
+    req.alias = Some("owner-room".into());
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(req))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness
+        .dispatch(LocalDaemonRequest::AliasAgent(
+            crate::local::AliasAgentRequest {
+                session_id: session.id().into(),
+                agent_id: agent.id().into(),
+                alias: "OwnerAgent".into(),
+            },
+        ))
+        .unwrap();
+
+    let (own_profile_id, other_profile_id) = harness.with_app_mut(|app| {
+        let registry = app.provider_account_profile_registry();
+        let own_profile = registry
+            .create_managed(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                "OwnerShared",
+            )
+            .unwrap();
+        let other_profile = registry
+            .create_managed("other-owner-user", "codex", "OtherShared")
+            .unwrap();
+        for (owner, pid, email) in [
+            (
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                own_profile.profile_id.as_str(),
+                "owner@example.test",
+            ),
+            (
+                "other-owner-user",
+                other_profile.profile_id.as_str(),
+                "other@example.test",
+            ),
+        ] {
+            registry
+                .update_observation(
+                    owner,
+                    "codex",
+                    pid,
+                    ProviderAccountAuthState::Authenticated,
+                    Some(email.into()),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let store = app.operational_history_store();
+        // Both owners write turns under the exact same (provider, profile_id = own_profile.profile_id).
+        store
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p-owner",
+                "r-owner",
+                "codex",
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                Some(&own_profile.profile_id),
+                now.saturating_sub(10 * 60_000),
+                &[ModelTurnUsage {
+                    model: "gpt-6.2-sol".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 10_000,
+                        output_tokens: 2_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        store
+            .save_model_usage_with_account(
+                "other-owner-session",
+                "other-owner-agent",
+                "p-other",
+                "r-other",
+                "codex",
+                "other-owner-user",
+                Some(&own_profile.profile_id),
+                now.saturating_sub(5 * 60_000),
+                &[ModelTurnUsage {
+                    model: "gpt-6.2-sol".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 90_000,
+                        output_tokens: 10_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+
+        let owner_turns = store
+            .account_usage_turn_records(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &own_profile.profile_id,
+                None,
+            )
+            .unwrap();
+        let other_turns = store
+            .account_usage_turn_records("other-owner-user", "codex", &own_profile.profile_id, None)
+            .unwrap();
+        assert_eq!(owner_turns.len(), 1);
+        assert_eq!(owner_turns[0].session_id, session.id());
+        assert_eq!(other_turns.len(), 1);
+        assert_eq!(other_turns[0].session_id, "other-owner-session");
+
+        // Seed turns under other_profile_id for other-owner-user, including one referencing
+        // DEFAULT_LOCAL_USER_ID's session/agent IDs, to verify usage_agent_and_session_labels
+        // refuses cross-owner labels end-to-end.
+        store
+            .save_model_usage_with_account(
+                "other-owner-session",
+                "other-owner-agent",
+                "p-other-2",
+                "r-other-2",
+                "codex",
+                "other-owner-user",
+                Some(&other_profile.profile_id),
+                now.saturating_sub(4 * 60_000),
+                &[ModelTurnUsage {
+                    model: "gpt-6.2-sol".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 40_000,
+                        output_tokens: 4_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        store
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p-cross",
+                "r-cross",
+                "codex",
+                "other-owner-user",
+                Some(&other_profile.profile_id),
+                now.saturating_sub(3 * 60_000),
+                &[ModelTurnUsage {
+                    model: "gpt-6.2-sol".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 5_000,
+                        output_tokens: 1_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        (own_profile.profile_id, other_profile.profile_id)
+    });
+
+    // End-to-end GetProviderUsageSnapshot as default owner sees only owner-room / OwnerAgent
+    // (foreign owner's turn on the same profile_id is excluded).
+    let own_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let own_codex = own_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider"] == "codex" && item["profile_id"] == own_profile_id)
+        .unwrap();
+    let own_top = own_codex["summary"]["top_agents"].as_array().unwrap();
+    assert_eq!(
+        own_top.len(),
+        1,
+        "foreign owner turns must not leak into owner's summary"
+    );
+    assert_eq!(own_top[0]["session_alias"], "owner-room");
+    assert_eq!(own_top[0]["agent_label"], "OwnerAgent");
+
+    // End-to-end GetProviderUsageSnapshot as other-owner-user never sees default owner's labels.
+    let other_resp = serde_json::to_value(
+        harness
+            .dispatch_as_user(
+                "other-owner-user",
+                LocalDaemonRequest::GetProviderUsageSnapshot(
+                    crate::local::GetProviderUsageSnapshotRequest {},
+                ),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let other_codex = other_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider"] == "codex" && item["profile_id"] == other_profile_id)
+        .unwrap();
+    let other_top = other_codex["summary"]["top_agents"].as_array().unwrap();
+    assert_eq!(other_top.len(), 2);
+    for entry in other_top {
+        assert!(
+            entry.get("session_alias").is_none() || entry["session_alias"].is_null(),
+            "cross-owner session alias must not leak: {entry}"
+        );
+        assert!(
+            entry.get("agent_label").is_none() || entry["agent_label"].is_null(),
+            "cross-owner agent label must not leak: {entry}"
+        );
+    }
 }

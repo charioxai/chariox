@@ -1661,20 +1661,23 @@ impl KernelRuntimeState {
 
     pub(crate) fn usage_agent_and_session_labels(
         &self,
+        owner_user_id: &str,
         session_id: &str,
         agent_id: &str,
     ) -> (Option<String>, Option<String>) {
-        let session_alias = self
-            .owned
-            .session_store
-            .get_session(session_id)
-            .ok()
-            .and_then(|session| session.alias().map(str::to_string));
+        let Ok(session) = self.owned.session_store.get_session(session_id) else {
+            return (None, None);
+        };
+        if self.provider_account_authority_owner_user_id(session.owner_user_id()) != owner_user_id {
+            return (None, None);
+        }
+        let session_alias = session.alias().map(str::to_string);
         let agent_label = self
             .owned
             .agent_store
             .get_agent(agent_id)
             .ok()
+            .filter(|agent| agent.session_id() == session_id)
             .map(|agent| {
                 agent
                     .alias()

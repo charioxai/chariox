@@ -182,6 +182,7 @@ async fn row534_agent_reads_own_and_peer_usage_through_room_command_body() {
             "p-s",
             "r-s",
             "codex",
+            crate::session::DEFAULT_LOCAL_USER_ID,
             Some("api-key"),
             now.saturating_sub(10 * 60_000),
             &[crate::provider::ModelTurnUsage {

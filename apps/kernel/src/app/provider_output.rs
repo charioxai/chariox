@@ -818,6 +818,11 @@ impl<'a> ProviderOutputPumpContext<'a> {
                 if let Some(prompt) = prompt.filter(|prompt| {
                     prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
                 }) {
+                    let account_owner_user_id =
+                        crate::account_profile::provider_account_authority_owner_user_id(
+                            &self.app.config,
+                            projected_provider_run.owner_user_id(),
+                        );
                     if let Err(error) = self
                         .app
                         .operational_history_store()
@@ -827,6 +832,7 @@ impl<'a> ProviderOutputPumpContext<'a> {
                             prompt.id(),
                             provider_run_id,
                             projected_provider_run.adapter_key(),
+                            &account_owner_user_id,
                             Some(projected_provider_run.account_profile()),
                             crate::session::unix_epoch_ms(),
                             &poll_result.model_usage,

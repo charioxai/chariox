@@ -45,3 +45,27 @@ fn usage_snapshot_row534_contract_roundtrips_consumption_and_account_summary() {
         assert!(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION >= 460);
     };
 }
+
+#[test]
+fn usage_snapshot_row536_contract_roundtrips_top_agents() {
+    let bytes = include_bytes!("usage-snapshot-row536.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "0fd672894c49c89ac02f8cc51d3b0a1b1724f00a8df32eedb551302486897d5d"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    for request in fixture["requests"].as_array().unwrap() {
+        let decoded: LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *request);
+    }
+    for response in fixture["responses"].as_array().unwrap() {
+        let decoded: LocalDaemonResponse = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *response);
+    }
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1025);
+    };
+    const {
+        assert!(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION >= 460);
+    };
+}

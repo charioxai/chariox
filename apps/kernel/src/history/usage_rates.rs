@@ -268,23 +268,24 @@ fn samples_in_window(
     points
 }
 
-/// Attributes subscription window percentage points to `(session_id, agent_id)` across
-/// observed provider meter samples and returns `(total_window_pct, recent_hour_window_pct)`.
-fn attribute_subscription_percent_raw(
-    session_id: &str,
-    agent_id: &str,
+/// Attributes uncapped subscription window percentage points across all agents in the current
+/// meter window in a single pass, returning `(total_window_pct, recent_hour_window_pct)` per
+/// `(session_id, agent_id)`. Callers apply the account-level cap (`meter.used_percent`) so
+/// multi-agent totals never exceed the account meter and relative shares are never skewed by
+/// premature per-agent clamping.
+fn attribute_subscription_percents_all(
     meter: &ProviderAccountUsageMeter,
     account_turns: &[UsageTurnRecord],
     samples: &[AccountMeterSample],
     now_ms: u64,
-) -> (Option<f64>, Option<f64>) {
+) -> Option<BTreeMap<(String, String), (f64, f64)>> {
     let (window_start_ms, window_end_ms) = current_window_bounds(meter, now_ms);
     let points = samples_in_window(meter, samples, window_start_ms, window_end_ms);
     if points.len() < 2 {
         if meter.used_percent.is_some_and(|pct| pct <= 0.0) {
-            return (Some(0.0), Some(0.0));
+            return Some(BTreeMap::new());
         }
-        return (None, None);
+        return None;
     }
     let window_turns: Vec<&UsageTurnRecord> = account_turns
         .iter()
@@ -292,13 +293,12 @@ fn attribute_subscription_percent_raw(
             turn.recorded_at_ms >= window_start_ms && turn.recorded_at_ms <= window_end_ms
         })
         .collect();
+    let mut per_agent: BTreeMap<(String, String), (f64, f64)> = BTreeMap::new();
     if window_turns.is_empty() {
-        return (Some(0.0), Some(0.0));
+        return Some(per_agent);
     }
 
     let recent_start_ms = now_ms.saturating_sub(RATE_WINDOW_MS);
-    let mut total_agent_pct = 0.0f64;
-    let mut recent_agent_pct = 0.0f64;
     let mut observed_pct_sum = 0.0f64;
     let mut observed_weight_sum = 0.0f64;
 
@@ -314,12 +314,13 @@ fn attribute_subscription_percent_raw(
         observed_pct_sum += delta_pct;
         observed_weight_sum += weight_total as f64;
         for (turn, weight) in slice.iter().zip(weights.iter()) {
-            if turn.session_id == session_id && turn.agent_id == agent_id {
-                let share = delta_pct * (*weight as f64) / (weight_total as f64);
-                total_agent_pct += share;
-                if turn.recorded_at_ms >= recent_start_ms {
-                    recent_agent_pct += share;
-                }
+            let share = delta_pct * (*weight as f64) / (weight_total as f64);
+            let entry = per_agent
+                .entry((turn.session_id.clone(), turn.agent_id.clone()))
+                .or_insert((0.0, 0.0));
+            entry.0 += share;
+            if turn.recorded_at_ms >= recent_start_ms {
+                entry.1 += share;
             }
         }
     };
@@ -352,21 +353,19 @@ fn attribute_subscription_percent_raw(
             let pct_per_weight = observed_pct_sum / observed_weight_sum;
             let weights = turn_weights(&trailing);
             for (turn, weight) in trailing.iter().zip(weights.iter()) {
-                if turn.session_id == session_id && turn.agent_id == agent_id {
-                    let est = (*weight as f64) * pct_per_weight;
-                    total_agent_pct += est;
-                    if turn.recorded_at_ms >= recent_start_ms {
-                        recent_agent_pct += est;
-                    }
+                let est = (*weight as f64) * pct_per_weight;
+                let entry = per_agent
+                    .entry((turn.session_id.clone(), turn.agent_id.clone()))
+                    .or_insert((0.0, 0.0));
+                entry.0 += est;
+                if turn.recorded_at_ms >= recent_start_ms {
+                    entry.1 += est;
                 }
             }
         }
     }
 
-    let cap = meter.used_percent.unwrap_or(100.0).clamp(0.0, 100.0);
-    let capped_total = total_agent_pct.clamp(0.0, cap);
-    let capped_recent = recent_agent_pct.clamp(0.0, capped_total);
-    (Some(capped_total), Some(capped_recent))
+    Some(per_agent)
 }
 
 fn attribute_subscription_percent(
@@ -377,15 +376,25 @@ fn attribute_subscription_percent(
     samples: &[AccountMeterSample],
     now_ms: u64,
 ) -> (Option<f64>, Option<f64>) {
-    let (total, recent) = attribute_subscription_percent_raw(
-        session_id,
-        agent_id,
-        meter,
-        account_turns,
-        samples,
-        now_ms,
-    );
-    (total.map(round2), recent)
+    let Some(per_agent) =
+        attribute_subscription_percents_all(meter, account_turns, samples, now_ms)
+    else {
+        return (None, None);
+    };
+    let cap = meter.used_percent.unwrap_or(100.0).clamp(0.0, 100.0);
+    let total_raw: f64 = per_agent.values().map(|(total, _)| total.max(0.0)).sum();
+    let scale = if total_raw > cap && total_raw > 0.0 {
+        cap / total_raw
+    } else {
+        1.0
+    };
+    let (raw_total, raw_recent) = per_agent
+        .get(&(session_id.to_owned(), agent_id.to_owned()))
+        .copied()
+        .unwrap_or((0.0, 0.0));
+    let capped_total = (raw_total.max(0.0) * scale).clamp(0.0, cap);
+    let capped_recent = (raw_recent.max(0.0) * scale).clamp(0.0, capped_total);
+    (Some(round2(capped_total)), Some(capped_recent))
 }
 
 fn compute_account_top_agents_subscription(
@@ -407,6 +416,7 @@ fn compute_account_top_agents_subscription(
     if by_agent.is_empty() {
         return Vec::new();
     }
+    let attributed = attribute_subscription_percents_all(meter, account_turns, samples, now_ms);
     struct Candidate {
         session_id: String,
         agent_id: String,
@@ -417,19 +427,15 @@ fn compute_account_top_agents_subscription(
     let mut candidates: Vec<Candidate> = by_agent
         .into_iter()
         .map(|((session_id, agent_id), turns)| {
-            let (raw_window_pct, _) = attribute_subscription_percent_raw(
-                &session_id,
-                &agent_id,
-                meter,
-                account_turns,
-                samples,
-                now_ms,
-            );
+            let raw_window_pct = attributed
+                .as_ref()
+                .and_then(|map| map.get(&(session_id.clone(), agent_id.clone())))
+                .map_or(0.0, |(total, _)| total.max(0.0));
             let (total_tokens, tokens_per_hour) = token_totals_and_rate(&turns, None, now_ms);
             Candidate {
                 session_id,
                 agent_id,
-                raw_window_pct: raw_window_pct.unwrap_or(0.0).max(0.0),
+                raw_window_pct,
                 total_tokens,
                 tokens_per_hour,
             }
@@ -437,6 +443,7 @@ fn compute_account_top_agents_subscription(
         .collect();
 
     let raw_pct_sum: f64 = candidates.iter().map(|c| c.raw_window_pct).sum();
+    let cap = meter.used_percent.unwrap_or(100.0).clamp(0.0, 100.0);
     candidates.sort_by(|a, b| {
         b.raw_window_pct
             .partial_cmp(&a.raw_window_pct)
@@ -456,7 +463,7 @@ fn compute_account_top_agents_subscription(
     };
     let share_percents = round2_to_target(&raw_weights, 100.0);
     let window_percents = if raw_pct_sum > 0.0 {
-        round2_to_target(&raw_weights, round2(raw_pct_sum))
+        round2_to_target(&raw_weights, round2(raw_pct_sum.min(cap)))
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>()
@@ -1075,6 +1082,75 @@ mod tests {
                 .map(|a| a.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["agent-a", "agent-b", "agent-c"]
+        );
+    }
+
+    #[test]
+    fn row536_trailing_turns_after_latest_meter_sample_cap_total_window_percent_and_preserve_shares(
+    ) {
+        let t0 = 1_700_000_000_000u64;
+        let t1 = t0 + 10 * 60_000;
+        let now = t1 + 4 * 60_000;
+        let resets = t0 + 5 * 3_600_000;
+        let usage = sub_usage(40.0, t1, resets);
+        let samples = vec![
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: t0,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(0.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: t1,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(40.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+        ];
+        // Three agents each ran 10k tokens during [t0, t1] (meter 0% -> 40%), then heavy trailing
+        // turns after t1 before the next 5-minute meter refresh (agent-heavy ran 5x more trailing
+        // tokens than the others).
+        let turns = vec![
+            turn("agent-heavy", t0 + 2 * 60_000, 10_000, 0, Some(10_000_000)),
+            turn("agent-mid", t0 + 4 * 60_000, 10_000, 0, Some(10_000_000)),
+            turn("agent-low", t0 + 6 * 60_000, 10_000, 0, Some(10_000_000)),
+            turn("agent-heavy", t1 + 60_000, 50_000, 0, Some(50_000_000)),
+            turn("agent-mid", t1 + 2 * 60_000, 20_000, 0, Some(20_000_000)),
+            turn("agent-low", t1 + 3 * 60_000, 10_000, 0, Some(10_000_000)),
+        ];
+        let account = compute_account_summary(&usage, &turns, &samples, now).unwrap();
+        assert_eq!(account.used_percent, Some(40.0));
+        let window_sum: f64 = account
+            .top_agents
+            .iter()
+            .map(|a| a.window_percent.unwrap())
+            .sum();
+        let share_sum: f64 = account.top_agents.iter().map(|a| a.share_percent).sum();
+        assert_eq!(
+            round2(window_sum),
+            40.0,
+            "sum of top_agents.window_percent must never exceed account.used_percent"
+        );
+        assert_eq!(round2(share_sum), 100.0);
+        // Uncapped work ratios are 60 : 30 : 20 -> 54.55% : 27.27% : 18.18% (not skewed by clamping!).
+        assert_eq!(account.top_agents[0].agent_id, "agent-heavy");
+        assert!(
+            account.top_agents[0].share_percent > 54.0
+                && account.top_agents[0].share_percent < 55.0,
+            "heavy agent must keep its true ~54.55% share, got {}",
+            account.top_agents[0].share_percent
+        );
+        assert!(
+            account.top_agents[1].share_percent > 27.0
+                && account.top_agents[1].share_percent < 28.0,
+            "mid agent must keep its true ~27.27% share, got {}",
+            account.top_agents[1].share_percent
         );
     }
 }

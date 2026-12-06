@@ -33,6 +33,8 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
         &[
             "ProviderUsageAccount",
             "AccountUsageSummary",
+            "AccountAgentUsageShare",
+            "top_agents",
             "AgentUsageSnapshot",
             "AgentConsumptionSummary",
             "used_tokens",
@@ -42,7 +44,10 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
     );
     assert_file_contains(
         "apps/kernel/src/local/api/tests/protocol_shapes/usage_snapshot.rs",
-        &["usage_snapshot_770_contract_roundtrips_without_private_profiles"],
+        &[
+            "usage_snapshot_770_contract_roundtrips_without_private_profiles",
+            "usage_snapshot_row536_contract_roundtrips_top_agents",
+        ],
         &mut failures,
     );
     assert_file_contains(

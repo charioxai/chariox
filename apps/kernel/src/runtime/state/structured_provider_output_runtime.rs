@@ -653,6 +653,11 @@ impl KernelRuntimeState {
                 })
             {
                 let recorded_at_ms = crate::session::unix_epoch_ms();
+                let account_owner_user_id =
+                    crate::account_profile::provider_account_authority_owner_user_id(
+                        &owned.config_projection.snapshot(),
+                        provider_run.owner_user_id(),
+                    );
                 let account_profile = Some(projected_provider_run.account_profile());
                 let recorded = if provider_run.adapter_key() == "claude" {
                     owned
@@ -665,6 +670,7 @@ impl KernelRuntimeState {
                             projected_provider_run
                                 .provider_session_id()
                                 .unwrap_or(provider_run_id),
+                            &account_owner_user_id,
                             account_profile,
                             recorded_at_ms,
                             &poll_result.model_usage,
@@ -678,6 +684,7 @@ impl KernelRuntimeState {
                             prompt.id(),
                             provider_run_id,
                             provider_run.adapter_key(),
+                            &account_owner_user_id,
                             account_profile,
                             recorded_at_ms,
                             &poll_result.model_usage,

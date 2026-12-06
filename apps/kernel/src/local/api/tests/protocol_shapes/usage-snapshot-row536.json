@@ -1,0 +1,63 @@
+{
+  "local_protocol": 1025,
+  "peer_protocol": 460,
+  "requests": [
+    {
+      "GetProviderUsageSnapshot": {}
+    }
+  ],
+  "responses": [
+    {
+      "ProviderUsageSnapshot": {
+        "accounts": [
+          {
+            "account_id": "opaque-account-id",
+            "auth_state": "authenticated",
+            "services": [],
+            "provider": "claude",
+            "profile_id": "work",
+            "label": "Work",
+            "identity_summary": "work@example.test",
+            "usage": {
+              "profile_id": "work",
+              "provider": "claude",
+              "availability": "available",
+              "source": "claude.native_usage"
+            },
+            "summary": {
+              "unit_kind": "subscription",
+              "meter_id": "session_5h",
+              "meter_label": "5-hour window",
+              "used_percent": 30.0,
+              "percent_per_hour": 12.0,
+              "total_tokens": 60000,
+              "tokens_per_hour": 120000,
+              "rate_window_secs": 3600,
+              "top_agents": [
+                {
+                  "session_id": "room-1",
+                  "session_alias": "roomtop",
+                  "agent_id": "agent-1",
+                  "agent_label": "Planner",
+                  "share_percent": 50.0,
+                  "window_percent": 15.0,
+                  "total_tokens": 30000,
+                  "tokens_per_hour": 60000
+                },
+                {
+                  "session_id": "room-2",
+                  "agent_id": "agent-2",
+                  "share_percent": 50.0,
+                  "window_percent": 15.0,
+                  "spend_nanodollars": "250000000",
+                  "total_tokens": 30000,
+                  "tokens_per_hour": 60000
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

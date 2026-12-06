@@ -134,7 +134,12 @@ impl KernelRuntimeState {
                 (
                     self.owned
                         .operational_history_store
-                        .account_usage_turn_records(agent.provider(), pid, Some(window_start_ms))
+                        .account_usage_turn_records(
+                            &owner_user_id,
+                            agent.provider(),
+                            pid,
+                            Some(window_start_ms),
+                        )
                         .unwrap_or_default(),
                     self.owned
                         .operational_history_store

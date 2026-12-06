@@ -28,6 +28,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 cache_write_input_tokens INTEGER NOT NULL,
                 account_profile TEXT,
                 recorded_at_ms INTEGER NOT NULL DEFAULT 0,
+                owner_user_id TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (session_id, agent_id, prompt_id, run_id, model)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS history_claude_model_totals (
@@ -89,10 +90,18 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
             )
             .map_err(|error| operational_history_error("add recorded_at_ms column", error))?;
     }
+    if !columns.iter().any(|name| name == "owner_user_id") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|error| operational_history_error("add owner_user_id column", error))?;
+    }
     connection
         .execute(
-            "CREATE INDEX IF NOT EXISTS idx_history_model_usage_account_time
-             ON history_model_usage (provider, account_profile, recorded_at_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_history_model_usage_owner_account_time
+             ON history_model_usage (owner_user_id, provider, account_profile, recorded_at_ms)",
             [],
         )
         .map_err(|error| operational_history_error("index model usage by account", error))?;
@@ -226,6 +235,7 @@ impl OperationalHistoryStore {
             prompt_id,
             run_id,
             provider,
+            "",
             None,
             crate::session::unix_epoch_ms(),
             usage,
@@ -240,6 +250,7 @@ impl OperationalHistoryStore {
         prompt_id: &str,
         run_id: &str,
         provider: &str,
+        owner_user_id: &str,
         account_profile: Option<&str>,
         recorded_at_ms: u64,
         usage: &[ModelTurnUsage],
@@ -249,6 +260,7 @@ impl OperationalHistoryStore {
             agent_id,
             prompt_id,
             run_id,
+            owner_user_id,
             account_profile,
             recorded_at_ms,
             ModelUsageReport::Prompt { provider, usage },
@@ -270,6 +282,7 @@ impl OperationalHistoryStore {
             prompt_id,
             run_id,
             provider_session_id,
+            "",
             None,
             crate::session::unix_epoch_ms(),
             totals,
@@ -284,6 +297,7 @@ impl OperationalHistoryStore {
         prompt_id: &str,
         run_id: &str,
         provider_session_id: &str,
+        owner_user_id: &str,
         account_profile: Option<&str>,
         recorded_at_ms: u64,
         totals: &[ModelTurnUsage],
@@ -293,6 +307,7 @@ impl OperationalHistoryStore {
             agent_id,
             prompt_id,
             run_id,
+            owner_user_id,
             account_profile,
             recorded_at_ms,
             ModelUsageReport::ClaudeSession {
@@ -309,6 +324,7 @@ impl OperationalHistoryStore {
         agent_id: &str,
         prompt_id: &str,
         run_id: &str,
+        owner_user_id: &str,
         account_profile: Option<&str>,
         recorded_at_ms: u64,
         report: ModelUsageReport<'_>,
@@ -367,15 +383,16 @@ impl OperationalHistoryStore {
                     "INSERT INTO history_model_usage (
                          session_id, agent_id, prompt_id, run_id, provider, model,
                          input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
-                         account_profile, recorded_at_ms
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                         account_profile, recorded_at_ms, owner_user_id
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                      ON CONFLICT (session_id, agent_id, prompt_id, run_id, model) DO UPDATE SET
                          input_tokens = excluded.input_tokens,
                          output_tokens = excluded.output_tokens,
                          cached_input_tokens = excluded.cached_input_tokens,
                          cache_write_input_tokens = excluded.cache_write_input_tokens,
                          account_profile = COALESCE(excluded.account_profile, account_profile),
-                         recorded_at_ms = CASE WHEN recorded_at_ms = 0 THEN excluded.recorded_at_ms ELSE recorded_at_ms END
+                         recorded_at_ms = CASE WHEN recorded_at_ms = 0 THEN excluded.recorded_at_ms ELSE recorded_at_ms END,
+                         owner_user_id = CASE WHEN owner_user_id = '' THEN excluded.owner_user_id ELSE owner_user_id END
                      WHERE excluded.input_tokens >= input_tokens
                        AND excluded.output_tokens >= output_tokens
                        AND excluded.cached_input_tokens >= cached_input_tokens
@@ -397,6 +414,7 @@ impl OperationalHistoryStore {
                         count(tokens.cache_write_input_tokens)?,
                         account_profile,
                         count(recorded_at_ms)?,
+                        owner_user_id,
                     ],
                 )
                 .map_err(|error| operational_history_error("record model usage", error))?;
@@ -567,6 +585,7 @@ impl OperationalHistoryStore {
 
     pub(crate) fn account_usage_turn_records(
         &self,
+        owner_user_id: &str,
         provider: &str,
         account_profile: &str,
         since_ms: Option<u64>,
@@ -584,21 +603,26 @@ impl OperationalHistoryStore {
                     "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
                             input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
                      FROM history_model_usage
-                     WHERE provider = ?1 AND account_profile = ?2 AND recorded_at_ms >= ?3
+                     WHERE owner_user_id = ?1 AND provider = ?2 AND account_profile = ?3 AND recorded_at_ms >= ?4
                      ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
                 )?;
-                let rows =
-                    query.query_map(params![provider, account_profile, since], read_turn_record)?;
+                let rows = query.query_map(
+                    params![owner_user_id, provider, account_profile, since],
+                    read_turn_record,
+                )?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             } else {
                 let mut query = connection.prepare_cached(
                     "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
                             input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
                      FROM history_model_usage
-                     WHERE provider = ?1 AND account_profile = ?2
+                     WHERE owner_user_id = ?1 AND provider = ?2 AND account_profile = ?3
                      ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
                 )?;
-                let rows = query.query_map(params![provider, account_profile], read_turn_record)?;
+                let rows = query.query_map(
+                    params![owner_user_id, provider, account_profile],
+                    read_turn_record,
+                )?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             }
         })();

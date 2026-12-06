@@ -1452,6 +1452,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             prompt.id(),
                             &projected_provider_run_id,
                             adapter,
+                            &owner_user_id,
                             account_profile.as_deref(),
                             completion.completed_at_ms,
                             &completion.model_usage,

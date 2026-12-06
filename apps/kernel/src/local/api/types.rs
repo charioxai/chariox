@@ -715,4 +715,6 @@ pub use workspace::*;
 /// Local 1024 (relay peer unchanged 460, row 534): `AgentUsageSnapshot` carries optional `consumption`
 /// (`AgentConsumptionSummary`: per-agent total & burn rate in subscription window % or credit currency + tokens/h)
 /// and `ProviderUsageAccount` carries optional `summary` (`AccountUsageSummary`: aggregated account usage & burn rate).
+/// Local 1025 (relay peer unchanged 460, row 536): `AccountUsageSummary` carries `top_agents`
+/// (`Vec<AccountAgentUsageShare>`: per-agent usage share, window percent, spend, and burn rate on the account).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;

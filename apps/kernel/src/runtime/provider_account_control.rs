@@ -62,7 +62,12 @@ pub(crate) async fn execute_provider_account_request(
                         },
                     );
                 let turns = history
-                    .account_usage_turn_records(&account.provider, &account.profile_id, since_ms)
+                    .account_usage_turn_records(
+                        &owner_user_id,
+                        &account.provider,
+                        &account.profile_id,
+                        since_ms,
+                    )
                     .unwrap_or_default();
                 let samples = history
                     .account_usage_samples(&owner_user_id, &account.provider, &account.profile_id)
@@ -76,7 +81,11 @@ pub(crate) async fn execute_provider_account_request(
                 if let Some(summary) = account.summary.as_mut() {
                     for entry in &mut summary.top_agents {
                         let (session_alias, agent_label) = runtime_for_checks
-                            .usage_agent_and_session_labels(&entry.session_id, &entry.agent_id);
+                            .usage_agent_and_session_labels(
+                                &owner_user_id,
+                                &entry.session_id,
+                                &entry.agent_id,
+                            );
                         entry.session_alias = session_alias;
                         entry.agent_label = agent_label;
                     }
