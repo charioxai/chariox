@@ -751,4 +751,10 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
+/// Local 1026 (Landing 19): adds user-initiated external file handoff (`OpenAppExternalFiles` ->
+/// `AppExternalFilesOpened`), owner-authenticated permanent folder grant lifecycle
+/// (`ListAppFolderGrants` -> `AppFolderGrantsListed`, `GrantAppFolder` -> `AppFolderGranted`,
+/// `DeclineAppFolderRequest` -> `AppFolderRequestDeclined`, `RevokeAppFolderGrant` ->
+/// `AppFolderGrantRevoked`), typed `installation_id` on `RuntimeInteraction` (including
+/// `app_file_pick`), and structured `folder_request` metadata on kernel-owned folder-request cards.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;

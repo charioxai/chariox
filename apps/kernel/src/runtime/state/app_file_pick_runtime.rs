@@ -7,11 +7,11 @@
 use super::KernelRuntimeState;
 use crate::durable_state::app_file_exports::{FileExport, FileExportCommand, FileExportReply};
 use crate::durable_state::app_file_grants::{
-    FileGrantCommand, FilePick, GrantedFile, MAX_FILES, MAX_FILE_BYTES,
+    FileGrantCommand, FilePick, GrantedFile, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
 };
 use crate::local::{
-    AppRequestErrorCode, GrantAppFileRequest, LocalDaemonResponse, RevokeAppFileGrantsRequest,
-    SaveAppFileExportRequest,
+    AppRequestErrorCode, GrantAppFileRequest, LocalDaemonResponse, OpenAppExternalFilesRequest,
+    RevokeAppFileGrantsRequest, SaveAppFileExportRequest,
 };
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -335,6 +335,95 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeState {
+    /// Protocol 1024: owner-initiated external file handoff (`drop` / `open_with`).
+    /// Validates sanitized basenames + base64 byte budgets, admits copies through the
+    /// durable external-file grant store, and returns opaque grant IDs usable by the App.
+    pub(super) async fn open_app_external_files(
+        &self,
+        owner: String,
+        installation: String,
+        generation: u64,
+        active: bool,
+        visible_in_room: bool,
+        request: OpenAppExternalFilesRequest,
+    ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
+        if !active {
+            return Err(AppRequestErrorCode::NotFound);
+        }
+        if !visible_in_room {
+            return Err(AppRequestErrorCode::Unauthorized);
+        }
+        if let Some(room_id) = request.session_id.as_deref() {
+            let Ok(room) = self.owned.session_store.get_session(room_id) else {
+                return Err(AppRequestErrorCode::Unauthorized);
+            };
+            let room_caller = self.room_member_user_id_in(room.owner_user_id(), &owner);
+            if room.status() == crate::session::SessionStatus::Ended
+                || room.owner_user_id() != room_caller
+            {
+                return Err(AppRequestErrorCode::Unauthorized);
+            }
+        }
+        if request.files.is_empty() || request.files.len() > MAX_FILES {
+            return Err(AppRequestErrorCode::InvalidRequest);
+        }
+        let mut files = Vec::with_capacity(request.files.len());
+        let mut total_bytes = 0usize;
+        for file in request.files {
+            if let Some(mime) = file.mime_type.as_deref() {
+                if mime.is_empty() || mime.len() > 128 || mime.chars().any(char::is_control) {
+                    return Err(AppRequestErrorCode::InvalidRequest);
+                }
+            }
+            if file.contents_base64.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
+                return Err(AppRequestErrorCode::LimitExceeded);
+            }
+            let contents = STANDARD
+                .decode(&file.contents_base64)
+                .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+            if contents.len() > MAX_FILE_BYTES {
+                return Err(AppRequestErrorCode::LimitExceeded);
+            }
+            total_bytes = total_bytes.saturating_add(contents.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err(AppRequestErrorCode::LimitExceeded);
+            }
+            files.push(GrantedFile {
+                name: file.name,
+                contents,
+            });
+        }
+        let _gesture = request.gesture;
+        let store = self.owned.durable_state_store.clone();
+        let inst = installation.clone();
+        let permit = self.app_control().try_admit()?;
+        let pick = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.app_file_grant(FileGrantCommand::OpenExternal {
+                owner,
+                installation: inst,
+                generation,
+                files,
+                now_ms: crate::session::unix_epoch_ms(),
+            })
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
+        .map_err(|code| match code {
+            "INVALID_ARGUMENT" => AppRequestErrorCode::InvalidRequest,
+            "LIMIT_EXCEEDED" => AppRequestErrorCode::LimitExceeded,
+            "NOT_FOUND" => AppRequestErrorCode::NotFound,
+            "CONFLICT" => AppRequestErrorCode::Conflict,
+            _ => AppRequestErrorCode::StorageUnavailable,
+        })?
+        .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        Ok(LocalDaemonResponse::AppExternalFilesOpened {
+            installation_id: installation,
+            operation_id: pick.operation_id,
+            grant_ids: pick.grants,
+        })
+    }
+
     /// The owner ends an installation's file requests and the grants its App
     /// has not imported (all, or one request's). Their prompts close.
     pub(super) async fn revoke_app_file_grants(
@@ -407,6 +496,7 @@ fn pick_interaction(pick: &FilePick) -> RuntimeInteraction {
             RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
         ],
     )
+    .with_installation_id(pick.installation.clone())
 }
 
 fn export_interaction(export: &FileExport) -> RuntimeInteraction {
@@ -430,4 +520,5 @@ fn export_interaction(export: &FileExport) -> RuntimeInteraction {
             RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
         ],
     )
+    .with_installation_id(export.installation.clone())
 }

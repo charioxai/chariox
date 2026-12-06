@@ -451,6 +451,20 @@ impl Broker for MockBroker {
             "host.pick_file" | "host.pick_file_status" => {
                 Ok(json!({ "state": "granted", "grantIds": ["grant-1"] }))
             }
+            "host.pick_folder" => Ok(json!({
+                "operationId": "folder-op-1",
+                "state": "pending",
+                "requestedMode": params["mode"].as_str().unwrap_or("read_only"),
+                "requestedAtMs": 1_800_000_000_000u64
+            })),
+            "host.pick_folder_status" => Ok(json!({
+                "operationId": params["operationId"].as_str().unwrap_or("folder-op-1"),
+                "state": "granted",
+                "grantId": "folder-grant-1",
+                "requestedMode": "read_only",
+                "requestedAtMs": 1_800_000_000_000u64
+            })),
+            "host.pick_folder_cancel" => Ok(json!({})),
             "validation.request" | "validation.status" => {
                 Ok(json!({ "operationId": "val-1", "state": "approved" }))
             }
@@ -863,6 +877,102 @@ export default {
         matches!(res, Outcome::Success(ref s) if s.result == json!({ "blocked": true, "code": "INCOMPATIBLE_CONTRACT" })),
         "expected INCOMPATIBLE_CONTRACT: {res:?}"
     );
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_module_exposes_folder_picker_broker_calls() {
+    let guest = r#"
+import host, { requestFolder, awaitFolder, pickFolder } from 'chariox:app/host@1.0.0';
+
+export default {
+  tools: {
+    exercise_folder_picker: async () => {
+      const pending = await requestFolder({ reason: 'Inspect project', mode: 'read_only' });
+      const resolved = await awaitFolder(pending.operationId, 500);
+      const grantId = await pickFolder({ reason: 'Edit workspace', mode: 'read_write' });
+      return {
+        defaultMatches: typeof host.pickFolder === 'function',
+        pendingState: pending.state,
+        pendingOp: pending.operationId,
+        resolvedState: resolved.state,
+        resolvedGrant: resolved.grantId,
+        pickedGrant: grantId,
+      };
+    },
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "exercise_folder_picker", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.nodefolder",
+        BROKER_CONTRACT_1_0,
+        guest,
+        tools_json,
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    if tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .is_err()
+    {
+        peer.close();
+        let _ = peer_task.join().await;
+        let exit = tokio::task::spawn_blocking(move || process.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "worker.ready timed out; exit={:?}, stdout={}, stderr={}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout_tail),
+            String::from_utf8_lossy(&exit.stderr_tail),
+        );
+    }
+
+    let res = invoke_tool(
+        &peer,
+        "exercise_folder_picker",
+        json!({}),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({
+            "defaultMatches": true,
+            "pendingState": "pending",
+            "pendingOp": "folder-op-1",
+            "resolvedState": "granted",
+            "resolvedGrant": "folder-grant-1",
+            "pickedGrant": "folder-grant-1"
+        })),
+        "unexpected folder picker result: {res:?}"
+    );
+    let seen = broker.calls_seen.lock().unwrap().clone();
+    for expected in ["host.pick_folder", "host.pick_folder_status"] {
+        assert!(
+            seen.iter().any(|m| m == expected),
+            "expected broker call {expected}, saw {seen:?}"
+        );
+    }
 
     peer.close();
     let _ = peer_task.join().await;

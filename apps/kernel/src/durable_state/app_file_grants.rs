@@ -85,6 +85,15 @@ pub(crate) enum FileGrantCommand {
         files: Vec<GrantedFile>,
         now_ms: u64,
     },
+    /// Protocol 1024: owner-initiated user file handoff (drag-drop / Open file / OS Open With).
+    /// Admits sanitized copies directly into `app_file_grants` so the signed App can import them.
+    OpenExternal {
+        owner: String,
+        installation: String,
+        generation: u64,
+        files: Vec<GrantedFile>,
+        now_ms: u64,
+    },
     Decline {
         operation_id: String,
         now_ms: u64,
@@ -457,6 +466,58 @@ fn apply(
                     params![operation_id, (now_ms + GRANT_MS) as i64, now_ms as i64],
                 )
                 .map_err(storage)?;
+            load(&transaction, &operation_id).map_err(storage)?
+        }
+        FileGrantCommand::OpenExternal {
+            owner,
+            installation,
+            generation,
+            files,
+            now_ms,
+        } => {
+            if files.is_empty()
+                || files.len() > MAX_FILES
+                || files.iter().map(|file| file.contents.len()).sum::<usize>() > MAX_TOTAL_BYTES
+                || files
+                    .iter()
+                    .any(|file| !valid_name(&file.name) || file.contents.len() > MAX_FILE_BYTES)
+            {
+                return Err("INVALID_ARGUMENT");
+            }
+            let operation_id = format!("file-open-{:032x}", rand::random::<u128>());
+            let expires_ms = now_ms + GRANT_MS;
+            transaction
+                .execute(
+                    "INSERT INTO app_file_picks VALUES (?1,?2,?3,?4,'[]',1,'granted',?5,?6)",
+                    params![
+                        operation_id,
+                        owner,
+                        installation,
+                        generation as i64,
+                        expires_ms as i64,
+                        now_ms as i64
+                    ],
+                )
+                .map_err(storage)?;
+            for (position, file) in files.iter().enumerate() {
+                transaction
+                    .execute(
+                        "INSERT INTO app_file_grants VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)",
+                        params![
+                            format!("grant-{:032x}", rand::random::<u128>()),
+                            operation_id,
+                            position as i64,
+                            owner,
+                            installation,
+                            file.name,
+                            file.contents.len() as i64,
+                            format!("sha256:{:x}", Sha256::digest(&file.contents)),
+                            file.contents,
+                            expires_ms as i64
+                        ],
+                    )
+                    .map_err(storage)?;
+            }
             load(&transaction, &operation_id).map_err(storage)?
         }
         FileGrantCommand::Decline {

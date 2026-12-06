@@ -1,6 +1,7 @@
 //! SDK `host.pick_file`, `host.pick_file_status`, `files.import` and
-//! `files.export`, for Apps whose signed manifest declares
-//! `externalFiles: ["user_selected"]`. A pick or an export returns a pending
+//! `files.export` (`externalFiles: ["user_selected"]`), plus `host.pick_folder`,
+//! `host.pick_folder_status` and `host.pick_folder_cancel`
+//! (`externalFiles: ["user_folder"]`). A pick or an export returns a pending
 //! reference at once; the owner answers through a trusted kernel prompt. An
 //! import copies one granted file into private data, once; an export offers a
 //! copy of one private file for the owner to save.
@@ -26,6 +27,150 @@ use tokio::sync::Semaphore;
 const MAX_ACCEPT: usize = 16;
 
 #[derive(Clone)]
+pub(crate) struct AppFolderGrantBroker {
+    store: DurableKernelStateStore,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
+    owner: String,
+    installation_id: String,
+    generation: u64,
+    admission: Arc<Semaphore>,
+    user_folder: bool,
+}
+
+impl AppFolderGrantBroker {
+    pub(crate) fn new(
+        store: DurableKernelStateStore,
+        folder_grants: super::app_folder_grants::AppFolderGrantsControl,
+        owner: String,
+        installation_id: String,
+        generation: u64,
+        admission: Arc<Semaphore>,
+        user_folder: bool,
+    ) -> Self {
+        Self {
+            store,
+            folder_grants,
+            owner,
+            installation_id,
+            generation,
+            admission,
+            user_folder,
+        }
+    }
+
+    pub(crate) async fn dispatch(&self, request: BrokerRequest) -> Result<Value, RemoteError> {
+        if !self.user_folder {
+            return Err(error("CAPABILITY_REQUIRED", false));
+        }
+        let permit = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error("APP_BUSY", true))?;
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match request.method.as_str() {
+                "host.pick_folder" => service.pick_folder(request.params),
+                "host.pick_folder_status" => service.pick_folder_status(request.params),
+                "host.pick_folder_cancel" => service.pick_folder_cancel(request.params),
+                _ => Err(error("METHOD_UNAVAILABLE", false)),
+            }
+        })
+        .await
+        .map_err(|_| error("STORAGE_UNAVAILABLE", true))?
+    }
+
+    fn pick_folder(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: PickFolder =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        let installation = self
+            .store
+            .get_app_installation(&self.owner, &self.installation_id)
+            .map_err(|err| match err {
+                crate::durable_state::apps::AppRegistryError::Registry(
+                    chariox_app_runtime::installation::InstallationError::NotFound,
+                ) => error("NOT_FOUND", false),
+                _ => error("STORAGE_UNAVAILABLE", true),
+            })?;
+        if installation.active.is_none() || installation.generation != self.generation {
+            return Err(error("NOT_FOUND", false));
+        }
+        let caps = self
+            .store
+            .active_app_connection_capabilities(&self.owner, &self.installation_id)
+            .map_err(|err| match err {
+                crate::durable_state::app_active_release::ActiveReleaseError::NotActive => {
+                    error("NOT_FOUND", false)
+                }
+                crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
+                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => {
+                    error("CAPABILITY_REQUIRED", false)
+                }
+                crate::durable_state::app_active_release::ActiveReleaseError::Unavailable
+                | crate::durable_state::app_active_release::ActiveReleaseError::Storage => {
+                    error("STORAGE_UNAVAILABLE", true)
+                }
+            })?;
+        if !caps
+            .external_files
+            .contains(&ExternalFileAccess::UserFolder)
+        {
+            return Err(error("CAPABILITY_REQUIRED", false));
+        }
+        let operation_id = format!("folder-pick-{:032x}", rand::random::<u128>());
+        let summary = self
+            .folder_grants
+            .create_pending_request(
+                &self.owner,
+                &self.installation_id,
+                &operation_id,
+                &request.reason,
+                request.mode,
+                crate::session::unix_epoch_ms(),
+            )
+            .map_err(folder_control_error)?;
+        Ok(json!({
+            "operationId": summary.operation_id,
+            "state": "pending",
+            "requestedMode": summary.requested_mode,
+            "requestedAtMs": summary.requested_at_ms,
+        }))
+    }
+
+    fn pick_folder_status(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: Status =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        let record = self
+            .folder_grants
+            .request_status(&self.owner, &self.installation_id, &request.operation_id)
+            .map_err(folder_control_error)?
+            .ok_or_else(|| error("NOT_FOUND", false))?;
+        Ok(json!({
+            "operationId": record.operation_id,
+            "state": record.state,
+            "grantId": record.grant_id,
+            "requestedMode": record.requested_mode,
+            "requestedAtMs": record.requested_at_ms,
+        }))
+    }
+
+    fn pick_folder_cancel(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: Status =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.folder_grants
+            .cancel_request(
+                &self.owner,
+                &self.installation_id,
+                &request.operation_id,
+                crate::session::unix_epoch_ms(),
+            )
+            .map_err(folder_control_error)?;
+        Ok(json!({}))
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct AppFileGrantBroker {
     store: DurableKernelStateStore,
     owner: String,
@@ -44,6 +189,19 @@ struct Pick {
     multiple: bool,
     #[serde(default)]
     accept: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickFolder {
+    #[serde(default)]
+    reason: String,
+    #[serde(default = "default_folder_mode")]
+    mode: crate::local::AppFolderAccessMode,
+}
+
+fn default_folder_mode() -> crate::local::AppFolderAccessMode {
+    crate::local::AppFolderAccessMode::ReadOnly
 }
 
 #[derive(Deserialize)]
@@ -330,6 +488,17 @@ fn error(code: &str, retryable: bool) -> RemoteError {
         code: code.into(),
         message: message.into(),
         retryable: Some(retryable),
+    }
+}
+
+fn folder_control_error(code: crate::local::AppRequestErrorCode) -> RemoteError {
+    match code {
+        crate::local::AppRequestErrorCode::InvalidRequest => error("INVALID_ARGUMENT", false),
+        crate::local::AppRequestErrorCode::LimitExceeded => error("LIMIT_EXCEEDED", false),
+        crate::local::AppRequestErrorCode::NotFound => error("NOT_FOUND", false),
+        crate::local::AppRequestErrorCode::Conflict => error("CONFLICT", false),
+        crate::local::AppRequestErrorCode::Busy => error("APP_BUSY", true),
+        _ => error("STORAGE_UNAVAILABLE", true),
     }
 }
 

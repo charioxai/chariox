@@ -93,6 +93,9 @@ impl Fixture {
             },
             Default::default(),
             Default::default(),
+            crate::runtime::app_folder_grants::AppFolderGrantsControl::new(
+                store.path().with_extension("app-folder-grants.sqlite"),
+            ),
         )
         .unwrap();
         let (starting, mut events) = AppWorkerOwner::start_blocking(

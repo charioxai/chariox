@@ -247,6 +247,18 @@ export type RuntimeInteraction = RuntimeInteractionSubject & RuntimeInteractionP
   secret_request?: { credential: { id: string } & Record<string, unknown>; overwrite?: boolean } | null
   /** APP-CONFIRM-01: an `app-confirm-*` decision for one person-confirmed App action. */
   app_confirmation?: AppConfirmationFrame | null
+  /** Protocol 1024: installation ID for App-scoped interactions (`app_file_pick`, folder requests). */
+  installation_id?: string | null
+  /** Protocol 1024: structured subject for a kernel-owned App folder access request card. */
+  folder_request?: AppFolderRequestPresentation | null
+}
+
+/** Protocol 1024: structured folder-request metadata carried on a kernel-owned folder-request card. */
+export type AppFolderRequestPresentation = {
+  operation_id: string
+  installation_id: string
+  path?: string | null
+  mode: "read_only" | "read_write"
 }
 
 /** The App and publisher the kernel verified for a person-confirmed action. The App's own preview is the card's
