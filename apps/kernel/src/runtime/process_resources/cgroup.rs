@@ -215,11 +215,7 @@ impl Domain {
             match std::fs::create_dir(&path) {
                 Ok(()) => {
                     #[cfg(test)]
-                    if TEST_PARENT_OVERRIDE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some()
-                    {
+                    if !path.starts_with("/sys/fs/cgroup") && !path.join("cgroup.procs").exists() {
                         let _ = std::fs::File::create(path.join("cgroup.procs"));
                         let _ = std::fs::File::create(path.join("cgroup.kill"));
                     }
@@ -725,9 +721,9 @@ pub(super) fn members(path: &Path) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// Returns `(unit, budget)` only when `previous` is a process cgroup created by
-/// this kernel PID's previous program before a hot reload.
-fn own_handed_over_ancestors(previous: &Path) -> Option<(&Path, &Path)> {
+/// Returns `unit` only when `previous` is a process cgroup created under this
+/// kernel PID's own `chariox-<pid>/runs/` before a hot reload.
+fn own_handed_over_unit(previous: &Path) -> Option<&Path> {
     if !previous
         .components()
         .all(|component| !matches!(component, std::path::Component::ParentDir))
@@ -735,7 +731,8 @@ fn own_handed_over_ancestors(previous: &Path) -> Option<(&Path, &Path)> {
         return None;
     }
     let unit = previous.parent()?;
-    let budget = unit.parent()?;
+    let runs = unit.parent()?;
+    let root = runs.parent()?;
     let named = |path: &Path, prefix: &str| {
         path.file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
@@ -743,14 +740,19 @@ fn own_handed_over_ancestors(previous: &Path) -> Option<(&Path, &Path)> {
     (previous.starts_with("/sys/fs/cgroup")
         && named(previous, "process-")
         && named(unit, "unit-")
-        && named(budget, &format!("chariox-{}-", std::process::id())))
-    .then_some((unit, budget))
+        && runs.file_name() == Some(std::ffi::OsStr::new("runs"))
+        && root.file_name()
+            == Some(std::ffi::OsStr::new(&format!(
+                "chariox-{}",
+                std::process::id()
+            ))))
+    .then_some(unit)
 }
 
 /// Live members of a previous program's cgroup, ignoring any path outside this
-/// kernel PID's own handed-over budget.
+/// kernel PID's own handed-over runs directory.
 pub(super) fn handed_over_members(previous: &Path) -> Vec<u32> {
-    if own_handed_over_ancestors(previous).is_none() {
+    if own_handed_over_unit(previous).is_none() {
         return Vec::new();
     }
     members(previous)
@@ -762,7 +764,7 @@ pub(super) fn handed_over_members(previous: &Path) -> Vec<u32> {
 /// Ends every process in a previous program's cgroup and removes its empty
 /// directories, after confirming the path belongs to this kernel PID.
 pub(super) fn discard_handed_over(previous: &Path) {
-    let Some((unit, budget)) = own_handed_over_ancestors(previous) else {
+    let Some(unit) = own_handed_over_unit(previous) else {
         return;
     };
     let _ = std::fs::write(previous.join("cgroup.kill"), "1");
@@ -773,7 +775,7 @@ pub(super) fn discard_handed_over(previous: &Path) {
     {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    for directory in [previous, unit, budget] {
+    for directory in [previous, unit] {
         let _ = std::fs::remove_dir(directory);
     }
 }
@@ -1009,7 +1011,7 @@ mod tests {
         let first_unit = first.unit.path.clone();
         // External cleanup removes both the empty leaf and its now-empty unit
         // while `first` still holds the cached `Arc<Unit>`.
-        std::fs::remove_dir(first.path()).unwrap();
+        std::fs::remove_dir_all(first.path()).unwrap();
         std::fs::remove_dir(&first_unit).unwrap();
         let second = Domain::create(&budget, "agent-1")
             .expect("vanished cached unit must be recreated instead of degrading out of cgroups");
@@ -1020,5 +1022,28 @@ mod tests {
         );
         drop((second, first, budget));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn own_handed_over_unit_matches_pid_runs_layout() {
+        let pid = std::process::id();
+        let valid = PathBuf::from(format!(
+            "/sys/fs/cgroup/system.slice/chariox-{pid}/runs/unit-a/process-b"
+        ));
+        assert_eq!(
+            own_handed_over_unit(&valid),
+            Some(Path::new(&format!(
+                "/sys/fs/cgroup/system.slice/chariox-{pid}/runs/unit-a"
+            )))
+        );
+        let other_pid = PathBuf::from(format!(
+            "/sys/fs/cgroup/system.slice/chariox-{}/runs/unit-a/process-b",
+            pid + 1
+        ));
+        assert_eq!(own_handed_over_unit(&other_pid), None);
+        let traversal = PathBuf::from(format!(
+            "/sys/fs/cgroup/system.slice/chariox-{pid}/runs/unit-a/../unit-b/process-b"
+        ));
+        assert_eq!(own_handed_over_unit(&traversal), None);
     }
 }

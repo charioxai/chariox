@@ -64,6 +64,8 @@ def with_watchdog(command, seconds):
 
 
 def kernel_lib_shard(shard, count, seconds, record_inventory=False):
+    # node_v2 kernel library tests execute the sibling worker binary from target/debug.
+    subprocess.run(["cargo", "build", "--locked", "-p", "chariox-app-node-worker"], check=True)
     command = [*KERNEL, "--lib"]
     subprocess.run([*command, "--no-run"], check=True)
     listing = subprocess.check_output([*command, "--", "--list"], text=True)

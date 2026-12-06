@@ -46,7 +46,7 @@
       "layer": "global",
       "service": null,
       "type": "colour",
-      "default": "#d5d0c9",
+      "default": "#ccc5bc",
       "description": "Hairlines and borders"
     },
     {
@@ -126,7 +126,7 @@
       "layer": "global",
       "service": null,
       "type": "colour",
-      "default": "#c64840",
+      "default": "#bf4038",
       "description": "Errors and destructive actions"
     },
     {
@@ -174,7 +174,7 @@
       "layer": "global",
       "service": null,
       "type": "colour",
-      "default": "color-mix(in srgb, var(--panel) 78%, var(--surface-selected))",
+      "default": "color-mix(in srgb, var(--ink) 5.5%, transparent)",
       "description": "A row or control under the pointer"
     },
     {
@@ -246,7 +246,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "13px",
+      "default": "14px",
       "description": "The text size of everything but sub text (UI rule 7)"
     },
     {
@@ -254,7 +254,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "11px",
+      "default": "12px",
       "description": "Sub text: secondary lines, captions, counts"
     },
     {
@@ -294,7 +294,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "29px",
+      "default": "30px",
       "description": "A list row's height"
     },
     {
@@ -302,7 +302,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "26px",
+      "default": "28px",
       "description": "A compact list row's height"
     },
     {
@@ -310,7 +310,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "2px",
+      "default": "4px",
       "description": "A row's vertical padding"
     },
     {
@@ -318,7 +318,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "5px",
+      "default": "8px",
       "description": "A row's horizontal padding"
     },
     {
@@ -334,7 +334,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "6px",
+      "default": "8px",
       "description": "Corner radius of rows and controls"
     },
     {
@@ -350,7 +350,7 @@
       "layer": "global",
       "service": null,
       "type": "length",
-      "default": "20px",
+      "default": "28px",
       "description": "Height of a navigation section title"
     },
     {
@@ -454,7 +454,7 @@
       "layer": "global",
       "service": null,
       "type": "shadow",
-      "default": "0 8px 20px rgba(37, 33, 31, 0.11)",
+      "default": "0 12px 32px rgba(27, 21, 18, 0.16), 0 2px 6px rgba(27, 21, 18, 0.08)",
       "description": "A window's shadow"
     },
     {
@@ -787,7 +787,7 @@
           "paper": "#f8f7ef",
           "panel": "#fffef5",
           "desktop": "#ffffeb",
-          "line": "#d5d0c9",
+          "line": "#ccc5bc",
           "accent": "#75513c",
           "on-accent": "#25211f",
           "action-fill": "#25211f",
@@ -796,7 +796,7 @@
           "surface-selected": "#eee5dc",
           "status-idle": "#38a970",
           "status-unread": "#438bd3",
-          "danger": "#c64840",
+          "danger": "#bf4038",
           "terminal-prompt": "#c7538d",
           "pink": "#f0a7cf",
           "pink-strong": "#eb92c4",
@@ -826,18 +826,18 @@
       "base": "light",
       "tokens": {
         "global": {
-          "ink": "#24272a",
-          "muted": "#5c6164",
-          "paper": "#ffffff",
-          "panel": "#f3f3f5",
-          "desktop": "#ffffff",
-          "line": "#cfd1d4",
+          "ink": "#1f2328",
+          "muted": "#596069",
+          "paper": "#f9fafb",
+          "panel": "#ffffff",
+          "desktop": "#f3f4f6",
+          "line": "#c8ccd2",
           "accent": "#555b60",
           "on-accent": "#ffffff",
-          "action-fill": "#24272a",
-          "action-label": "#f3f3f5",
+          "action-fill": "#1f2328",
+          "action-label": "#ffffff",
           "warning": "#c2410c",
-          "surface-selected": "#dcdde0",
+          "surface-selected": "#e5e7eb",
           "status-idle": "#38a970",
           "status-unread": "#438bd3",
           "danger": "#c64840",
@@ -845,9 +845,9 @@
         },
         "services": {
           "panes": {
-            "keyword": "#555b60",
-            "string": "#2e654c",
-            "number": "#585d61",
+            "keyword": "#6e40c9",
+            "string": "#24663c",
+            "number": "#0550ae",
             "type": "#355f89",
             "comment": "#585d60",
             "ansi-red": "#9a3f3a",
@@ -855,7 +855,7 @@
             "ansi-blue": "#355f89",
             "ansi-magenta": "#824875",
             "ansi-cyan": "#2c6467",
-            "link": "#555b60"
+            "link": "#0969da"
           }
         }
       }
@@ -867,18 +867,18 @@
       "base": "light",
       "tokens": {
         "global": {
-          "ink": "#4c4f69",
-          "muted": "#53566f",
-          "paper": "#eff1f5",
-          "panel": "#e6e9ef",
-          "desktop": "#eff1f5",
-          "line": "#bcc0cc",
-          "accent": "#1e66f5",
+          "ink": "#3c3f57",
+          "muted": "#585c77",
+          "paper": "#ebedf3",
+          "panel": "#f3f5f9",
+          "desktop": "#e1e5ed",
+          "line": "#b8becc",
+          "accent": "#1757d6",
           "on-accent": "#ffffff",
-          "action-fill": "#4c4f69",
-          "action-label": "#e6e9ef",
+          "action-fill": "#3c3f57",
+          "action-label": "#f3f5f9",
           "warning": "#a84300",
-          "surface-selected": "#ccd0da",
+          "surface-selected": "#dce0e8",
           "status-idle": "#40a02b",
           "status-unread": "#1e66f5",
           "danger": "#d20f39",
@@ -887,15 +887,15 @@
         "services": {
           "panes": {
             "keyword": "#614798",
-            "string": "#4b5862",
-            "number": "#61525e",
-            "type": "#46576f",
+            "string": "#1d6314",
+            "number": "#9c4305",
+            "type": "#36578f",
             "comment": "#52546d",
             "ansi-red": "#9f274b",
             "ansi-yellow": "#585463",
             "ansi-blue": "#415489",
             "ansi-magenta": "#595271",
-            "ansi-cyan": "#465774"
+            "ansi-cyan": "#2c6d7a"
           }
         }
       }
@@ -912,7 +912,7 @@
           "paper": "#181825",
           "panel": "#242438",
           "desktop": "#11111b",
-          "line": "#45475a",
+          "line": "#4c4f69",
           "accent": "#b4befe",
           "on-accent": "#181825",
           "action-fill": "#cba6f7",
@@ -922,7 +922,8 @@
           "status-idle": "#a6e3a1",
           "status-unread": "#89b4fa",
           "danger": "#f38ba8",
-          "terminal-prompt": "#f5c2e7"
+          "terminal-prompt": "#f5c2e7",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
         },
         "services": {
           "panes": {
@@ -948,21 +949,22 @@
       "tokens": {
         "global": {
           "ink": "#c0caf5",
-          "muted": "#a9b1d6",
+          "muted": "#9ca7d2",
           "paper": "#1a1b26",
           "panel": "#24283b",
           "desktop": "#16161e",
-          "line": "#3b4261",
+          "line": "#444c6b",
           "accent": "#7aa2f7",
           "on-accent": "#16161e",
           "action-fill": "#7aa2f7",
           "action-label": "#1a1b26",
           "warning": "#e0af68",
-          "surface-selected": "#292e42",
+          "surface-selected": "#333952",
           "status-idle": "#9ece6a",
           "status-unread": "#7dcfff",
           "danger": "#f7768e",
-          "terminal-prompt": "#bb9af7"
+          "terminal-prompt": "#bb9af7",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
         },
         "services": {
           "panes": {
@@ -988,21 +990,22 @@
       "tokens": {
         "global": {
           "ink": "#ebdbb2",
-          "muted": "#bdae93",
+          "muted": "#c0af94",
           "paper": "#282828",
           "panel": "#32302f",
           "desktop": "#1d2021",
-          "line": "#504945",
+          "line": "#59524d",
           "accent": "#83a598",
           "on-accent": "#1d2021",
           "action-fill": "#fabd2f",
           "action-label": "#282828",
           "warning": "#fabd2f",
-          "surface-selected": "#3c3836",
+          "surface-selected": "#45403d",
           "status-idle": "#b8bb26",
           "status-unread": "#83a598",
-          "danger": "#fb4934",
-          "terminal-prompt": "#d3869b"
+          "danger": "#ff6854",
+          "terminal-prompt": "#d3869b",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
         },
         "services": {
           "panes": {
@@ -1011,7 +1014,7 @@
             "number": "#dba1a2",
             "type": "#fabd2f",
             "comment": "#bdae93",
-            "ansi-red": "#f29979",
+            "ansi-red": "#fb7d6b",
             "ansi-yellow": "#fabd2f",
             "ansi-blue": "#a1b5a0",
             "ansi-magenta": "#dba1a2",
@@ -1028,34 +1031,35 @@
       "tokens": {
         "global": {
           "ink": "#eceff4",
-          "muted": "#d8dee9",
+          "muted": "#c4d0e2",
           "paper": "#2e3440",
           "panel": "#3b4252",
           "desktop": "#242933",
-          "line": "#4c566a",
+          "line": "#5a657d",
           "accent": "#88c0d0",
           "on-accent": "#2e3440",
           "action-fill": "#88c0d0",
           "action-label": "#2e3440",
           "warning": "#ebcb8b",
-          "surface-selected": "#434c5e",
+          "surface-selected": "#4c566a",
           "status-idle": "#a3be8c",
           "status-unread": "#81a1c1",
-          "danger": "#bf616a",
-          "terminal-prompt": "#b48ead"
+          "danger": "#f09ba3",
+          "terminal-prompt": "#b48ead",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
         },
         "services": {
           "panes": {
-            "keyword": "#b9cadc",
-            "string": "#bbceae",
-            "number": "#d3c3d4",
-            "type": "#b0cecf",
-            "comment": "#d8dee9",
-            "ansi-red": "#dec2c8",
+            "keyword": "#8fb5d9",
+            "string": "#a3be8c",
+            "number": "#ebb097",
+            "type": "#88c0d0",
+            "comment": "#b4c0d3",
+            "ansi-red": "#f6a8b0",
             "ansi-yellow": "#ebcb8b",
-            "ansi-blue": "#b9cadc",
-            "ansi-magenta": "#d3c3d4",
-            "ansi-cyan": "#a7cfdb"
+            "ansi-blue": "#8fb5d9",
+            "ansi-magenta": "#d4aed1",
+            "ansi-cyan": "#88c0d0"
           }
         }
       }
@@ -1068,11 +1072,11 @@
       "tokens": {
         "global": {
           "ink": "#f8f8f2",
-          "muted": "#c7c7d4",
+          "muted": "#b3b6d0",
           "paper": "#282a36",
           "panel": "#343746",
           "desktop": "#21222c",
-          "line": "#55576a",
+          "line": "#52556b",
           "accent": "#bd93f9",
           "on-accent": "#282a36",
           "action-fill": "#bd93f9",
@@ -1081,8 +1085,9 @@
           "surface-selected": "#44475a",
           "status-idle": "#50fa7b",
           "status-unread": "#8be9fd",
-          "danger": "#ff5555",
-          "terminal-prompt": "#ff79c6"
+          "danger": "#ff7a7a",
+          "terminal-prompt": "#ff79c6",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
         },
         "services": {
           "panes": {

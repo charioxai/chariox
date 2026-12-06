@@ -13,6 +13,11 @@ class DelegatedEnvironment(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='delegated-') as directory:
             root = Path(directory)
             calls = root / 'systemd-run.args'
+            toolchain = root / 'toolchain'
+            toolchain.mkdir()
+            fake_cargo = toolchain / 'cargo'
+            fake_cargo.write_text('#!/bin/sh\nexit 0\n')
+            fake_cargo.chmod(0o755)
             # sudo resets the environment, as its env_reset default does.
             (root / 'sudo').write_text(
                 f'#!/bin/sh\nexec env -i PATH="{root}:/usr/bin:/bin" "$@"\n'
@@ -23,7 +28,7 @@ class DelegatedEnvironment(unittest.TestCase):
             for fake in ('sudo', 'systemd-run'):
                 (root / fake).chmod(0o755)
             environment = {
-                'PATH': f'{root}:/usr/bin:/bin',
+                'PATH': f'{toolchain}:{root}:/usr/bin:/bin',
                 'HOME': '/home/tester',
                 'CARGO_HOME': '/opt/cargo home',
                 'RUST_MIN_STACK': '16777216',
@@ -39,7 +44,7 @@ class DelegatedEnvironment(unittest.TestCase):
         self.assertIn('--setenv=RUST_MIN_STACK=16777216', arguments)
         self.assertIn('--setenv=HOME=/home/tester', arguments)
         self.assertFalse(any('UNRELATED' in argument for argument in arguments))
-        self.assertEqual(arguments[-3:], ['--', 'cargo', 'test'])
+        self.assertEqual(arguments[-3:], ['--', str(fake_cargo), 'test'])
 
 
 if __name__ == '__main__':

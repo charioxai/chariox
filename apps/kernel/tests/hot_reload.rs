@@ -2230,9 +2230,16 @@ fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllab
             assert!(Instant::now() < deadline, "the second turn did not stream");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let listed = listed_job(&mut socket, &session_id, pid)
-            .await
-            .expect("the agent's job is listed");
+        let listed = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(listed) = listed_job(&mut socket, &session_id, pid).await {
+                    break listed;
+                }
+                assert!(Instant::now() < deadline, "the agent's job is listed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
         assert_eq!(listed["owner"]["kind"], "agent", "{listed}");
         assert_eq!(listed["owner"]["id"], agent_id.as_str(), "{listed}");
         let tick = start_tick(pid).expect("the job runs");
@@ -2603,8 +2610,15 @@ fn codex_turn_across_a_hot_reload(
                         .any(|t| t.as_str().is_some_and(|s| s.starts_with("/dev/ptmx#tty-index="))),
                     "expected Codex PTY master tty-index in captured handover descriptors: {captured_fds:?}"
                 );
-                let live_targets: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-                    .unwrap()
+                let entries = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                    Ok(entries) => entries,
+                    // Non-root CI cannot inspect /proc/<pid>/fd of a non-dumpable kernel; root still checks.
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return started_before_the_swap;
+                    }
+                    Err(error) => panic!("cannot read /proc/{pid}/fd: {error}"),
+                };
+                let live_targets: Vec<String> = entries
                     .filter_map(Result::ok)
                     .filter_map(|entry| {
                         let fd = entry.file_name();

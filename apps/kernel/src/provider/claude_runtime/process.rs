@@ -56,7 +56,13 @@ impl ClaudeOwnedChild {
             // this program's unreaped child, it is ended by its PID.
             self.child.kill_and_wait();
         }
-        Ok(ended && self.child.try_wait()?.is_some())
+        let reaped = self.child.try_wait()?.is_some();
+        if ended && reaped && !whole_run {
+            // A selective stop kept detached jobs alive in the released watch;
+            // later retirement on drop must not end that whole run.
+            self.run = None;
+        }
+        Ok(ended && reaped)
     }
 }
 

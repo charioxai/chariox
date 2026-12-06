@@ -6,16 +6,18 @@ use wait_timeout::ChildExt;
 /// started in it is a kernel with a cgroup of its own.
 fn delegated_to(uid: u32) -> Run {
     let run = Run::new("process-spawn-probe").unwrap();
-    let procs = run.procs_path();
-    let cgroup = procs.parent().unwrap();
-    for path in [
-        cgroup.to_path_buf(),
-        procs.clone(),
-        cgroup.join("cgroup.kill"),
-        cgroup.join("cgroup.subtree_control"),
-        cgroup.join("cgroup.threads"),
-    ] {
-        std::os::unix::fs::chown(path, Some(uid), Some(uid)).unwrap();
+    if unsafe { libc::geteuid() } == 0 {
+        let procs = run.procs_path();
+        let cgroup = procs.parent().unwrap();
+        for path in [
+            cgroup.to_path_buf(),
+            procs.clone(),
+            cgroup.join("cgroup.kill"),
+            cgroup.join("cgroup.subtree_control"),
+            cgroup.join("cgroup.threads"),
+        ] {
+            std::os::unix::fs::chown(path, Some(uid), Some(uid)).unwrap();
+        }
     }
     run
 }

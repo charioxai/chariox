@@ -5,7 +5,7 @@ import { chmod, copyFile, mkdir, readFile, readlink, writeFile } from 'node:fs/p
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assemble, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
+import { assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
 import { installLocal } from '../../../../apps/setup/installer.mjs';
 
@@ -26,6 +26,9 @@ await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source
 await put(join(sliceBuildContext, SLICE_PROVISIONER), '#!/bin/sh\n', 0o755);
 await put(join(sliceBuildContext, SLICE_DOCKERFILE), 'FROM scratch\nCOPY apps/kernel /kernel\n');
 const version = '0.3.0', platform = `${process.platform}-${process.arch}`;
+for (const rel of PLATFORMS[platform]?.lib ?? []) {
+  await put(join(executables, 'lib', rel), 'stub\n');
+}
 const name = `chariox-${version}-${platform}`, bundle = join(root, name);
 const keys = generateKeyPairSync('ed25519');
 const options = { platform, version, sourceCommit: 'a'.repeat(40), executables, sliceBuildContext, sourceRoot, output: bundle };

@@ -504,9 +504,22 @@ impl KernelRuntimeOwnedState {
         if !matches!(self.workflow_pending_entry(session_id), Ok(None)) {
             return;
         }
-        let Ok(supervised_tasks) = self.supervised_workflow_targets(session_id) else {
+        let Ok(mut supervised_tasks) = self.supervised_workflow_targets(session_id) else {
             return; // Failed supervision reads cannot establish orphanhood.
         };
+        // A held ended turn whose record ends its step still owns that step until
+        // settlement finishes, so live orphan reconciliation must not stop the run.
+        for (held_session_id, _, ended_turn) in self.prompt_state_owner.held_ended_turns() {
+            if held_session_id != session_id || ended_turn.workflow_step.is_none() {
+                continue;
+            }
+            if let (Some(run_id), Some(node_run_id)) = (
+                ended_turn.prompt.workflow_run_id(),
+                ended_turn.prompt.workflow_node_run_id(),
+            ) {
+                supervised_tasks.insert((run_id.to_string(), node_run_id.to_string()));
+            }
+        }
         let activity_mutation = self.begin_managed_activity_mutation();
         let reconciled = self
             .session_store

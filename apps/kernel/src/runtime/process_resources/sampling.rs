@@ -995,12 +995,15 @@ impl From<SamplingError> for String {
     }
 }
 
-/// A table read a test fails with `errno`: a shortage the next tick
-/// retries, any other failure a table the watch cannot use.
+/// A table read a test fails with `errno`: a shortage (or a missing `ps`
+/// after an initial snapshot, which the real sampler retains) keeps the
+/// watch running; any other failure is a table the watch cannot use.
 fn injected_failure(errno: i32) -> SamplingError {
     let error = std::io::Error::from_raw_os_error(errno);
     match shortage(&error) {
         Some(errno) => SamplingError::Short(errno),
+        #[cfg(unix)]
+        None if errno == libc::ENOENT => SamplingError::Short(errno),
         None => SamplingError::Unusable(error.to_string()),
     }
 }

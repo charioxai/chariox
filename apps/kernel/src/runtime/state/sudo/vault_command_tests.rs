@@ -1537,7 +1537,7 @@ async fn use_env_retries_when_its_process_cgroup_vanishes_before_admission() {
             if first {
                 // Simulate an external racing cleaner removing both the empty leaf
                 // and its empty unit before `/bin/sh` opens `$1/cgroup.procs`.
-                std::fs::remove_dir(&path).unwrap();
+                std::fs::remove_dir_all(&path).unwrap();
                 if let Some(unit) = path.parent() {
                     let _ = std::fs::remove_dir(unit);
                 }
@@ -1644,7 +1644,7 @@ async fn use_env_bounds_cgroup_vanished_retries_and_surfaces_125_when_all_vanish
         crate::runtime::state::agent_process_watch::before_spawn_hook::install(move |cgroup| {
             let path = cgroup.expect("delegated cgroup required");
             spawns_hook.fetch_add(1, Ordering::SeqCst);
-            std::fs::remove_dir(path).unwrap();
+            std::fs::remove_dir_all(path).unwrap();
         });
     let used = call(
         &f,

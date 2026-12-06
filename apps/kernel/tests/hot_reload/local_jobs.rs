@@ -432,8 +432,13 @@ with open(path, "w") as fh:
     );
     let fd_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let live_targets: Vec<String> = std::fs::read_dir(format!("/proc/{kernel_pid}/fd"))
-            .unwrap()
+        let entries = match std::fs::read_dir(format!("/proc/{kernel_pid}/fd")) {
+            Ok(entries) => entries,
+            // Non-root CI cannot inspect /proc/<pid>/fd of a non-dumpable kernel; root still checks.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => break,
+            Err(error) => panic!("cannot read /proc/{kernel_pid}/fd: {error}"),
+        };
+        let live_targets: Vec<String> = entries
             .filter_map(Result::ok)
             .filter_map(|entry| std::fs::read_link(entry.path()).ok())
             .map(|target| target.display().to_string())

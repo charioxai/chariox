@@ -245,6 +245,13 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install trusted system Node binary
+        # app-node-worker and node_v2 require a root-owned 0755 Node 22 binary
+        # with no group/world-writable ancestor directories (/opt/hostedtoolcache is 0775).
+        run: |
+          sudo install -m 0755 -o root -g root "$(command -v node)" /usr/local/bin/node
+          /usr/local/bin/node --version
+
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
@@ -275,7 +282,8 @@ jobs:
 
       - name: Performance drills
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        run: node scripts/performance-drills.mjs
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh node scripts/performance-drills.mjs
 
       - name: Client protocol conformance gate
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
