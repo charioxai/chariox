@@ -54,8 +54,16 @@ pub(crate) fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
     }
     // Following other agents and answering the routine decision of another room are part of
     // driving it; the person's own cards stay theirs (`answers_a_person_only_card`).
+    // Row 484: initiating provider sign-in (or feeding an API-key login a Vault entry by opaque
+    // handle) never hands a secret to the model; interactive sign-in stays with the person and
+    // Vault fills mask the login screen. Raw stdin and credential import variants stay excluded.
     if is_outside_event_request(request)
-        || matches!(request, LocalDaemonRequest::RespondToInteraction(_))
+        || matches!(
+            request,
+            LocalDaemonRequest::RespondToInteraction(_)
+                | LocalDaemonRequest::StartProviderLogin(_)
+                | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
+        )
     {
         return ReachNeed::Owner;
     }
@@ -197,6 +205,15 @@ impl KernelRuntimeState {
             .revoked_reach_runs
             .clone();
         crate::hot_reload::hand_over_revoked_reach_runs(revoked);
+    }
+
+    /// The Room session `agent_id` belongs to, if still present.
+    pub(crate) fn reach_agent_session_id(&self, agent_id: &str) -> Option<String> {
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .map(|agent| agent.session_id().to_owned())
     }
 
     /// `<room>/<agent> (Chariox agent)`: how another kernel's audit and paired

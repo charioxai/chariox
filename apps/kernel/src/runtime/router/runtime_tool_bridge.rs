@@ -283,10 +283,18 @@ impl CommandRouter {
     ) -> Result<serde_json::Value, DaemonError> {
         self.runtime_state
             .authorize_reach_request(&reach.id, &request)?;
+        let (session_id, agent_id) = match &request {
+            crate::local::LocalDaemonRequest::StartProviderLogin(_)
+            | crate::local::LocalDaemonRequest::SendProviderLoginVaultEntry(_) => (
+                self.runtime_state.reach_agent_session_id(&reach.agent_id),
+                Some(reach.agent_id.clone()),
+            ),
+            _ => (None, None),
+        };
         let mut command = crate::runtime::command::KernelCommand::from_local_request(
             format!("{}:{}", reach.id, rand::random::<u64>()),
-            None,
-            None,
+            session_id,
+            agent_id,
             &request,
         );
         command.caller = crate::runtime::command::KernelCaller::for_source(
