@@ -467,6 +467,46 @@ mod tests {
     }
 
     #[test]
+    fn chariox_publisher_keys_are_the_valid_pins_beside_the_builtin_apps() {
+        let root = crate::test_support::TestTempDir::new("builtin-publisher-pins");
+        let key = |byte: u8| ed25519_dalek::SigningKey::from_bytes(&[byte; 32]).verifying_key();
+        let pin = |key_id: &str, public_key: &[u8]| {
+            serde_json::json!({
+                "publisher_id": "com.chariox",
+                "key_id": key_id,
+                "public_key_base64": base64::engine::general_purpose::STANDARD.encode(public_key),
+            })
+            .to_string()
+        };
+        let mut small_order = [0_u8; 32];
+        small_order[0] = 1;
+        for (name, body) in [
+            (
+                "com.chariox.mail.publisher.json",
+                pin("builtin-1", key(41).as_bytes()),
+            ),
+            (
+                "com.chariox.notes.publisher.json",
+                pin("builtin-2", key(42).as_bytes()),
+            ),
+            ("com.chariox.mail.chariox-app", "not a pin".to_owned()),
+            ("broken.publisher.json", "{".to_owned()),
+            ("weak.publisher.json", pin("builtin-weak", &small_order)),
+        ] {
+            std::fs::write(root.path().join(name), body).unwrap();
+        }
+
+        let keys = publisher_pins_in(root.path());
+        assert_eq!(
+            keys.iter()
+                .map(|key| (key.key_id.as_str(), key.public_key))
+                .collect::<Vec<_>>(),
+            vec![("builtin-1", key(41)), ("builtin-2", key(42))]
+        );
+        assert!(publisher_pins_in(&root.path().join("missing")).is_empty());
+    }
+
+    #[test]
     fn owner_uninstall_with_forget_data_stays_uninstalled_while_failed_first_install_retries() {
         let root = crate::test_support::TestTempDir::new("builtin-uninstall-tombstone");
         let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite"))
