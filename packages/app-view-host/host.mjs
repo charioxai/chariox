@@ -15,7 +15,7 @@ addEventListener('message', async event => {
     const source = await verifyView(event.data.bundle, event.data.trust);
     const frame = document.createElement('iframe');
     frame.title = 'App'; frame.sandbox = SANDBOX; frame.allow = PERMISSIONS; frame.referrerPolicy = 'no-referrer';
-    frame.srcdoc = await renderAppDocument(source);
+    frame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins);
     const page = new MessageChannel();
     const stopRelay = relayCalls(page.port1, port);
     addEventListener('pagehide', () => {

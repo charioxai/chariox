@@ -263,7 +263,14 @@ export type ClientAppViewDescriptor = {
   package_digest: string
   bundle: { manifest: string; inventory: string; signature: unknown }
   trust: { publisherId: string; keyId: string; contentDigest: string; publicKey: string }
+  tier: ClientAppViewTier
 }
+
+/** Decided by the kernel from the package signer: a trusted (Chariox-signed) App opens in every client in a
+ * sandboxed frame limited to `allowed_origins`; an untrusted App opens only in Chariox Desktop (AV1). */
+export type ClientAppViewTier =
+  | { kind: "trusted"; allowed_origins: string[] }
+  | { kind: "untrusted" }
 
 export type ClientAppViewResponse =
   | { Opened: ClientAppViewDescriptor }

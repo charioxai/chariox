@@ -13,7 +13,8 @@ import {
 
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
-export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutMs = 10000 }) {
+// `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, call, timeoutMs = 10000 }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   // The container may sit in a window the page popped out; its messages arrive there, not here.
   const view = container.ownerDocument.defaultView;
@@ -72,7 +73,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutM
     const attached = event => {
       if (event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
       view.removeEventListener('message', attached);
-      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust }, url.origin, [channel.port2]);
+      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}) }, url.origin, [channel.port2]);
     };
     view.addEventListener('message', attached);
     stopServing = serveCalls(channel.port1, call);

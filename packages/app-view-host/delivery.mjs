@@ -1,5 +1,5 @@
 // MP-08 / MP-09 / MP-10 / MP-11 — read-only delivery over the client's authenticated RPC.
-import { base64, canonical, digest, MAX_VIEW_BYTES, unbase64, verifyView } from './bundle.mjs';
+import { allowedOriginsOf, base64, canonical, digest, MAX_VIEW_BYTES, unbase64, verifyView } from './bundle.mjs';
 
 export const MAX_CHUNK_BYTES = 64 * 1024;
 export class AppViewCache {
@@ -33,7 +33,15 @@ export class AppViewCache {
   }
 }
 
-export async function loadClientAppView({ rpc, kernelOwner, installationId, cache = new AppViewCache() }) {
+// The kernel decides the tier from the package signer; a client only follows it.
+function tierOf(value) {
+  if (value?.kind === 'untrusted' && Object.keys(value).length === 1) return { kind: 'untrusted' };
+  if (value?.kind === 'trusted' && Object.keys(value).length === 2) return { kind: 'trusted', allowedOrigins: allowedOriginsOf(value.allowed_origins) };
+  throw new Error('Invalid App trust tier');
+}
+
+// `admit(tier)` may refuse the view (for example an untrusted App outside Chariox Desktop) before any App byte is read.
+export async function loadClientAppView({ rpc, kernelOwner, installationId, cache = new AppViewCache(), admit = () => {} }) {
   if (typeof kernelOwner !== 'string' || !kernelOwner || typeof installationId !== 'string' || !installationId) throw new Error('Missing authenticated App cache scope');
   const send = async command => {
     const result = await rpc({ ClientAppView: command });
@@ -46,6 +54,8 @@ export async function loadClientAppView({ rpc, kernelOwner, installationId, cach
   try {
     if (descriptor.installation_id !== installationId || !/^[1-9][0-9]*$/.test(descriptor.generation)
         || !/^sha256:[a-f0-9]{64}$/.test(descriptor.package_digest)) throw new Error('Invalid App delivery binding');
+    const tier = tierOf(descriptor.tier);
+    await admit(tier);
     const { bundle: controls, trust } = descriptor;
     if (typeof controls?.manifest !== 'string' || typeof controls?.inventory !== 'string'
         || controls.manifest.length > 1024 * 1024 || controls.inventory.length > 1024 * 1024) throw new Error('Invalid App controls');
@@ -73,6 +83,6 @@ export async function loadClientAppView({ rpc, kernelOwner, installationId, cach
     const { Valid: valid } = await send({ Check: { view_id: descriptor.view_id } });
     if (valid?.view_id !== descriptor.view_id || valid.generation !== descriptor.generation) throw new Error('App delivery generation changed');
     cache.set(key, bytes);
-    return { descriptor, bundle, trust, close };
+    return { descriptor, bundle, trust, tier, close };
   } catch (error) { await close().catch(() => {}); throw error; }
 }

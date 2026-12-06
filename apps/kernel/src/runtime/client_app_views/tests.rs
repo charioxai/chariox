@@ -31,22 +31,32 @@ fn install(store: &DurableKernelStateStore) {
 
 fn install_for(store: &DurableKernelStateStore, owner: &str, installation_id: &str) {
     let (bytes, publisher) = crate::runtime::app_package_preparation::test_package::package();
+    install_package(store, owner, installation_id, &bytes, publisher);
+}
+
+fn install_package(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+    bytes: &[u8],
+    publisher: TrustedPublisher,
+) {
     store
         .mutate_app_publisher(
             owner,
             AppPublisherMutation::Enroll {
                 publisher: publisher.clone(),
                 expected_revision: 0,
-                decision: decision("enroll"),
+                decision: decision(&format!("enroll-{}", publisher.key_id)),
                 now_ms: 1,
             },
         )
         .unwrap();
     let trust = store
-        .trusted_app_publisher(owner, "com.example", "developer-1")
+        .trusted_app_publisher(owner, &publisher.publisher_id, &publisher.key_id)
         .unwrap();
     let verified = chariox_app_package::verify_app(
-        &bytes,
+        bytes,
         &chariox_app_package::VerificationPolicy::new(
             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
             vec![publisher],
@@ -57,7 +67,7 @@ fn install_for(store: &DurableKernelStateStore, owner: &str, installation_id: &s
         .unwrap()
         .stage(
             &verified,
-            &bytes,
+            bytes,
             StageBudget {
                 max_stage_bytes: 1024 * 1024,
                 reserved_bytes: 1024 * 1024,
@@ -1811,4 +1821,133 @@ async fn client_app_view_vault_storage_error_preserves_open_views_and_installati
             .mask_vault_values_for_model(&mask_scope_b2, "Invalid storage-vault-secret-99"),
         "Invalid storage-vault-secret-99"
     );
+}
+
+fn publisher(publisher_id: &str, key_id: &str, signing_byte: u8) -> TrustedPublisher {
+    TrustedPublisher {
+        publisher_id: publisher_id.into(),
+        key_id: key_id.into(),
+        public_key: ed25519_dalek::SigningKey::from_bytes(&[signing_byte; 32]).verifying_key(),
+    }
+}
+
+fn signed_app(
+    store: &DurableKernelStateStore,
+    installation_id: &str,
+    signer: &TrustedPublisher,
+    signing_byte: u8,
+) {
+    let bytes = crate::runtime::app_package_preparation::test_package::archive_signed(
+        signing_byte,
+        &format!("com.example.{installation_id}"),
+        "1.0.0",
+        serde_json::json!({"id": signer.publisher_id, "keyId": signer.key_id, "name": "Chariox"}),
+        serde_json::json!({"network": [
+            {"origin": "https://api.example.com", "methods": ["GET"]},
+            {"origin": "https://cdn.example.com", "methods": ["GET"]},
+            {"origin": "http://plain.example.com", "methods": ["GET"]}
+        ]}),
+    );
+    install_package(store, "alice", installation_id, &bytes, signer.clone());
+}
+
+fn tier_of(
+    views: &ClientAppViews,
+    store: &DurableKernelStateStore,
+    installation_id: &str,
+) -> ClientAppViewTier {
+    let Response::Opened(view) = views
+        .handle(
+            store,
+            &test_vault_config(),
+            "alice",
+            Request::Open {
+                installation_id: installation_id.into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("opened")
+    };
+    view.tier
+}
+
+#[tokio::test]
+async fn app_signed_by_a_chariox_publisher_key_is_trusted_with_its_declared_origins() {
+    let (_scratch, store) = setup();
+    let chariox = publisher("com.chariox", "builtin-1", 41);
+    signed_app(&store, "mail", &chariox, 41);
+    let views = ClientAppViews::default().with_chariox_publishers(vec![chariox]);
+
+    assert_eq!(
+        tier_of(&views, &store, "mail"),
+        ClientAppViewTier::Trusted {
+            allowed_origins: vec![
+                "https://api.example.com".into(),
+                "https://cdn.example.com".into()
+            ]
+        }
+    );
+    // The same package on a kernel that ships no Chariox key is an ordinary sideloaded App.
+    assert_eq!(
+        tier_of(&ClientAppViews::default(), &store, "mail"),
+        ClientAppViewTier::Untrusted
+    );
+}
+
+#[tokio::test]
+async fn owner_enrolled_publisher_is_untrusted_even_when_it_names_chariox() {
+    let (_scratch, store) = setup();
+    let chariox = publisher("com.chariox", "builtin-1", 41);
+    // A sideloaded App that claims the Chariox publisher identity under its own key: the owner
+    // enrolled that key, so it installs, but only the signature decides the tier.
+    let impostor = publisher("com.chariox", "builtin-2", 42);
+    signed_app(&store, "impostor", &impostor, 42);
+    let views = ClientAppViews::default().with_chariox_publishers(vec![chariox]);
+
+    assert_eq!(
+        tier_of(&views, &store, "impostor"),
+        ClientAppViewTier::Untrusted
+    );
+    assert_eq!(
+        tier_of(&views, &store, "installed"),
+        ClientAppViewTier::Untrusted
+    );
+}
+
+#[test]
+fn manifest_cannot_declare_its_own_tier() {
+    let manifest = |extra: serde_json::Value| {
+        let mut value = serde_json::json!({
+            "schema": "chariox.app.v2", "appId": "com.example.forged", "version": "1.0.0",
+            "publisher": {"id": "com.chariox", "keyId": "builtin-1", "name": "Chariox"},
+            "appContractVersion": 2, "resourcePolicy": "chariox.app.resources.v1",
+            "requiredFeatures": ["wasm-component"], "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+            "build": {"language": "fixture", "toolchain": "fixture", "sdkVersion": "1.0.0"},
+            "ui": {"entry": "ui/index.html"}, "capabilities": {}
+        });
+        json_patch(&mut value, extra);
+        serde_json::from_value::<chariox_app_package::v2::ManifestV2>(value)
+    };
+    assert!(manifest(serde_json::json!({})).is_ok());
+    for forged in [
+        serde_json::json!({"tier": {"kind": "trusted", "allowed_origins": []}}),
+        serde_json::json!({"publisher": {"trusted": true}}),
+    ] {
+        assert!(
+            manifest(forged.clone()).is_err(),
+            "{forged} must be refused"
+        );
+    }
+}
+
+fn json_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(patch)) => {
+            for (key, value) in patch {
+                json_patch(target.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (target, patch) => *target = patch,
+    }
 }
