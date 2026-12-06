@@ -318,7 +318,7 @@ exit 2
             profile: crate::account_profile::ProviderAccountReplicaMetadata {
                 provider_account_id: None,
                 owner_user_id: "owner-a".to_string(),
-                provider: "claude".to_string(),
+                provider: "opencode".to_string(),
                 profile_id: "work".to_string(),
                 label: "Work".to_string(),
                 origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
@@ -334,9 +334,9 @@ exit 2
         assert_eq!(profile.profile_id, "work");
         let environment = app
             .provider_account_profile_registry()
-            .resolve_environment("owner-a", "claude", "work")
+            .resolve_environment("owner-a", "opencode", "work")
             .unwrap();
-        assert!(std::path::Path::new(&environment["CLAUDE_CONFIG_DIR"]).is_dir());
+        assert!(std::path::Path::new(&environment["XDG_DATA_HOME"]).is_dir());
 
         let claude_with_refresh_credential = ProviderAccountMaterialization {
             profile: crate::account_profile::ProviderAccountReplicaMetadata {
@@ -377,7 +377,7 @@ exit 2
         );
         assert!(app
             .provider_account_profile_registry()
-            .list("owner-b", Some("claude"))
+            .list("owner-b", Some("opencode"))
             .unwrap()
             .is_empty());
 
@@ -731,6 +731,208 @@ exit 2
             .unwrap();
         assert_eq!(replica.profile_id, "home-other");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn leased_claude_account_setup_without_transferred_copy_leaves_no_duplicate_home_profile_entry()
+    {
+        let root = crate::test_support::TestTempDir::new("row636-claude-no-duplicate");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: "owner-a".to_string(),
+            ..Default::default()
+        });
+        config.user_config.state.path =
+            Some(root.path().join("kernel/state.db").display().to_string());
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "home-session",
+                "home-agent",
+                false,
+                "owner-a",
+            )
+            .unwrap();
+        let context = RemoteProviderAccountSyncContext {
+            home_kernel_id: "home-kernel".to_string(),
+            home_session_id: "home-session".to_string(),
+            home_agent_id: "home-agent".to_string(),
+            execution_lease_id: lease.id.clone(),
+        };
+        let materialization = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "claude".to_string(),
+                profile_id: "home-claude-id".to_string(),
+                label: "Home Claude".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
+
+        let missing = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context.clone(), materialization.clone())
+            .expect_err("Claude setup without a transferred copy must not create an empty replica under the home profile id");
+        assert!(
+            missing.to_string().contains("transferred copy"),
+            "expected missing transferred-copy refusal, got: {missing}"
+        );
+        let registry = app.provider_account_profile_registry();
+        assert!(
+            registry
+                .list("owner-a", Some("claude"))
+                .unwrap()
+                .iter()
+                .all(|profile| profile.profile_id != "home-claude-id"),
+            "must not leave a duplicate worker entry under the home profile id"
+        );
+        assert!(
+            registry
+                .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+                .unwrap()
+                .iter()
+                .all(|profile| profile.profile_id != "home-claude-id"),
+            "must not leave a duplicate account-authority entry under the home profile id"
+        );
+
+        // Once the worker holds a transferred copy, leased setup reuses only that copy.
+        let copied = registry
+            .create_managed(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                "Copied Claude",
+            )
+            .unwrap();
+        let receipt = crate::account_profile::ManagedContextProviderAccountReceipt {
+            context_id: "context-claude".to_string(),
+            package_sha256: "c".repeat(64),
+            materialization_sha256: "c".repeat(64),
+            provider: "claude".to_string(),
+            profile_id: copied.profile_id.clone(),
+        };
+        registry
+            .record_transfer_origin(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &receipt,
+                "home-kernel",
+                "home-claude-id",
+            )
+            .unwrap();
+        crate::test_support::authenticate_provider_account(
+            &registry,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &copied.profile_id,
+        )
+        .unwrap();
+
+        let reused = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context, materialization)
+            .expect("leased Claude setup must reuse the worker's transferred copy");
+        assert_eq!(reused.profile_id, copied.profile_id);
+        assert!(
+            registry
+                .list("owner-a", Some("claude"))
+                .unwrap()
+                .iter()
+                .all(|profile| profile.profile_id != "home-claude-id"),
+            "reusing the transferred copy must never create a home-profile-id entry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_remote_provider_account_never_creates_duplicate_when_transferred_copy_validation_fails(
+    ) {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let root = crate::test_support::TestTempDir::new("row636-transferred-validation-fail");
+        let _cleanup = install_opencode_auth_fixture(root.path());
+        let (mut app, context) = remote_account_fixture(root.path());
+        let registry = app.provider_account_profile_registry();
+
+        // Install a transferred OpenCode copy whose auth.json is malformed (fails validation).
+        let broken_transfer = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "opencode".to_string(),
+                profile_id: "worker-opencode-copy".to_string(),
+                label: "Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "data/opencode/auth.json".to_string(),
+                contents_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"{\"opencode\":{\"type\":\"api\",\"key\":\"\"}}",
+                ),
+            }],
+            generated_at_ms: 1,
+        };
+        let receipt = registry
+            .materialize_managed_context_replica(
+                "owner-a",
+                "context-opencode",
+                &"b".repeat(64),
+                &broken_transfer,
+            )
+            .unwrap();
+        registry
+            .record_transfer_origin("owner-a", &receipt, "home-kernel", "home-opencode-id")
+            .unwrap();
+        let before_ids: Vec<String> = registry
+            .list("owner-a", Some("opencode"))
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.profile_id)
+            .collect();
+
+        // Even with valid home materialization files, EnsureRemoteProviderAccount must fail on
+        // the existing transferred copy rather than falling through to create a duplicate under
+        // `home-opencode-id`.
+        let valid_home = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "opencode".to_string(),
+                profile_id: "home-opencode-id".to_string(),
+                label: "Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "data/opencode/auth.json".to_string(),
+                contents_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    serde_json::to_vec(&serde_json::json!({
+                        "opencode": {"type": "api", "key": "synthetic-home"}
+                    }))
+                    .unwrap(),
+                ),
+            }],
+            generated_at_ms: 1,
+        };
+        let error = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context, valid_home)
+            .expect_err("failed validation of an existing transferred copy must not fall through");
+        let _ = error;
+        let after_ids: Vec<String> = registry
+            .list("owner-a", Some("opencode"))
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.profile_id)
+            .collect();
+        assert_eq!(
+            after_ids, before_ids,
+            "failed validation of a transferred copy must not create a duplicate under the home profile id"
+        );
     }
 
     // A transfer or an account copy installs under the account authority

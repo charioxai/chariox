@@ -18,6 +18,19 @@ impl KernelRuntimeState {
         let Some(provider) = crate::provider::canonical_provider_family(&update.provider) else {
             return Ok(update.account_profile.clone());
         };
+        if provider == "claude" {
+            // Row 577 / Row 636: leased Claude agents use only the worker's tracked copy
+            // from `CopyProviderAccountToKernel`, never a materialized replica under the
+            // home profile id.
+            return self
+                .ensure_claude_profile_on_worker(
+                    agent_id,
+                    &update.account_profile,
+                    &update.worker_kernel_id,
+                    config,
+                )
+                .await;
+        }
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let registry = &self.owned.provider_account_profiles;
@@ -213,29 +226,54 @@ impl KernelRuntimeState {
         let Some(binding) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        let config = self.config_snapshot().await;
+        self.ensure_claude_profile_on_worker(
+            agent_id,
+            agent.provider_account_profile(),
+            &binding.worker_kernel_id,
+            &config,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn ensure_claude_profile_on_worker(
+        &self,
+        agent_id: &str,
+        home_profile_selection: &str,
+        worker_kernel_id: &str,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<String, DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let registry = self.owned.provider_account_profiles.clone();
-        let profile = registry.get(&owner, "claude", agent.provider_account_profile())?;
+        let profile = registry.get(&owner, "claude", home_profile_selection)?;
         if profile.is_installed_at(
             crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
-            &binding.worker_kernel_id,
+            worker_kernel_id,
         ) {
-            return Ok(());
+            return Ok(crate::provider_account_copy::copy_profile_id(
+                &config.daemon_id,
+                &crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key),
+                "claude",
+                &profile.profile_id,
+                worker_kernel_id,
+            ));
         }
         // A copy replacing one the worker lost is its own operation; until it finishes the
         // recorded loss stays, so its retries keep that operation.
-        let recovery = lost_copy_generation(&profile.materializations, &binding.worker_kernel_id);
+        let recovery = lost_copy_generation(&profile.materializations, worker_kernel_id);
         let result = self
             .copy_claude_account_to_worker(
                 agent_id,
                 &profile.profile_id,
-                &binding.worker_kernel_id,
+                worker_kernel_id,
                 recovery,
             )
             .await;
         let installed = result.is_ok();
         if !installed && recovery.is_some() {
-            return result.map(|_| ());
+            return result;
         }
         registry.update_materialization_status(
             &owner,
@@ -243,7 +281,7 @@ impl KernelRuntimeState {
             &profile.profile_id,
             ProviderAccountMaterializationStatus {
                 target_kind: ProviderAccountMaterializationTargetKind::Copy,
-                target_ref: binding.worker_kernel_id.clone(),
+                target_ref: worker_kernel_id.to_string(),
                 state: if installed {
                     ProviderAccountMaterializationState::Materialized
                 } else {
@@ -256,7 +294,7 @@ impl KernelRuntimeState {
                     .map(|_| "the account copy to the worker did not finish".to_string()),
             },
         )?;
-        result.map(|_| ())
+        result
     }
 
     async fn copy_claude_account_to_worker(
@@ -265,7 +303,7 @@ impl KernelRuntimeState {
         home_profile_id: &str,
         worker_kernel_id: &str,
         recovery: Option<u64>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<String, DaemonError> {
         use crate::provider_account_copy::{
             failure, TRANSFER_SIGN_IN_REQUIRED, TRANSFER_TARGET_NOT_OWNED, TRANSFER_WORKER_OUTDATED,
         };
@@ -352,7 +390,7 @@ impl KernelRuntimeState {
             .copy_provider_account_to_kernel(crate::session::DEFAULT_LOCAL_USER_ID, request)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(receipt) => Ok(receipt.account_profile),
             Err(DaemonError::ProviderAccountCopy {
                 code: "provider_account_copy_unauthorized",
                 ..

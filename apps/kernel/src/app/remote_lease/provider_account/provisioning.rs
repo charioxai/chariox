@@ -39,9 +39,10 @@ impl RemoteProviderAccountProvisioning {
             &context.home_kernel_id,
             &materialization.profile.profile_id,
         )? {
-            if let Ok(profile) = self.validate_remote_provider_account(transferred) {
-                return Ok(profile);
-            }
+            // Row 636: once this worker holds a transferred copy of the home's account,
+            // reuse only that copy and never fall through to create a duplicate entry
+            // under the home profile id.
+            return self.validate_remote_provider_account(transferred);
         }
 
         // The home account's native login never crosses with its setup token (row 274), so the
@@ -52,15 +53,23 @@ impl RemoteProviderAccountProvisioning {
         let foreign_lease = account_authority != crate::session::DEFAULT_LOCAL_USER_ID;
         if crate::provider::canonical_provider_family(&materialization.profile.provider)
             == Some("claude")
-            && (foreign_lease
+        {
+            if foreign_lease
                 || materialization
                     .files
                     .iter()
-                    .any(|file| file.relative_path == ".credentials.json"))
-        {
+                    .any(|file| file.relative_path == ".credentials.json")
+            {
+                return Err(DaemonError::LocalTransport {
+                    operation: crate::transport::relay_peer::ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION,
+                    message: "Claude provider credentials cannot be materialized on a remote worker; a native Claude login has no copyable credential. On your own computer sign in to Claude once to create the setup-token login for it (Provider Accounts: Create setup token, or /provider setup-token claude <account-profile> --run), then start the agent again. Nothing needs doing on the other machine".to_string(),
+                });
+            }
+            // Row 577 / Row 636: a leased Claude agent runs only from the worker's own
+            // transferred copy, never from an empty replica created under the home profile id.
             return Err(DaemonError::LocalTransport {
-                operation: crate::transport::relay_peer::ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION,
-                message: "Claude provider credentials cannot be materialized on a remote worker; a native Claude login has no copyable credential. On your own computer sign in to Claude once to create the setup-token login for it (Provider Accounts: Create setup token, or /provider setup-token claude <account-profile> --run), then start the agent again. Nothing needs doing on the other machine".to_string(),
+                operation: crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION,
+                message: "the worker does not hold a transferred copy of this Claude account yet; copy the Claude account to the worker instead of creating a duplicate replica under the home profile id".to_string(),
             });
         }
 
