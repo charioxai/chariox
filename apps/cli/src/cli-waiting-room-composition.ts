@@ -255,6 +255,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     },
     applyResponseLayout: () => deps.applyResponseLayout(),
     renderCommandCenter: () => deps.renderCommandCenter(),
+    getSavedProviderPreferences: (provider) => deps.preferencesState().providers?.[provider],
     saveProviderPreferences: (provider, preferences) => {
       void saveProviderPreferences(provider, preferences)
     },
@@ -411,13 +412,19 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     applyLaunchDefaults: (defaults) => {
       const state = deps.startState()
       const useConfiguredProvider = !state.providerId
+      const resolvedProviderId = useConfiguredProvider && defaults.provider
+        ? normalizeBackendProviderId(defaults.provider)
+        : state.providerId
+      const saved = resolvedProviderId ? deps.preferencesState().providers?.[resolvedProviderId] : undefined
       const useConfiguredModel = !state.modelId || state.modelId === "default"
       const useConfiguredEffort = !state.effort.trim()
+      const resolvedModel = saved?.model ?? defaults.model
+      const resolvedEffort = saved?.effort ?? defaults.effort
       reconcileProjection({
         ...state,
-        ...(useConfiguredProvider && defaults.provider ? { providerId: normalizeBackendProviderId(defaults.provider) } : {}),
-        ...(useConfiguredModel && defaults.model ? { modelId: defaults.model } : {}),
-        ...(useConfiguredEffort && defaults.effort ? { effort: defaults.effort } : {}),
+        ...(useConfiguredProvider && defaults.provider ? { providerId: resolvedProviderId } : {}),
+        ...(useConfiguredModel && resolvedModel ? { modelId: resolvedModel } : {}),
+        ...(useConfiguredEffort && resolvedEffort ? { effort: resolvedEffort } : {}),
       })
     },
     invalidateWaitingRoomInventory: waitingRoomInventoryRefreshController.invalidate,

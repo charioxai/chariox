@@ -253,6 +253,7 @@ export function deriveWaitingRoomStateUpdate(options: {
     shouldPersistProviderPreferences:
       normalizedState.providerId.length > 0
       && normalizedState.modelId.length > 0
+      && normalizedState.modelId !== "default"
       && (
         options.currentState.providerId !== normalizedState.providerId
         || options.currentProvider !== normalizedState.providerId

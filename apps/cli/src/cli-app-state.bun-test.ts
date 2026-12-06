@@ -1,4 +1,4 @@
-import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
+import { registerKernelProviders, testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createCliAppState } from "./cli-app-state.js"
@@ -8,22 +8,26 @@ import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider
 
 test("offline app state leaves provider unselected until a kernel answers", () => {
   setProviderRegistry([])
-  const state = createCliAppState({
-    cwd: "/workspace",
-    bootstrap: {
-      client: { supportsKernelEvents: () => false } as never,
-      binding: null,
-      sessions: [],
-      providerCatalog: unavailableProviderCatalog({ source: "local_fallback" }),
-      providerCommandCatalogs: unavailableProviderCommandCatalogs({ catalogSource: "local_fallback" }),
-      terminalCommandCatalog: null,
-      options: { clientId: "test", detached: true, model: "default", accountProfile: "default", effort: "" },
-      preferences: {},
-    },
-  })
-  assert.equal(state.startState().providerId, "")
-  assert.equal(state.workspaceShellContext().provider, "")
-  assert.equal(state.initialSession.agent_defaults?.provider, "")
+  try {
+    const state = createCliAppState({
+      cwd: "/workspace",
+      bootstrap: {
+        client: { supportsKernelEvents: () => false } as never,
+        binding: null,
+        sessions: [],
+        providerCatalog: unavailableProviderCatalog({ source: "local_fallback" }),
+        providerCommandCatalogs: unavailableProviderCommandCatalogs({ catalogSource: "local_fallback" }),
+        terminalCommandCatalog: null,
+        options: { clientId: "test", detached: true, model: "default", accountProfile: "default", effort: "" },
+        preferences: {},
+      },
+    })
+    assert.equal(state.startState().providerId, "")
+    assert.equal(state.workspaceShellContext().provider, "")
+    assert.equal(state.initialSession.agent_defaults?.provider, "")
+  } finally {
+    registerKernelProviders()
+  }
 })
 
 test("MP-08 / MP-11 cold account inventory does not tell a signed-in agent to sign in", () => {

@@ -5,6 +5,7 @@ import {
 } from "@chariox/kernel-client/external-provider-sessions"
 import {
   defaultBackendProviderId,
+  hasProviderRegistry,
   normalizeBackendProviderId,
   selectConfiguredModel,
   selectConfiguredVariant,
@@ -55,7 +56,12 @@ export function createWaitingRoomState(
   const resolvedProviderId = providerId
     ? normalizeBackendProvider(providerId)
     : defaultBackendProviderId()
+  const registryPending = !hasProviderRegistry()
   const selected = selectConfiguredModel(catalog, model, resolvedProviderId)
+  const configuredModelPending = (catalog.source === "local_fallback" || registryPending)
+    && Boolean(model && model !== "default")
+    && selected?.id !== model && !selected?.id.endsWith(`/${model}`)
+  const configuredEffortPending = registryPending && Boolean(effort.trim()) && !selected
   return normalizeWaitingRoomState(
     {
       focus: "new",
@@ -75,8 +81,8 @@ export function createWaitingRoomState(
       sliceDisplayMode: "headless",
       providerId: resolvedProviderId,
       accountProfileId: "default",
-      modelId: selected?.id ?? model,
-      effort: selectConfiguredVariant(selected, effort),
+      modelId: configuredModelPending ? model : selected?.id ?? model,
+      effort: configuredModelPending || configuredEffortPending ? effort : selectConfiguredVariant(selected, effort),
       executionMode: "build",
       permissionLevel: "yolo",
       themeId: normalizeThemeName(themeId, themeRegistry),
@@ -117,10 +123,12 @@ export function normalizeWaitingRoomState(
     ? normalizeBackendProvider(state.providerId)
     : defaultBackendProviderId()
   const accountProfileId = normalizeProviderAccountProfileId(remote.providerAccounts, providerId, state.accountProfileId)
+  const registryPending = !hasProviderRegistry()
   const selected = selectConfiguredModel(catalog, state.modelId, providerId)
-  const configuredModelPending = catalog.source === "local_fallback"
+  const configuredModelPending = (catalog.source === "local_fallback" || registryPending)
     && Boolean(state.modelId && state.modelId !== "default")
     && selected?.id !== state.modelId && !selected?.id.endsWith(`/${state.modelId}`)
+  const configuredEffortPending = registryPending && Boolean(state.effort.trim()) && !selected
   const efforts = waitingRoomEfforts(selected)
   const sliceSelection = normalizeWaitingRoomSliceSelection(
     state.sliceSelectionId,
@@ -188,7 +196,7 @@ export function normalizeWaitingRoomState(
     ...(sliceSelection.sliceSelectionId !== undefined ? { sliceSelectionId: sliceSelection.sliceSelectionId } : {}),
     ...(sliceSelection.sliceDisplayMode !== undefined ? { sliceDisplayMode: sliceSelection.sliceDisplayMode } : {}),
     modelId: configuredModelPending ? state.modelId : selected?.id ?? state.modelId,
-    effort: configuredModelPending || efforts.includes(state.effort) ? state.effort : efforts[0] ?? "",
+    effort: configuredModelPending || configuredEffortPending || efforts.includes(state.effort) ? state.effort : efforts[0] ?? "",
     executionMode: waitingRoomExecutionMode(state),
     permissionLevel: waitingRoomPermissionLevel(state),
     themeId: normalizeThemeName(state.themeId, themeRegistry),

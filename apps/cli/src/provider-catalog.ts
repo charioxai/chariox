@@ -49,6 +49,10 @@ export function setProviderRegistry(entries: readonly ProviderRegistryEntry[]) {
   providerRegistry = entries
 }
 
+export function hasProviderRegistry(): boolean {
+  return providerRegistry.length > 0
+}
+
 export type BackendProviderId = string
 
 export function backendProviderIds(): BackendProviderId[] {

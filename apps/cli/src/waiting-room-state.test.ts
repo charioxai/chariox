@@ -35,6 +35,53 @@ test("offline start screen keeps an empty provider until a kernel list arrives, 
   }
 })
 
+test("start screen preserves configured model and effort when daemon catalog arrives before providerCommandCatalogs", () => {
+  setProviderRegistry([])
+  try {
+    const daemonCatalog = {
+      all: [
+        {
+          id: "claude",
+          name: "Claude",
+          remote_machine_aliases: [],
+          models: {
+            "claude-sonnet-4": { id: "claude-sonnet-4", name: "Claude Sonnet 4", status: "active", variants: { medium: {}, high: {} } },
+          },
+        },
+        {
+          id: "opencode",
+          name: "OpenCode",
+          remote_machine_aliases: [],
+          models: {
+            "gpt-5.4": { id: "gpt-5.4", name: "gpt-5.4", status: "active", variants: { low: {}, high: {} } },
+          },
+        },
+        {
+          id: "anthropic",
+          name: "Anthropic",
+          remote_machine_aliases: [],
+          models: {
+            "claude-sonnet-4": { id: "claude-sonnet-4", name: "Claude Sonnet 4", status: "active", variants: { medium: {}, high: {} } },
+          },
+        },
+      ],
+      default: { claude: "claude-sonnet-4", opencode: "gpt-5.4" },
+      connected: ["claude", "opencode", "anthropic"],
+      source: "daemon" as const,
+    }
+
+    const claudeState = createStartState([], daemonCatalog, "claude-p", "claude/claude-sonnet-4", "high")
+    assert.equal(claudeState.modelId, "claude/claude-sonnet-4")
+    assert.equal(claudeState.effort, "high")
+
+    const opencodeThirdParty = createStartState([], daemonCatalog, "opencode", "anthropic/claude-sonnet-4", "medium")
+    assert.equal(opencodeThirdParty.modelId, "anthropic/claude-sonnet-4")
+    assert.equal(opencodeThirdParty.effort, "medium")
+  } finally {
+    registerKernelProviders()
+  }
+})
+
 test("waiting room state creation normalizes provider model, variant, and theme", () => {
   const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high", "missing-theme")

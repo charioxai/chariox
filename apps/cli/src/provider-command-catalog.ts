@@ -48,12 +48,20 @@ export function unavailableProviderCommandCatalogs(_options: ProviderCommandCata
 
 // The kernel's catalogs are its list of providers; the rest of the CLI reads providers from this.
 export function registerProviderCommandCatalogs(catalogs: ProviderCommandCatalogs): ProviderCommandCatalogs {
-  setProviderRegistry(Object.values(catalogs).map((catalog) => ({
-    id: catalog.provider,
-    display_name: catalog.display_name,
-    backends: catalog.backends,
-    hosts_third_party_models: catalog.hosts_third_party_models,
-  })))
+  const seenBackends = new Set<string>()
+  const entries = []
+  for (const catalog of Object.values(catalogs)) {
+    const uniqueBackends = catalog.backends.filter((backend) => !seenBackends.has(backend.id))
+    if (catalog.backends.length > 0 && uniqueBackends.length === 0) continue
+    for (const backend of uniqueBackends) seenBackends.add(backend.id)
+    entries.push({
+      id: catalog.provider,
+      display_name: catalog.display_name,
+      backends: uniqueBackends,
+      hosts_third_party_models: catalog.hosts_third_party_models,
+    })
+  }
+  setProviderRegistry(entries)
   return catalogs
 }
 

@@ -506,7 +506,8 @@ test("waiting room activation creates regular sessions for slice and non-slice l
 
 
 test("deriveWaitingRoomStateUpdate normalizes state and reports preference persistence", () => {
-  const update = deriveWaitingRoomStateUpdate({
+  const deriveUpdate = deriveWaitingRoomStateUpdate
+  const update = deriveUpdate({
     currentState: startState(),
     nextState: startState({ sessionIndex: 7, effort: "invalid" }),
     sessions: [session("session-1"), session("session-2")],
@@ -518,6 +519,17 @@ test("deriveWaitingRoomStateUpdate normalizes state and reports preference persi
   assert.equal(update.normalizedState.sessionIndex, 1)
   assert.equal(update.normalizedState.effort, "low")
   assert.equal(update.shouldPersistProviderPreferences, true)
+
+  const defaultModelUpdate = deriveUpdate({
+    currentState: startState({ providerId: "", modelId: "default", effort: "" }),
+    nextState: startState({ providerId: "claude-p", modelId: "default", effort: "" }),
+    sessions: [],
+    catalog: { all: [], default: {}, connected: [], source: "local_fallback" },
+    currentProvider: "",
+    currentModel: "default",
+  })
+  assert.equal(defaultModelUpdate.normalizedState.modelId, "default")
+  assert.equal(defaultModelUpdate.shouldPersistProviderPreferences, false)
 })
 
 test("deriveWaitingRoomActivationDecision returns join and error decisions for session focus", () => {

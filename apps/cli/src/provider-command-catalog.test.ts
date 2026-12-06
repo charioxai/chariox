@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { kernelProviderCommandCatalogs, registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+import { kernelProviderCommandCatalogs, registerKernelProviders, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import { backendProviderIds, backendProviderLabel, isBackendProviderId, normalizeBackendProviderId } from "./provider-catalog.js"
 import {
   registerProviderCommandCatalogs,
@@ -33,6 +33,8 @@ test("the CLI's providers are the kernel's: ids, labels and default backend come
   assert.equal(isBackendProviderId("fifth"), true)
   assert.equal(backendProviderLabel("fifth"), "Fifth")
   assert.equal(normalizeBackendProviderId("unheard-of"), "unheard-of")
+  registerProviderCommandCatalogs(testProviderCommandCatalogs())
+  assert.deepEqual(backendProviderIds(), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
   registerKernelProviders()
 })
 

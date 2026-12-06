@@ -1,4 +1,9 @@
-import type { BackendProviderId, ProviderCatalog } from "./provider-catalog.js"
+import {
+  defaultBackendProviderId,
+  normalizeBackendProviderId,
+  type BackendProviderId,
+  type ProviderCatalog,
+} from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { ThemeRegistry } from "./theme-registry.js"
 import {
@@ -38,6 +43,10 @@ export type WaitingRoomReconcileControllerDeps = {
     provider: BackendProviderId,
     preferences: { model: string; effort: string },
   ) => void
+  getSavedProviderPreferences?: (
+    provider: BackendProviderId,
+  ) => { model?: string; effort?: string } | undefined
+  resolveDefaultProvider?: () => BackendProviderId
   isAttached: () => boolean
   rebuildTranscript: () => void
   updateSessionChrome: () => void
@@ -55,11 +64,30 @@ export function createWaitingRoomReconcileController(
   const reconcileWith = (
     next: WaitingRoomState,
     setState: (state: WaitingRoomState) => void,
+    persistProviderPreferences: boolean,
   ) => {
     const currentState = deps.getCurrentState()
+    let candidateNext = next
+    if (!currentState.providerId && deps.getSavedProviderPreferences) {
+      const resolvedProviderId = next.providerId
+        ? normalizeBackendProviderId(next.providerId)
+        : (deps.resolveDefaultProvider ?? defaultBackendProviderId)()
+      const saved = resolvedProviderId ? deps.getSavedProviderPreferences(resolvedProviderId) : undefined
+      if (saved) {
+        const useSavedModel = (!next.modelId || next.modelId === "default") && Boolean(saved.model)
+        const useSavedEffort = !next.effort.trim() && Boolean(saved.effort)
+        if (useSavedModel || useSavedEffort) {
+          candidateNext = {
+            ...next,
+            ...(useSavedModel && saved.model ? { modelId: saved.model } : {}),
+            ...(useSavedEffort && saved.effort ? { effort: saved.effort } : {}),
+          }
+        }
+      }
+    }
     const update: WaitingRoomStateUpdate = deriveStateUpdate({
       currentState,
-      nextState: next,
+      nextState: candidateNext,
       sessions: deps.getSessions(),
       catalog: deps.getProviderCatalog(),
       remote: deps.getRemoteState(),
@@ -98,7 +126,7 @@ export function createWaitingRoomReconcileController(
       deps.renderCommandCenter()
     }
 
-    if (update.shouldPersistProviderPreferences) {
+    if (persistProviderPreferences && update.shouldPersistProviderPreferences) {
       deps.saveProviderPreferences(update.nextProvider, {
         model: update.nextModel,
         effort: update.nextEffort,
@@ -114,10 +142,11 @@ export function createWaitingRoomReconcileController(
   }
 
   return {
-    reconcile: (next: WaitingRoomState = deps.getCurrentState()) => reconcileWith(next, deps.setWaitingRoomState),
+    reconcile: (next: WaitingRoomState = deps.getCurrentState()) => reconcileWith(next, deps.setWaitingRoomState, true),
     reconcileProjection: (next: WaitingRoomState = deps.getCurrentState()) => reconcileWith(
       next,
       deps.setProjectedWaitingRoomState ?? deps.setWaitingRoomState,
+      false,
     ),
   }
 }

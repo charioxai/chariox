@@ -60,7 +60,7 @@ export function testProviderCommandCatalogs(options: { catalogSource?: "local_fa
     : {}
   return Object.fromEntries(
     Object.values(kernelProviderCommandCatalogs()).flatMap((catalog) =>
-      catalog.backends.map((backend) => [backend.id, { ...catalog, provider: backend.id, ...metadata }] as const),
+      catalog.backends.map((backend) => [backend.id, { ...catalog, ...metadata }] as const),
     ),
   )
 }
