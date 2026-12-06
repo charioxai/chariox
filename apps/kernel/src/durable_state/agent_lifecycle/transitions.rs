@@ -699,7 +699,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             reason,
         } => {
             let mut t = load(tx, &task)?;
-            if t.prompt_id != prompt
+            let matched_pending = t.pending_prompt_id.as_deref() == Some(prompt.as_str());
+            if (t.prompt_id != prompt && !matched_pending)
                 || !matches!(
                     t.state,
                     ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
@@ -710,7 +711,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if t.state != ExecutionState::Working {
                 // The turn blocked its task, or the owner already answered its question, before
                 // it failed: the block or the owner's continuation stays, and the turn still
-                // ended.
+                // ended. If the failed prompt itself was the queued continuation, clear its
+                // dangling pending_prompt_id so later wakes are not stalled.
+                if matched_pending {
+                    t.pending_prompt_id = None;
+                    t.revision += 1;
+                    save(tx, &t)?;
+                }
                 super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
                 super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
                 return Ok(Outcome::Task(t));
@@ -723,6 +730,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             } else {
                 t.state = ExecutionState::Blocked;
                 t.blocked_revision = t.revision + 1;
+                if matched_pending {
+                    t.pending_prompt_id = None;
+                }
             }
             t.revision += 1;
             save(tx, &t)?;

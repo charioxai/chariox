@@ -601,3 +601,117 @@ async fn a_cancelled_vault_unlock_blocks_a_queued_task_with_ledger_work_with_the
     );
     drop(app);
 }
+
+#[tokio::test]
+async fn a_cancelled_vault_unlock_clears_pending_prompt_id_when_blocking_an_obligated_continuation()
+{
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault_with_room_tools("queue-vault-unlock-obligated-cont", true)
+            .await;
+    let initial = crate::session::PromptQueueItem::new(
+        "initial-obligated-turn",
+        "attachment-1",
+        &agent_id,
+        "delegate work",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_durable_operation("op-initial-obligated-turn", "fp-initial-obligated-turn");
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    assert!(runtime
+        .owned
+        .admit_agent_task(&crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: initial.clone(),
+            force_queue: true,
+            refresh_projection: false,
+        })
+        .unwrap());
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner,
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: initial.id().to_string(),
+            run: None,
+            id: "ob-cont-vault-1".into(),
+            kind: "delegate".into(),
+            resource: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let continuation_id = format!("task-catalog:{}", initial.id());
+    let crate::durable_state::agent_lifecycle::Outcome::Task(prepared) = runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::PrepareCatalogContinuation {
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: initial.id().to_string(),
+            run: "run-cont-vault-1".into(),
+            next_prompt: continuation_id.clone(),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("expected catalog continuation task outcome");
+    };
+    assert_eq!(
+        prepared.pending_prompt_id.as_deref(),
+        Some(continuation_id.as_str()),
+        "catalog continuation sets pending_prompt_id"
+    );
+    queue_prompts(
+        &runtime,
+        &session_id,
+        &agent_id,
+        vec![crate::session::PromptQueueItem::new(
+            &continuation_id,
+            "attachment-1",
+            &agent_id,
+            "continue obligated turn",
+            crate::session::PromptStatus::Queued,
+        )
+        .with_durable_operation(
+            &continuation_id,
+            format!("task:{}:{}", prepared.task_id, prepared.revision),
+        )],
+    );
+
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            runtime.advance_project_queued_prompt_after_settlement(&session_id, &agent_id),
+            cancel_unlock_cards(&runtime, &session_id, &agent_id, 1)
+        )
+    })
+    .await
+    .expect("a cancelled unlock blocks the obligated continuation");
+
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&prepared.task_id)
+        .unwrap()
+        .expect("the obligated continuation task stays recorded");
+    assert_eq!(task.state, ExecutionState::Blocked);
+    assert_eq!(
+        task.pending_prompt_id, None,
+        "declining the queued continuation must clear its dangling pending_prompt_id even when Blocked"
+    );
+    assert!(
+        task.reason.contains("Vault unlock"),
+        "expected Vault refusal reason, got: {:?}",
+        task.reason
+    );
+    drop(app);
+}

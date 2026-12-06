@@ -2469,6 +2469,15 @@ pub(crate) fn end_failed_turn(
     task: &AgentTaskExecution,
     reason: String,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+    end_failed_prompt_turn(store, task, &task.prompt_id, reason)
+}
+
+pub(crate) fn end_failed_prompt_turn(
+    store: &DurableKernelStateStore,
+    task: &AgentTaskExecution,
+    prompt_id: &str,
+    reason: String,
+) -> Result<Option<AgentTaskExecution>, DaemonError> {
     if !matches!(
         task.state,
         ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
@@ -2477,7 +2486,7 @@ pub(crate) fn end_failed_turn(
     }
     let Outcome::Task(ended) = store.agent_lifecycle(Operation::EndFailedTurn {
         task: task.task_id.clone(),
-        prompt: task.prompt_id.clone(),
+        prompt: prompt_id.to_owned(),
         reason,
     })?
     else {

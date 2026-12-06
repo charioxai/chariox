@@ -332,9 +332,10 @@ impl KernelRuntimeState {
                 .agent_turn_or_continuation_task(session_id, agent_id, ended.id())
             {
                 Ok(Some(task)) => {
-                    match crate::durable_state::agent_lifecycle::end_failed_turn(
+                    match crate::durable_state::agent_lifecycle::end_failed_prompt_turn(
                         &self.owned.durable_state_store,
                         &task,
+                        ended.id(),
                         reason.clone(),
                     ) {
                         Ok(Some(failed)) => Some((failed, false)),
