@@ -124,6 +124,7 @@ fn initialize_antigravity_runtime_inner(
         exit_reported: false,
         steer_channel,
         native_approval_origin: None,
+        tool_calls: std::collections::BTreeMap::new(),
     };
 
     perform_initialize_handshake(run, &mut state)?;
@@ -206,6 +207,7 @@ pub(crate) fn submit_antigravity_prompt(
     state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
+    state.tool_calls.clear();
     Ok(())
 }
 
@@ -1058,6 +1060,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_retry = None;
     state.active_tool_ids.clear();
     state.cancel_requested_at = None;
+    state.tool_calls.clear();
     state.turn_watchdog.settle();
 }
 
@@ -1167,6 +1170,7 @@ fn restart_antigravity_child(
     state.active_tool_ids.clear();
     state.cancel_requested_at = None;
     state.stdout_closed = false;
+    state.tool_calls.clear();
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }

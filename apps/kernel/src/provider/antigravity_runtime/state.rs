@@ -31,6 +31,15 @@ pub(crate) struct AntigravityRuntimeBinding {
     pub selection: AntigravityRunSelection,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct AntigravityToolCallMeta {
+    pub(super) name: String,
+    pub(super) title: Value,
+    pub(super) input: Value,
+    pub(super) started_at_ms: u64,
+    pub(super) background: bool,
+}
+
 pub struct AntigravityRuntimeState {
     pub(super) program: String,
     pub(super) args: Vec<String>,
@@ -62,6 +71,9 @@ pub struct AntigravityRuntimeState {
     pub(super) exit_reported: bool,
     pub(super) steer_channel: Option<AntigravitySteerChannel>,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,
+    /// Metadata for tool calls observed during the active turn so `tool_call_update`
+    /// keeps each call's name/input and tracks native background/subagent launches.
+    pub(super) tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
 }
 
 impl std::fmt::Debug for AntigravityRuntimeState {

@@ -2356,6 +2356,44 @@ pub(crate) fn samples_for_key(key: &str) -> Vec<ProcessSample> {
         .collect()
 }
 
+/// Oldest live non-harness child command currently running inside `key`'s process domain.
+/// When `turn_started_at_ms` is given, ignores commands that started before the current turn
+/// (such as provider startup helpers or detached daemons from earlier turns) so they cannot
+/// mask a real stall.
+pub(crate) fn running_command_for_key(
+    key: &str,
+    turn_started_at_ms: Option<u64>,
+) -> Option<(String, u64)> {
+    let state = observation_for_key(key)?;
+    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+    let now_ms = crate::session::unix_epoch_ms();
+    observation
+        .commands
+        .iter()
+        .filter(|command| !command.root)
+        .filter_map(|command| {
+            let sample = observation
+                .samples
+                .iter()
+                .find(|sample| sample.pid == command.pid)?;
+            if sample.outlived || now_ms.saturating_sub(sample.sampled_at_ms) > 5_000 {
+                return None;
+            }
+            let started_at_ms = sample.sampled_at_ms.saturating_sub(sample.age_ms);
+            if turn_started_at_ms.is_some_and(|turn_start| started_at_ms < turn_start) {
+                return None;
+            }
+            let name = sample.command.trim();
+            let label = if name.is_empty() {
+                "a command".to_owned()
+            } else {
+                name.to_owned()
+            };
+            Some((label, started_at_ms))
+        })
+        .min_by_key(|(_, started_at_ms)| *started_at_ms)
+}
+
 fn observation_for_key(key: &str) -> Option<Arc<Mutex<Observation>>> {
     registry()
         .lock()

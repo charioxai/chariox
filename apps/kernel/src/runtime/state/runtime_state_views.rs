@@ -282,6 +282,62 @@ impl KernelRuntimeState {
         );
         // Durable liveness reads must not hold up provider output or settlement.
         drop(prompt_activity);
+        // An in-flight Chariox runtime MCP tool call or a live non-harness child command
+        // started during this turn is active tool work even if the provider did not emit an
+        // open ProviderTool chunk (or a hot reload cleared in-memory tool snapshots).
+        for (agent_id, entry) in activity.iter_mut() {
+            if entry.status != crate::runtime::projection::AgentRuntimeStatus::Working {
+                continue;
+            }
+            let waits_on_provider = entry.liveness.waiting_on.as_ref().is_none_or(|wait| {
+                wait.kind == crate::runtime::projection::AgentWaitKind::Provider
+            });
+            if !waits_on_provider {
+                continue;
+            }
+            let run_id = entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.provider_run_id.clone())
+                .or_else(|| {
+                    self.owned
+                        .provider_store
+                        .try_get_agent_run_for_projection(session.id(), agent_id)
+                        .or_else(|| {
+                            self.owned
+                                .provider_run_projection
+                                .get_for_agent(session.id(), agent_id)
+                        })
+                        .map(|run| run.id().to_owned())
+                });
+            let Some(run_id) = run_id else {
+                continue;
+            };
+            let turn_started_at_ms = entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.started_at_ms);
+            let active_work = self
+                .owned
+                .runtime_tool_call_activity
+                .running_tool(&run_id)
+                .or_else(|| {
+                    crate::runtime::process_resources::running_command_for_key(
+                        &run_id,
+                        turn_started_at_ms,
+                    )
+                });
+            if let Some((detail, since_ms)) = active_work {
+                entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
+                    kind: crate::runtime::projection::AgentWaitKind::Tool,
+                    detail,
+                    resource: None,
+                    since_ms,
+                    due_at_ms: None,
+                });
+                entry.liveness.stalled = false;
+            }
+        }
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);

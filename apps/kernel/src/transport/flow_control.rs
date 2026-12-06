@@ -12,6 +12,7 @@ pub(crate) fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     let active_turn = app
@@ -72,6 +73,7 @@ pub(crate) fn note_prompt_settlement_requested(app: &mut DaemonApp, provider_run
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         });
 }
 
@@ -94,6 +96,7 @@ pub(crate) fn note_projected_prompt_tool_output(
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         })
         .observe_provider_tool(merge_key, bytes);
 }
@@ -104,8 +107,31 @@ pub(crate) fn note_prompt_tool_output(
     merge_key: Option<&str>,
     bytes: &[u8],
 ) {
-    if let Some(state) = app.prompt_activity.write().get_mut(provider_run_id) {
-        state.observe_provider_tool(merge_key, bytes);
+    {
+        let mut prompt_activity = app.prompt_activity.write();
+        if let Some(state) = prompt_activity.get_mut(provider_run_id) {
+            state.observe_provider_tool(merge_key, bytes);
+            return;
+        }
+    }
+    let has_active_turn = app.active_turns.get(provider_run_id).is_some()
+        || app
+            .providers()
+            .get_run(provider_run_id)
+            .ok()
+            .and_then(|run| {
+                let agent_id = run.agent_instance_id()?;
+                app.prompt_owner_active_prompt_for_agent(run.session_id(), agent_id)
+                    .ok()
+                    .flatten()
+            })
+            .is_some();
+    if has_active_turn {
+        app.prompt_activity
+            .write()
+            .entry(provider_run_id.to_string())
+            .or_default()
+            .observe_provider_tool(merge_key, bytes);
     }
 }
 

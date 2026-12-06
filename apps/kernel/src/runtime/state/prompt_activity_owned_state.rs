@@ -1001,17 +1001,6 @@ impl KernelRuntimeOwnedState {
     }
 
     pub(super) fn note_prompt_started(&self, provider_run_id: &str) {
-        self.prompt_activity.write().insert(
-            provider_run_id.to_string(),
-            crate::app::ActivePromptState {
-                last_output_at: None,
-                saw_response_content: false,
-                completion_recorded: false,
-                settlement_requested: false,
-                active_tools: Default::default(),
-                active_tool_started_at_ms: Default::default(),
-            },
-        );
         let active_turn = self
             .provider_store
             .get_run(provider_run_id)
@@ -1035,6 +1024,45 @@ impl KernelRuntimeOwnedState {
                     .with_phase(crate::app::ActiveTurnPhase::AwaitingFirstOutput),
                 )
             });
+        // Preserve already-observed tools if note_prompt_started runs after the provider
+        // already began emitting tool updates for this exact same prompt (e.g. PTY/native hook ack).
+        let same_turn = active_turn.as_ref().is_some_and(|incoming| {
+            self.active_turns
+                .get(provider_run_id)
+                .is_some_and(|existing| {
+                    existing.session_id == incoming.session_id
+                        && existing.agent_id == incoming.agent_id
+                        && existing.prompt_id == incoming.prompt_id
+                })
+        });
+        {
+            let mut prompt_activity = self.prompt_activity.write();
+            let preserved = if same_turn {
+                prompt_activity.get(provider_run_id).map(|existing| {
+                    (
+                        existing.active_tools.clone(),
+                        existing.active_tool_started_at_ms.clone(),
+                        existing.active_background_tools.clone(),
+                    )
+                })
+            } else {
+                None
+            };
+            let (active_tools, active_tool_started_at_ms, active_background_tools) =
+                preserved.unwrap_or_default();
+            prompt_activity.insert(
+                provider_run_id.to_string(),
+                crate::app::ActivePromptState {
+                    last_output_at: None,
+                    saw_response_content: false,
+                    completion_recorded: false,
+                    settlement_requested: false,
+                    active_tools,
+                    active_tool_started_at_ms,
+                    active_background_tools,
+                },
+            );
+        }
         if let Some(turn) = active_turn {
             if let Err(error) =
                 self.record_session_activity(&turn.session_id, crate::session::unix_epoch_ms())
@@ -1050,6 +1078,20 @@ impl KernelRuntimeOwnedState {
             self.active_turns
                 .mark_awaiting_first_output(provider_run_id);
             activity_mutation.record();
+            self.schedule_quiet_provider_recheck(provider_run_id);
+        }
+    }
+
+    /// Advances run output activity without promoting `Thinking` to `Streaming`.
+    pub(super) fn note_prompt_non_streaming_activity(&self, provider_run_id: &str) {
+        let _ = self.provider_store.record_run_output(provider_run_id);
+        let tracked = if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
+            state.last_output_at = Some(Instant::now());
+            true
+        } else {
+            false
+        };
+        if tracked {
             self.schedule_quiet_provider_recheck(provider_run_id);
         }
     }
@@ -1102,8 +1144,27 @@ impl KernelRuntimeOwnedState {
         merge_key: Option<&str>,
         bytes: &[u8],
     ) {
-        if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
+        let mut prompt_activity = self.prompt_activity.write();
+        if let Some(state) = prompt_activity.get_mut(provider_run_id) {
             state.observe_provider_tool(merge_key, bytes);
+            return;
+        }
+        // After a hot reload or before a native-bridge hook ack, an active turn may emit
+        // tool updates before `note_prompt_started` populates `prompt_activity`.
+        let has_active_turn = self.active_turns.get(provider_run_id).is_some()
+            || self
+                .provider_store
+                .get_run(provider_run_id)
+                .ok()
+                .is_some_and(|run| {
+                    self.provider_run_has_active_prompt(run.session_id(), &run)
+                        .unwrap_or(false)
+                });
+        if has_active_turn {
+            prompt_activity
+                .entry(provider_run_id.to_string())
+                .or_default()
+                .observe_provider_tool(merge_key, bytes);
         }
     }
 
@@ -1126,6 +1187,7 @@ impl KernelRuntimeOwnedState {
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_background_tools: Default::default(),
             });
         self.schedule_provider_output_check_after(provider_run_id, FAILED_SETTLEMENT_RETRY_DELAY);
     }
@@ -1145,6 +1207,7 @@ impl KernelRuntimeOwnedState {
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_background_tools: Default::default(),
             });
         self.schedule_provider_output_check_after(provider_run_id, PROMPT_SETTLEMENT_RECHECK_DELAY);
     }

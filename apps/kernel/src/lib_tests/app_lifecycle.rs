@@ -166,6 +166,7 @@ fn shutdown_cleanup_preserves_sessions_and_clears_runtime_state() {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     app.active_turn_store()
