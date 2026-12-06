@@ -461,6 +461,7 @@ impl PeerDirectManager {
             guard.dialing.insert(peer_daemon_id.clone(), now);
         }
         let manager = Arc::clone(self);
+        let router = router.map(|r| Arc::downgrade(&r));
         tokio::spawn(async move {
             manager
                 .dial_peer_direct(router, config, state, peer_daemon_id, peer_public_key)
@@ -470,7 +471,7 @@ impl PeerDirectManager {
 
     async fn dial_peer_direct(
         self: Arc<Self>,
-        router: Option<Arc<CommandRouter>>,
+        router: Option<std::sync::Weak<CommandRouter>>,
         config: DaemonConfig,
         state: Arc<RwLock<RelayClientState>>,
         peer_daemon_id: String,
@@ -498,7 +499,7 @@ impl PeerDirectManager {
 
     async fn dial_peer_direct_inner(
         self: &Arc<Self>,
-        router: Option<Arc<CommandRouter>>,
+        router: Option<std::sync::Weak<CommandRouter>>,
         config: &DaemonConfig,
         state: &Arc<RwLock<RelayClientState>>,
         peer_daemon_id: &str,
@@ -988,11 +989,12 @@ impl PeerDirectManager {
             }
 
             let self_kernel_id = router.relay_daemon_id();
+            let router_weak = Arc::downgrade(&router);
             let manager = Arc::clone(self);
             tokio::spawn(async move {
                 run_peer_direct_responder(
                     manager,
-                    router,
+                    router_weak,
                     state,
                     rtc,
                     sockets,
@@ -1082,7 +1084,7 @@ impl PeerDirectManager {
 
 async fn run_peer_direct_responder(
     manager: Arc<PeerDirectManager>,
-    router: Arc<CommandRouter>,
+    router: std::sync::Weak<CommandRouter>,
     state: Arc<RwLock<RelayClientState>>,
     mut rtc: Rtc,
     sockets: Vec<Arc<UdpSocket>>,
@@ -1145,7 +1147,7 @@ async fn run_peer_direct_responder(
     // Spawn handshake & reader coordinator once channel opens
     let grant_for_session = grant.clone();
     let manager_session = Arc::clone(&manager);
-    let router_session = Arc::clone(&router);
+    let router_session = router.clone();
     let state_session = Arc::clone(&state);
     let send_tx_session = send_tx.clone();
     let session_task = tokio::spawn(async move {
@@ -1153,7 +1155,9 @@ async fn run_peer_direct_responder(
             return;
         }
         let challenge = random_token();
-        let self_kernel_id = router_session.relay_daemon_id();
+        let Some(self_kernel_id) = router_session.upgrade().map(|r| r.relay_daemon_id()) else {
+            return;
+        };
         let Ok(challenge_json) = serde_json::to_string(&PeerDirectWireFrame::PeerChallenge {
             kernel_id: self_kernel_id.clone(),
             endpoint_epoch: grant_for_session.endpoint_epoch.clone(),
@@ -1174,7 +1178,10 @@ async fn run_peer_direct_responder(
         if proof.sender_public_key != grant_for_session.peer_public_key {
             return;
         }
-        let daemon_private_key = router_session.relay_private_key();
+        let Some(daemon_private_key) = router_session.upgrade().map(|r| r.relay_private_key())
+        else {
+            return;
+        };
         let Ok(decrypted) =
             relay_crypto::decrypt_payload_for_private_key(&daemon_private_key, &proof)
         else {
@@ -1234,8 +1241,14 @@ async fn run_peer_direct_responder(
         ) else {
             return;
         };
+        let Some(daemon_public_key) = router_session
+            .upgrade()
+            .map(|r| r.relay_config_snapshot().relay_public_key)
+        else {
+            return;
+        };
         let Ok(connected_json) = serde_json::to_string(&PeerDirectWireFrame::PeerConnected {
-            daemon_public_key: router_session.relay_config_snapshot().relay_public_key,
+            daemon_public_key,
             proof: confirm_proof,
         }) else {
             return;
@@ -1274,7 +1287,9 @@ async fn run_peer_direct_responder(
                     request_id,
                     encrypted_request,
                 } => {
-                    let router = Arc::clone(&router_session);
+                    let Some(router) = router_session.upgrade() else {
+                        break;
+                    };
                     let state = Arc::clone(&state_session);
                     let from_id = grant_for_session.peer_daemon_id.clone();
                     let identity = grant_for_session.caller_identity.clone();
@@ -1301,7 +1316,9 @@ async fn run_peer_direct_responder(
                     });
                 }
                 PeerDirectWireFrame::PeerEvent { encrypted_event } => {
-                    let router = Arc::clone(&router_session);
+                    let Some(router) = router_session.upgrade() else {
+                        break;
+                    };
                     let state = Arc::clone(&state_session);
                     let from_id = grant_for_session.peer_daemon_id.clone();
                     let identity = grant_for_session.caller_identity.clone();
@@ -1593,7 +1610,7 @@ async fn run_peer_direct_responder(
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_direct_reader(
     manager: Arc<PeerDirectManager>,
-    router: Option<Arc<CommandRouter>>,
+    router: Option<std::sync::Weak<CommandRouter>>,
     state: Arc<RwLock<RelayClientState>>,
     peer_daemon_id: String,
     caller_identity: Option<RelayCallerIdentity>,
@@ -1631,8 +1648,7 @@ async fn run_peer_direct_reader(
                 request_id,
                 encrypted_request,
             } => {
-                if let Some(router) = router.as_ref() {
-                    let router = Arc::clone(router);
+                if let Some(router) = router.as_ref().and_then(|w| w.upgrade()) {
                     let state = Arc::clone(&state);
                     let from_id = peer_daemon_id.clone();
                     let identity = caller_identity.clone();
@@ -1660,8 +1676,7 @@ async fn run_peer_direct_reader(
                 }
             }
             PeerDirectWireFrame::PeerEvent { encrypted_event } => {
-                if let Some(router) = router.as_ref() {
-                    let router = Arc::clone(router);
+                if let Some(router) = router.as_ref().and_then(|w| w.upgrade()) {
                     let state = Arc::clone(&state);
                     let from_id = peer_daemon_id.clone();
                     let identity = caller_identity.clone();

@@ -6002,7 +6002,7 @@ mod tests {
         crate::test_support::isolated_env_test!();
         std::thread::Builder::new()
             .name("managed-context-peer-transfer".to_string())
-            .stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+            .stack_size(32 * 1024 * 1024)
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()

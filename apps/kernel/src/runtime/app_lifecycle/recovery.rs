@@ -61,24 +61,34 @@ impl AppLifecycleService {
                             .store
                             .first_app_install_status(owner, installation)
                         {
-                            if op.token.base_generation > 0
-                                && matches!(
-                                    op.phase,
-                                    InstallPhase::AwaitingApproval | InstallPhase::Starting
-                                )
-                            {
+                            if op.token.base_generation > 0 {
                                 // Approved public updates must pass through AppInstallControl's
                                 // pre-quiescence handoff barrier before lifecycle recovery starts
-                                // a replacement worker.
-                                if !matches!(
-                                    service.0.publisher.require_quiescent_handoff_for_recovery(
-                                        owner,
-                                        &op.token.installation_id,
-                                        installation,
-                                        op.token.generation,
+                                // a replacement worker. An update already claimed (`Starting`, e.g.
+                                // interrupted across restart) may proceed once no live view or
+                                // unquiesced barrier blocks it.
+                                let blocked = match op.phase {
+                                    InstallPhase::AwaitingApproval => !matches!(
+                                        service.0.publisher.require_quiescent_handoff_for_recovery(
+                                            owner,
+                                            &op.token.installation_id,
+                                            installation,
+                                            op.token.generation,
+                                        ),
+                                        Ok(true)
                                     ),
-                                    Ok(true)
-                                ) {
+                                    InstallPhase::Starting => !matches!(
+                                        service.0.publisher.is_direct_update_blocked_for_recovery(
+                                            owner,
+                                            &op.token.installation_id,
+                                            installation,
+                                            op.token.generation,
+                                        ),
+                                        Ok(false)
+                                    ),
+                                    _ => false,
+                                };
+                                if blocked {
                                     continue;
                                 }
                             }

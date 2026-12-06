@@ -298,6 +298,21 @@ impl AppWorkerPublisher {
             .is_request_quiescent(owner, installation, request_id, expected_generation)
             .map_err(|_| ())
     }
+    pub(crate) fn is_direct_update_blocked_for_recovery(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ()> {
+        let Some(slot) = &self.handoff else {
+            return Ok(false);
+        };
+        let handoff = slot.get_or_reopen().map_err(|_| ())?;
+        handoff
+            .is_direct_update_blocked(owner, installation, request_id, expected_generation)
+            .map_err(|_| ())
+    }
     pub(crate) fn publish(&self, owner: &str, worker: ActivatedApp) -> Result<(), AppWorkerError> {
         let lease = worker.lease(owner)?;
         let key = (

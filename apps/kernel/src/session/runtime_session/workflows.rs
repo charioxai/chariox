@@ -670,6 +670,18 @@ impl RuntimeSession {
         self.reconcile_workflow_runtime_instances();
     }
 
+    pub(crate) fn restore_workflow_run_for_resume(&mut self, workflow_run: WorkflowRun) {
+        if self
+            .workflow_runs
+            .iter()
+            .any(|current| current.id() == workflow_run.id())
+        {
+            return;
+        }
+        self.workflow_runs.push(workflow_run);
+        self.reconcile_workflow_runtime_instances();
+    }
+
     pub(crate) fn restore_workflow_event_delivery_receipts(
         &mut self,
         receipts: impl IntoIterator<Item = WorkflowEventDeliveryReceipt>,

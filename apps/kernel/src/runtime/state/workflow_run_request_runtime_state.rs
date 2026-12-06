@@ -622,12 +622,15 @@ impl KernelRuntimeState {
         session_id: &str,
         workflow_run_ref: &str,
     ) -> Result<(), DaemonError> {
-        let workflow_run = self
+        let Ok(workflow_run) = self
             .owned
             .session_store
             .read()
-            .resolve_workflow_run_ref(session_id, workflow_run_ref)?
-            .clone();
+            .resolve_workflow_run_ref(session_id, workflow_run_ref)
+        else {
+            // An archived terminal run already finished prompt settlement before leaving hot state.
+            return Ok(());
+        };
         if workflow_run.status() != crate::session::WorkflowRunStatus::Paused {
             return Ok(());
         }

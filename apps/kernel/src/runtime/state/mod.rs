@@ -1586,7 +1586,7 @@ impl KernelRuntimeState {
         runtime.owned.record_managed_activity_transition();
         runtime.recover_sudo_notices();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        {
+        if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let builtin_store = runtime.owned.durable_state_store.clone();
                 let builtin_control = runtime.app_control().clone();

@@ -307,7 +307,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         None
     };
     if !sent_direct {
-        if !is_peer_direct_signaling {
+        if !is_peer_direct_signaling && router_opt.is_some() {
             peer_direct.ensure_direct_channel_background(
                 router_opt,
                 config.clone(),

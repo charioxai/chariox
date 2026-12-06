@@ -40,18 +40,21 @@ pub(crate) fn builtin_apps_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [dir.join("builtin-apps"), dir.join("../share/chariox/apps")] {
-                if candidate.is_dir() {
-                    return Some(candidate);
+    #[cfg(not(test))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for candidate in [dir.join("builtin-apps"), dir.join("../share/chariox/apps")] {
+                    if candidate.is_dir() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
-    }
-    let system_dir = PathBuf::from("/usr/local/share/chariox/apps");
-    if system_dir.is_dir() {
-        return Some(system_dir);
+        let system_dir = PathBuf::from("/usr/local/share/chariox/apps");
+        if system_dir.is_dir() {
+            return Some(system_dir);
+        }
     }
     None
 }

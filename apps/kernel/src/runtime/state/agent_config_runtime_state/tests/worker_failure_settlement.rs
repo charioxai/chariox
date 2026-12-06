@@ -533,7 +533,8 @@ async fn a_leased_cancellation_whose_history_event_failed_still_reaches_the_home
         ))
         .unwrap();
     // The provider acknowledged the abort; its run stays up for the next turn.
-    runtime
+    // The durable cancellation commits even when history persistence fails and schedules settlement retry.
+    let Err(err) = runtime
         .finalize_cancelled_prompt(
             &leased.backing_session_id,
             &leased.backing_agent_id,
@@ -541,7 +542,13 @@ async fn a_leased_cancellation_whose_history_event_failed_still_reaches_the_home
             Some(&run_id),
         )
         .await
-        .expect("the cancellation itself is durable");
+    else {
+        panic!("history write failure is reported while the durable cancellation stays held");
+    };
+    assert!(
+        matches!(err, crate::error::DaemonError::SessionHistoryFailed { .. }),
+        "unexpected error: {err:?}"
+    );
     assert!(
         owned
             .operational_history_store

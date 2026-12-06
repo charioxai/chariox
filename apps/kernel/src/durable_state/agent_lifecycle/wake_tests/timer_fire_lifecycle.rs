@@ -185,16 +185,24 @@ fn admitted_fire_is_retired_on_refusal(how: Cancel, refusal: &str, pruned: bool)
         );
     }
     let refused = if refusal == "start_failed" {
-        let Outcome::Event(e) = f.apply(Operation::StartFailed {
+        let Outcome::StartFailed {
+            mut events,
+            failure,
+        } = f.apply(Operation::StartFailed {
             room: "room".into(),
             agent: "agent".into(),
             sequence: fired.sequence,
             error: "the room directory does not exist".into(),
             waits_on_owner: false,
             now: 3_000,
-        }) else {
+        })
+        else {
             panic!("start failure")
         };
+        assert!(
+            failure.is_none(),
+            "a retired fire alone has no start failure to retry"
+        );
         assert!(
             f.store
                 .agent_start_failure(fired.sequence)
@@ -202,7 +210,7 @@ fn admitted_fire_is_retired_on_refusal(how: Cancel, refusal: &str, pruned: bool)
                 .is_none(),
             "a retired fire has no start to try again"
         );
-        e
+        events.remove(0)
     } else {
         receipt(&f, &fired, refusal)
     };

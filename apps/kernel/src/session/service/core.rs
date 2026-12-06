@@ -193,6 +193,21 @@ impl SessionService {
         Ok(())
     }
 
+    pub(crate) fn restore_workflow_run_for_resume(
+        &mut self,
+        session_id: &str,
+        workflow_run: WorkflowRun,
+    ) -> Result<(), DaemonError> {
+        let session =
+            self.store
+                .get_mut(session_id)
+                .ok_or_else(|| DaemonError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        session.restore_workflow_run_for_resume(workflow_run);
+        Ok(())
+    }
+
     pub(crate) fn restore_workflow_hot_state(
         &mut self,
         session_id: &str,

@@ -4,6 +4,7 @@
 //! same name. The signed declarations still decide what may run.
 
 use super::*;
+use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::app_view_runtime::ViewCaller;
 
 /// The backend lists the actions it registers, in the shape of the signed declarations.
@@ -38,19 +39,41 @@ impl KernelRuntimeState {
         let vault = self.app_control().client_view_vault();
         match answer {
             Ok(mut value) => {
-                vault.mask_json_for_installation(
-                    &context.binding.owner,
-                    &context.binding.installation,
-                    &mut value,
-                );
+                match &context.user_view {
+                    Some(BoundUserView { owner, view_id, .. }) => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_json_for_model(&scope, &mut value);
+                    }
+                    None => {
+                        vault.mask_json_for_installation(
+                            &context.binding.owner,
+                            &context.binding.installation,
+                            &mut value,
+                        );
+                    }
+                }
                 Ok(value)
             }
             Err(error) => {
-                let message = vault.mask_text_for_installation(
-                    &context.binding.owner,
-                    &context.binding.installation,
-                    &error.message,
-                );
+                let message = match &context.user_view {
+                    Some(BoundUserView { owner, view_id, .. }) => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_vault_values_for_model(&scope, &error.message)
+                    }
+                    None => vault.mask_text_for_installation(
+                        &context.binding.owner,
+                        &context.binding.installation,
+                        &error.message,
+                    ),
+                };
                 Err(ViewError { message, ..error })
             }
         }

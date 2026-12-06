@@ -1145,14 +1145,16 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
-        "echo JOB_ENV_END; exec sleep 60",
+        "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
     let state = kernel.router.runtime_state();
-    let job = state
+    let root = state
         .room_execs()
         .job_root(&exec_id)
         .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
@@ -1234,14 +1236,16 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
-        "echo JOB_ENV_END; exec sleep 60",
+        "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
     let state = kernel.router.runtime_state();
-    let job = state
+    let root = state
         .room_execs()
         .job_root(&exec_id)
         .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
