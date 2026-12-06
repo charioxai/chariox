@@ -191,6 +191,22 @@ fn queued_message(
     Ok(e)
 }
 
+/// Whether `e` is a timer wake, either directly from its payload or from its `agent_wakes` row.
+fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    if e.is_timer_event() {
+        return Ok(true);
+    }
+    if !e.is_source_outcome() {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND json_extract(payload,'$.kind')='timer')",
+        [&e.source_id],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
 /// A wake whose prompt carried the event's text needs nothing more from the agent, unless the
 /// event asks something of it: a decision, a reply, a loss, or an ended child limit.
 fn settles_on_receipt(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
@@ -756,8 +772,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         || finished_wait
                         || (!already_handled && belongs && t.state != ExecutionState::Blocked)
                     {
-                        let timer_outcome = e.payload["public_answer"]["kind"].as_str() == Some("timer")
-                            || tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND json_extract(payload,'$.kind')='timer')", [&e.source_id], |r| r.get::<_,bool>(0)).map_err(sql)?;
+                        let timer_outcome = is_timer_event_in(tx, &e)?;
                         // Closing a timer obligation is required bookkeeping,
                         // but even rearming one-shot timers cannot buy progress.
                         if !timer_outcome && t.state != ExecutionState::Blocked {
@@ -778,14 +793,22 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             now,
             reader,
         } => {
-            let (mut acknowledged, mut unsettled) = (Vec::new(), Vec::new());
+            let (mut acknowledged, mut unsettled, mut other_work) =
+                (Vec::new(), Vec::new(), Vec::new());
             for sequence in sequences {
+                let event = get_event(tx, &room, &agent, sequence)?;
                 // Delivery may have moved since the caller read the row.
-                if matches!(
-                    get_event(tx, &room, &agent, sequence)?.state.as_str(),
-                    "submitting" | "uncertain" | "blocked"
-                ) {
+                if matches!(event.state.as_str(), "submitting" | "uncertain" | "blocked") {
                     unsettled.push(sequence);
+                    continue;
+                }
+                // A range ack (`through`) never acknowledges another task's timer event.
+                if reader
+                    .as_ref()
+                    .is_some_and(|reader| event.belongs_to_other_task(reader))
+                    && is_timer_event_in(tx, &event)?
+                {
+                    other_work.push(sequence);
                     continue;
                 }
                 apply_row(
@@ -809,6 +832,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             Ok(Outcome::AckedEach {
                 acknowledged,
                 unsettled,
+                other_work,
             })
         }
         _ => Err(error("invalid delivery operation")),
