@@ -537,6 +537,62 @@ for (const device_scale_factor of [1, 2]) test(`T3: under a transparent video bo
   assert.equal(new Set(tiles.map(t => t.node_id)).size, 2, `both stills reach the viewer (${tiles.length} stills)`);
 }, { "/alpha.webm": alphaWebm }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 448: a transparent full-page video over a patterned background must preserve alpha in its still at DPR 1 and DPR 2
+// (never opaque black), keep the patterned canvas visible underneath, and on a headed browser must not flood empty mirror
+// packets on every credit (which retired region video leases and left the pane black).
+const alphaPattern = `<style>body{margin:0}canvas,video{position:absolute;left:0;top:0;width:100vw;height:100vh}video{z-index:1;object-fit:fill}</style><canvas id="b"></canvas><video id="t" src="/alpha.webm" autoplay muted loop playsinline></video><script>const c=document.querySelector("#b");c.width=innerWidth*devicePixelRatio;c.height=innerHeight*devicePixelRatio;const g=c.getContext("2d"),d=g.createImageData(c.width,c.height);for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;d.data[i]=(x*7)&255;d.data[i+1]=(y*5)&255;d.data[i+2]=((x^y)*3)&255;d.data[i+3]=255;}g.putImageData(d,0,0)</script>`;
+const alphaCssPattern = `<style>body{margin:0;width:100vw;height:100vh;background:repeating-linear-gradient(45deg,#2563eb 0 24px,#f59e0b 24px 48px)}video{position:absolute;left:0;top:0;width:100vw;height:100vh;z-index:1;object-fit:fill}</style><video id="t" src="/alpha.webm" autoplay muted loop playsinline></video>`;
+for (const device_scale_factor of [1, 2]) {
+  test(`Row 448: transparent full-page video over patterned canvas preserves alpha and non-black pattern (headless DPR${device_scale_factor})`, () => mirrored(alphaPattern, async (page) => {
+    for (let i = 0; i < 40 && await page.evaluate('document.querySelector("#t").readyState') < 2; i++) await settle(50);
+    assert(await page.evaluate('document.querySelector("#t").readyState') >= 2, "fixture: the transparent video has a frame");
+    const { next } = await page.subscribe({ device_scale_factor });
+    const stills = new Map();
+    for (let i = 0; i < 6 && stills.size < 2; i++) for (const tile of (await next(1100)).tiles) stills.set(tile.node_id, tile);
+    assert.equal(stills.size, 2, "both canvas and transparent video stills reach the viewer");
+    const decoded = [...stills.values()].map(t => decodePng(t.data_base64, 1));
+    const clearStills = decoded.filter(p => p.pixels.every((v, i) => i % 4 !== 3 || v === 0));
+    const patternStills = decoded.filter(p => p.pixels.every((v, i) => i % 4 !== 3 || v === 255));
+    assert.equal(clearStills.length, 1, "transparent video still stays fully transparent (never opaque black)");
+    assert.equal(patternStills.length, 1, "patterned canvas still stays opaque underneath");
+    let nonBlack = 0;
+    const px = patternStills[0].pixels;
+    for (let i = 0; i < px.length; i += 4) if (px[i] > 16 || px[i + 1] > 16 || px[i + 2] > 16) nonBlack++;
+    assert(nonBlack / (px.length / 4) > 0.95, `patterned canvas pixels remain visible (${(nonBlack / (px.length / 4)).toFixed(4)})`);
+  }, { "/alpha.webm": alphaWebm }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+  test(`Row 448: transparent full-page video over CSS pattern stays transparent (headless DPR${device_scale_factor})`, () => mirrored(alphaCssPattern, async (page) => {
+    for (let i = 0; i < 40 && await page.evaluate('document.querySelector("#t").readyState') < 2; i++) await settle(50);
+    assert(await page.evaluate('document.querySelector("#t").readyState') >= 2, "fixture: the transparent video has a frame");
+    const { next } = await page.subscribe({ device_scale_factor });
+    let still = null;
+    for (let i = 0; i < 6 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+    assert(still, "transparent video still reaches the viewer");
+    const decoded = decodePng(still.data_base64, 1);
+    assert(decoded.pixels.every((v, i) => i % 4 !== 3 || v === 0), "transparent video over CSS pattern keeps full alpha");
+  }, { "/alpha.webm": alphaWebm }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+  const headedEnv = { ...process.env };
+  delete headedEnv.CHARIOX_KERNEL_BROWSER_HEADLESS;
+  test(`Row 448: headed full-page transparent video over patterned canvas does not flood mirror credits (DPR${device_scale_factor})`, () => mirrored(alphaPattern, async (page) => {
+    for (let i = 0; i < 40 && await page.evaluate('document.querySelector("#t").readyState') < 2; i++) await settle(50);
+    assert(await page.evaluate('document.querySelector("#t").readyState') >= 2, "fixture: the transparent video has a frame");
+    const { next } = await page.subscribe({ device_scale_factor });
+    const first = await next(1200);
+    assert.equal(first.reset, true);
+    assert.equal(first.tiles.length, 0, "headed over-budget regions travel via region leases, not stills");
+    const started = Date.now();
+    let packets = 0, resets = 0;
+    while (Date.now() - started < 1200) {
+      const pkt = await next(800);
+      packets++;
+      if (pkt.reset) resets++;
+    }
+    assert.equal(resets, 0, "no mirror reset churn");
+    assert(packets <= 4, `mirror long-poll waited instead of flooding (${packets} packets in 1.2s)`);
+  }, { "/alpha.webm": alphaWebm }, {}, headedEnv));
+}
+
 // YM-C1 review: a WebGL canvas's buffer reads clear once composited (preserveDrawingBuffer false, the default), exactly as if
 // the page had cleared it. A transformed WebGL canvas whose pixels read clear after a real still keeps that still (its
 // content may still show natively); a 2D canvas the page cleared reads clear for real and shows the page through it.
