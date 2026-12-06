@@ -1095,9 +1095,8 @@ export class KernelBrowserHost {
     }
     const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession });
     const tab = this.tabs.get(tabId);
-    // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
-    // supersede stale human-input pendingActive so open() can take the fast path.
-    if (!background && tab && !this.restoring && this.pendingActive && !(this.pendingActive.apps?.length) && !this.pendingActive.app_origin && !appRestoreOrigin(url)) {
+    // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
+    if (!background && tab && !this.restoring && this.pendingActive) {
       this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
