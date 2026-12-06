@@ -61,6 +61,10 @@ impl DurableKernelStateStore {
         for row in rows {
             let (sequence, subject, payload_agent) =
                 row.map_err(|error| storage_error(operation, error))?;
+            #[cfg(test)]
+            {
+                deleted.rows_scanned += 1;
+            }
             newest = newest.max(sequence);
             named.extend(subject.into_iter().chain(payload_agent));
         }
@@ -78,12 +82,24 @@ impl DurableKernelStateStore {
             .map_err(|error| storage_error(operation, error))?;
         for row in rows {
             let (sequence, agent) = row.map_err(|error| storage_error(operation, error))?;
+            #[cfg(test)]
+            {
+                deleted.rows_scanned += 1;
+            }
             newest = newest.max(sequence);
             named.push(agent);
         }
         deleted.through_sequence = newest;
         deleted.agent_ids.extend(named);
         Ok(deleted.agent_ids.contains(agent_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deletion_history_rows_scanned(&self) -> usize {
+        self.deleted_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rows_scanned
     }
 }
 
@@ -93,6 +109,8 @@ impl DurableKernelStateStore {
 pub(crate) struct DeletedAgents {
     through_sequence: i64,
     agent_ids: std::collections::HashSet<String>,
+    #[cfg(test)]
+    rows_scanned: usize,
 }
 
 fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError {
@@ -106,7 +124,6 @@ fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
 
     fn scratch_store(name: &str) -> (std::path::PathBuf, DurableKernelStateStore) {
         let root = std::env::temp_dir().join(format!(
@@ -164,19 +181,36 @@ mod tests {
                 )
                 .unwrap();
         }
-        let first = Instant::now();
         assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
-        let first = first.elapsed();
-        let again = Instant::now();
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_000,
+            "the first answer should scan the 3,000 existing deletion rows once"
+        );
         for _ in 0..50 {
             assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
         }
-        let again = again.elapsed() / 50;
-        assert!(
-            again * 20 < first,
-            "a repeated answer took {again:?} against {first:?} for the first"
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_000,
+            "repeated answers with no new events must not re-read the deletion history"
         );
         assert!(store.agent_deletion_recorded("agent-gone-2999").unwrap());
+        assert_eq!(store.deletion_history_rows_scanned(), 3_000);
+
+        store
+            .append_event(
+                "agent.deleted",
+                Some("session-3000".into()),
+                json!({"agent": {"id": "agent-gone-3000"}}),
+            )
+            .unwrap();
+        assert!(store.agent_deletion_recorded("agent-gone-3000").unwrap());
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_001,
+            "appending one new deletion event should scan only that new row"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
