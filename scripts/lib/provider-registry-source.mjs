@@ -121,14 +121,15 @@ export function parseProviderDescriptors(rustSource) {
   const seenIds = new Set()
   const providers = descriptorBodies.map((body, index) => {
     const context = `PROVIDERS[${index}]`
-    const id = parseStringField(body, 'id', context)
-    if (seenIds.has(id)) throw new Error(`${DESCRIPTORS_PATH}: duplicate provider id ${id}`)
-    seenIds.add(id)
-    const display_name = parseStringField(body, 'display_name', context)
     const backendsMatch = /\bbackends\s*:\s*&\s*\[/.exec(body)
     if (!backendsMatch) throw new Error(`${DESCRIPTORS_PATH}: ${context} is missing backends slice`)
     const backendsOpen = backendsMatch.index + backendsMatch[0].length - 1
     const backendsClose = findMatchingDelimiter(body, backendsOpen, '[', ']')
+    const topLevelBody = `${body.slice(0, backendsMatch.index)} ${body.slice(backendsClose + 1)}`
+    const id = parseStringField(topLevelBody, 'id', context)
+    if (seenIds.has(id)) throw new Error(`${DESCRIPTORS_PATH}: duplicate provider id ${id}`)
+    seenIds.add(id)
+    const display_name = parseStringField(topLevelBody, 'display_name', context)
     const backendBodies = collectStructBodies(body.slice(backendsOpen + 1, backendsClose), 'ProviderBackend')
     if (backendBodies.length === 0) {
       throw new Error(`${DESCRIPTORS_PATH}: ${context}.backends must not be empty`)
@@ -137,7 +138,7 @@ export function parseProviderDescriptors(rustSource) {
       id: parseStringField(backendBody, 'id', `${context}.backends[${backendIndex}]`),
       label: parseStringField(backendBody, 'label', `${context}.backends[${backendIndex}]`),
     }))
-    const hosts_third_party_models = parseBoolField(body, 'hosts_third_party_models', context)
+    const hosts_third_party_models = parseBoolField(topLevelBody, 'hosts_third_party_models', context)
     return {
       id,
       display_name,

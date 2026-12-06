@@ -120,6 +120,52 @@ test("remote agent runtime matrix rejects gated scenarios without opt-in flags",
   )
 })
 
+test("remote agent runtime matrix --only does not report unselected implemented providers as skippedProviders and accepts skipped provider accounts", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-remote-agent-runtime-only-"))
+  const reportPath = path.join(rootDir, "matrix.json")
+  const artifactIndexPath = path.join(rootDir, "chariox-drill-artifacts.json")
+  try {
+    await execFile(process.execPath, [
+      scriptPath,
+      "--dry-run",
+      "--only",
+      "single-user-remote-agent",
+      "--provider-account",
+      "codex=work_codex",
+      "--provider-account",
+      "antigravity=work_ag",
+      "--report",
+      reportPath,
+      "--artifact-index",
+      artifactIndexPath,
+    ])
+    const report = JSON.parse(await readFile(reportPath, "utf8"))
+    assert.equal(report.metadata.providers, "codex")
+    assert.equal(report.metadata.skippedProviders, "antigravity")
+    assert.equal(report.metadata.providerAccountAliases, "codex=work_codex")
+  } finally {
+    await rm(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("remote agent runtime matrix rejects unmapped scenario provider without explicit --provider-model", async () => {
+  await assert.rejects(
+    execFile(process.execPath, [
+      scriptPath,
+      "--dry-run",
+      "--only",
+      "single-user-remote-agent",
+      "--scenario-provider",
+      "single-user-remote-agent=antigravity",
+    ]),
+    (error) => {
+      assert.equal(error.code, 1)
+      assert.match(error.stderr, /no default remote agent runtime model for provider antigravity/)
+      return true
+    },
+  )
+})
+
 test("remote agent runtime matrix records provider binding overrides accurately", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-remote-agent-provider-override-"))
   const reportPath = path.join(rootDir, "matrix.json")

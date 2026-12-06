@@ -120,3 +120,25 @@ test("normalizes provider profile metadata for stable evidence", () => {
     providerAccountAliases: "",
   })
 })
+
+test("ignores forwarded account and model overrides for named skipped providers while still rejecting unselected ones", () => {
+  assert.deepEqual(providerProfileMetadata({
+    providers: ["claude", "codex", "opencode"],
+    skippedProviders: ["antigravity"],
+    defaultModel: "provider-default",
+    providerAccounts: { codex: "work", antigravity: "ag_work" },
+    providerModels: { codex: "gpt-5.5", antigravity: "gemini-3" },
+  }), {
+    providerCount: 3,
+    providers: "claude,codex,opencode",
+    defaultModel: "provider-default",
+    providerModelOverrides: "codex",
+    providerAccountAliases: "codex=work",
+  })
+  assert.throws(() => providerProfileMetadata({
+    providers: ["codex"],
+    skippedProviders: ["antigravity"],
+    defaultModel: "provider-default",
+    providerAccounts: { opencode: "zen" },
+  }), /provider account alias references unselected provider: opencode/)
+})

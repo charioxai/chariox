@@ -63,21 +63,36 @@ export function codexCliModel(model) {
   return model
 }
 
-export function providerProfileMetadata({ providers, defaultModel, providerModels = {}, providerAccounts = {} }) {
+export function providerProfileMetadata({
+  providers,
+  skippedProviders = [],
+  defaultModel,
+  providerModels = {},
+  providerAccounts = {},
+}) {
   const normalizedProviders = [...new Set((providers ?? []).filter(Boolean))].sort()
+  const normalizedSkipped = [...new Set((skippedProviders ?? []).filter(Boolean))].sort()
   validateDrillProviders(normalizedProviders, "provider profile providers")
+  validateDrillProviders(normalizedSkipped, "provider profile skipped providers")
   const providerSet = new Set(normalizedProviders)
+  const skippedSet = new Set(normalizedSkipped)
   const accountProviders = Object.keys(providerAccounts).sort()
+  const activeAccountProviders = []
   for (const provider of accountProviders) {
     validateDrillProvider(provider, "provider account alias provider")
-    if (!providerSet.has(provider)) {
+    validateProviderAccountAlias(providerAccounts[provider])
+    if (providerSet.has(provider)) {
+      activeAccountProviders.push(provider)
+    } else if (!skippedSet.has(provider)) {
       throw new Error(`provider account alias references unselected provider: ${provider}`)
     }
-    validateProviderAccountAlias(providerAccounts[provider])
   }
-  for (const provider of Object.keys(providerModels)) {
+  const activeModelProviders = []
+  for (const provider of Object.keys(providerModels).sort()) {
     validateDrillProvider(provider, "provider model override provider")
-    if (!providerSet.has(provider)) {
+    if (providerSet.has(provider)) {
+      activeModelProviders.push(provider)
+    } else if (!skippedSet.has(provider)) {
       throw new Error(`provider model override references unselected provider: ${provider}`)
     }
   }
@@ -85,8 +100,8 @@ export function providerProfileMetadata({ providers, defaultModel, providerModel
     providerCount: normalizedProviders.length,
     providers: normalizedProviders.join(","),
     defaultModel,
-    providerModelOverrides: Object.keys(providerModels).sort().join(","),
-    providerAccountAliases: accountProviders.map((provider) => `${provider}=${providerAccounts[provider]}`).join(","),
+    providerModelOverrides: activeModelProviders.join(","),
+    providerAccountAliases: activeAccountProviders.map((provider) => `${provider}=${providerAccounts[provider]}`).join(","),
   }
 }
 

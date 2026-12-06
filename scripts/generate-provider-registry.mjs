@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DESCRIPTORS_PATH,
+  DOC_BLOCK_END,
   DOC_BLOCK_START,
   REGENERATE_COMMAND,
   REGISTRY_FIXTURE_PATH,
@@ -48,6 +49,6 @@ for (const docPath of trackedMarkdownFiles(repositoryRoot)) {
   const fullPath = resolve(repositoryRoot, docPath)
   if (!existsSync(fullPath)) continue
   const text = readFileSync(fullPath, 'utf8')
-  if (!text.includes(DOC_BLOCK_START)) continue
+  if (!text.includes(DOC_BLOCK_START) && !text.includes(DOC_BLOCK_END)) continue
   update(docPath, refreshProviderRegistryDocBlocks(text, registry))
 }

@@ -106,3 +106,20 @@ test('unclosed doc block marker fails clearly', () => {
   assert.match(result.text, /unclosed <!-- provider-registry:start -->/)
   r.dispose()
 })
+
+test('parseProviderDescriptors ignores nested ProviderBackend fields when reading descriptor fields', () => {
+  const reordered = `pub(crate) const PROVIDERS: [ProviderDescriptor; 1] = [
+    ProviderDescriptor {
+        backends: &[
+            ProviderBackend { id: "claude-p", label: "Claude -p" },
+        ],
+        id: "claude",
+        display_name: "Claude",
+        hosts_third_party_models: false,
+    },
+];\n`
+  const parsed = parseProviderDescriptors(reordered)
+  assert.equal(parsed.providers[0].id, 'claude')
+  assert.equal(parsed.providers[0].display_name, 'Claude')
+  assert.deepEqual(parsed.providers[0].backends, [{ id: 'claude-p', label: 'Claude -p' }])
+})

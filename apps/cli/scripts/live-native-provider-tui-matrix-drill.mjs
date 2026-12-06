@@ -280,7 +280,12 @@ function metadataFor(selected, options, skippedProviders) {
       skippedProviders: skippedProviders.map((entry) => entry.provider).sort().join(","),
       skippedProviderReasons: Object.fromEntries(skippedProviders.map((entry) => [entry.provider, entry.reason])),
     } : {}),
-    ...providerProfileMetadata({ providers, defaultModel: "provider-default", providerAccounts: options.providerAccounts }),
+    ...providerProfileMetadata({
+      providers,
+      skippedProviders: skippedProviders.map((entry) => entry.provider),
+      defaultModel: "provider-default",
+      providerAccounts: options.providerAccounts,
+    }),
     ...drillDeploymentPresetMetadata(deploymentPresets, { remoteKernelPassthrough: options.passthrough }),
   }
 }

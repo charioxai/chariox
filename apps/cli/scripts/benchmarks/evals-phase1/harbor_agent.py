@@ -18,9 +18,10 @@ from harbor.agents.options import AgentOptions
 from pydantic import Field, field_validator
 from typing import Literal
 
+PROVIDER_REGISTRY_FIXTURE = Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json'
 PROVIDER_IDS = tuple(
     entry['id']
-    for entry in json.loads((Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json').read_text())['providers']
+    for entry in json.loads(PROVIDER_REGISTRY_FIXTURE.read_text())['providers']
 )
 
 
@@ -100,6 +101,8 @@ class CharioxAgent(BaseAgent):
         for name in ['turn.py', 'contract.py', 'product_status.mjs', 'usage_status.mjs', 'terminal_screen.py', 'relay_target.mjs']:
             await environment.upload_file(source_path=Path(__file__).with_name(name),
                                           target_path=f'{self._runner_root}/{name}')
+        await environment.upload_file(source_path=PROVIDER_REGISTRY_FIXTURE,
+                                      target_path=f'{self._runner_root}/provider-registry.json')
         # Runner-only dependencies live outside the task workspace. Official
         # task files, test instructions and verifier remain untouched.
         venv_root = '/tmp/chariox-evals-python-' + uuid4().hex

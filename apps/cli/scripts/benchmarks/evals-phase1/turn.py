@@ -170,15 +170,23 @@ def resource_sample():
     return {'mem_available_bytes': available, 'root_free_bytes': disk}
 
 
+def load_provider_ids(script_path=None):
+    base = Path(script_path or __file__).resolve()
+    candidates = [base.with_name('provider-registry.json')]
+    if len(base.parents) > 5:
+        candidates.append(base.parents[5] / 'fixtures/provider-registry.json')
+    for candidate in candidates:
+        if candidate.is_file():
+            return {entry['id'] for entry in json.loads(candidate.read_text())['providers']}
+    raise FileNotFoundError('provider-registry.json not found beside turn.py or in fixtures/')
+
+
 def run(request, evidence):
     root = preflight(request['runtime_root'], request['source_commit'], request['kernel_sha256'], request['local_protocol'])
     placement = admit_placement(request)
     profile = request.get('profile_path')
     provider = request.get('provider', 'codex')
-    provider_ids = {
-        entry['id']
-        for entry in json.loads((Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json').read_text())['providers']
-    }
+    provider_ids = load_provider_ids()
     if provider not in provider_ids:
         raise ValueError('MP-08 / MP-10: official provider harness required')
     resources_before = resource_sample()

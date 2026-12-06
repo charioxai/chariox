@@ -38,7 +38,11 @@ import {
 } from "./lib/live-external-provider-live-parity-observers.mjs"
 import { closeWithTimeout, stopChild } from "./lib/live-external-provider-live-parity-process.mjs"
 
-import { PROVIDER_DISPLAY_NAMES, PROVIDER_IDS } from "../../../scripts/lib/provider-registry.mjs"
+import {
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_IDS,
+  partitionDrillProviders,
+} from "../../../scripts/lib/provider-registry.mjs"
 import { LocalIpcClient } from "../dist/ipc.js"
 import {
   importExternalProviderSessionRequest,
@@ -51,10 +55,18 @@ const repoRoot = path.resolve(cliRoot, "..", "..")
 const defaultKernelUrl = process.env.CHARIOX_EXTERNAL_PARITY_KERNEL_URL ?? "ws://127.0.0.1:44120/kernel"
 const defaultWebUrl = process.env.CHARIOX_EXTERNAL_PARITY_WEB_URL ?? "http://127.0.0.1:4321"
 const defaultProviders = [...PROVIDER_IDS]
+const IMPLEMENTED_PROVIDERS = Object.freeze(["codex", "claude", "opencode"])
 const defaultModels = {
   codex: process.env.CHARIOX_EXTERNAL_PARITY_CODEX_MODEL ?? "gpt-5.5",
   claude: process.env.CHARIOX_EXTERNAL_PARITY_CLAUDE_MODEL ?? "sonnet",
   opencode: process.env.CHARIOX_EXTERNAL_PARITY_OPENCODE_MODEL ?? "opencode/kimi-k2.6",
+}
+
+function supportedParityProviders() {
+  return [...new Set([
+    ...IMPLEMENTED_PROVIDERS,
+    ...PROVIDER_IDS.filter((provider) => Boolean(process.env[`CHARIOX_EXTERNAL_PARITY_${provider.toUpperCase()}_COMMAND`]?.trim())),
+  ])]
 }
 function parseArgs(argv) {
   const options = {
@@ -260,6 +272,17 @@ function shellQuote(value) {
 
 async function main() {
   const options = parseArgs(process.argv)
+  const { runnable: runnableProviders, skipped: skippedProviders } = partitionDrillProviders(
+    options.providers,
+    supportedParityProviders(),
+    {
+      reason: (provider) =>
+        `${provider}: no external live parity command implemented (set CHARIOX_EXTERNAL_PARITY_${provider.toUpperCase()}_COMMAND to enable)`,
+    },
+  )
+  for (const entry of skippedProviders) {
+    console.log(`[external-live-parity] skip provider ${entry.provider}: ${entry.reason}`)
+  }
   await prepareDrillArtifacts(options.artifactRoot)
   const summary = {
     ok: false,
@@ -270,18 +293,22 @@ async function main() {
     webUrl: options.webUrl,
     workspace: options.workspace,
     dryRun: options.dryRun,
-    providers: options.providers,
+    providers: runnableProviders,
+    ...(skippedProviders.length > 0 ? {
+      skippedProviders: skippedProviders.map((entry) => entry.provider).sort(),
+      skippedProviderReasons: Object.fromEntries(skippedProviders.map((entry) => [entry.provider, entry.reason])),
+    } : {}),
     results: [],
     providerLimitations: [],
   }
   let failure = null
   try {
-    for (const provider of options.providers) {
+    for (const provider of runnableProviders) {
       const result = await runProviderDrill(provider, options)
       summary.results.push(result)
       if (!result.ok) break
     }
-    summary.ok = summary.results.length === options.providers.length && summary.results.every((result) => result.ok)
+    summary.ok = summary.results.length === runnableProviders.length && summary.results.every((result) => result.ok)
     summary.providerLimitations = collectProviderLimitations(summary.results)
     await writeJson(path.join(options.artifactRoot, "manifest.json"), summary)
     await writeFinalReport(options.artifactRoot, summary)
