@@ -18,6 +18,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { encodeView } from '../packages/app-view-host/bundle.mjs';
 
 function argValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -77,14 +78,55 @@ async function loadEsbuild() {
   throw new Error('Could not resolve esbuild from apps/mail or repository root');
 }
 
+async function buildSelfContainedMailView(mailSrc, esbuild) {
+  const html = fs.readFileSync(path.join(mailSrc, 'ui/index.html'), 'utf8');
+  const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  if (!bodyMatch) {
+    throw new Error('apps/mail/ui/index.html is missing a <body> element');
+  }
+  const bodyMarkup = bodyMatch[1]
+    .replace(/<script\b[^>]*src=["']\.\/app\.mjs["'][^>]*>\s*<\/script>/gi, '')
+    .trim();
+  const bundledUi = await esbuild.build({
+    entryPoints: [path.join(mailSrc, 'ui/app.mjs')],
+    bundle: true,
+    write: false,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+  });
+  const uiJs = bundledUi.outputFiles?.[0]?.text;
+  if (!uiJs) {
+    throw new Error('esbuild produced no bundled Mail UI script');
+  }
+  const stylesCss = fs.readFileSync(path.join(mailSrc, 'ui/styles.css'), 'utf8');
+  const phoneCss = fs.readFileSync(path.join(mailSrc, 'ui/phone.css'), 'utf8');
+  const style = `${stylesCss}\n${phoneCss}`;
+  const script =
+    `(function(){var r=document.getElementById('mail-root');if(r){r.innerHTML=${JSON.stringify(bodyMarkup)};}})();\n` +
+    uiJs;
+  return encodeView({
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'mail-root',
+    script,
+    style,
+  });
+}
+
 async function buildBundleStage(stageDir) {
   const mailSrc = path.join(repoRoot, 'apps/mail');
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(stageDir, 'runtime'), { recursive: true });
-  fs.cpSync(path.join(mailSrc, 'ui'), path.join(stageDir, 'ui'), { recursive: true });
+  fs.mkdirSync(path.join(stageDir, 'ui'), { recursive: true });
+  fs.copyFileSync(path.join(mailSrc, 'ui/icon.svg'), path.join(stageDir, 'ui/icon.svg'));
   fs.cpSync(path.join(mailSrc, 'schemas'), path.join(stageDir, 'schemas'), { recursive: true });
 
   const esbuild = await loadEsbuild();
+  fs.writeFileSync(
+    path.join(stageDir, 'ui/index.html'),
+    await buildSelfContainedMailView(mailSrc, esbuild),
+  );
+
   await esbuild.build({
     entryPoints: [path.join(mailSrc, 'runtime/index.mjs')],
     outfile: path.join(stageDir, 'runtime/index.mjs'),
