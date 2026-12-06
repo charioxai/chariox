@@ -110,7 +110,7 @@ async fn a_turn_ending_while_a_reload_holds_admission_keeps_the_queued_prompt() 
     let held = crate::hot_reload::HeldForReload {
         session_id: session.id().to_string(),
         agent_id: agent.id().to_string(),
-        refused_prompt_id: None,
+        work: crate::hot_reload::HeldForReloadWork::QueuedPrompt,
     };
     assert!(crate::hot_reload::held_for_reload_for_tests().contains(&held));
     // The reload opens admission again (refused or spoiled): the held queue is taken to start.
@@ -309,7 +309,9 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admi
     let held = crate::hot_reload::HeldForReload {
         session_id: promoted.session_id.clone(),
         agent_id: promoted.agent_id.clone(),
-        refused_prompt_id: Some(queued_id.clone()),
+        work: crate::hot_reload::HeldForReloadWork::PromotedPrompt {
+            prompt_id: queued_id.clone(),
+        },
     };
     assert!(crate::hot_reload::held_for_reload_for_tests().contains(&held));
 
@@ -488,4 +490,453 @@ fn reload_admission_ranks_after_the_provider_service_lock() {
     drop(admission);
     let _service = service.lock().unwrap();
     drop(crate::hot_reload::admit_provider_work().expect("admission is open"));
+}
+
+/// A running turn on `slow-structured` whose model was just changed mid-turn, ready for its
+/// step-boundary swap.
+struct RunningSettingsSwapTurn {
+    _worktree: crate::test_support::TestWorktree,
+    config: crate::config::DaemonConfig,
+    runtime: super::KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    old_run_id: String,
+    prompt_id: String,
+}
+
+impl RunningSettingsSwapTurn {
+    async fn start(name: &str, next_model: &str) -> Self {
+        Self::start_with_config(name, next_model, crate::config::DaemonConfig::for_tests()).await
+    }
+
+    async fn start_with_config(
+        name: &str,
+        next_model: &str,
+        config: crate::config::DaemonConfig,
+    ) -> Self {
+        let worktree = crate::test_support::TestWorktree::new(name);
+        let mut app = crate::app::DaemonApp::bootstrap(config.clone())
+            .expect("daemon bootstrap should succeed");
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "slow-structured")
+                    .with_model("primary-model")
+                    .with_worktree(worktree.path().to_string_lossy().as_ref()),
+            )
+            .expect("agent should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "swap-reload-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("test client should attach");
+        let provider_run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "slow-structured",
+                    "default",
+                    "primary-model",
+                )
+                .with_agent_id(agent.id())
+                .with_working_directory(worktree.path().to_path_buf()),
+            )
+            .expect("provider run should launch");
+        app.update_provider_run_projection(provider_run.clone());
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .submit_prompt(
+                session.id(),
+                attachment.id(),
+                Some(agent.id()),
+                "continue this turn across a reload",
+                Vec::new(),
+            )
+            .expect("active prompt should start")
+        else {
+            panic!("prompt should start immediately");
+        };
+        let app = Arc::new(Mutex::new(app));
+        let runtime = super::super::provider_launch_owned_state::owned_runtime_state(&app).await;
+        runtime.start_work_held_for_reload_on_reopen();
+        let initial_submit = submitted_job(&runtime, prompt.id())
+            .await
+            .expect("initial prompt submit on old run should finish");
+        assert_eq!(initial_submit.provider_run_id, provider_run.id());
+        assert!(initial_submit.result.is_ok(), "{:?}", initial_submit.result);
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(provider_run.id().to_string()),
+                None,
+            )
+            .expect("active prompt delivery should be marked");
+        runtime
+            .update_agent_profile(
+                session.id(),
+                agent.id(),
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(next_model.to_string()),
+                None,
+            )
+            .await
+            .expect("running agent accepts a mid-turn model change");
+        assert!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(provider_run.id())
+                .expect("old run exists")
+                .settings_stale(),
+            "old run is marked stale after mid-turn model change"
+        );
+        Self {
+            _worktree: worktree,
+            config,
+            runtime,
+            session_id: session.id().to_string(),
+            agent_id: agent.id().to_string(),
+            old_run_id: provider_run.id().to_string(),
+            prompt_id: prompt.id().to_string(),
+        }
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.runtime
+            .owned
+            .terminal_stream
+            .notice_records()
+            .into_iter()
+            .map(|notice| notice.message)
+            .collect()
+    }
+
+    fn history_texts(&self) -> Vec<String> {
+        self.runtime
+            .owned
+            .operational_history_store
+            .load_session_history_entries(&self.session_id, Some(&self.agent_id))
+            .expect("session history loads")
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
+    fn live_run(&self) -> Option<crate::provider::RuntimeProviderRun> {
+        self.runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&self.session_id, &self.agent_id)
+    }
+}
+
+/// Row 826: a mid-turn settings swap whose continuation a hot reload refuses must stay active and
+/// continue on the new settings once admission reopens, instead of failing the turn visibly.
+#[tokio::test]
+async fn a_mid_turn_settings_swap_refused_by_a_reload_continues_after_admission_reopens() {
+    let turn = RunningSettingsSwapTurn::start("swap-reload-reopen", "next-model").await;
+    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect("a reload refusal holds the settings swap instead of failing the turn");
+    assert!(swapped);
+    let held_prompt = active_prompt(&turn.runtime, &turn.session_id, &turn.agent_id)
+        .expect("the turn stays active while held for the reload");
+    assert_eq!(held_prompt.id(), turn.prompt_id);
+    assert_eq!(
+        held_prompt.durable_delivery_phase(),
+        Some(crate::session::DurablePromptDeliveryPhase::Accepted),
+        "the continuation never reached the new provider yet"
+    );
+    assert!(
+        turn.history_texts()
+            .iter()
+            .all(|entry| !entry.contains("The turn could not go on with the new settings")),
+        "no visible turn failure entry while held: {:?}",
+        turn.history_texts()
+    );
+    assert!(
+        turn.notices()
+            .iter()
+            .all(|notice| !notice.contains("changed to next-model")),
+        "settings notice waits until the continuation goes out: {:?}",
+        turn.notices()
+    );
+    assert!(
+        crate::hot_reload::held_for_reload_for_tests()
+            .iter()
+            .any(|held| {
+                held.session_id == turn.session_id
+                    && held.agent_id == turn.agent_id
+                    && matches!(
+                        &held.work,
+                        crate::hot_reload::HeldForReloadWork::SettingsSwap(swap)
+                            if swap.prompt_id == turn.prompt_id
+                    )
+            }),
+        "settings swap continuation is registered in held-for-reload state"
+    );
+
+    // Admission reopens (the reload was spoiled or refused): the held continuation goes out.
+    drop(reload);
+    let submitted = submitted_job(&turn.runtime, &turn.prompt_id)
+        .await
+        .expect("the held settings swap continuation is submitted after admission reopens");
+    assert!(submitted.result.is_ok(), "{:?}", submitted.result);
+    assert_ne!(submitted.provider_run_id, turn.old_run_id);
+    let new_run = turn.live_run().expect("the replacement run is live");
+    assert_eq!(new_run.id(), submitted.provider_run_id);
+    assert_eq!(new_run.model(), "next-model");
+    let resumed = active_prompt(&turn.runtime, &turn.session_id, &turn.agent_id)
+        .expect("the same turn stays active");
+    assert_eq!(resumed.id(), turn.prompt_id);
+    assert!(
+        resumed.durable_recovery_operation_id().is_some(),
+        "the resumed swap runs as one durable continuation operation"
+    );
+    assert!(
+        turn.history_texts()
+            .iter()
+            .all(|entry| !entry.contains("The turn could not go on with the new settings")),
+        "{:?}",
+        turn.history_texts()
+    );
+    let settings_notices: Vec<String> = turn
+        .notices()
+        .into_iter()
+        .filter(|notice| notice.contains("changed to"))
+        .collect();
+    assert_eq!(
+        settings_notices,
+        vec!["Model changed to next-model by you, continuing.".to_string()]
+    );
+}
+
+/// Row 826: when the reload that refused the settings-swap continuation commits, the next kernel's
+/// restart recovery resumes the active turn on the agent's persisted new settings.
+#[tokio::test]
+async fn a_mid_turn_settings_swap_refused_by_a_committed_reload_resumes_on_the_next_kernel() {
+    let turn = RunningSettingsSwapTurn::start("swap-reload-commit", "next-model").await;
+    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect("a reload refusal holds the settings swap instead of failing the turn");
+    assert!(swapped);
+    reload.commit();
+
+    let RunningSettingsSwapTurn {
+        _worktree,
+        config,
+        runtime,
+        session_id,
+        agent_id,
+        prompt_id,
+        ..
+    } = turn;
+    drop(runtime);
+    let mut starts = 0;
+    let app = loop {
+        match crate::app::DaemonApp::bootstrap(config.clone()) {
+            Ok(app) => break app,
+            Err(_error) if starts < 200 => {
+                starts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("the next kernel starts: {error:?}"),
+        }
+    };
+    let successor =
+        super::super::provider_launch_owned_state::owned_runtime_state(&Arc::new(Mutex::new(app)))
+            .await;
+
+    let summary = successor.recover_durable_runtime_after_restart().await;
+    assert_eq!(summary.accepted_local_redispatched, 1, "{summary:?}");
+    assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+    let submitted = submitted_job(&successor, &prompt_id)
+        .await
+        .expect("the next kernel submits the active turn");
+    assert!(submitted.result.is_ok(), "{:?}", submitted.result);
+    let live_run = successor
+        .owned
+        .provider_store
+        .get_run(&submitted.provider_run_id)
+        .expect("replacement run exists on successor");
+    assert_eq!(live_run.model(), "next-model");
+    let recovered = active_prompt(&successor, &session_id, &agent_id)
+        .expect("the turn is still active on the successor kernel");
+    assert_eq!(recovered.id(), prompt_id);
+}
+
+/// Row 826: a second settings change while the swap is held for a reload folds into the resumed
+/// continuation so the turn continues on the latest settings with one notice.
+#[tokio::test]
+async fn a_second_settings_change_while_a_swap_is_held_for_reload_applies_on_reopen() {
+    let turn = RunningSettingsSwapTurn::start("swap-reload-second-change", "interim-model").await;
+    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
+
+    assert!(turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect("the first swap is held for the reload"));
+    let interim_run_id = turn
+        .live_run()
+        .expect("the interim run was started before admission refused the submit")
+        .id()
+        .to_string();
+
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("next-model".to_string()),
+            None,
+        )
+        .await
+        .expect("second mid-turn model change is accepted while held");
+
+    drop(reload);
+    let submitted = submitted_job(&turn.runtime, &turn.prompt_id)
+        .await
+        .expect("the held settings swap resumes after admission reopens");
+    assert!(submitted.result.is_ok(), "{:?}", submitted.result);
+    assert_ne!(submitted.provider_run_id, interim_run_id);
+    let new_run = turn.live_run().expect("the final replacement run is live");
+    assert_eq!(new_run.id(), submitted.provider_run_id);
+    assert_eq!(new_run.model(), "next-model");
+    let settings_notices: Vec<String> = turn
+        .notices()
+        .into_iter()
+        .filter(|notice| notice.contains("changed to"))
+        .collect();
+    assert_eq!(
+        settings_notices,
+        vec!["Model changed to next-model by you, continuing.".to_string()]
+    );
+}
+
+/// Row 826: genuine non-reload dispatch failures during a mid-turn settings swap still fail the
+/// turn visibly as before.
+#[tokio::test]
+async fn a_non_reload_settings_swap_failure_still_fails_the_turn_visibly() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let turn =
+        RunningSettingsSwapTurn::start_with_config("swap-non-reload-fail", "next-model", config)
+            .await;
+    let owned = &turn.runtime.owned;
+    owned
+        .bind_agent_task_run(
+            &turn.session_id,
+            &turn.agent_id,
+            &turn.prompt_id,
+            &turn.old_run_id,
+        )
+        .expect("the turn is an admitted agent task");
+    let task = owned
+        .durable_state_store
+        .agent_turn_or_continuation_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+        .unwrap()
+        .expect("the turn has its task");
+    owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Block {
+            task: task.task_id,
+            prompt: turn.prompt_id.clone(),
+            reason: "owner blocked it".into(),
+        })
+        .unwrap();
+
+    turn.runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect_err("a non-reload continuation failure still returns an error");
+
+    assert!(
+        active_prompt(&turn.runtime, &turn.session_id, &turn.agent_id).is_none(),
+        "the turn failed and is no longer active"
+    );
+    let settlement = turn
+        .runtime
+        .owned
+        .operational_history_store
+        .load_prompt_settlement_event(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+        .expect("settlement event query succeeds")
+        .expect("the failed turn has durable settlement history");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some("failed")
+    );
+    assert!(
+        turn.history_texts()
+            .iter()
+            .any(|entry| entry.contains("The turn could not go on with the new settings")),
+        "genuine failure still posts the visible error entry: {:?}",
+        turn.history_texts()
+    );
+}
+
+/// Row 826: if the turn is cancelled while its settings-swap continuation is held for a reload,
+/// reopening admission does not dispatch a stale continuation or post a continuing notice.
+#[tokio::test]
+async fn a_cancelled_turn_whose_settings_swap_was_held_for_reload_does_not_resume_on_reopen() {
+    let turn = RunningSettingsSwapTurn::start("swap-reload-cancelled", "next-model").await;
+    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
+
+    assert!(turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect("the swap is held for the reload"));
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .expect("session exists");
+    turn.runtime
+        .owned
+        .prompt_state_owner
+        .begin_cancelling_active_prompt(&session, &turn.agent_id)
+        .expect("cancelling the active prompt succeeds");
+
+    drop(reload);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        turn.runtime
+            .owned
+            .provider_store
+            .drain_finished_structured_prompt_submit_jobs()
+            .is_empty(),
+        "a cancelling turn must not dispatch the held settings-swap continuation"
+    );
+    assert!(
+        turn.notices()
+            .iter()
+            .all(|notice| !notice.contains("changed to next-model")),
+        "no continuing notice is posted for a cancelled turn: {:?}",
+        turn.notices()
+    );
 }

@@ -70,6 +70,16 @@ pub(crate) struct PendingSettingsNotices {
     inner: Arc<std::sync::Mutex<BTreeMap<AgentKey, PendingChanges>>>,
 }
 
+pub(super) fn merge_setting_changes(base: &mut Vec<SettingChange>, incoming: Vec<SettingChange>) {
+    for change in incoming {
+        match base.iter_mut().find(|held| held.field == change.field) {
+            Some(held) => held.new = change.new,
+            None => base.push(change),
+        }
+    }
+    base.retain(|change| change.old != change.new);
+}
+
 impl PendingSettingsNotices {
     pub(crate) fn add(
         &self,
@@ -86,13 +96,7 @@ impl PendingSettingsNotices {
             .entry((session_id.to_string(), agent_id.to_string()))
             .or_insert_with(|| (Vec::new(), by.clone()));
         *last_by = by.clone();
-        for change in changes {
-            match entry.iter_mut().find(|held| held.field == change.field) {
-                Some(held) => held.new = change.new,
-                None => entry.push(change),
-            }
-        }
-        entry.retain(|change| change.old != change.new);
+        merge_setting_changes(entry, changes);
     }
 
     pub(crate) fn take(&self, session_id: &str, agent_id: &str) -> Option<PendingChanges> {

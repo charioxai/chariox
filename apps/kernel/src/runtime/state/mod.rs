@@ -55,6 +55,8 @@ mod native_prompt_handoff;
 use crate::local::SettingsApplies;
 pub(crate) use agent_model_choice::Source as ModelSource;
 pub(crate) use agent_settings_change::{SettingsContext, SettingsOrigin};
+#[cfg(unix)]
+pub(crate) use agent_settings_swap_runtime::HeldSettingsSwap;
 use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
