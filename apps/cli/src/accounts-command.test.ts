@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseArguments } from "./agent-command-table.js"
 import {
+  COPY_TIMEOUT_SECONDS,
   resolveCopyOffer,
   runAccountsCommand,
   runAccountsCopyRequest,
@@ -21,6 +22,17 @@ const OFFER_STUDIO_CLAUDE: ProviderAccountCopyOffer = {
   label: "Work",
 }
 
+const OFFER_STUDIO_CODEX: ProviderAccountCopyOffer = {
+  source_kernel_id: "kernel-studio",
+  source_machine_id: "machine-studio",
+  source_label: "Studio",
+  source_key_thumbprint: "a".repeat(64),
+  target_kernel_id: "kernel-worker",
+  provider: "codex",
+  account_profile: "personal",
+  label: "Personal",
+}
+
 const OFFER_LAPTOP_OPENCODE: ProviderAccountCopyOffer = {
   source_kernel_id: "kernel-laptop",
   source_machine_id: "machine-laptop",
@@ -38,7 +50,16 @@ const SELF_OFFER: ProviderAccountCopyOffer = {
   target_kernel_id: "kernel-worker",
 }
 
-test("Row 764: accounts list forwards provider filter", async () => {
+const STUDIO_SELF_OFFER_CLAUDE: ProviderAccountCopyOffer = {
+  ...OFFER_STUDIO_CLAUDE,
+  target_kernel_id: "kernel-studio",
+}
+
+test("Row 764: default accounts copy timeout covers the 450s kernel gateway deadline", () => {
+  assert.ok(COPY_TIMEOUT_SECONDS >= 450, `expected COPY_TIMEOUT_SECONDS >= 450, got ${COPY_TIMEOUT_SECONDS}`)
+})
+
+test("Row 764: accounts list forwards provider filter and rejects unexpected responses", async () => {
   const sent: Record<string, unknown>[] = []
   const result = await runAccountsListRequest(
     parseArguments("accounts list", ["--provider", "claude"]),
@@ -49,6 +70,11 @@ test("Row 764: accounts list forwards provider filter", async () => {
   )
   assert.deepEqual(sent, [{ ListProviderAccountProfiles: { provider: "claude" } }])
   assert.deepEqual(result, { profiles: [{ provider: "claude", profile_id: "work" }] })
+
+  await assert.rejects(
+    () => runAccountsListRequest(parseArguments("accounts list", []), async () => ({ Unexpected: {} })),
+    /unexpected account list response/,
+  )
 })
 
 test("Row 764: accounts offers excludes same-kernel self-offers", async () => {
@@ -59,7 +85,7 @@ test("Row 764: accounts offers excludes same-kernel self-offers", async () => {
   assert.deepEqual(result.offers, [OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE])
 })
 
-test("Row 764: accounts copy resolves by source label or kernel ID and sends verified CopyProviderAccountFromKernel", async () => {
+test("Row 764: accounts copy resolves by source label or kernel ID and validates ProviderAccountCopied receipt", async () => {
   const sent: Record<string, unknown>[] = []
   const result = await runAccountsCopyRequest(
     parseArguments("accounts copy", ["--from", "studio", "--replace", "--operation-id", "op-764", "claude", "work"]),
@@ -69,7 +95,17 @@ test("Row 764: accounts copy resolves by source label or kernel ID and sends ver
         return { ProviderAccountCopyOffers: { offers: [SELF_OFFER, OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE] } }
       }
       if ("CopyProviderAccountFromKernel" in body) {
-        return { ProviderAccountCopied: { profile: { provider: "claude", profile_id: "work", auth_state: "authenticated" } } }
+        return {
+          ProviderAccountCopied: {
+            receipt: {
+              operation_id: "op-764",
+              provider: "claude",
+              source_profile_id: "work",
+              target_kernel_id: "kernel-worker",
+              account_profile: "claude-copy-work-1",
+            },
+          },
+        }
       }
       throw new Error(`unexpected request: ${JSON.stringify(body)}`)
     },
@@ -87,9 +123,150 @@ test("Row 764: accounts copy resolves by source label or kernel ID and sends ver
       },
     },
   ])
+  assert.equal(result.status, "copied")
   assert.equal(result.source_kernel_id, "kernel-studio")
   assert.equal(result.target_kernel_id, "kernel-worker")
+  assert.equal(result.account_profile, "claude-copy-work-1")
+  assert.equal(result.source_profile_id, "work")
   assert.equal(result.operation_id, "op-764")
+})
+
+test("Row 764: accounts copy --replace succeeds when ListProviderAccountCopyOffers filtered out the already-installed copy", async () => {
+  // Case A: target still lists another uninstalled offer from the same source kernel.
+  const sentA: Record<string, unknown>[] = []
+  const resA = await runAccountsCopyRequest(
+    parseArguments("accounts copy", ["--from", "Studio", "--replace", "--operation-id", "op-rep-a", "claude", "work"]),
+    async body => {
+      sentA.push(body)
+      if ("ListProviderAccountCopyOffers" in body) {
+        return { ProviderAccountCopyOffers: { offers: [OFFER_STUDIO_CODEX, OFFER_LAPTOP_OPENCODE] } }
+      }
+      if ("CopyProviderAccountFromKernel" in body) {
+        return {
+          ProviderAccountCopied: {
+            receipt: {
+              operation_id: "op-rep-a",
+              provider: "claude",
+              source_profile_id: "work",
+              target_kernel_id: "kernel-worker",
+              account_profile: "claude-copy-work-1",
+            },
+          },
+        }
+      }
+      throw new Error(`unexpected request: ${JSON.stringify(body)}`)
+    },
+  )
+  assert.equal(resA.status, "copied")
+  assert.deepEqual(sentA[1], {
+    CopyProviderAccountFromKernel: {
+      provider: "claude",
+      account_profile: "work",
+      source_kernel_id: "kernel-studio",
+      source_key_thumbprint: "a".repeat(64),
+      operation_id: "op-rep-a",
+      replace: true,
+    },
+  })
+
+  // Case B: target filtered out ALL offers from Studio; fallback queries source kernel self-offers.
+  const sentB: Record<string, unknown>[] = []
+  const resB = await runAccountsCopyRequest(
+    parseArguments("accounts copy", ["--from", "Studio", "--operation-id", "op-replay-b", "claude", "work"]),
+    async body => {
+      sentB.push(body)
+      if ("ListProviderAccountCopyOffers" in body) {
+        return { ProviderAccountCopyOffers: { offers: [OFFER_LAPTOP_OPENCODE] } }
+      }
+      if ("RelayStatus" in body) {
+        return { RelayStatus: { status: { daemon_id: "kernel-worker" } } }
+      }
+      if ("CopyProviderAccountFromKernel" in body) {
+        return {
+          ProviderAccountCopied: {
+            receipt: {
+              operation_id: "op-replay-b",
+              provider: "claude",
+              source_profile_id: "work",
+              target_kernel_id: "kernel-worker",
+              account_profile: "claude-copy-work-1",
+            },
+          },
+        }
+      }
+      throw new Error(`unexpected request: ${JSON.stringify(body)}`)
+    },
+    {
+      resolveSourceSelfOffer: async (from, provider, profile) => {
+        assert.equal(from, "Studio")
+        assert.equal(provider, "claude")
+        assert.equal(profile, "work")
+        return STUDIO_SELF_OFFER_CLAUDE
+      },
+    },
+  )
+  assert.equal(resB.status, "copied")
+  assert.deepEqual(sentB[2], {
+    CopyProviderAccountFromKernel: {
+      provider: "claude",
+      account_profile: "work",
+      source_kernel_id: "kernel-studio",
+      source_key_thumbprint: "a".repeat(64),
+      operation_id: "op-replay-b",
+      replace: false,
+    },
+  })
+})
+
+test("Row 764: accounts copy reports ProviderAccountCopyWaiting distinctly and rejects mismatched receipts/waits", async () => {
+  const wait = {
+    operation_id: "op-wait-1",
+    source_kernel_id: "kernel-studio",
+    target_kernel_id: "kernel-worker",
+    target_label: "Worker",
+    expires_at_ms: 1_900_000_000_000,
+  }
+  const waiting = await runAccountsCopyRequest(
+    parseArguments("accounts copy", ["--from", "studio", "--operation-id", "op-wait-1", "claude", "work"]),
+    async body => {
+      if ("ListProviderAccountCopyOffers" in body) {
+        return { ProviderAccountCopyOffers: { offers: [OFFER_STUDIO_CLAUDE] } }
+      }
+      return { ProviderAccountCopyWaiting: { wait } }
+    },
+  )
+  assert.equal(waiting.status, "waiting_for_unlock")
+  assert.equal("copied" in waiting, false)
+  assert.deepEqual(waiting.wait, wait)
+  assert.match(waiting.message, /unlock the Vault on Worker/i)
+
+  // Mismatched wait binding must be rejected.
+  await assert.rejects(
+    () => runAccountsCopyRequest(
+      parseArguments("accounts copy", ["--from", "studio", "--operation-id", "op-wait-1", "claude", "work"]),
+      async body => {
+        if ("ListProviderAccountCopyOffers" in body) {
+          return { ProviderAccountCopyOffers: { offers: [OFFER_STUDIO_CLAUDE] } }
+        }
+        return { ProviderAccountCopyWaiting: { wait: { ...wait, operation_id: "wrong-op" } } }
+      },
+    ),
+    /did not confirm this login copy/,
+  )
+
+  // Mismatched receipt binding must be rejected.
+  await assert.rejects(
+    () => runAccountsCopyRequest(
+      parseArguments("accounts copy", ["--from", "studio", "--operation-id", "op-bad", "claude", "work"]),
+      async body => {
+        if ("ListProviderAccountCopyOffers" in body) {
+          return { ProviderAccountCopyOffers: { offers: [OFFER_STUDIO_CLAUDE] } }
+        }
+        return { ProviderAccountCopied: { receipt: { operation_id: "wrong", provider: "claude", source_profile_id: "work", target_kernel_id: "kernel-worker", account_profile: "x" } } }
+      },
+    ),
+    /did not confirm this login copy/,
+  )
 })
 
 test("Row 764: resolveCopyOffer refuses ambiguous source label and missing account cleanly", () => {
