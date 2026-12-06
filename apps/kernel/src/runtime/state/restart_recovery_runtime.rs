@@ -180,6 +180,20 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(super) async fn run_durable_restart_recovery_for_test(
+        &self,
+    ) -> DurableRestartRecoverySummary {
+        let targets = self.durable_restart_recovery_targets();
+        self.drive_durable_restart_recovery(
+            &targets,
+            &BTreeSet::new(),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+    }
+
     pub(crate) fn spawn_durable_restart_recovery(&self) -> DurableRestartRecoveryTask {
         // A steer that was being handed to the provider when the kernel stopped
         // may already be in its turn: drop it before recovery can promote it.

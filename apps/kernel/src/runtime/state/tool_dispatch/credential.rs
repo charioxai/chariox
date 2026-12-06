@@ -71,7 +71,7 @@ impl KernelRuntimeState {
             }
             crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL => {
                 self.ensure_agent_can_manage_user_vault(provider_run)?;
-                let _vault_unlock = self
+                let mut vault_unlock = self
                     .ensure_vault_unlocked_for_provider_run(
                         provider_run,
                         "runtime_tool_request_credential_secret",
@@ -234,6 +234,7 @@ impl KernelRuntimeState {
                             "credential_secret_capture",
                             timeout_sec,
                         );
+                    vault_unlock.disarm_when(Arc::clone(&handed_over));
                     let resolution_rx = self
                         .create_runtime_interaction_with_handover(
                             crate::runtime::state::InteractionSurface::named(

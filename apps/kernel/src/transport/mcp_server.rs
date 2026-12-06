@@ -109,7 +109,7 @@ pub(crate) async fn run_mcp_http_server_on_listener(
             #[cfg(not(unix))]
             let conn_handover = Arc::new(McpConnectionHandover::new());
             let io = TokioIo::new(stream);
-            let mut stopped = shutdown.clone();
+            let stopped = shutdown.clone();
             let service_handover = Arc::clone(&conn_handover);
             let service = service_fn(move |request| {
                 let router = Arc::clone(&router);
@@ -120,19 +120,35 @@ pub(crate) async fn run_mcp_http_server_on_listener(
                     handle_http_request(router, catalogs, request, shutdown, conn_handover).await
                 }
             });
-            let connection = http1::Builder::new().serve_connection(io, service);
-            let _invalidate_fd = ConnectionFdGuard::new(Arc::clone(&conn_handover));
-            tokio::pin!(connection);
-            tokio::select! {
-                _ = &mut connection => {},
-                _ = stopped.changed() => {
-                    if !conn_handover.is_handed_over() {
-                        connection.as_mut().graceful_shutdown();
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection).await;
-                    }
-                }
-            }
+            serve_mcp_http_connection(io, service, conn_handover, stopped).await;
         });
+    }
+}
+
+async fn serve_mcp_http_connection<I, S>(
+    io: I,
+    service: S,
+    conn_handover: Arc<McpConnectionHandover>,
+    mut stopped: tokio::sync::watch::Receiver<()>,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: hyper::service::HttpService<Incoming, ResBody = HttpBody>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let connection = http1::Builder::new().serve_connection(io, service);
+    tokio::pin!(connection);
+    // Declare AFTER `tokio::pin!(connection)` (which re-binds `connection` on the stack) so Rust
+    // drops `_invalidate_fd` and marks `McpConnectionState::Closed` before `connection` closes its
+    // underlying `TcpStream` fd.
+    let _invalidate_fd = ConnectionFdGuard::new(Arc::clone(&conn_handover));
+    tokio::select! {
+        _ = &mut connection => {},
+        _ = stopped.changed() => {
+            if !conn_handover.is_handed_over() {
+                connection.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection).await;
+            }
+        }
     }
 }
 

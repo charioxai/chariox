@@ -130,10 +130,37 @@ pub(crate) type ActionCardRunner = Arc<
 
 #[cfg(unix)]
 impl KernelRuntimeOwnedState {
+    fn provider_run_supports_hot_reload_handover(&self, pending: &PendingInteraction) -> bool {
+        let Some(lifetime) = pending.agent_lifetime.as_ref() else {
+            return false;
+        };
+        let run = lifetime
+            .provider_run_id
+            .as_deref()
+            .and_then(|run_id| {
+                self.provider_store.get_run(run_id).ok().or_else(|| {
+                    crate::hot_reload::unclaimed_run_for_agent(
+                        &pending.session_id,
+                        &lifetime.agent_id,
+                    )
+                    .filter(|run| run.id() == run_id)
+                })
+            })
+            .or_else(|| {
+                self.provider_store
+                    .get_tool_run_for_agent(&pending.session_id, &lifetime.agent_id)
+            });
+        let Some(run) = run else {
+            return false;
+        };
+        matches!(run.adapter_key(), "claude" | "codex") && run.client_interface().is_chariox()
+    }
+
     /// Caller holds `pending_interactions.mutation`. Hands the waiting blocking card and its open
     /// MCP TCP socket to `hot_reload::PREPARED` without removing the card from the session or
     /// sending any response to the provider. Returns `false` if the wait has no open MCP socket to
-    /// hand over (the caller then settles it as interrupted by restart, never `timed_out`).
+    /// hand over or belongs to a provider adapter that cannot hand over (the caller then marks
+    /// `question_wait_stopped` and settles it as interrupted by restart, never `timed_out`).
     pub(super) fn hand_over_waiting_tool_call_locked(
         &self,
         id: &str,
@@ -142,6 +169,9 @@ impl KernelRuntimeOwnedState {
     ) -> bool {
         use std::os::fd::AsRawFd as _;
 
+        if !self.provider_run_supports_hot_reload_handover(pending) {
+            return false;
+        }
         let Some(mcp_call) = registration.mcp_call.as_ref() else {
             return false;
         };
@@ -254,6 +284,26 @@ impl KernelRuntimeState {
         }
     }
 
+    fn claim_existing_vault_unlock_for_agent(
+        &self,
+        claim_holder: Option<&str>,
+    ) -> Option<super::runtime_vault_unlock_state::VaultUnlockGuard> {
+        let vault_config = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if vault_config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return None;
+        }
+        let vault_path = super::runtime_vault_unlock_state::expand_vault_path(&vault_config.path);
+        let holder = claim_holder.unwrap_or("adopted-blocking-secret");
+        super::runtime_vault_unlock_state::VaultUnlockGuard::for_existing_unlock(vault_path, holder)
+            .ok()
+            .flatten()
+    }
+
     fn adopt_one_waiting_tool_call(
         &self,
         call: WaitingToolCallHandover,
@@ -263,6 +313,33 @@ impl KernelRuntimeState {
 
         // SAFETY: `hot_reload::receive` transferred exclusive ownership of this inherited fd.
         let owned_fd = unsafe { OwnedFd::from_raw_fd(call.socket_fd) };
+        let provider_handed_over = match (call.provider_run_id.as_deref(), call.agent_id.as_deref())
+        {
+            (Some(run_id), Some(agent_id)) => {
+                crate::hot_reload::is_handed_over_run_for_agent(run_id, &call.session_id, agent_id)
+            }
+            (Some(run_id), None) => crate::hot_reload::is_handed_over_run(run_id),
+            (None, Some(agent_id)) => {
+                crate::hot_reload::provider_handed_over(&call.session_id, agent_id)
+            }
+            (None, None) => false,
+        };
+        if !provider_handed_over {
+            crate::logging::warn_with_fields(
+                "hot_reload.waiting_card",
+                "skipping handed-over waiting card whose provider run did not hand over",
+                serde_json::json!({
+                    "interaction_id": call.interaction_id,
+                    "session_id": call.session_id,
+                    "agent_id": call.agent_id,
+                    "provider_run_id": call.provider_run_id,
+                }),
+            );
+            // Dropping `owned_fd` closes the inherited socket cleanly without adopting into
+            // `pending_interactions`, so `spawn_durable_restart_recovery` settles the turn via
+            // `unanswerable_local_prompts`.
+            return false;
+        }
         let std_stream = std::net::TcpStream::from(owned_fd);
         if let Err(error) = std_stream.set_nonblocking(true) {
             crate::logging::warn_with_fields(
@@ -331,6 +408,15 @@ impl KernelRuntimeState {
             return false;
         };
 
+        let mut vault_unlock = if matches!(call.kind, WaitingToolCallKind::BlockingSecret { .. }) {
+            self.claim_existing_vault_unlock_for_agent(call.agent_id.as_deref())
+        } else {
+            None
+        };
+        if let Some(guard) = vault_unlock.as_mut() {
+            guard.disarm_when(Arc::clone(&handed_over));
+        }
+
         if let Some(deadline_ms) = call.deadline_unix_ms {
             let state = self.clone();
             let timeout_session_id = call.session_id.clone();
@@ -361,6 +447,7 @@ impl KernelRuntimeState {
             // closed before `stream` drops its OS fd.
             let mut stream = stream;
             let _fd_guard = crate::transport::mcp_server::ConnectionFdGuard::new(conn_handover);
+            let vault_unlock = vault_unlock;
             let _claude_wait = provider_run_id
                 .as_deref()
                 .map(crate::provider::begin_claude_runtime_tool_wait);
@@ -393,9 +480,14 @@ impl KernelRuntimeState {
                 &kind,
                 &interaction_id,
                 &pending_lifetime,
+                vault_unlock.as_ref(),
                 resolution,
             )
             .await;
+            // Release any single-use Vault unlock before delivering the MCP response, matching
+            // `dispatch_credential_runtime_tool_call` so the Vault is already relocked when the
+            // caller receives the result.
+            drop(vault_unlock);
             let _ = crate::transport::mcp_server::write_adopted_tool_call_response(
                 &mut stream,
                 json_rpc_id,
@@ -458,6 +550,7 @@ async fn finish_adopted_waiting_tool_call(
     kind: &WaitingToolCallKind,
     interaction_id: &str,
     pending_lifetime: &PendingInteraction,
+    held_vault_unlock: Option<&super::runtime_vault_unlock_state::VaultUnlockGuard>,
     resolution: PendingInteractionResolution,
 ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
     match kind {
@@ -514,6 +607,18 @@ async fn finish_adopted_waiting_tool_call(
                     message: "credential secret interaction resolved without a secret".to_string(),
                 }
             })?);
+            let _fallback_vault_unlock = if held_vault_unlock
+                .is_some_and(super::runtime_vault_unlock_state::VaultUnlockGuard::still_unlocked)
+            {
+                None
+            } else {
+                state.claim_existing_vault_unlock_for_agent(
+                    pending_lifetime
+                        .agent_lifetime
+                        .as_ref()
+                        .map(|lifetime| lifetime.agent_id.as_str()),
+                )
+            };
             let service = state.home_runtime_secret_service()?;
             let registry = crate::credential::CharioxCredentialRegistry::user()?;
             let result = state

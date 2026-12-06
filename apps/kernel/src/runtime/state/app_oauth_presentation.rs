@@ -194,6 +194,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: spec.session_id.clone(),
             interaction_id: card_id.clone(),
+            handed_over: None,
         });
 
         let final_state = self
@@ -350,6 +351,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: spec.session_id.clone(),
             interaction_id: bind_card_id,
+            handed_over: None,
         };
 
         let approved = matches!(
