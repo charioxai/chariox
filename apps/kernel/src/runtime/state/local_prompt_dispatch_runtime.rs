@@ -1393,6 +1393,17 @@ impl KernelRuntimeState {
                 None
             };
             let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
+            let provider_termination =
+                crate::provider::is_opencode_server_stall_error(&adapter_key, &error).then(|| {
+                    let reason = owned.scrub_room_provider_diagnostic(
+                        &dispatch.session_id,
+                        format!("Provider prompt dispatch failed: {error}"),
+                    );
+                    crate::provider::ProviderRunTermination::unresponsive_provider(
+                        &reason,
+                        crate::session::unix_epoch_ms(),
+                    )
+                });
             let (should_advance, released_claim) = match owned
                 .settle_failed_local_prompt_without_advance(
                     &dispatch.session_id,
@@ -1400,7 +1411,12 @@ impl KernelRuntimeState {
                     &dispatch.prompt_id,
                     &dispatch.provider_run_id,
                     &shown_failure,
-                    failure.clone(),
+                    failure
+                        .clone()
+                        .map(|failure| super::prompt::FailedDeliveryOutcome {
+                            failure,
+                            provider_termination,
+                        }),
                 ) {
                 Ok(Some(released_claim)) => (true, released_claim),
                 Ok(None) => (false, false),

@@ -399,7 +399,8 @@ impl KernelRuntimeOwnedState {
         failure
     }
 
-    /// The outcome a refused dispatch ends its turn with; a kernel-side error has none.
+    /// The outcome a refused or stalled-provider dispatch ends its turn with;
+    /// a kernel-side error has none.
     pub(super) fn dispatch_failure_outcome(
         &self,
         session_id: &str,
@@ -412,6 +413,14 @@ impl KernelRuntimeOwnedState {
                 Some(crate::provider::TurnOutcome::classify(
                     adapter_key,
                     &message,
+                ))
+            }
+            DaemonError::ProviderProtocol { .. }
+                if crate::provider::is_opencode_server_stall_error(adapter_key, error) =>
+            {
+                Some(crate::provider::TurnOutcome::provider_failure(
+                    crate::provider::TurnOutcomeKind::ProviderCrashed,
+                    true,
                 ))
             }
             _ => None,

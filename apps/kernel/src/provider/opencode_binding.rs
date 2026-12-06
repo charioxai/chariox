@@ -505,14 +505,35 @@ pub(super) fn submit_opencode_prompt(
 ) -> Result<(), DaemonError> {
     // A resumed native session can still carry an earlier permission policy.
     // Sync it before execution while preserving the session and transcript.
-    OpenCodeClient::new(run.id(), state.base_url())?
-        .update_session_permissions(state.session_id(), opencode_session_permission_rules(run))?;
+    if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?
+        .update_session_permissions(state.session_id(), opencode_session_permission_rules(run))
+    {
+        if can_redispatch_idle_managed_opencode_run(run, state, envelope, &error) {
+            return Err(DaemonError::IdleProviderProcessExited {
+                provider_run_id: run.id().to_string(),
+            });
+        }
+        return Err(error);
+    }
     submit_opencode_prompt_with_policy(
         run,
         state,
         envelope,
         ProviderUtilityExecutionPolicy::ExistingRun,
     )
+}
+
+fn can_redispatch_idle_managed_opencode_run(
+    run: &RuntimeProviderRun,
+    state: &OpenCodeRuntimeState,
+    envelope: &crate::prompt_assembly::PromptEnvelope,
+    error: &DaemonError,
+) -> bool {
+    run.endpoint_mode() == super::AgentEndpointMode::Managed
+        && state.has_submitted_prompt()
+        && !state.has_active_prompt()
+        && !envelope.steering
+        && super::is_opencode_idle_prewrite_transport_error(error)
 }
 
 fn submit_opencode_prompt_with_policy(

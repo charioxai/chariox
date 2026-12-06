@@ -817,11 +817,18 @@ impl KernelRuntimeState {
             .get_run(provider_run_id)?
             .adapter_key()
             .to_string();
-        let termination = crate::provider::ProviderRunTermination::explicit_provider_error(
-            &adapter_key,
-            &diagnostic,
-            crate::session::unix_epoch_ms(),
-        );
+        let termination = if crate::provider::is_opencode_server_stall_error(&adapter_key, error) {
+            crate::provider::ProviderRunTermination::unresponsive_provider(
+                &diagnostic,
+                crate::session::unix_epoch_ms(),
+            )
+        } else {
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                &adapter_key,
+                &diagnostic,
+                crate::session::unix_epoch_ms(),
+            )
+        };
         self.fail_owned_provider_prompt_with_termination_if_matches(
             session_id,
             provider_run_id,

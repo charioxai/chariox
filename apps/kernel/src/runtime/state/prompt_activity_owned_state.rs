@@ -147,6 +147,10 @@ impl KernelRuntimeOwnedState {
             ) {
                 match self.redispatch_after_idle_provider_exit(&finished) {
                     Ok(Some(dispatch)) => {
+                        follow_ups.retire_provider_before_launch(
+                            finished.provider_run_id.clone(),
+                            finished.provider_run_id.clone(),
+                        );
                         follow_ups.local.push(dispatch);
                         continue;
                     }
@@ -413,6 +417,12 @@ impl KernelRuntimeOwnedState {
                     &finished.session_id,
                     outcome.run().id(),
                 );
+                if !outcome.already_ended() {
+                    follow_ups.retire_provider_before_launch(
+                        finished.provider_run_id.clone(),
+                        finished.provider_run_id.clone(),
+                    );
+                }
                 self.provider_run_projection.update(outcome.into_run());
             }
         }
@@ -437,13 +447,27 @@ impl KernelRuntimeOwnedState {
                 &error,
             )
         };
+        let provider_termination =
+            crate::provider::is_opencode_server_stall_error(adapter_key, &error).then(|| {
+                let reason =
+                    self.scrub_room_provider_diagnostic(&finished.session_id, diagnostic.clone());
+                crate::provider::ProviderRunTermination::unresponsive_provider(
+                    &reason,
+                    crate::session::unix_epoch_ms(),
+                )
+            });
         match self.settle_failed_local_prompt_without_advance(
             &finished.session_id,
             &finished.agent_id,
             &finished.prompt_id,
             &finished.provider_run_id,
             &diagnostic,
-            failure.clone().filter(|_| !cancelled_first),
+            failure.clone().filter(|_| !cancelled_first).map(|failure| {
+                super::prompt::FailedDeliveryOutcome {
+                    failure,
+                    provider_termination,
+                }
+            }),
         ) {
             Ok(Some(released_claim)) => {
                 self.record_failed_request(

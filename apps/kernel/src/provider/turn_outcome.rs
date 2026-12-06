@@ -297,6 +297,11 @@ impl TurnOutcome {
             DaemonError::ProviderRefusal { message } => {
                 Self::classify(adapter_key, &redact_local_paths(message))
             }
+            DaemonError::ProviderProtocol { .. }
+                if is_opencode_server_stall_error(adapter_key, error) =>
+            {
+                Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true)
+            }
             DaemonError::ProviderProtocol { .. } => Self::provider_failure_for_message(
                 TurnOutcomeKind::Other,
                 false,
@@ -404,6 +409,8 @@ impl TurnOutcome {
             "stream ended without",
         ]) {
             (TurnOutcomeKind::StreamEnded, true)
+        } else if is_opencode_local_server_stall(adapter_key, &normalized) {
+            return Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true);
         } else if has(&[
             "exited before",
             "exited unexpectedly",
@@ -466,6 +473,66 @@ impl TurnOutcome {
             Self::of(cause, retryable, &reason)
         }
     }
+}
+
+fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
+    adapter_key == "opencode"
+        && (normalized.contains("provider protocol `")
+            || normalized.contains("opencode request failed"))
+        && is_opencode_server_stall_text(normalized)
+}
+
+fn is_opencode_server_stall_text(normalized: &str) -> bool {
+    [
+        "resource temporarily unavailable",
+        "os error 11",
+        "would block",
+        "timed out",
+        "etimedout",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+fn is_local_transport_disconnect_text(normalized: &str) -> bool {
+    [
+        "connection closed before response header",
+        "connection refused",
+        "econnrefused",
+        "connection reset",
+        "econnreset",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+/// A local `opencode serve` protocol request timed out without answering.
+pub(crate) fn is_opencode_server_stall_error(
+    adapter_key: &str,
+    error: &crate::error::DaemonError,
+) -> bool {
+    adapter_key == "opencode"
+        && matches!(
+            error,
+            crate::error::DaemonError::ProviderProtocol { message, .. }
+                if is_opencode_server_stall_text(&message.to_lowercase())
+        )
+}
+
+/// Before a prompt is written, a stalled or vanished local `opencode serve`
+/// process can be retired and replaced transparently on an idle managed run.
+pub(crate) fn is_opencode_idle_prewrite_transport_error(error: &crate::error::DaemonError) -> bool {
+    matches!(
+        error,
+        crate::error::DaemonError::ProviderProtocol { message, .. } if {
+            let normalized = message.to_lowercase();
+            is_opencode_server_stall_text(&normalized)
+                || is_local_transport_disconnect_text(&normalized)
+        }
+    )
 }
 
 fn redact_local_paths(text: &str) -> String {

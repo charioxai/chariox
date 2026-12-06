@@ -133,6 +133,17 @@ impl ProviderRunTermination {
         )
     }
 
+    /// The local provider server stopped answering requests and was retired.
+    pub fn unresponsive_provider(reason: &str, timestamp_ms: u64) -> Self {
+        Self::bounded(
+            ProviderRunTerminationCategory::RuntimeFailure,
+            reason,
+            "provider process stopped responding",
+            timestamp_ms,
+            TurnOutcome::provider_failure(TurnOutcomeKind::ProviderCrashed, true),
+        )
+    }
+
     /// The provider process was gone when the kernel next looked and no exit was seen.
     pub fn exit_unobserved(timestamp_ms: u64) -> Self {
         Self::crashed(

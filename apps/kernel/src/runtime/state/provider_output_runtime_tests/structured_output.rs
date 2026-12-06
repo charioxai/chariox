@@ -2720,3 +2720,277 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
         );
     }
 }
+
+fn insert_opencode_stall_test_run(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    run_id: &str,
+) -> crate::provider::RuntimeProviderRun {
+    let request = crate::provider::LaunchProviderRequest::new(
+        session_id,
+        "opencode",
+        "opencode",
+        "default",
+        "opencode/big-pickle",
+    )
+    .with_agent_id(agent_id);
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        run_id,
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: format!("opencode:{run_id}"),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("http://127.0.0.1:1".into()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions_mut()
+        .set_active_provider_run(session_id, Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    app.update_provider_run_projection(run.clone());
+    spawn_inert_pty_for_run(app, run.id());
+    run
+}
+
+fn submit_opencode_stall_test_prompt(
+    app: &mut DaemonApp,
+    session_id: &str,
+    attachment_id: &str,
+    agent_id: &str,
+    prompt_text: &str,
+) -> String {
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment_id,
+        agent_id,
+        prompt_text,
+        crate::session::PromptStatus::Queued,
+    );
+    match app
+        .prompt_owner_submit_prepared_prompt(session_id, prompt, false)
+        .expect("prompt should start")
+    {
+        crate::session::PromptSubmissionOutcome::Started { prompt } => prompt.id().to_string(),
+        crate::session::PromptSubmissionOutcome::Queued { .. } => {
+            panic!("prompt should start immediately")
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_crashed() {
+    let worktree = crate::test_support::TestWorktree::new("opencode-stall-poll-settle");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-opencode-stall-poll",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = insert_opencode_stall_test_run(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "provider-run-opencode-stall-poll",
+    );
+
+    let prompt_id = submit_opencode_stall_test_prompt(
+        &mut app,
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        "run a 40s shell sleep",
+    );
+    crate::transport::flow_control::note_prompt_started(&mut app, run.id());
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let output_store = runtime.owned.structured_output_records.clone();
+
+    for attempt in 1..=crate::app::provider_output::STRUCTURED_OUTPUT_POLL_FAILURE_RETRY_LIMIT {
+        output_store.mark_poll_enqueued(run.id(), Some(prompt_id.clone()));
+        app.lock()
+            .await
+            .providers_mut()
+            .push_finished_structured_output_poll_for_test(
+                run.id().to_string(),
+                Err(crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run.id().to_string(),
+                    operation: "session_status",
+                    message: format!(
+                        "OpenCode request failed after 5 attempts: provider protocol `session_status` failed for run `{}`: Resource temporarily unavailable (os error 11)",
+                        run.id()
+                    ),
+                }),
+            );
+        let result = runtime
+            .pump_owned_structured_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().to_string()],
+            )
+            .await;
+        if attempt < crate::app::provider_output::STRUCTURED_OUTPUT_POLL_FAILURE_RETRY_LIMIT {
+            assert!(result.is_ok(), "attempt {attempt} should schedule a retry");
+        } else {
+            assert!(result.is_err(), "final attempt should surface stall error");
+        }
+    }
+
+    let session_state = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot should exist");
+    assert!(
+        session_state.active_prompt_for_agent(agent.id()).is_none(),
+        "stalled OpenCode poll failure must settle the active prompt"
+    );
+    let activity = runtime.agent_activity_for_session(&session_state);
+    let agent_activity = activity.get(agent.id()).expect("agent activity");
+    let completed = agent_activity
+        .last_completed_turn
+        .as_ref()
+        .expect("settled turn should be recorded");
+    assert_eq!(
+        completed.settlement_status,
+        crate::git_observer::CompletedTurnSettlementStatus::Failed
+    );
+    let failure = completed
+        .provider_termination
+        .as_ref()
+        .and_then(|termination| termination.failure.as_ref())
+        .expect("stalled turn should record a typed failure outcome");
+    assert_eq!(
+        (failure.kind, failure.retryable),
+        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
+        "stalled OpenCode poll must settle as retryable provider_crashed, got: {failure:?}"
+    );
+    let run_after = runtime
+        .owned
+        .provider_store
+        .get_run(run.id())
+        .expect("provider run should remain inspectable");
+    assert_eq!(
+        run_after.state(),
+        crate::provider::ProviderRunState::Ended,
+        "stalled OpenCode server run must be retired"
+    );
+}
+
+#[tokio::test]
+async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancelled() {
+    let worktree = crate::test_support::TestWorktree::new("opencode-stall-dispatch-settle");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-opencode-stall-dispatch",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = insert_opencode_stall_test_run(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "provider-run-opencode-stall-dispatch",
+    );
+
+    let prompt_id = submit_opencode_stall_test_prompt(
+        &mut app,
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        "start turn on stalled server",
+    );
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Dispatching,
+        Some(run.id().to_string()),
+        None,
+    )
+    .expect("prompt delivery should be marked dispatching");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_prompt_submit_for_test(
+            session.id().to_string(),
+            run.id().to_string(),
+            agent.id().to_string(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "session_permissions",
+                message: "Resource temporarily unavailable (os error 11)".to_string(),
+            }),
+        );
+    let follow_ups = runtime.owned.reap_structured_prompt_jobs();
+    assert!(
+        follow_ups
+            .provider_run_retirements
+            .values()
+            .any(|ids| ids.iter().any(|id| id == run.id())),
+        "stalled OpenCode dispatch must schedule process retirement for the wedged server"
+    );
+
+    let session_state = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot should exist");
+    assert!(
+        session_state.active_prompt_for_agent(agent.id()).is_none(),
+        "stalled OpenCode dispatch must settle the active prompt"
+    );
+    let activity = runtime.agent_activity_for_session(&session_state);
+    let completed = activity
+        .get(agent.id())
+        .and_then(|entry| entry.last_completed_turn.as_ref())
+        .expect("settled turn should be recorded");
+    assert_eq!(
+        completed.settlement_status,
+        crate::git_observer::CompletedTurnSettlementStatus::Failed,
+        "stalled OpenCode dispatch must settle as Failed, not Cancelled"
+    );
+    let failure = completed
+        .provider_termination
+        .as_ref()
+        .and_then(|termination| termination.failure.as_ref())
+        .expect("stalled dispatch must record provider_crashed failure outcome");
+    assert_eq!(
+        (failure.kind, failure.retryable),
+        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
+        "stalled OpenCode dispatch must classify as retryable provider_crashed, got: {failure:?}"
+    );
+    let run_after = runtime
+        .owned
+        .provider_store
+        .get_run(run.id())
+        .expect("provider run should remain inspectable");
+    assert_eq!(
+        run_after.state(),
+        crate::provider::ProviderRunState::Ended,
+        "stalled OpenCode dispatch must retire the wedged provider run"
+    );
+}
