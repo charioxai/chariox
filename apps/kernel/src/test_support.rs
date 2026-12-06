@@ -80,12 +80,19 @@ pub(crate) fn test_binary_allows_other_execute() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn bubblewrap_namespaces_unavailable(stderr: &str) -> bool {
+    (stderr.contains("No permissions to create") && stderr.contains("namespace"))
+        || (stderr.contains("namespace")
+            && (stderr.contains("Operation not permitted") || stderr.contains("Permission denied")))
+}
+
 pub(crate) fn has_user_namespaces() -> bool {
     #[cfg(target_os = "linux")]
     {
         use crate::runtime::bounded_process::BoundedCommandExt as _;
         let output = std::process::Command::new("bwrap")
-            .args(["--dev-bind", "/", "/", "--", "/bin/true"])
+            .args(["--unshare-user", "--dev-bind", "/", "/", "--", "/bin/true"])
             .bounded_output();
         let output = match output {
             Ok(output) => output,
@@ -97,9 +104,7 @@ pub(crate) fn has_user_namespaces() -> bool {
         };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if (stderr.contains("No permissions to create") && stderr.contains("namespace"))
-                || (stderr.contains("namespace") && stderr.contains("Operation not permitted"))
-            {
+            if bubblewrap_namespaces_unavailable(&stderr) {
                 report_skipped("needs user namespaces; run in a systemd unit");
                 return false;
             }
@@ -438,4 +443,34 @@ pub(crate) fn expected_relay_peer_protocol_version() -> u32 {
     .unwrap()["relayPeer"]
         .as_u64()
         .unwrap() as u32
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::bubblewrap_namespaces_unavailable;
+
+    #[test]
+    fn bubblewrap_namespaces_unavailable_recognizes_namespace_refusals_only() {
+        for message in [
+            "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+            "bwrap: No permissions to create a new namespace",
+            "bwrap: Creating new namespace failed: Operation not permitted",
+            "bwrap: Creating new namespace failed: Permission denied",
+        ] {
+            assert!(
+                bubblewrap_namespaces_unavailable(message),
+                "expected namespace refusal match for: {message}"
+            );
+        }
+        for other in [
+            "bwrap: Can't bind mount: Permission denied",
+            "bwrap: execvp /bin/missing: No such file or directory",
+            "Operation not permitted",
+        ] {
+            assert!(
+                !bubblewrap_namespaces_unavailable(other),
+                "unexpected namespace refusal match for: {other}"
+            );
+        }
+    }
 }

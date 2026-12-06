@@ -14,6 +14,9 @@ fn protected_slice_accounts_and_github_remain_inside_selected_namespace() {
         );
         return;
     }
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
     let _env = crate::env_lock::lock();
     // /tmp and /var/tmp are independently masked. This synthetic /var/lib
     // fixture makes the new private-root mask, rather than a temp mask, decisive.

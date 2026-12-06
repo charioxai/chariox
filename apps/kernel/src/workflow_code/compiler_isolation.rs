@@ -411,6 +411,9 @@ mod tests {
     // MP-11 F14: a realm escape cannot turn the compiler into a process launcher.
     #[test]
     fn security_f14_linux_compiler_cannot_spawn_its_own_node() {
+        if !crate::test_support::has_user_namespaces() {
+            return;
+        }
         let node = discover_workflow_code_node_path().unwrap();
         let mut command = compiler_command(&node, &WorkflowCodeLimitsConfig::default()).unwrap();
         let output = command.args(["--disable-wasm-trap-handler", "-e",
@@ -427,6 +430,9 @@ mod tests {
     #[test]
     fn security_f14_root_compiler_uses_nonroot_host_uid() {
         if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        if !crate::test_support::has_user_namespaces() {
             return;
         }
         fn compiler_uid(pid: u32) -> Option<u32> {
@@ -486,6 +492,9 @@ mod tests {
 
     #[test]
     fn compiler_isolation_denies_host_files_commands_environment_and_network() {
+        if !crate::test_support::has_user_namespaces() {
+            return;
+        }
         let node = discover_workflow_code_node_path().expect("real Node required");
         let mut command = compiler_command(&node, &WorkflowCodeLimitsConfig::default()).unwrap();
         // Trusted diagnostics test the OS boundary directly. These imports are
@@ -536,6 +545,9 @@ process.stdout.write('isolated');
 
     #[test]
     fn compiler_isolation_does_not_inherit_parent_file_handles() {
+        if !crate::test_support::has_user_namespaces() {
+            return;
+        }
         use std::os::fd::{AsRawFd, FromRawFd};
         let worktree = crate::test_support::TestWorktree::new("compiler-parent-handle");
         let path = worktree.path().join("public-fixture.txt");
@@ -589,6 +601,9 @@ process.stdout.write('isolated');
 
     #[test]
     fn compiler_isolation_enforces_async_timeout() {
+        if !crate::test_support::has_user_namespaces() {
+            return;
+        }
         let limits = WorkflowCodeLimitsConfig {
             script_timeout_ms: 500,
             ..Default::default()
