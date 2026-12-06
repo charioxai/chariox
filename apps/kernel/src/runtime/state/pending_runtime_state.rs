@@ -180,8 +180,11 @@ impl PendingInteraction {
             Some("it needs the passkey")
         } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
             Some("it changes the agent’s time limit")
-        } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical {
+        } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
+            && !super::provider_stall::is_provider_stall_decision(interaction)
+        {
             // A critical decision is the risky, irreversible kind the passkey guards.
+            // A provider stall uses Critical for visibility, not human-only custody.
             Some("it is a critical decision")
         } else {
             None
