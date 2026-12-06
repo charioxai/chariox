@@ -751,4 +751,6 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1028 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
+/// (`provider_run_id`, `provider`, `model`, `account_profile`); a node no provider run served has none.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1028;
