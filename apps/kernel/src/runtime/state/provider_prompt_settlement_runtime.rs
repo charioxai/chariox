@@ -922,23 +922,24 @@ impl KernelRuntimeState {
                                 .remove_run(&retired_provider_run_id)
                         })
                         .await;
-                    if removal
-                        .as_ref()
-                        .is_err_and(crate::pty::cleanup_retained_for_retry)
-                    {
-                        // A pending reap keeps the shared PTY target retiring; finish it so the
-                        // next workflow turn launches a fresh process instead of waiting on it.
-                        let state = self.clone();
-                        let retired = retired_provider_run_id.clone();
-                        tokio::spawn(async move {
-                            let _ = state.finish_provider_process_retirement(&retired).await;
-                        });
+                    match removal {
+                        Ok((_, process_key)) => {
+                            owned.remove_provider_process_tracking_for_run(
+                                &retired_provider_run_id,
+                                process_key,
+                            );
+                        }
+                        Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                            // A pending reap keeps the shared PTY target retiring; finish it so the
+                            // next workflow turn launches a fresh process instead of waiting on it.
+                            let state = self.clone();
+                            let retired = retired_provider_run_id.clone();
+                            tokio::spawn(async move {
+                                let _ = state.retire_provider_run_process(&retired).await;
+                            });
+                        }
+                        Err(_) => {}
                     }
-                    let (_, process_key) = removal.unwrap_or((false, None));
-                    owned.remove_provider_process_tracking_for_run(
-                        &retired_provider_run_id,
-                        process_key,
-                    );
                     owned
                         .connector_adapter_processes
                         .shutdown_run(&retired_provider_run_id)

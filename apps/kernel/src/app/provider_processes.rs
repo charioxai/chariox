@@ -318,51 +318,189 @@ impl<'a> ProviderProcessTracker<'a> {
     }
 
     /// Retirements a single-attempt teardown left pending (Room end, a manual teardown, a
-    /// cancel whose finisher moved on) get one more attempt each, through their runs so
-    /// tracking and state directories go with the process. Kernel maintenance calls it.
+    /// cancel whose finisher moved on) and managed provider processes whose runs all ended
+    /// without retiring their PTY get one more attempt each, through their runs so tracking
+    /// and state directories go with the process. Kernel maintenance calls it.
     pub(crate) fn finish_pending_retirements(&mut self) {
-        for (process_key, stop_retiring) in self.app.pty.retiring_process_keys() {
-            let runs: Vec<_> = self
-                .app
-                .provider_process_tracking
-                .read()
-                .run_processes
-                .iter()
-                .filter(|(_, key)| **key == process_key)
-                .map(|(run, _)| run.clone())
-                .collect();
-            // A Stop settlement keeps its retirement, and the run identity it ends, until the
-            // run is ended or is no longer its agent's latest run (the finisher moved on).
-            if stop_retiring
-                && self
+        let mut retired_any = false;
+        for (process_key, runs) in Self::pending_retirements(self.app) {
+            retired_any = true;
+            if runs.is_empty() {
+                if self
                     .app
                     .pty
-                    .process_run_ids(&process_key)
-                    .iter()
-                    .any(|run| self.stop_settlement_owns(run))
-            {
-                continue;
+                    .remove_process_by_key(&process_key, None)
+                    .is_ok()
+                {
+                    let mut tracking = self.app.provider_process_tracking.write();
+                    tracking.processes.remove(&process_key);
+                    tracking.run_processes.retain(|_, key| key != &process_key);
+                }
+            } else {
+                for run in runs {
+                    let _ = self.remove_run(&run);
+                }
             }
-            if runs.is_empty() {
-                let _ = self.app.pty.remove_process_by_key(&process_key, None);
-            }
-            for run in runs {
-                let _ = self.remove_run(&run);
-            }
+        }
+        if retired_any {
+            self.app
+                .update_provider_process_projection(Self::snapshot(self.app));
         }
     }
 
-    fn stop_settlement_owns(&self, run_id: &str) -> bool {
-        let Ok(run) = self.app.providers.get_run(run_id) else {
+    pub(crate) fn remove_remaining_provider_processes_for_shutdown(
+        &mut self,
+        offered_ptys: &[String],
+        reaps: &mut crate::pty::PtyShutdownReaps,
+    ) -> Result<(), DaemonError> {
+        let mut first_error = None;
+        for (process_key, retirement_requested, _) in self.app.pty.process_retirement_states() {
+            let pty_runs = self.app.pty.process_run_ids(&process_key);
+            let (tracked_present, tracked_runs) = {
+                let tracking = self.app.provider_process_tracking.read();
+                let tracked_present = tracking.processes.contains_key(&process_key);
+                let tracked_runs = tracking
+                    .run_processes
+                    .iter()
+                    .filter(|(_, key)| **key == process_key)
+                    .map(|(run, _)| run.clone())
+                    .collect::<Vec<_>>();
+                (tracked_present, tracked_runs)
+            };
+            let all_runs = tracked_runs
+                .iter()
+                .chain(pty_runs.iter())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if all_runs
+                .iter()
+                .any(|run_id| offered_ptys.iter().any(|offered| offered == run_id))
+            {
+                continue;
+            }
+            let is_managed_provider = retirement_requested
+                || tracked_present
+                || !tracked_runs.is_empty()
+                || pty_runs
+                    .iter()
+                    .any(|run_id| self.app.providers.get_run(run_id).is_ok());
+            if !is_managed_provider {
+                continue;
+            }
+            for run_id in &all_runs {
+                if let Err(error) = self.remove_run_with_reaps(run_id, Some(reaps)) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            if let Err(error) =
+                self.app
+                    .pty
+                    .remove_process_by_key_with_reaps(&process_key, None, reaps)
+            {
+                first_error.get_or_insert(error);
+            } else {
+                let mut tracking = self.app.provider_process_tracking.write();
+                tracking.processes.remove(&process_key);
+                tracking.run_processes.retain(|_, key| key != &process_key);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pending_retirements(app: &DaemonApp) -> Vec<(String, Vec<String>)> {
+        let mut pending = Vec::new();
+        for (process_key, retirement_requested, stop_retiring) in
+            app.pty.process_retirement_states()
+        {
+            let pty_runs = app.pty.process_run_ids(&process_key);
+            let (tracked_present, tracked_runs) = {
+                let tracking = app.provider_process_tracking.read();
+                let tracked_present = tracking.processes.contains_key(&process_key);
+                let tracked_runs = tracking
+                    .run_processes
+                    .iter()
+                    .filter(|(_, key)| **key == process_key)
+                    .map(|(run, _)| run.clone())
+                    .collect::<Vec<_>>();
+                (tracked_present, tracked_runs)
+            };
+            let all_runs = tracked_runs
+                .iter()
+                .chain(pty_runs.iter())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if retirement_requested {
+                // A Stop settlement keeps its retirement, and the run identity it ends, until the
+                // run is ended without an active Cancelling prompt or is no longer its agent's
+                // latest run (the finisher moved on).
+                if stop_retiring
+                    && pty_runs
+                        .iter()
+                        .any(|run| Self::stop_settlement_owns(app, run))
+                {
+                    continue;
+                }
+                pending.push((process_key, all_runs));
+                continue;
+            }
+            let is_managed_provider = tracked_present
+                || !tracked_runs.is_empty()
+                || pty_runs
+                    .iter()
+                    .any(|run_id| app.providers.get_run(run_id).is_ok());
+            if !is_managed_provider {
+                continue;
+            }
+            let has_live_owner = all_runs.iter().any(|run_id| {
+                app.providers
+                    .get_run(run_id)
+                    .is_ok_and(|run| run.state() != ProviderRunState::Ended)
+            });
+            if has_live_owner {
+                continue;
+            }
+            // A Stop settlement can finish retiring an already-ended run's detached tool tree
+            // while the agent's prompt is still Cancelling.
+            if all_runs
+                .iter()
+                .any(|run_id| Self::stop_settlement_owns(app, run_id))
+            {
+                continue;
+            }
+            pending.push((process_key, all_runs));
+        }
+        pending
+    }
+
+    fn stop_settlement_owns(app: &DaemonApp, run_id: &str) -> bool {
+        let Ok(run) = app.providers.get_run(run_id) else {
             return false;
         };
+        let Some(agent_id) = run.agent_instance_id() else {
+            return false;
+        };
+        if !app
+            .providers
+            .get_latest_run_for_agent(run.session_id(), agent_id)
+            .is_some_and(|latest| latest.id() == run.id())
+        {
+            return false;
+        }
         run.state() != ProviderRunState::Ended
-            && run.agent_instance_id().is_some_and(|agent| {
-                self.app
-                    .providers
-                    .get_latest_run_for_agent(run.session_id(), agent)
-                    .is_some_and(|latest| latest.id() == run.id())
-            })
+            || Self::agent_has_cancelling_prompt(app, run.session_id(), agent_id)
+    }
+
+    fn agent_has_cancelling_prompt(app: &DaemonApp, session_id: &str, agent_id: &str) -> bool {
+        app.sessions.get_session(session_id).is_ok_and(|session| {
+            app.prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling)
+        })
     }
 
     pub(crate) fn reap_idle_processes(
@@ -704,10 +842,12 @@ impl DaemonApp {
         ProviderProcessTracker::new(self).finish_pending_retirements();
     }
 
-    /// Whether a single-attempt removal left a provider process retiring.
+    /// Whether a single-attempt removal left a provider process retiring or an ended
+    /// provider run left a managed process without a live owner.
     #[cfg(test)]
     pub(crate) fn provider_retirements_pending(&self) -> bool {
         !self.pty.retiring_process_keys().is_empty()
+            || !ProviderProcessTracker::pending_retirements(self).is_empty()
     }
 
     pub(crate) fn reap_idle_provider_processes(

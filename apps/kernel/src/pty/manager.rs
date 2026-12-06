@@ -1922,11 +1922,28 @@ impl PtyManager {
 
     /// The processes a single-attempt teardown left retiring, each with whether a Stop
     /// settlement owns its retirement (kernel maintenance finishes the others).
+    #[cfg(test)]
     pub(crate) fn retiring_process_keys(&self) -> Vec<(String, bool)> {
         self.processes
             .iter()
             .filter(|(_, process)| process.retirement_requested)
             .map(|(key, process)| (key.clone(), process.stop_retiring))
+            .collect()
+    }
+
+    /// All managed PTY keys with their `(retirement_requested, stop_retiring)` flags so
+    /// kernel maintenance and shutdown can also reap provider processes whose runs ended
+    /// without requesting retirement.
+    pub(crate) fn process_retirement_states(&self) -> Vec<(String, bool, bool)> {
+        self.processes
+            .iter()
+            .map(|(key, process)| {
+                (
+                    key.clone(),
+                    process.retirement_requested,
+                    process.stop_retiring,
+                )
+            })
             .collect()
     }
 
@@ -2084,7 +2101,7 @@ impl PtyManager {
         Ok(true)
     }
 
-    fn remove_process_by_key_with_reaps(
+    pub(crate) fn remove_process_by_key_with_reaps(
         &mut self,
         process_key: &str,
         provider_run_id: Option<&str>,

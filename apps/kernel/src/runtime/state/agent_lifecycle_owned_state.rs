@@ -415,8 +415,7 @@ impl KernelRuntimeOwnedState {
                 self.session_store
                     .set_active_provider_run(&session_id, None)?;
             }
-            self.provider_run_projection.update(ended.clone());
-            self.remove_provider_process_tracking_for_run(ended.id(), None);
+            self.provider_run_projection.update(ended);
         }
         // Worker cleanup has already acknowledged destruction. Leased runs are
         // home projections, absent from provider_store: retain their ended state

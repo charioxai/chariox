@@ -379,12 +379,7 @@ impl KernelRuntimeState {
                             .end_projected_provider_run(&manifest.session_id, projected_run)?;
                     }
                 }
-                let (_, process_key) = self
-                    .finish_provider_process_retirement(run_id)
-                    .await
-                    .unwrap_or((false, None));
-                self.owned
-                    .remove_provider_process_tracking_for_run(run_id, process_key);
+                let _ = self.retire_provider_run_process(run_id).await;
             }
             let _ = self
                 .owned

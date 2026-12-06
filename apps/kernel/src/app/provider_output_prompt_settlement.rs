@@ -207,12 +207,15 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
             .provider_store
             .terminate_run_provider_only(session_id, provider_run_id)
         {
+            let ended = outcome.into_run();
             let _ = super::provider_liveness::clear_active_provider_run_session_pointer(
                 self.app,
                 session_id,
-                outcome.run().id(),
+                ended.id(),
             );
-            self.app.update_provider_run_projection(outcome.into_run());
+            let _ = super::provider_runtime::ProviderProcessTracker::new(self.app)
+                .remove_run(ended.id());
+            self.app.update_provider_run_projection(ended);
         }
         let agent_id = self.provider_run_agent_id(provider_run_id)?;
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) =
