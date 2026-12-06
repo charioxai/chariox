@@ -141,6 +141,22 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["[self|AGENT]"],
     summary: "read aggregated account usage and burn rate (default or --accounts), or one agent's context window, total usage and rate in its account's account unit plus tokens and tokens/h (`chariox usage self` or `chariox usage AGENT [--session ROOM]`)",
   },
+  {
+    name: "accounts list", brief: "List provider accounts on a kernel",
+    flags: [{ name: "--provider", value: "PROVIDER" }, KERNEL, TIMEOUT, SOCKET],
+    summary: "list configured provider account profiles on this kernel or --kernel NAME, optionally filtered by --provider",
+  },
+  {
+    name: "accounts offers", brief: "List provider accounts offered by other owner kernels",
+    flags: [KERNEL, TIMEOUT, SOCKET],
+    summary: "list signed-in provider accounts on other connected kernels of the same owner that can be copied onto this kernel or --kernel NAME",
+  },
+  {
+    name: "accounts copy", brief: "Copy a provider account from another owner kernel",
+    flags: [{ name: "--from", value: "SOURCE_KERNEL", required: true }, { name: "--to", value: "TARGET_KERNEL" }, { name: "--replace" }, { name: "--operation-id", value: "ID" }, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE"],
+    summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID",
+  },
 
 ]
 

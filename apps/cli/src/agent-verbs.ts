@@ -10,6 +10,7 @@ import { runInteractionCommand } from "./interaction-command.js"
 import { runKernelsCommand } from "./kernels-command.js"
 import { runNotificationSubscriptionCommand } from "./notification-subscription-command.js"
 import { runMachineCommand } from "./machine-command.js"
+import { runAccountsCommand } from "./accounts-command.js"
 import { runSecretCommand } from "./secret-command.js"
 import { runUsageCommand } from "./usage-command.js"
 
@@ -21,5 +22,5 @@ import { runUsageCommand } from "./usage-command.js"
 export const AGENT_VERB_NAMES = [...new Set(COMMANDS.map(({ name }) => name.split(" ", 1)[0]!))]
 
 export async function runAgentVerb(argv: readonly string[]): Promise<boolean> {
-  return (await runPrivilegedCommand(argv)) || (await runAgentSettingsCommand(argv)) || (await runAgentResumeCommand([...argv])) || (await runAgentParentCommand([...argv])) || (await runAgentDeleteCommand([...argv])) || (await runAgentDeadlineCommand([...argv])) || (await runAccessCommand([...argv])) || (await runSecretCommand([...argv])) || (await runInteractionCommand([...argv])) || (await runNotificationSubscriptionCommand([...argv])) || (await runMachineCommand([...argv])) || (await runUsageCommand([...argv])) || (await runKernelsCommand([...argv]))
+  return (await runPrivilegedCommand(argv)) || (await runAgentSettingsCommand(argv)) || (await runAgentResumeCommand([...argv])) || (await runAgentParentCommand([...argv])) || (await runAgentDeleteCommand([...argv])) || (await runAgentDeadlineCommand([...argv])) || (await runAccessCommand([...argv])) || (await runSecretCommand([...argv])) || (await runInteractionCommand([...argv])) || (await runNotificationSubscriptionCommand([...argv])) || (await runMachineCommand([...argv])) || (await runAccountsCommand([...argv])) || (await runUsageCommand([...argv])) || (await runKernelsCommand([...argv]))
 }
