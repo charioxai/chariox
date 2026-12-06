@@ -489,3 +489,148 @@ async fn a_kernel_too_old_for_the_relay_is_listed_on_its_machine_as_update_neede
     let _ = server_shutdown_tx.send(());
     server_task.await.expect("server task should join");
 }
+
+// When a relay refuses an outdated kernel with its `update needed:` close reason,
+// RelayStatus must tell the owner to update this kernel instead of checking configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_refused_as_update_needed_tells_the_owner_to_update_this_kernel() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let server = Arc::new(RelayServer::new(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        shared_token: Some("secret".to_string()),
+    }));
+    let listener = server
+        .bind_listener()
+        .await
+        .expect("relay listener should bind");
+    let addr = listener.local_addr().expect("listener should have addr");
+    let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel::<()>();
+    let server_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .run_listener_until(listener, async {
+                    let _ = server_shutdown_rx.await;
+                })
+                .await
+                .expect("relay server should run");
+        })
+    };
+    let mut old = DaemonConfig::for_tests();
+    old.daemon_id = "old-kernel".to_string();
+    old.host_machine_id = "old-machine".to_string();
+    let real_reason = register_kernel_too_old_for_the_relay(&format!("ws://{addr}"), &old).await;
+    assert!(
+        real_reason.starts_with("update needed: this kernel runs protocol 1011"),
+        "expected real relay update_needed refusal, got: {real_reason}"
+    );
+    let _ = server_shutdown_tx.send(());
+    server_task.await.expect("server task should join");
+
+    let stand_in_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stand-in relay listener should bind");
+    let stand_in_addr = stand_in_listener
+        .local_addr()
+        .expect("stand-in listener should have addr");
+    let stand_in_reason = real_reason.clone();
+    let stand_in_task = tokio::spawn(async move {
+        let (stream, _) = stand_in_listener
+            .accept()
+            .await
+            .expect("kernel should connect to stand-in relay");
+        let mut socket = crate::transport::relay_socket_connect::accept_as_relay(stream)
+            .await
+            .expect("stand-in relay handshake should succeed");
+        let first = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("kernel should send registration")
+            .expect("socket should stay open")
+            .expect("registration frame should read");
+        assert!(matches!(
+            first,
+            Message::Text(text) if matches!(
+                serde_json::from_str(&text),
+                Ok(RelayEnvelope::DaemonRegister { .. })
+            )
+        ));
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&RelayEnvelope::Close {
+                    reason: stand_in_reason,
+                    kernel_reload: false,
+                })
+                .expect("close envelope should encode")
+                .into(),
+            ))
+            .await
+            .expect("close envelope should send");
+        let _ = socket.close(None).await;
+    });
+
+    let stand_in_url = format!("ws://{stand_in_addr}");
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "outdated-kernel".to_string();
+    config.host_machine_id = "outdated-machine".to_string();
+    config.relay_url = Some(stand_in_url);
+    config.relay_token = Some("secret".to_string());
+    config.relay_heartbeat_ms = 50;
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config).expect("daemon should bootstrap"),
+    ));
+    let relay_state = app.lock().await.relay_client_state();
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        1,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let connector_task = tokio::spawn(
+        crate::transport::relay_client::run_daemon_relay_connector_with_router(
+            Arc::clone(&router),
+            relay_state,
+            shutdown_rx,
+        ),
+    );
+
+    let status = timeout(Duration::from_secs(5), async {
+        loop {
+            let request = LocalDaemonRequest::RelayStatus(crate::local::RelayStatusRequest);
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "relay-status-after-update-needed",
+                None,
+                None,
+                &request,
+            );
+            let response = router
+                .dispatch(command, request)
+                .await
+                .expect("RelayStatus should answer");
+            let LocalDaemonResponse::RelayStatus { status } = response else {
+                panic!("expected RelayStatus response, got {response:?}");
+            };
+            if status.registration_refused.is_some() {
+                return status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("kernel should record the relay registration refusal");
+
+    assert!(!status.connected);
+    let refusal = status
+        .registration_refused
+        .expect("registration refusal should be present");
+    assert_eq!(refusal.reason, real_reason);
+    assert_eq!(refusal.next_step, "update this kernel");
+    assert_eq!(
+        refusal.owner_message(),
+        format!("Relay not registered: {real_reason}. Next step: update this kernel.")
+    );
+
+    let _ = shutdown_tx.send(true);
+    connector_task.await.expect("connector should join");
+    stand_in_task.await.expect("stand-in relay should join");
+}
