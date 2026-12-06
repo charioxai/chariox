@@ -151,12 +151,14 @@ fn write_macos_seatbelt_profile(
     exception_roots: &[PathBuf],
 ) -> Result<PathBuf, DaemonError> {
     let profile_dir = std::env::temp_dir().join("chariox-workspace-write-fences");
-    fs::create_dir_all(&profile_dir).map_err(|error| DaemonError::LocalTransport {
-        operation: "workspace_write_fence",
-        message: format!(
-            "failed to create workspace write fence profile directory `{}`: {error}",
-            profile_dir.display()
-        ),
+    crate::agent_temp::ensure_private_directory(&profile_dir).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "workspace_write_fence",
+            message: format!(
+                "failed to create workspace write fence profile directory `{}`: {error}",
+                profile_dir.display()
+            ),
+        }
     })?;
     let profile_path = profile_dir.join(format!(
         "workspace-{:x}.sb",

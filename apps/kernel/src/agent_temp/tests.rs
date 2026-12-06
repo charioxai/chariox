@@ -308,13 +308,275 @@ fn ending_a_room_preserves_scratch_for_another_with_the_same_prefix() {
 #[cfg(unix)]
 #[test]
 fn precreated_scratch_links_are_refused_without_touching_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+
     let scratch = Scratch::new("private");
     let outside = scratch.0.join("outside");
     fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(outside.join("keep"), b"preserved").unwrap();
     let root = scratch.0.join("t");
     std::os::unix::fs::symlink(&outside, &root).unwrap();
     assert!(create_agent_directory(&root, "room", "agent").is_err());
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert!(outside.join("keep").exists());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn owned_permissive_temp_directories_are_repaired_to_0700_on_use() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("repair-root");
+    let root = scratch.0.join("t");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agent_dir = create_agent_directory(&root, "room-1", "agent-1")
+        .expect("owned 0755 root should be repaired to 0700");
+    let room = agent_dir.parent().unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(room).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&agent_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_permissive_temp_directories_are_repaired_to_0700_and_preserve_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("repair-nested");
+    let root = scratch.0.join("t");
+    let agent_dir = dir_in(&root, "room-nested", "agent-nested");
+    let room = agent_dir.parent().unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(agent_dir.join("existing.txt"), b"keep-me").unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(room, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+    let repaired = create_agent_directory(&root, "room-nested", "agent-nested")
+        .expect("owned nested permissive directories should be repaired to 0700");
+    assert_eq!(repaired, agent_dir);
+    for dir in [&root, room, &agent_dir] {
+        assert_eq!(
+            fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "directory {} should be repaired to 0700",
+            dir.display()
+        );
+    }
+    assert_eq!(
+        fs::read(agent_dir.join("existing.txt")).unwrap(),
+        b"keep-me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_symlink_and_non_directory_are_refused_without_modifying_targets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("nested-refusal");
+    let outside = scratch.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Symlink at room level must be refused without touching target permissions.
+    let root_room_link = scratch.0.join("t-room-link");
+    fs::create_dir(&root_room_link).unwrap();
+    fs::set_permissions(&root_room_link, fs::Permissions::from_mode(0o700)).unwrap();
+    let room_link = room_dir(&root_room_link, "room-a");
+    std::os::unix::fs::symlink(&outside, &room_link).unwrap();
+    assert!(create_agent_directory(&root_room_link, "room-a", "agent-a").is_err());
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Symlink at agent level must be refused without touching target permissions.
+    let root_agent_link = scratch.0.join("t-agent-link");
+    let room_real = room_dir(&root_agent_link, "room-b");
+    fs::create_dir_all(&room_real).unwrap();
+    fs::set_permissions(&root_agent_link, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&room_real, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent_link = dir_in(&root_agent_link, "room-b", "agent-b");
+    std::os::unix::fs::symlink(&outside, &agent_link).unwrap();
+    assert!(create_agent_directory(&root_agent_link, "room-b", "agent-b").is_err());
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Non-directory file at root must be refused without changing its mode.
+    let file_root = scratch.0.join("t-file");
+    fs::write(&file_root, b"not-a-dir").unwrap();
+    fs::set_permissions(&file_root, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(create_agent_directory(&file_root, "room-c", "agent-c").is_err());
+    assert_eq!(
+        fs::symlink_metadata(&file_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unowned_permissive_temp_directory_is_refused_without_modifying_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("unowned");
+    let other_uid = current_euid().wrapping_add(1);
+
+    let root = scratch.0.join("t-root");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(create_agent_directory_for_uid(&root, "room-1", "agent-1", other_uid).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // A missing path returns NotFound without creating anything, while an owned
+    // permissive root is repaired in place without altering an unowned peer.
+    let missing = scratch.0.join("t-missing");
+    assert_eq!(
+        check_or_repair_private_directory_for_uid(&missing, current_euid())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!missing.exists());
+
+    assert!(check_or_repair_private_directory_for_uid(&root, other_uid).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    check_or_repair_private_directory_for_uid(&root, current_euid()).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_never_modifies_temp_parent_sticky_dir_or_sibling_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("parent-guard");
+
+    // A sticky directory (like /tmp at 01777) must be refused without changing its mode.
+    let sticky_parent = scratch.0.join("sticky-tmp");
+    fs::create_dir(&sticky_parent).unwrap();
+    fs::set_permissions(&sticky_parent, fs::Permissions::from_mode(0o1777)).unwrap();
+    let sticky_before = fs::symlink_metadata(&sticky_parent)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        ensure_private_directory(&sticky_parent)
+            .expect_err("sticky temp parent must be refused")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        fs::symlink_metadata(&sticky_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        sticky_before,
+        "sticky directory mode must remain untouched"
+    );
+
+    // The process's system/env temp_dir must never be chmodded even when owned.
+    let env_tmp = std::env::temp_dir();
+    let env_tmp_before = fs::symlink_metadata(&env_tmp).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        ensure_private_directory(&env_tmp)
+            .expect_err("std::env::temp_dir() must be refused")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        fs::symlink_metadata(&env_tmp).unwrap().permissions().mode() & 0o7777,
+        env_tmp_before,
+        "std::env::temp_dir() mode must remain untouched"
+    );
+
+    // Repairing a kernel's own temp root must leave its parent (01777 or 0755)
+    // and any sibling cx-* directory owned by the same user completely untouched.
+    let sibling = sticky_parent.join("cx-otherkernel0000");
+    fs::create_dir(&sibling).unwrap();
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let own_root = sticky_parent.join("cx-thiskernel0000");
+    let room = room_dir(&own_root, "room-guard");
+    let agent = dir_in(&own_root, "room-guard", "agent-guard");
+    fs::create_dir_all(&agent).unwrap();
+    fs::set_permissions(&own_root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&room, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let created = create_agent_directory(&own_root, "room-guard", "agent-guard").unwrap();
+    assert_eq!(created, agent);
+    assert_eq!(
+        fs::symlink_metadata(&own_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&sticky_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        sticky_before,
+        "parent of temp root must never be modified"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&sibling).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "sibling kernel temp directory must never be modified"
+    );
+
+    // Configured temp parent accepts explicit override and short TMPDIR, and skips overly long TMPDIR.
+    assert_eq!(
+        configured_temp_parent_from(Some(sticky_parent.to_str().unwrap()), None),
+        Some(sticky_parent.canonicalize().unwrap())
+    );
+    let long_dir = scratch
+        .0
+        .join("this-directory-name-is-intentionally-longer-than-forty-eight-bytes");
+    fs::create_dir(&long_dir).unwrap();
+    assert_eq!(
+        configured_temp_parent_from(None, Some(long_dir.to_str().unwrap())),
+        None
+    );
 }
