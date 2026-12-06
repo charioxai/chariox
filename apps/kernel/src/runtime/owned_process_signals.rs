@@ -1059,6 +1059,10 @@ fn unreadable_row(pid: u32) -> Option<ProcessIdentity> {
         exited: false,
     })
 }
+/// Public Darwin proc.h zombie state.
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
+
 #[cfg(target_os = "macos")]
 fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
     let result = crate::process_spawn::command("/bin/ps")
