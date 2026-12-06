@@ -161,8 +161,9 @@ pub(crate) fn check_target_peer_protocol(
 
 /// Map a failed peer RPC in provider account copy: an undecodable reply means
 /// the peer was reachable and answered with a payload this kernel cannot decode
-/// (typically a newer Chariox release), so report `provider_account_copy_unsupported`
-/// naming the update instead of misleadingly saying the target is unavailable.
+/// (typically a newer Chariox release), so report `PEER_RESPONSE_UNREADABLE`
+/// naming the update instead of misleadingly saying the target is unavailable
+/// or older.
 pub(crate) fn peer_request_failure(
     error: &crate::error::DaemonError,
     peer_protocol: Option<u32>,
@@ -175,7 +176,7 @@ pub(crate) fn peer_request_failure(
             ),
             _ => "The peer kernel runs a newer Chariox release and returned an answer this kernel cannot decode; update this kernel before retrying.".to_owned(),
         };
-        return failure_with_message("provider_account_copy_unsupported", message);
+        return failure_with_message(PEER_RESPONSE_UNREADABLE, message);
     }
     failure("provider_account_copy_unavailable")
 }
@@ -286,6 +287,7 @@ pub(crate) fn failure_message(code: &str) -> &'static str {
 
         "provider_account_copy_unavailable" => "The target kernel is unavailable; reconnect it and retry the same operation.",
         "provider_account_copy_unsupported" => "Upgrade the target kernel to support provider account copy before retrying.",
+        PEER_RESPONSE_UNREADABLE => "The peer kernel runs a newer Chariox release and returned an answer this kernel cannot decode; update this kernel before retrying.",
         "provider_account_copy_provider_unsupported" => "Copying accounts for this provider is not supported yet.",
         "provider_account_copy_vault_locked" => "Unlock the kernel Vault through Chariox, then retry the same account copy.",
         "provider_account_copy_target_vault_locked" => "The receiving kernel's Vault is locked; unlock it, then retry the same account copy. Nothing was copied.",
@@ -309,6 +311,11 @@ pub(crate) fn failure_message(code: &str) -> &'static str {
     }
 }
 
+/// A peer answered with a newer-release payload this kernel cannot decode.
+/// Kept distinct from `provider_account_copy_unsupported` (an older target)
+/// so callers never tell the user to upgrade the peer or claim nothing was sent.
+pub(crate) const PEER_RESPONSE_UNREADABLE: &str = "provider_account_copy_peer_newer";
+
 /// Row 577: the refusals a leased Claude launch can give, each naming one step.
 pub(crate) const TRANSFER_TARGET_NOT_OWNED: &str = "provider_account_transfer_target_not_owned";
 pub(crate) const TRANSFER_WORKER_OUTDATED: &str = "provider_account_transfer_worker_outdated";
@@ -320,6 +327,7 @@ pub(crate) fn is_public_code(code: &str) -> bool {
         TRANSFER_TARGET_NOT_OWNED
             | TRANSFER_WORKER_OUTDATED
             | TRANSFER_SIGN_IN_REQUIRED
+            | PEER_RESPONSE_UNREADABLE
             | "provider_account_copy_unauthorized"
             | "provider_account_copy_profile"
             | "provider_account_copy_cancelled"
@@ -522,7 +530,7 @@ mod tests {
                 message,
                 retryable,
             } => {
-                assert_eq!(code, "provider_account_copy_unsupported");
+                assert_eq!(code, PEER_RESPONSE_UNREADABLE);
                 assert!(!retryable);
                 assert!(
                     message.contains("newer Chariox release")
@@ -543,7 +551,7 @@ mod tests {
         let mapped_temp = peer_request_failure(&temp_decode_err, None, local);
         match mapped_temp {
             crate::error::DaemonError::ProviderAccountCopy { code, message, .. } => {
-                assert_eq!(code, "provider_account_copy_unsupported");
+                assert_eq!(code, PEER_RESPONSE_UNREADABLE);
                 assert!(message.contains("newer Chariox release"));
                 assert!(message.contains("update this kernel"));
                 assert!(!message.to_ascii_lowercase().contains("unavailable"));

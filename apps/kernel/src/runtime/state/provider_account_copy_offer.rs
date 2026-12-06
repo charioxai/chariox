@@ -437,6 +437,9 @@ pub(super) fn copy_peer_failure(code: &str) -> DaemonError {
             failure("provider_account_copy_credential_too_large")
         }
         "provider_account_copy_unsupported" => failure("provider_account_copy_unsupported"),
+        crate::provider_account_copy::PEER_RESPONSE_UNREADABLE => {
+            failure(crate::provider_account_copy::PEER_RESPONSE_UNREADABLE)
+        }
         "provider_account_copy_provider_unsupported" => {
             failure("provider_account_copy_provider_unsupported")
         }
