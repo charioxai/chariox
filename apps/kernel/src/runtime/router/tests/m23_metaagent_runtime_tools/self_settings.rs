@@ -69,10 +69,20 @@ async fn an_agent_reaches_itself_below_and_the_owners_peers_within_its_own_autho
     let peer_config = room_command(&world, "b", "agent settings set s --mode plan").await;
     assert!(peer_config.ok, "{peer_config:?}");
 
-    // A child still cannot reach the agent above it.
-    let refused = room_command(&world, "b", "agent settings set a --model m-y").await;
+    // A child still cannot reach the agent above it, and the refusal names who can.
+    let refused = room_command(
+        &world,
+        "b",
+        &format!("agent settings set {} --model m-y", world.ids["a"]),
+    )
+    .await;
     assert!(!refused.ok, "b must not change a: {refused:?}");
-    assert!(!error_text(&refused).is_empty(), "{refused:?}");
+    let refused_text = error_text(&refused);
+    assert!(
+        refused_text.contains("agent above you")
+            && refused_text.contains("ask that agent, an agent above it, or the owner"),
+        "expected refusal to name who may change an ancestor's settings: {refused_text}"
+    );
 
     // A peer sets another agent only within its own authority.
     for target in ["b", "s"] {
