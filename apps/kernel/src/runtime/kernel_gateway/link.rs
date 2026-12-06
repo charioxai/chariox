@@ -62,7 +62,7 @@ pub(super) struct Link {
     pending: Pending,
     subscriptions: Subscriptions,
     alive: Arc<AtomicBool>,
-    dropped: Arc<AtomicBool>,
+    drop_tx: Option<oneshot::Sender<()>>,
     /// The relay takes a request's ciphertext as bytes (`CXR3`) instead of base64 in JSON.
     binary_requests: bool,
     opened_at: Instant,
@@ -161,6 +161,10 @@ impl Link {
             return Err(LinkFailure::IdentityMismatch);
         }
 
+        let client_public_key =
+            relay_crypto::public_key_from_private_key_base64(&params.client_private_key)
+                .map_err(|error| relay_failure("encrypt_failed", error.to_string()))?;
+
         let (mut sink, mut stream) = socket.split();
         let (outgoing, outgoing_rx) = mpsc::unbounded_channel::<Message>();
         let (bulk, bulk_rx) = mpsc::unbounded_channel::<Message>();
@@ -168,7 +172,7 @@ impl Link {
         let pending: Pending = Arc::default();
         let subscriptions: Subscriptions = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
-        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel::<()>();
         let (writer_done_tx, writer_done_rx) = oneshot::channel::<()>();
         tokio::spawn({
             let alive = Arc::clone(&alive);
@@ -189,7 +193,6 @@ impl Link {
         });
         tokio::spawn({
             let alive = Arc::clone(&alive);
-            let dropped = Arc::clone(&dropped);
             let pending = Arc::clone(&pending);
             let subscriptions = Arc::clone(&subscriptions);
             let outgoing = outgoing.clone();
@@ -197,8 +200,14 @@ impl Link {
             let target_public_key = connected.clone();
             async move {
                 let mut last_activity = Instant::now();
+                let mut writer_done = false;
+                let mut link_dropped = false;
                 let mut writer_done_rx = Some(writer_done_rx);
+                let mut drop_rx = Some(drop_rx);
                 loop {
+                    if writer_done && link_dropped {
+                        break;
+                    }
                     let next = tokio::select! {
                         biased;
                         _ = async {
@@ -207,9 +216,16 @@ impl Link {
                             }
                         }, if writer_done_rx.is_some() => {
                             writer_done_rx = None;
-                            if dropped.load(Ordering::SeqCst) {
-                                break;
+                            writer_done = true;
+                            continue;
+                        }
+                        _ = async {
+                            if let Some(rx) = drop_rx.as_mut() {
+                                let _ = rx.await;
                             }
+                        }, if drop_rx.is_some() => {
+                            drop_rx = None;
+                            link_dropped = true;
                             continue;
                         }
                         next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => next,
@@ -300,16 +316,13 @@ impl Link {
                 }
             }
         });
-        let client_public_key =
-            relay_crypto::public_key_from_private_key_base64(&params.client_private_key)
-                .map_err(|error| relay_failure("encrypt_failed", error.to_string()))?;
         Ok(Self {
             outgoing,
             bulk,
             pending,
             subscriptions,
             alive,
-            dropped,
+            drop_tx: Some(drop_tx),
             binary_requests,
             opened_at: Instant::now(),
             token_issued_at: Mutex::new(Instant::now()),
@@ -574,8 +587,10 @@ impl Drop for Abandon<'_> {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.dropped.store(true, Ordering::SeqCst);
         let _ = self.outgoing.send(Message::Close(None));
+        if let Some(drop_tx) = self.drop_tx.take() {
+            let _ = drop_tx.send(());
+        }
     }
 }
 
@@ -1401,6 +1416,7 @@ mod tests {
             let connected = RelayEnvelope::ClientConnected {
                 target,
                 daemon_public_key: public,
+                ice_servers: Vec::new(),
             };
             socket
                 .send(Message::Text(
@@ -1440,6 +1456,111 @@ mod tests {
         assert!(
             reader_exited,
             "dropping a gateway Link leaked its reader task and WebSocket descriptor"
+        );
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "dropped gateway Link remained alive"
+        );
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "the tungstenite handshake callback fixes its error type"
+    )]
+    #[tokio::test]
+    async fn dropping_a_link_after_writer_exit_closes_its_reader_and_socket() {
+        let (private, public) = keys();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    if let Some(offer) =
+                        request.headers().get(chariox_relay::frame_transport::UPLOAD_HEADER)
+                    {
+                        response.headers_mut().insert(
+                            chariox_relay::frame_transport::UPLOAD_HEADER,
+                            offer.clone(),
+                        );
+                    }
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                return;
+            };
+            let RelayEnvelope::ClientConnect { target, .. } = serde_json::from_str(&text).unwrap()
+            else {
+                return;
+            };
+            let connected = RelayEnvelope::ClientConnected {
+                target,
+                daemon_public_key: public,
+                ice_servers: Vec::new(),
+            };
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&connected).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            // Trigger an out-of-order upload receipt so the Link writer exits while Link is still alive.
+            socket
+                .send(Message::Text(
+                    r#"{"kind":"transport_ack","transfer_id":99,"offset":0}"#.into(),
+                ))
+                .await
+                .unwrap();
+            // Keep the server write half open with periodic pings while ignoring the client's Close.
+            let (mut server_sink, _server_stream) = socket.split();
+            let mut ping = tokio::time::interval(Duration::from_millis(100));
+            let mut hold_rx = hold_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut hold_rx => break,
+                    _ = ping.tick() => {
+                        let _ = server_sink
+                            .send(Message::Ping(b"keepalive".to_vec().into()))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let link = open(url, &private).await.ok().expect("link opens");
+        let pending = Arc::clone(&link.pending);
+        let alive = Arc::clone(&link.alive);
+
+        // Wait until the writer has exited while Link is still alive.
+        let writer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while link.is_alive() && tokio::time::Instant::now() < writer_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !link.is_alive(),
+            "writer should have exited on out-of-order upload receipt"
+        );
+        // Allow sink.close() and writer_done_tx to complete before dropping Link.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(Arc::strong_count(&pending), 3);
+
+        drop(link);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&pending) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let reader_exited = Arc::strong_count(&pending) == 1;
+        let _ = hold_tx.send(());
+        assert!(
+            reader_exited,
+            "dropping a gateway Link after writer exit leaked its reader task and WebSocket descriptor"
         );
         assert!(
             !alive.load(Ordering::SeqCst),

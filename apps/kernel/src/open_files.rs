@@ -85,31 +85,48 @@ pub fn configure() -> OpenFilesLimit {
     }
 }
 
+/// Matches Darwin `<sys/syslimits.h>` `OPEN_MAX`, used when `kern.maxfilesperproc` cannot be read.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MACOS_OPEN_MAX: libc::rlim_t = 10_240;
+
+#[cfg(unix)]
+const fn compute_target_soft_limit(
+    soft: libc::rlim_t,
+    hard: libc::rlim_t,
+    infinity: libc::rlim_t,
+    os_cap: Option<libc::rlim_t>,
+) -> libc::rlim_t {
+    let ceiling = if hard == infinity {
+        match os_cap {
+            Some(cap) => cap,
+            None => soft,
+        }
+    } else {
+        match os_cap {
+            Some(cap) if cap < hard => cap,
+            _ => hard,
+        }
+    };
+    if ceiling > soft {
+        ceiling
+    } else {
+        soft
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn target_soft_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> libc::rlim_t {
     let nr_open = std::fs::read_to_string("/proc/sys/fs/nr_open")
         .ok()
         .and_then(|text| text.trim().parse::<libc::rlim_t>().ok())
         .filter(|&value| value > 0);
-    let ceiling = if hard == libc::RLIM_INFINITY {
-        nr_open.unwrap_or(soft)
-    } else if let Some(nr_open) = nr_open {
-        hard.min(nr_open)
-    } else {
-        hard
-    };
-    ceiling.max(soft)
+    compute_target_soft_limit(soft, hard, libc::RLIM_INFINITY, nr_open)
 }
 
 #[cfg(target_os = "macos")]
 fn target_soft_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> libc::rlim_t {
-    let max_per_proc = macos_maxfilesperproc().unwrap_or(libc::OPEN_MAX as libc::rlim_t);
-    let ceiling = if hard == libc::RLIM_INFINITY {
-        max_per_proc
-    } else {
-        hard.min(max_per_proc)
-    };
-    ceiling.max(soft)
+    let max_per_proc = macos_maxfilesperproc().unwrap_or(MACOS_OPEN_MAX);
+    compute_target_soft_limit(soft, hard, libc::RLIM_INFINITY, Some(max_per_proc))
 }
 
 #[cfg(target_os = "macos")]
@@ -126,16 +143,13 @@ fn macos_maxfilesperproc() -> Option<libc::rlim_t> {
             0,
         )
     };
-    (rc == 0 && value > 0).then_some(value as libc::rlim_t)
+    (rc == 0 && size == std::mem::size_of::<libc::c_int>() && value > 0)
+        .then_some(value as libc::rlim_t)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn target_soft_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> libc::rlim_t {
-    if hard == libc::RLIM_INFINITY {
-        soft
-    } else {
-        hard.max(soft)
-    }
+    compute_target_soft_limit(soft, hard, libc::RLIM_INFINITY, None)
 }
 
 #[cfg(all(test, unix))]
@@ -159,6 +173,78 @@ mod tests {
             String::from_utf8_lossy(&output.stderr),
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn compute_target_soft_limit_handles_linux_macos_and_infinity_caps() {
+        const DARWIN_RLIM_INFINITY: libc::rlim_t = 0x7fff_ffff_ffff_ffff;
+
+        // Linux: raises soft up to hard, bounded by nr_open.
+        assert_eq!(
+            compute_target_soft_limit(1024, 524_288, libc::RLIM_INFINITY, Some(1_048_576)),
+            524_288
+        );
+        assert_eq!(
+            compute_target_soft_limit(1024, 2_000_000, libc::RLIM_INFINITY, Some(1_048_576)),
+            1_048_576
+        );
+        assert_eq!(
+            compute_target_soft_limit(
+                1024,
+                libc::RLIM_INFINITY,
+                libc::RLIM_INFINITY,
+                Some(1_048_576)
+            ),
+            1_048_576
+        );
+        assert_eq!(
+            compute_target_soft_limit(1024, libc::RLIM_INFINITY, libc::RLIM_INFINITY, None),
+            1024
+        );
+
+        // macOS: uses kern.maxfilesperproc or MACOS_OPEN_MAX (10_240) fallback under RLIM_INFINITY,
+        // and respects lower operator/test hard caps without ever lowering soft.
+        assert_eq!(
+            compute_target_soft_limit(
+                256,
+                DARWIN_RLIM_INFINITY,
+                DARWIN_RLIM_INFINITY,
+                Some(24_576)
+            ),
+            24_576
+        );
+        assert_eq!(
+            compute_target_soft_limit(
+                256,
+                DARWIN_RLIM_INFINITY,
+                DARWIN_RLIM_INFINITY,
+                Some(MACOS_OPEN_MAX)
+            ),
+            10_240
+        );
+        assert_eq!(
+            compute_target_soft_limit(256, 320, DARWIN_RLIM_INFINITY, Some(MACOS_OPEN_MAX)),
+            320
+        );
+        assert_eq!(
+            compute_target_soft_limit(
+                20_000,
+                DARWIN_RLIM_INFINITY,
+                DARWIN_RLIM_INFINITY,
+                Some(MACOS_OPEN_MAX)
+            ),
+            20_000
+        );
+        assert_eq!(
+            compute_target_soft_limit(20_000, 10_000, libc::RLIM_INFINITY, None),
+            20_000
+        );
+
+        // Other Unix: raises soft to finite hard limit, keeps soft when hard is infinite.
+        assert_eq!(
+            compute_target_soft_limit(1024, 8192, libc::RLIM_INFINITY, None),
+            8192
+        );
     }
 
     #[test]
