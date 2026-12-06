@@ -95,7 +95,9 @@ pub use antigravity::{
     logout_antigravity, plan_antigravity_launch, resolve_antigravity_executable,
     shutdown_antigravity_account_catalogs,
 };
-pub(crate) use antigravity_runtime::AntigravityRuntimeState;
+pub(crate) use antigravity_runtime::{
+    cleanup_antigravity_steer_hook_dir, AntigravityRuntimeState, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+};
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
     claude_native_permission_interaction_id, is_claude_native_permission,

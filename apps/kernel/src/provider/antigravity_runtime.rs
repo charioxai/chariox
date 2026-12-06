@@ -3,6 +3,7 @@ mod lifecycle;
 mod process;
 mod protocol;
 mod state;
+mod steer_hooks;
 
 pub(crate) use lifecycle::{
     abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
@@ -10,6 +11,10 @@ pub(crate) use lifecycle::{
 };
 pub(crate) use state::{
     AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState,
+};
+pub(crate) use steer_hooks::{
+    attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
+    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -794,5 +799,236 @@ for line in sys.stdin:
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn antigravity_mid_turn_steering_delivers_ordered_steers_via_hooks_without_cancel() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let script = write_mock_acp_script("steer_hooks");
+        let request = LaunchProviderRequest::new(
+            "session-steer",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_agent_id("agent-steer")
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: vec!["acp".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("steer hooks should attach")
+            .expect("managed Antigravity launch should get steer hooks");
+        let hook_root = hook_root_guard.path().to_path_buf();
+        let hook_agents_dir = hook_root.join(".agents");
+        assert!(launch
+            .pty_args
+            .windows(2)
+            .any(|pair| pair[0] == "--add-dir" && pair[1] == hook_root.display().to_string()));
+        assert_eq!(
+            launch
+                .pty_env
+                .get(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+                .map(String::as_str),
+            Some(hook_root.to_string_lossy().as_ref())
+        );
+        hook_root_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-ag-steer", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init should succeed");
+        assert_eq!(
+            binding
+                .state
+                .steer_channel
+                .as_ref()
+                .map(|channel| channel.root()),
+            Some(hook_root.as_path())
+        );
+
+        let invoke_hook = |payload: serde_json::Value| -> serde_json::Value {
+            let mut child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(&hook_agents_dir)
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("node steer hook should spawn");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().expect("hook should finish");
+            assert!(
+                output.status.success(),
+                "hook failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).expect("hook stdout should be valid JSON")
+        };
+
+        // 1. Idle agent rejects steering with steer_not_submitted.
+        let mut idle_steer = PromptEnvelope::new("too early", "", Vec::new(), Default::default());
+        idle_steer.steering = true;
+        assert!(matches!(
+            submit_antigravity_prompt(&run, &mut binding.state, &idle_steer),
+            Err(crate::error::DaemonError::ProviderPromptSteerRejected { .. })
+        ));
+
+        // 2. Active turn accepts two steers in strict FIFO order without changing active_prompt_request_id.
+        binding.state.active_prompt_request_id = Some(42);
+        let mut steer_one = PromptEnvelope::new(
+            "first steer",
+            "BASE_CTX\nTURN_ORIGIN_CTX",
+            vec![crate::session::PromptAttachment::new(
+                "file:///tmp/note.txt",
+                "text/plain",
+                Some("note.txt".to_string()),
+            )],
+            Default::default(),
+        );
+        steer_one.hidden_base = "BASE_CTX".to_string();
+        steer_one.steering = true;
+        submit_antigravity_prompt(&run, &mut binding.state, &steer_one)
+            .expect("first mid-turn steer should be accepted");
+
+        let mut steer_two = PromptEnvelope::new("second steer", "", Vec::new(), Default::default());
+        steer_two.steering = true;
+        submit_antigravity_prompt(&run, &mut binding.state, &steer_two)
+            .expect("second mid-turn steer should be accepted");
+        assert_eq!(binding.state.active_prompt_request_id, Some(42));
+
+        // 3. Binary image attachment steers are refused honestly instead of silently dropped.
+        let mut image_steer = PromptEnvelope::new(
+            "look at screenshot",
+            "",
+            vec![crate::session::PromptAttachment::new(
+                "data:image/png;base64,AA==",
+                "image/png",
+                Some("shot.png".to_string()),
+            )
+            .with_contents_base64("AA==")],
+            Default::default(),
+        );
+        image_steer.steering = true;
+        assert!(matches!(
+            submit_antigravity_prompt(&run, &mut binding.state, &image_steer),
+            Err(crate::error::DaemonError::ProviderPromptSteerRejected { .. })
+        ));
+
+        // 4. PostInvocation drains both steers in order and forces loop continuation.
+        let post_out = invoke_hook(serde_json::json!({
+            "hookEventName": "PostInvocation",
+            "invocationNum": 0
+        }));
+        assert_eq!(post_out["terminationBehavior"], "force_continue");
+        let steps = post_out["injectSteps"]
+            .as_array()
+            .expect("PostInvocation should emit injectSteps");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps[0]["systemMessage"]["systemMessage"],
+            "TURN_ORIGIN_CTX"
+        );
+        assert!(steps[1]["userMessage"]
+            .as_str()
+            .unwrap()
+            .contains("first steer"));
+        assert!(steps[1]["userMessage"]
+            .as_str()
+            .unwrap()
+            .contains("note.txt"));
+        assert_eq!(steps[2]["userMessage"], "second steer");
+
+        // 5. Subsequent PreInvocation sees empty queue (no duplicate injection).
+        let pre_out = invoke_hook(serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1
+        }));
+        assert_eq!(pre_out, serde_json::json!({}));
+
+        // 6. Late steer arriving before Stop(NO_TOOL_CALL) continues the turn cleanly.
+        let mut steer_three =
+            PromptEnvelope::new("third steer at stop", "", Vec::new(), Default::default());
+        steer_three.steering = true;
+        submit_antigravity_prompt(&run, &mut binding.state, &steer_three)
+            .expect("late steer before Stop should be accepted");
+        let stop_continue = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }));
+        assert_eq!(stop_continue["decision"], "continue");
+        assert_eq!(stop_continue["reason"], "third steer at stop");
+
+        // 7. Empty Stop(NO_TOOL_CALL) publishes stop-allowed fence; subsequent steers fall back to queue.
+        let stop_allow = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }));
+        assert_eq!(stop_allow["decision"], "allow");
+        let mut post_stop_steer =
+            PromptEnvelope::new("too late after stop", "", Vec::new(), Default::default());
+        post_stop_steer.steering = true;
+        assert!(matches!(
+            submit_antigravity_prompt(&run, &mut binding.state, &post_stop_steer),
+            Err(crate::error::DaemonError::ProviderPromptSteerRejected { .. })
+        ));
+
+        // 8. Buffered terminal response for active_prompt_request_id also refuses steering.
+        binding.state.steer_channel.as_mut().unwrap().begin_turn();
+        binding
+            .state
+            .buffered_messages
+            .push_back(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "result": { "stopReason": "end_turn" }
+            }));
+        let mut settled_steer =
+            PromptEnvelope::new("already settled", "", Vec::new(), Default::default());
+        settled_steer.steering = true;
+        assert!(matches!(
+            submit_antigravity_prompt(&run, &mut binding.state, &settled_steer),
+            Err(crate::error::DaemonError::ProviderPromptSteerRejected { .. })
+        ));
+        binding.state.buffered_messages.clear();
+
+        // 9. Stop(USER_CANCELED) never revives a cancelled turn even if a steer is pending.
+        let mut cancel_steer =
+            PromptEnvelope::new("do not revive cancel", "", Vec::new(), Default::default());
+        cancel_steer.steering = true;
+        submit_antigravity_prompt(&run, &mut binding.state, &cancel_steer)
+            .expect("steer before cancel should enqueue");
+        let stop_cancel = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop",
+            "terminationReason": "USER_CANCELED"
+        }));
+        assert_eq!(stop_cancel["decision"], "allow");
+
+        // 10. Dropping AntigravityRuntimeState cleans up the private hook directory completely.
+        binding.state.active_prompt_request_id = None;
+        drop(binding);
+        let _ = fs::remove_file(&script);
+        assert!(
+            !hook_root.exists(),
+            "dropping AntigravityRuntimeState must delete its steer hook directory"
+        );
     }
 }

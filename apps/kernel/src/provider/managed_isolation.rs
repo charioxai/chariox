@@ -2133,12 +2133,14 @@ fn managed_runtime_roots(launch: &ProviderLaunchResult) -> Result<Vec<PathBuf>, 
     let mut roots = Vec::new();
     for (name, value) in &launch.pty_env {
         // The receipts flag and chunk index are not paths; every other native value is.
-        if !name.starts_with("CHARIOX_CLAUDE_NATIVE_")
-            || matches!(
+        let is_claude_runtime_path = name.starts_with("CHARIOX_CLAUDE_NATIVE_")
+            && !matches!(
                 name.as_str(),
                 "CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS" | "CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK"
-            )
-        {
+            );
+        let is_antigravity_runtime_path =
+            name == crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV;
+        if !is_claude_runtime_path && !is_antigravity_runtime_path {
             continue;
         }
         let path = PathBuf::from(value);
@@ -3279,6 +3281,40 @@ mod tests {
 
         let roots = managed_runtime_roots(&launch)
             .expect("a managed Claude launch with context receipts should be accepted");
+
+        assert_eq!(
+            roots,
+            vec![root.canonicalize().expect("root should canonicalize")]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_runtime_roots_binds_antigravity_steer_hook_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-managed-agy-steer-root-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&root).expect("antigravity steer root should exist");
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "managed-antigravity-steer-test".to_string(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::from([(
+                crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV.to_string(),
+                root.display().to_string(),
+            )]),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+
+        let roots = managed_runtime_roots(&launch)
+            .expect("managed Antigravity launch with steer hook dir should be accepted");
 
         assert_eq!(
             roots,

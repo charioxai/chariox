@@ -22,6 +22,7 @@ use super::protocol::{
     supports_system_prompt_append,
 };
 use super::state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
+use super::steer_hooks::AntigravitySteerChannel;
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -42,6 +43,7 @@ pub(crate) fn initialize_antigravity_runtime(
         .to_string();
     let args = run.pty_args().to_vec();
     let env = run.process_environment();
+    let steer_channel = AntigravitySteerChannel::from_env(&env);
     let env_remove = run.pty_env_remove().to_vec();
     let working_directory = run.working_directory().cloned();
     let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
@@ -88,6 +90,7 @@ pub(crate) fn initialize_antigravity_runtime(
         cancel_requested_at: None,
         result_number: 1,
         exit_reported: false,
+        steer_channel,
         native_approval_origin: None,
     };
 
@@ -108,12 +111,7 @@ pub(crate) fn submit_antigravity_prompt(
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
     if envelope.steering {
-        return Err(DaemonError::ProviderProtocol {
-            provider_run_id: run.id().to_string(),
-            operation: "antigravity_steer",
-            message: "Antigravity ACP does not support mid-turn steering; wait for the active turn to settle or cancel it first".to_string(),
-        }
-        .steer_not_submitted(true));
+        return submit_antigravity_steer(run, state, envelope);
     }
     if state.active_prompt_request_id.is_some() {
         return Err(DaemonError::ProviderProtocol {
@@ -155,6 +153,9 @@ pub(crate) fn submit_antigravity_prompt(
         &envelope.attachments,
     );
 
+    if let Some(channel) = state.steer_channel.as_mut() {
+        channel.begin_turn();
+    }
     let request_id = send_request(
         state,
         "session/prompt",
@@ -176,6 +177,10 @@ pub(crate) fn abort_antigravity_turn(
     let Some(active_req_id) = state.active_prompt_request_id else {
         return Ok(());
     };
+    state.cancel_requested_at = Some(Instant::now());
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.clear_pending();
+    }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
             send_notification(state, "session/cancel", json!({ "sessionId": session_id }))
@@ -812,10 +817,66 @@ fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
 }
 
 fn retire_antigravity_child(state: &mut AntigravityRuntimeState) {
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.clear_pending();
+    }
     stop_child(&mut state.child);
     state.active_prompt_request_id = None;
     state.cancel_requested_at = None;
     state.exit_reported = true;
+}
+
+fn submit_antigravity_steer(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    envelope: &PromptEnvelope,
+) -> Result<(), DaemonError> {
+    while let Ok(message) = state.receiver.try_recv() {
+        if let AntigravityRuntimeMessage::Stdout(value) = message {
+            state.buffered_messages.push_back(value);
+        }
+    }
+
+    let Some(active_req_id) = state.active_prompt_request_id else {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_steer",
+            message: "active Antigravity turn settled before steering delivery".to_string(),
+        }
+        .steer_not_submitted(true));
+    };
+    if state.cancel_requested_at.is_some() || antigravity_child_exited(state) {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_steer",
+            message: "active Antigravity turn is stopping before steering delivery".to_string(),
+        }
+        .steer_not_submitted(true));
+    }
+    let already_settled = state.buffered_messages.iter().any(|msg| {
+        msg.get("id").and_then(Value::as_u64) == Some(active_req_id) && msg.get("method").is_none()
+    });
+    if already_settled {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_steer",
+            message: "active Antigravity turn settled before steering delivery".to_string(),
+        }
+        .steer_not_submitted(true));
+    }
+
+    let Some(channel) = state.steer_channel.as_mut() else {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_steer",
+            message:
+                "Antigravity steering hooks are not configured for this run; wait for the active turn to settle"
+                    .to_string(),
+        }
+        .steer_not_submitted(true));
+    };
+
+    channel.enqueue_steer(run.id(), envelope)
 }
 
 fn restart_antigravity_child(
