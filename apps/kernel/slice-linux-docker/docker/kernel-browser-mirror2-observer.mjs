@@ -1696,13 +1696,88 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (![pt.x, pt.y].every(Number.isFinite) || pt.x < 0 || pt.y < 0 || pt.x >= innerWidth || pt.y >= innerHeight) throw new Error('mirror2 offscreen node');
       return true;
     };
-    // B4: Chrome's own context menu would open in the kernel's window: the right click's contextmenu is cancelled in the
-    // window of the document it fires in (a frame's contextmenu never reaches its parent), after the page's listeners.
+    // B4 / Row 662: Chrome's own menu would open in the kernel's window: the right click's contextmenu is cancelled in
+    // the window of the document it fires in (a frame's contextmenu never reaches its parent), after the page's own
+    // listeners run. The viewer's menu needs to know whether the page cancelled it (its own menu) and the link,
+    // editability and selection of the node the click actually reached, which an overlay may cover since the frame.
+    let pendingMenu = null;
+    const isSecretTarget = node => {
+      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+        if (at.localName === 'input' && at.type === 'password') return true;
+        if (secretElement(at) || insideMask(at)) return true;
+      }
+      return false;
+    };
+    const menuLinkUrl = node => {
+      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+        if ((at.localName === 'a' || at.localName === 'area') && at.hasAttribute('href')) {
+          const href = typeof at.href === 'string' ? at.href : '';
+          if (/^https?:\/\//i.test(href) && href.length <= 4096) return href;
+          return '';
+        }
+      }
+      return '';
+    };
+    const menuEditable = node => {
+      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+        if (at.localName === 'textarea') return !at.disabled && !at.readOnly;
+        if (at.localName === 'input') return !at.disabled && !at.readOnly && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'].includes((at.type || 'text').toLowerCase());
+        if (at.isContentEditable) return true;
+      }
+      return false;
+    };
+    const menuSelection = (node, view) => {
+      if (isSecretTarget(node)) return '';
+      if ((node.localName === 'input' || node.localName === 'textarea') && typeof node.selectionStart === 'number' && typeof node.selectionEnd === 'number' && node.selectionEnd > node.selectionStart) {
+        return String(node.value ?? '').slice(node.selectionStart, node.selectionEnd).slice(0, 65536);
+      }
+      const sel = view.getSelection?.();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return '';
+      if (isSecretTarget(sel.anchorNode) || isSecretTarget(sel.focusNode)) return '';
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const range = sel.getRangeAt(i);
+        for (const t of targets) {
+          if (!secretElement(t)) continue;
+          try { if (range.intersectsNode(t)) return ''; } catch {}
+        }
+      }
+      return sel.toString().slice(0, 65536);
+    };
     const menuOff = id => {
+      pendingMenu?.cleanup?.(); pendingMenu = null;
       const view = live(id).ownerDocument?.defaultView; if (!view) return false;
-      const off = event => event.preventDefault();
-      view.addEventListener('contextmenu', off, { once: true }); setTimeout(() => view.removeEventListener('contextmenu', off), 1000);
+      const state = { event: null, target: null, cancelled: false, pageHandled: false };
+      const cancel = () => {
+        if (state.cancelled) return;
+        state.cancelled = true; state.pageHandled = state.event.defaultPrevented; state.event.preventDefault();
+      };
+      // The event is kept: a page listener that only stops propagation keeps it from the bubble listener but leaves
+      // Chrome's menu, so only its own cancellation makes it the page's menu.
+      const capture = event => { state.event = event; state.target = event.composedPath()[0] ?? event.target; };
+      const cleanup = () => {
+        clearTimeout(timer);
+        view.removeEventListener('contextmenu', capture, true);
+        view.removeEventListener('contextmenu', cancel, false);
+      };
+      const timer = setTimeout(cleanup, 1000);
+      view.addEventListener('contextmenu', capture, { capture: true, once: true });
+      view.addEventListener('contextmenu', cancel, { once: true });
+      pendingMenu = { state, cleanup, view };
       return true;
+    };
+    const menuResult = () => {
+      const entry = pendingMenu; pendingMenu = null;
+      if (!entry) return { handled: true, editable: false };
+      entry.cleanup();
+      const { event, target, cancelled, pageHandled } = entry.state;
+      if (!event) return { handled: false, editable: false };
+      const linkUrl = menuLinkUrl(target), selection = menuSelection(target, entry.view);
+      return {
+        handled: cancelled ? pageHandled : event.defaultPrevented,
+        ...(linkUrl ? { link_url: linkUrl } : {}),
+        editable: menuEditable(target),
+        ...(selection ? { selection_text: selection } : {}),
+      };
     };
     const activeTarget = (editable = true) => {
       let node = document.activeElement;
@@ -1948,6 +2023,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><image width="${W}" height="${H}" preserveAspectRatio="none" href="data:image/webp;base64,${btoa(binary)}"/></svg>`;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

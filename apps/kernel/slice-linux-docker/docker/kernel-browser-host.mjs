@@ -1829,7 +1829,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null;
+      let dispatched = false, uploadResult, historyUrl = null, contextMenu = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -1901,6 +1901,7 @@ export class KernelBrowserHost {
           const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
           if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
+          if (result?.context_menu && typeof result.context_menu === 'object') contextMenu = result.context_menu;
           rememberSelection();
           return result;
         });
@@ -1945,7 +1946,7 @@ export class KernelBrowserHost {
         }
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
-        return this.observe(this.tabState(), null, scope);
+        return this.observe({ ...this.tabState(), ...(contextMenu ? { context_menu: contextMenu } : {}) }, null, scope);
       }
       // History navigation navigates in-place and commits asynchronously; return history_url immediately
       // so the viewer can reveal a warm BFCache iframe, and trigger a full metadata reconcile immediately on commit.
@@ -2007,6 +2008,7 @@ export class KernelBrowserHost {
       this.timing('input_post_reconcile', post);
       if (uploadResult) result.upload = { file_count: uploadResult.file_count, total_bytes: uploadResult.total_bytes };
       if (historyUrl && !agentRequest) result.history_url = historyUrl;
+      if (contextMenu && !agentRequest) result.context_menu = contextMenu;
       return result;
     }
     if (command.op === "screenshot") {
