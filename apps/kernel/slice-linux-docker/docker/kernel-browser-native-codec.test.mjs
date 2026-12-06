@@ -26,7 +26,7 @@ test('MP-08/MP-10 installs a missing default codec before retrying the native wo
 // Row 497 review: an explicit OpenH264 or encoder choice downloads nothing, but its codec library is still probed: a
 // library that does not load (a missing x264 soname) is incompatible, a timed-out or failed probe stays retryable.
 test('Row 497 explicit library and encoder overrides are probed and classified without codec setup',async()=>{
- const abi='MD-DISPLAY: native codec unavailable: requires libx264.so.164 ABI; install that library or rebuild the kernel for this distribution\nMD-DISPLAY: native stage native_codec_unavailable\n';
+ const abi='MD-DISPLAY: native codec unavailable: opt-in libx264 requires libx264.so.164 (not found)\nMD-DISPLAY: native stage native_codec_incompatible\n';
  for(const environment of [
   {CHARIOX_BROWSER_DISPLAY_OPENH264:'/owned/custom/libopenh264.so.8'},
   {CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER:'libx264'},
@@ -73,12 +73,20 @@ test('Row 497 a codec library that does not load is refused as incompatible; oth
   try{await prepareNativeCodecEnvironment({worker:'/kernel/worker',python:'python3',environment:{CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/abi-codecs'},run});}catch(error){return hostFailureMessage(error);}
   assert.fail('setup succeeded');
  };
- const abi='MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)\nMD-DISPLAY: native stage native_codec_unavailable\n';
- const incompatible=await refusal(async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:abi}:assert.fail('nothing to download for an ABI that does not load'));
- assert.match(incompatible,/\(Error native_worker_native_codec_incompatible\)$/);
+ // Every permanent bundled-FFmpeg / opt-in-x264 refusal emits native_codec_incompatible, regardless of prose wording.
+ for(const stderr of [
+  'MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/lib/chariox/display-codecs/libavutil.so.59 (cannot open shared object file); reinstall the complete Chariox release\nMD-DISPLAY: native stage native_codec_incompatible\n',
+  'MD-DISPLAY: native codec unavailable: bundled release libraries /opt/chariox/libavcodec.so.61 (62.0.0) and /opt/chariox/libavutil.so.59 (60.0.0) do not match compiled ABI 61/59\nMD-DISPLAY: native stage native_codec_incompatible\n',
+  'MD-DISPLAY: native codec unavailable: bundled release libraries /opt/chariox/libavcodec.so.61 and /opt/chariox/libavutil.so.59 are missing required FFmpeg symbols; reinstall the complete Chariox release\nMD-DISPLAY: native stage native_codec_incompatible\n',
+  'MD-DISPLAY: native codec unavailable: refused non-release codec libraries /usr/lib/libavcodec.so.61 and /usr/lib/libavutil.so.59 (expected under /opt/chariox)\nMD-DISPLAY: native stage native_codec_incompatible\n',
+  'MD-DISPLAY: native codec unavailable: opt-in libx264 requires libx264.so.164 (not found)\nMD-DISPLAY: native stage native_codec_incompatible\n',
+ ]){
+  const incompatible=await refusal(async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr}:assert.fail('nothing to download for a codec library that does not load'));
+  assert.match(incompatible,/\(Error native_worker_native_codec_incompatible\)$/);
+ }
  for(const run of [
   async()=>({code:null,stdout:'',stderr:'',expired:true}),
-  async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:'MD-DISPLAY: native stage native_codec_unavailable\n'}:{code:1,stdout:'',stderr:'download failed'},
+  async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:'MD-DISPLAY: native codec unavailable: missing OpenH264 ABI 8 library /opt/chariox/libopenh264.so.8 (not found)\nMD-DISPLAY: native stage native_codec_unavailable\n'}:{code:1,stdout:'',stderr:'download failed'},
  ]){
   const retryable=await refusal(run);
   assert.match(retryable,/\(Error native_worker_native_codec_unavailable\)$/);

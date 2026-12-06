@@ -25,9 +25,9 @@ async function prepare({worker,python,root,environment,execute,explicit}){
  // 75: the kernel's probe stopped a codec load at its own deadline; a later setup asks again, nothing is installed.
  if(initial.expired||initial.code===75)throw Error('codec probe timeout');
  if(initial.code===0)return undefined;
- // Row 497: the codec library itself does not load (an FFmpeg or x264 ABI this build did not use): no retry or download
- // changes that. Anything else (a missing OpenH264, a timeout, a failed download) can pass on a later setup.
- if(/^MD-DISPLAY: native codec unavailable: requires lib/m.test(initial.stderr))throw Object.assign(Error('codec incompatible'),{incompatible:true});
+ // Row 497: the codec library itself does not load (missing/mismatched bundled FFmpeg or opt-in x264): no retry or
+ // OpenH264 download changes that. Anything else (a missing OpenH264, a timeout, a failed download) stays retryable.
+ if(/^MD-DISPLAY: native stage native_codec_incompatible$/m.test(initial.stderr))throw Object.assign(Error('codec incompatible'),{incompatible:true});
  // An explicit OpenH264 library or encoder is the operator's choice: nothing is downloaded in its place.
  if(explicit)throw Error('codec probe');
  const installed=await execute(python,[installer,'--root',root],environment,45_000);

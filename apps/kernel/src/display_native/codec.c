@@ -443,13 +443,24 @@ const char *cx_codec_probe_report(void) {
         enc_info&&enc_info[0]?enc_info:"unavailable");
     return probe_report;
 }
-int cx_codec_available(void) {
-    if(!runtime_available())return 0;
-    struct Codec c={.width=32,.height=32,.enc_width=32,.enc_height=32,.bitrate=800000,.row_count=1};
+/* Return 0 when the codec is ready, 2 when bundled FFmpeg or opt-in libx264
+ * libraries cannot load on this host (permanent: downloading OpenH264 will not
+ * fix it), or 1 when only OpenH264 / encoder init is unavailable (retryable). */
+int cx_codec_probe_status(void) {
+    pthread_once(&runtime_once,runtime_load);
+    if(!runtime_av)return 2;
     const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
-    c.openh264=!(encoder&&!strcmp(encoder,"libx264"));
+    int use_x264=encoder&&!strcmp(encoder,"libx264");
+    if(use_x264&&!runtime_x264)return 2;
+    if(!use_x264&&!cx_openh264_available())return 1;
+    struct Codec c={.width=32,.height=32,.enc_width=32,.enc_height=32,.bitrate=800000,.row_count=1};
+    c.openh264=!use_x264;
     int ready=row_open(&c,&c.rows[0],32,1)==0;
-    row_close(&c.rows[0]);return ready;
+    row_close(&c.rows[0]);
+    return ready?0:1;
+}
+int cx_codec_available(void) {
+    return cx_codec_probe_status()==0;
 }
 int cx_codec_rate(struct Codec *c,int bitrate) {
     for (int r=0;r<c->row_count;r++) if (c->rows[r].hardware) return -1;
