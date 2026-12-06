@@ -1,5 +1,7 @@
 # MP-08 / MP-09 / MP-10 / MP-11 — client App view feasibility
 
+> **Scope (owner decision 2026-12-05):** this containment is kept, unchanged, for **untrusted** Apps (installed directly, not signed by Chariox). Trusted Apps (Chariox-signed: our own and store-curated) open in every client under a manifest-host CSP instead. See `docs/APPS_V2_STAGE1_COMPLETION_PLAN.md` §4.3 item 0 (queue row 927).
+
 AV1 result, 2026-11-05 (round 6): **PASS, accepted WITH the named
 `chromium-network-service-ipv6-route-probe` exemption** on both pinned built-Cloud
 matrices at DPR1 and DPR2. This is a renderer/security proof, not an admitted App-open path.
@@ -571,6 +573,28 @@ Excalidraw has pointer-driven drawing plus embedded-font text; Univer has its
 actual canvas and formula engine plus native pointer input. Frontend SDK calls
 use an in-memory adapter. The screenshots and library semantics are renderer
 proof, not backend commit/reconnect/update durability or provider acceptance.
+
+## Trusted App host (App trust tiers, local protocol 1033)
+
+The kernel sends `tier` with every `ClientAppView` descriptor (`docs/APPS_V2_STAGE1_COMPLETION_PLAN.md`
+§4.3 item 0). Everything above stays the containment of **untrusted** Apps, unchanged:
+`host.html` keeps `HOST_CSP` byte for byte, and an App document rendered without allowed
+origins keeps the frozen policy. A client opens an untrusted App only when the Chariox Desktop
+attestation is present; elsewhere the window says "Open Apps in Chariox Desktop." and
+`loadClientAppView`'s `admit` refuses before any App byte is read.
+
+A **trusted** App mounts in `trusted-host.html`: the same host runtime, served under
+`TRUSTED_HOST_CSP`, which differs from `HOST_CSP` only by allowing `https:` in `connect-src`,
+`img-src`, `font-src` and `media-src`. The App document inherits that policy and adds its own,
+which names exactly the kernel's `allowed_origins` in those four directives (`'none'` for
+`connect-src` when there are none). Both policies apply, so the frame reaches only those
+origins; scripts stay hash-pinned, and frames, workers, forms and navigation stay denied.
+Clients refuse a malformed tier, and any origin that is not a lowercase `https://host[:port]`,
+before rendering it into a policy. `test/trusted-host.test.mjs` proves both directions in an
+ordinary Chrome: the declared origin is reached, an undeclared https origin and a loopback
+http receiver get no request, and the same origin list passed to the AV1 host reaches nothing.
+This is the accepted, Linux-like risk for curated Apps: no zero-egress claim is made for a
+trusted App, and the 36-attack matrix is not run against it.
 
 ## What the TUI hosts and later exits still need
 
