@@ -106,8 +106,9 @@ impl KernelRuntimeState {
 
     /// Row 826: a mid-turn settings swap whose continuation the reload refused keeps the turn
     /// active instead of failing it visibly. The refusal comes before the submit's pre-send mark,
-    /// so the turn stays Accepted: a successor kernel's restart recovery resumes it on the
-    /// agent's new settings, or this kernel continues it when admission opens again.
+    /// so the turn stays Accepted with its recovery operation id stamped: a successor kernel's
+    /// restart recovery dispatches a continuation on the agent's new settings (rather than
+    /// replaying the raw user prompt), or this kernel continues it when admission opens again.
     pub(super) fn hold_settings_swap_refused_for_reload(
         &self,
         session_id: &str,

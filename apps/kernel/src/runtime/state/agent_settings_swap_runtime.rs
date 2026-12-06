@@ -78,24 +78,9 @@ impl KernelRuntimeState {
         let Some(agent_id) = run.agent_instance_id().map(str::to_string) else {
             return Ok(false);
         };
-        if !run.settings_stale()
-            || run.state() == crate::provider::ProviderRunState::Ended
-            || !run.client_interface().is_chariox()
-            || !owned
-                .provider_store
-                .adapter_resumes_conversation_in_new_process(run.adapter_key())
-            || owned.run_has_open_tools(provider_run_id)
-        {
-            return Ok(false);
-        }
         let agent = owned.agent_store.get_agent(&agent_id)?;
-        let same_family = crate::provider::canonical_provider_family(run.provider())
-            .unwrap_or(run.provider())
-            == crate::provider::canonical_provider_family(agent.provider())
-                .unwrap_or(agent.provider());
-        if agent.remote_execution().is_some()
-            || !same_family
-            || !owned.can_relaunch_with_held_credential(&run, &agent)
+        if !owned.run_eligible_for_mid_turn_settings_swap(&run, &agent)
+            || owned.run_has_open_tools(provider_run_id)
         {
             return Ok(false);
         }
@@ -153,6 +138,10 @@ impl KernelRuntimeState {
             .pending_settings_notices
             .take(session_id, agent_id)
             .unwrap_or_default();
+        // Stamp the durable recovery operation before unbinding the turn and retiring old_run,
+        // so even if a planned reload commits before `dispatch_prompt_continuation` starts, the
+        // successor kernel dispatches a continuation rather than replaying the raw user prompt.
+        owned.begin_active_prompt_recovery(session_id, agent_id, prompt.id())?;
         // Unbind the turn before the old process ends, so its exit cannot settle it.
         owned.mark_active_prompt_delivery(
             session_id,
@@ -279,17 +268,13 @@ impl KernelRuntimeState {
                 .await;
             return;
         };
-        // Another settings change may have landed while the reload held the continuation: fold
-        // its notice in and retire the idle run started before that change so the retry launches
-        // on the latest settings.
-        if let Some((more_changes, more_by)) = self
-            .owned
-            .pending_settings_notices
-            .take(session_id, agent_id)
-        {
-            super::agent_settings_change::merge_setting_changes(&mut held.changes, more_changes);
-            held.by = more_by;
-        }
+        // Another settings change may have landed while the reload held the continuation. Only
+        // retire an idle stale interim run (and fold in its pending notice) when that later
+        // change is eligible for a mid-turn swap; an `AtTurnEnd` change (such as a cross-provider
+        // switch or a leased Claude account without a held credential) keeps the interim run
+        // alive until the current turn completes.
+        let agent = self.owned.agent_store.get_agent(agent_id).ok();
+        let mut kept_at_turn_end_run = false;
         if let Some(stale_run) = self
             .owned
             .provider_store
@@ -300,34 +285,55 @@ impl KernelRuntimeState {
                     && run.state() != crate::provider::ProviderRunState::Ended
             })
         {
-            if let Err(error) = self
-                .retire_swapped_provider_run(session_id, stale_run.id())
-                .await
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.prompt_queue",
-                    "failed to retire stale provider run before resuming held settings swap",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "provider_run_id": stale_run.id(),
-                        "error": error.to_string(),
-                    }),
-                );
+            let eligible = agent.as_ref().is_some_and(|agent| {
+                self.owned
+                    .run_eligible_for_mid_turn_settings_swap(&stale_run, agent)
+            });
+            if eligible {
+                if let Err(error) = self
+                    .retire_swapped_provider_run(session_id, stale_run.id())
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_queue",
+                        "failed to retire stale provider run before resuming held settings swap",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "provider_run_id": stale_run.id(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            } else {
+                kept_at_turn_end_run = true;
             }
         }
-        let keeps_native_session = held.keeps_native_session
-            && self
+        if kept_at_turn_end_run {
+            let _ = self
                 .owned
-                .agent_store
-                .get_agent(agent_id)
-                .is_ok_and(|agent| {
+                .pending_settings_notices
+                .take(session_id, agent_id);
+        } else if let Some((more_changes, more_by)) = self
+            .owned
+            .pending_settings_notices
+            .take(session_id, agent_id)
+        {
+            super::agent_settings_change::merge_setting_changes(&mut held.changes, more_changes);
+            held.by = more_by;
+        }
+        let keeps_native_session = if kept_at_turn_end_run {
+            held.keeps_native_session
+        } else {
+            held.keeps_native_session
+                && agent.as_ref().is_some_and(|agent| {
                     let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
                     agent
                         .provider_resume_state()
                         .provider_session_id(adapter_key)
                         .is_some()
-                });
+                })
+        };
         let _ = self
             .continue_settings_swap(
                 session_id,

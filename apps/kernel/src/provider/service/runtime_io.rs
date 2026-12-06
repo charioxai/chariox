@@ -384,6 +384,11 @@ impl ProviderProcessService {
         self.run_actor_mailbox.drain_finished_submits()
     }
 
+    #[cfg(test)]
+    pub(crate) fn recorded_structured_submit_prompts(&self) -> Vec<(String, String, String)> {
+        self.run_actor_mailbox.recorded_structured_submit_prompts()
+    }
+
     pub(crate) fn schedule_finished_structured_prompt_submit_retry(
         &mut self,
         finished: FinishedProviderPromptSubmitJob,
@@ -830,8 +835,7 @@ fn normalize_claude_selection_model(model: &str) -> String {
     model
         .trim()
         .split('/')
-        .filter(|part| !part.is_empty())
-        .next_back()
+        .rfind(|part| !part.is_empty())
         .unwrap_or_default()
         .to_string()
 }

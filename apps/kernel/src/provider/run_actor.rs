@@ -83,6 +83,8 @@ pub(crate) struct ProviderRunActorMailbox {
     /// Test seam: a terminate waits for its actor's acknowledgement as long as production does.
     #[cfg(test)]
     production_terminate_wait: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    recorded_submits: Arc<Mutex<Vec<(String, String, String)>>>,
     blocking_executor_permits: Arc<Semaphore>,
 }
 
@@ -124,6 +126,8 @@ impl Default for ProviderRunActorMailbox {
             manual_output_polls: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             production_terminate_wait: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            recorded_submits: Arc::new(Mutex::new(Vec::new())),
             blocking_executor_permits: Arc::new(Semaphore::new(64)),
         }
     }
@@ -142,6 +146,14 @@ struct ProviderRunActorCompletionSignalState {
 }
 
 impl ProviderRunActorMailbox {
+    #[cfg(test)]
+    pub(crate) fn recorded_structured_submit_prompts(&self) -> Vec<(String, String, String)> {
+        self.recorded_submits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// A test that needs the closing output of a terminated run waits for the actor as production
     /// does; the short default only keeps the tests of an actor that never answers quick.
     #[cfg(test)]

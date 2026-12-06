@@ -1168,6 +1168,26 @@ impl KernelRuntimeState {
             return summary;
         }
         match delivery_phase {
+            Some(crate::session::DurablePromptDeliveryPhase::Accepted)
+                if prompt.durable_recovery_operation_id().is_some() =>
+            {
+                match self
+                    .continue_accepted_recovery_local_prompt(session, &agent, &prompt)
+                    .await
+                {
+                    Ok(()) => summary.provider_continuations_dispatched += 1,
+                    Err(error) => {
+                        summary.failed_reconciliations += 1;
+                        summary.failed_local_prompts.push((
+                            session.id().to_string(),
+                            agent_id.to_string(),
+                            prompt.id().to_string(),
+                        ));
+                        summary.note_vault_locked(session.id(), agent_id, &error);
+                        log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                    }
+                }
+            }
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => match self
                 .redispatch_local_prompt(session.id(), agent_id, &prompt)
                 .await
@@ -1576,6 +1596,12 @@ impl KernelRuntimeState {
     ) -> Result<String, DaemonError> {
         let Some(workflow_run_id) = prompt.workflow_run_id() else {
             if let Some(provider_run_id) = self
+                .reusable_leased_turn_provider(session_id, agent_id, prompt)
+                .await?
+            {
+                return Ok(provider_run_id);
+            }
+            if let Some(provider_run_id) = self
                 .relaunch_leased_turn_provider(session_id, agent_id)
                 .await?
             {
@@ -1657,6 +1683,57 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// Reuses an already-live leased provider run for an active continuation when it is not
+    /// eligible to be replaced mid-turn (either fresh on the current settings, or marked stale
+    /// only by an `AtTurnEnd` change such as an unheld Claude credential or cross-provider swap).
+    async fn reusable_leased_turn_provider(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<Option<String>, DaemonError> {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+        else {
+            return Ok(None);
+        };
+        if !self
+            .owned
+            .provider_run_projection
+            .is_leased_provider_run(run.id())
+            || !run.client_interface().is_chariox()
+            || !matches!(
+                run.state(),
+                crate::provider::ProviderRunState::Starting
+                    | crate::provider::ProviderRunState::Running
+            )
+        {
+            return Ok(None);
+        }
+        if run.settings_stale() {
+            let active_continuation = prompt.status() == crate::session::PromptStatus::Running
+                && prompt.durable_recovery_operation_id().is_some();
+            if !active_continuation {
+                return Ok(None);
+            }
+            let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+                return Ok(None);
+            };
+            if self
+                .owned
+                .run_eligible_for_mid_turn_settings_swap(&run, &agent)
+            {
+                return Ok(None);
+            }
+        }
+        if run.state() == crate::provider::ProviderRunState::Starting {
+            self.wait_until_provider_run_is_running(run.id()).await?;
+        }
+        Ok(Some(run.id().to_string()))
+    }
+
     /// A leased agent's turn goes on in a new process launched from the worker's own tracked
     /// copy of the account (row 577), with no help from the home. `None` for an agent that is
     /// not a leased agent's backing agent.
@@ -1713,6 +1790,52 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Continues an active `Accepted` turn whose durable recovery operation already began (such
+    /// as a mid-turn settings swap held across a committed hot reload): the turn already ran
+    /// steps on its previous provider process, so restart recovery sends a continuation prompt
+    /// rather than replaying the raw user message.
+    async fn continue_accepted_recovery_local_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let workflow_rendered_prompt = workflow_turn_rendered_prompt(session, prompt);
+        let workflow_dispatch_prompt = workflow_rendered_prompt.as_ref().and_then(|rendered| {
+            Some(
+                crate::scheduler::prompt_injection::refresh_recovered_workflow_prompt(
+                    session,
+                    prompt.workflow_run_id()?,
+                    prompt.workflow_node_run_id()?,
+                    rendered,
+                ),
+            )
+        });
+        let recovery_material = restart_recovery_prompt_material(
+            prompt,
+            workflow_rendered_prompt.as_deref(),
+            workflow_dispatch_prompt.as_deref(),
+        );
+        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
+        let keeps_native_session = agent
+            .provider_resume_state()
+            .provider_session_id(adapter_key)
+            .is_some();
+        let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
+        self.dispatch_prompt_continuation(
+            session.id(),
+            agent.id(),
+            prompt,
+            recovery_material.hidden_system_context,
+            recovery_material.attachments,
+            |operation_id| {
+                accepted_recovery_continuation_prompt(operation_id, request_text.as_deref())
+            },
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
     async fn redispatch_local_prompt(
@@ -1862,7 +1985,7 @@ impl KernelRuntimeState {
             // Dispatching means the provider call may already have succeeded.
             // Without a durable provider identity or transcript observation,
             // replaying the original prompt could repeat external side effects.
-            // Accepted is the only phase known to be safe for raw redispatch.
+            // Accepted without a recovery operation is the only phase known to be safe for raw redispatch.
             return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
         };
         if prompt.durable_delivery_provider_session_id() != Some(provider_session_id.as_str()) {
@@ -2230,6 +2353,15 @@ fn provider_restart_continuation_prompt(operation_id: &str) -> String {
     )
 }
 
+fn accepted_recovery_continuation_prompt(operation_id: &str, request: Option<&str>) -> String {
+    match request {
+        None => provider_restart_continuation_prompt(operation_id),
+        Some(request) => format!(
+            "[Chariox recovery operation {operation_id}] Continue the active task from the current state. Do not repeat completed tool calls or external side effects. If the task already completed, return its final response from the existing results.\n\nThe request you are working on:\n{request}"
+        ),
+    }
+}
+
 /// The reason names the Vault only for an agent whose launch the kernel saw it refuse.
 fn unrecoverable_reason(
     awaiting_vault: &BTreeSet<(String, String)>,
@@ -2263,6 +2395,22 @@ fn log_restart_recovery_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_recovery_continuation_repeats_request_only_without_native_session() {
+        let native = accepted_recovery_continuation_prompt("chariox-recovery:p1:1", None);
+        assert!(native.starts_with(
+            "[Chariox recovery operation chariox-recovery:p1:1] Continue the active task from the current provider session state. Do not repeat completed tool calls or external side effects."
+        ));
+        assert!(!native.contains("The request you are working on"));
+
+        let carried =
+            accepted_recovery_continuation_prompt("chariox-recovery:p1:1", Some("fix the bug"));
+        assert!(carried.starts_with(
+            "[Chariox recovery operation chariox-recovery:p1:1] Continue the active task from the current state. Do not repeat completed tool calls or external side effects."
+        ));
+        assert!(carried.ends_with("The request you are working on:\nfix the bug"));
+    }
 
     // A launch the synchronous redelivery cannot complete because the Vault is locked must be
     // handed to the unlock prompt; any other failure must not open one.

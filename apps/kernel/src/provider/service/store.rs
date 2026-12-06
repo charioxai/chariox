@@ -1078,6 +1078,11 @@ impl ProviderProcessServiceStore {
         self.write().drain_finished_structured_prompt_submit_jobs()
     }
 
+    #[cfg(test)]
+    pub(crate) fn recorded_structured_submit_prompts(&self) -> Vec<(String, String, String)> {
+        self.read().recorded_structured_submit_prompts()
+    }
+
     pub(crate) fn schedule_finished_structured_prompt_submit_retry(
         &self,
         finished: FinishedProviderPromptSubmitJob,
