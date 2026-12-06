@@ -189,26 +189,6 @@ pub(crate) fn store_provider_account_credential(
     )
 }
 
-pub(crate) fn store_provider_account_copy_credential(
-    config: &DaemonConfig,
-    owner_user_id: &str,
-    provider: &str,
-    profile_id: &str,
-    secret: &str,
-) -> Result<StoredProviderAccountCredential, DaemonError> {
-    if provider != "codex" {
-        return store_provider_account_credential(
-            config,
-            owner_user_id,
-            provider,
-            profile_id,
-            secret,
-            true,
-        );
-    }
-    store_account_secret(config, owner_user_id, provider, profile_id, secret, true)
-}
-
 fn store_account_secret(
     config: &DaemonConfig,
     owner_user_id: &str,

@@ -421,14 +421,15 @@ impl ProviderAccountProfileRegistry {
         // Never publish an authenticated account until its own credential exists.
         // An orphan credential after a crash is overwritten by the same retry; it
         // has no registered profile and therefore cannot be selected for launch.
-        // Native OpenCode and Antigravity logins live only in their own stores and need no Vault.
+        // Native Codex, OpenCode and Antigravity logins live only in their own stores and need no Vault.
         if crate::provider_account_copy::copy_uses_target_vault(&binding.provider) {
-            crate::provider::store_provider_account_copy_credential(
+            crate::provider::store_provider_account_credential(
                 config,
                 owner,
                 &binding.provider,
                 &profile_id,
                 credential.value(),
+                true,
             )
             .map_err(|error| vault_store_failure(&error))?;
         }

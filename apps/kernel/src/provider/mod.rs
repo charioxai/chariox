@@ -85,8 +85,8 @@ pub(crate) use account_credential::{
     launch_uses_vault_credential, provider_account_credential_id,
     provider_account_credential_registered, remove_provider_account_credential,
     resolve_provider_account_credentials, resolve_provider_account_credentials_for_launch,
-    store_provider_account_copy_credential, store_provider_account_credential,
-    validate_provider_account_credential_input, verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
+    store_provider_account_credential, validate_provider_account_credential_input,
+    verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
