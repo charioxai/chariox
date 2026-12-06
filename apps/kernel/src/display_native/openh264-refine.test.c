@@ -1,5 +1,7 @@
 /* MP-08/MP-10: a page IDR spends its budget and the unchanged picture then
  * refines at the negotiated rate. Built against the production encoder source. */
+#include <stddef.h>
+int cx_codec_release_dir(char *out, size_t size) { (void)out; (void)size; return -1; }
 #include "openh264.c"
 #include <assert.h>
 #include <stdio.h>
