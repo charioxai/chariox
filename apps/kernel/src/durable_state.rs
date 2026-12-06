@@ -573,6 +573,7 @@ impl DurableKernelStateStore {
                 operation: "durable_state.migrate_room_checkpoint",
                 message: error.to_string(),
             })?;
+        worker_prompt_receipts::repair_unreasoned_rejections_once(&mut connection)?;
         storage_full::initialize(&connection)?;
         apps::initialize(&mut connection)?;
         app_publishers::initialize(&mut connection)?;
