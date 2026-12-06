@@ -247,10 +247,13 @@ jobs:
 
       - name: Install trusted system Node binary
         # app-node-worker and node_v2 require a root-owned 0755 Node 22 binary
-        # with no group/world-writable ancestor directories (/opt/hostedtoolcache is 0775).
+        # whose entire ancestor directory chain is non-group/world-writable
+        # (/opt/hostedtoolcache and /usr/local/bin are group-writable on ubuntu-latest).
         run: |
-          sudo install -m 0755 -o root -g root "$(command -v node)" /usr/local/bin/node
-          /usr/local/bin/node --version
+          sudo rm -f /usr/local/bin/node /usr/bin/node
+          sudo install -m 0755 -o root -g root "$(readlink -f "$(command -v node)")" /usr/bin/node
+          stat -c '%u:%g %a %n' / /usr /usr/bin /usr/bin/node
+          /usr/bin/node --version
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2

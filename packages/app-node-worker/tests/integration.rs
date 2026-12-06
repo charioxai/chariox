@@ -1333,6 +1333,7 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
         rand::random::<u64>()
     ));
     fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     let _cleanup = Cleanup(root.clone());
 
     let bin_dir = root.join("bin");

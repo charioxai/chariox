@@ -10,6 +10,20 @@ const FAILED_SETTLEMENT_RETRY_DELAY: std::time::Duration = std::time::Duration::
 // Periodic observation only. Elapsed silence must never settle a turn.
 const QUIET_PROVIDER_RECHECK_MS: u64 = 10 * 60 * 1000;
 
+fn ceiling_delay_ms(delay: std::time::Duration) -> u64 {
+    if delay.is_zero() {
+        return 0;
+    }
+    // `unix_epoch_ms()` floors wall-clock nanoseconds to whole milliseconds; add
+    // one extra millisecond after rounding up so the deadline never fires before
+    // `Instant::elapsed() >= delay`.
+    let ceil_ms = delay
+        .as_millis()
+        .saturating_add(u128::from(delay.subsec_nanos() % 1_000_000 != 0))
+        .saturating_add(1);
+    ceil_ms.min(u128::from(u64::MAX)) as u64
+}
+
 enum FailedPromptResumePreparation {
     NotRequired,
     Cleared {
@@ -76,6 +90,13 @@ impl KernelRuntimeOwnedState {
             .get(provider_run_id)
             .map(|state| state.completion_recorded && state.settlement_requested)
             .unwrap_or(false)
+    }
+
+    pub(super) fn prompt_has_response_content(&self, provider_run_id: &str) -> bool {
+        self.prompt_activity
+            .read()
+            .get(provider_run_id)
+            .is_some_and(|state| state.saw_response_content && state.last_output_at.is_some())
     }
 
     pub(super) fn prompt_output_quiet_after_response(
@@ -1111,7 +1132,7 @@ impl KernelRuntimeOwnedState {
     ) {
         self.provider_output_deadlines.schedule(
             provider_run_id,
-            crate::session::unix_epoch_ms().saturating_add(delay.as_millis() as u64),
+            crate::session::unix_epoch_ms().saturating_add(ceiling_delay_ms(delay)),
         );
     }
 
@@ -1123,7 +1144,7 @@ impl KernelRuntimeOwnedState {
     ) {
         self.provider_output_deadlines.schedule_no_later_than(
             provider_run_id,
-            crate::session::unix_epoch_ms().saturating_add(delay.as_millis() as u64),
+            crate::session::unix_epoch_ms().saturating_add(ceiling_delay_ms(delay)),
         );
     }
 
