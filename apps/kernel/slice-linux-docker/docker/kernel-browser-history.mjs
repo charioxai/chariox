@@ -51,6 +51,27 @@ function validRawHistory(raw) {
     && raw.currentIndex < raw.entries.length;
 }
 
+async function navigationCommitted(connection, sessionId, priorMaxEntryId, loaderId) {
+  try {
+    const after = await connection.send("Page.getNavigationHistory", {}, sessionId);
+    if (validRawHistory(after)) {
+      const current = after.entries[after.currentIndex];
+      if (Number.isInteger(current?.id) && current.id > priorMaxEntryId) return true;
+    }
+  } catch {
+    // Fall through to frame-tree check or rollback.
+  }
+  if (typeof loaderId === "string" && loaderId) {
+    try {
+      const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
+      if (frameTree?.frame?.loaderId === loaderId && frameTree.frame.unreachableUrl !== undefined) return true;
+    } catch {
+      // Treat as uncommitted when CDP queries fail.
+    }
+  }
+  return false;
+}
+
 export class TabHistoryRegistry {
   constructor() {
     this.tabs = new Map();
@@ -288,8 +309,12 @@ export class TabHistoryRegistry {
         entry.pendingInitialUrl = nextUrl;
         entry.live = null;
       });
-      if (result?.errorText || result?.isDownload) {
+      if (result?.isDownload || result?.errorText === "net::ERR_ABORTED") {
         if (committed) Object.assign(entry, rollback);
+      } else if (typeof result?.errorText === "string" && result.errorText) {
+        if (committed && !await navigationCommitted(connection, sessionId, priorMaxEntryId, result.loaderId)) {
+          Object.assign(entry, rollback);
+        }
       }
     } catch (error) {
       if (committed) Object.assign(entry, rollback);

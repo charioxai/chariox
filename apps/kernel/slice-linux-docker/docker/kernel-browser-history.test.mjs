@@ -437,7 +437,7 @@ test("sameUrl restored-history step preserves live tracking and forward stack fo
   }
 });
 
-test("navigateHistory rolls back stacks and clears pendingStep when Page.navigate resolves with errorText", async () => {
+test("navigateHistory rolls back uncommitted errors and downloads, but keeps shifted stacks when Chrome commits an error page", async () => {
   const registry = new TabHistoryRegistry();
   registry.restoreTab("tab-1", {
     history_back: ["https://example.com/a", "https://example.com/b"],
@@ -445,14 +445,21 @@ test("navigateHistory rolls back stacks and clears pendingStep when Page.navigat
   });
   registry.noteTabCreated("tab-1", "https://example.com/c");
 
-  const rawHistory = {
+  let rawHistory = {
     currentIndex: 1,
     entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/c" }],
   };
-  const connection = { send: async method => method === "Page.getNavigationHistory" ? rawHistory : {} };
+  let frameTree = { frame: { loaderId: "loader-c" } };
+  const connection = {
+    send: async method => {
+      if (method === "Page.getNavigationHistory") return rawHistory;
+      if (method === "Page.getFrameTree") return { frameTree };
+      return {};
+    },
+  };
   registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
 
-  // Case 1: beforeunload cancellation returns errorText: "net::ERR_ABORTED".
+  // Case 1: beforeunload cancellation returns errorText: "net::ERR_ABORTED" without committing.
   await registry.navigateHistory("tab-1", "back", {
     connection,
     sessionId: "s1",
@@ -461,7 +468,7 @@ test("navigateHistory rolls back stacks and clears pendingStep when Page.navigat
       return { frameId: "frame-1", errorText: "net::ERR_ABORTED" };
     },
   });
-  assert.equal(registry.tabs.get("tab-1").pendingStep, null, "pendingStep must be cleared on errorText rollback");
+  assert.equal(registry.tabs.get("tab-1").pendingStep, null, "pendingStep must be cleared on ERR_ABORTED rollback");
   assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
     url: "https://example.com/c",
     back: ["https://example.com/a", "https://example.com/b"],
@@ -483,9 +490,88 @@ test("navigateHistory rolls back stacks and clears pendingStep when Page.navigat
     back: ["https://example.com/a", "https://example.com/b"],
     forward: ["https://example.com/d"],
   });
-  const observed = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
-  assert.equal(observed.can_go_back, true);
-  assert.equal(observed.can_go_forward, true);
+
+  // Case 3: non-aborted errorText that did NOT commit (neither a new history entry nor a matching error frame) still rolls back.
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      return { frameId: "frame-1", loaderId: "loader-uncommitted", errorText: "net::ERR_BLOCKED_BY_CLIENT" };
+    },
+  });
+  assert.equal(registry.tabs.get("tab-1").pendingStep, null);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Case 4: failed load (net::ERR_CONNECTION_REFUSED) where Chrome commits an error page as a new history entry (id: 3).
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, params, prepare) => {
+      assert.equal(params.url, "https://example.com/b");
+      prepare();
+      rawHistory = {
+        currentIndex: 2,
+        entries: [
+          { id: 1, url: "about:blank" },
+          { id: 2, url: "https://example.com/c" },
+          { id: 3, url: "https://example.com/b" },
+        ],
+      };
+      frameTree = { frame: { loaderId: "loader-b-err", unreachableUrl: "https://example.com/b" } };
+      return { frameId: "frame-1", loaderId: "loader-b-err", errorText: "net::ERR_CONNECTION_REFUSED" };
+    },
+  });
+  const afterErrorCommit = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(afterErrorCommit.can_go_back, true);
+  assert.equal(afterErrorCommit.can_go_forward, true, "Forward must remain enabled into C after committed error page on B");
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/b"), {
+    url: "https://example.com/b",
+    back: ["https://example.com/a"],
+    forward: ["https://example.com/c", "https://example.com/d"],
+  });
+
+  // Case 5: same-URL error page commit in-place (id unchanged, frameTree reports matching loaderId + unreachableUrl).
+  const sameRegistry = new TabHistoryRegistry();
+  sameRegistry.restoreTab("tab-same", {
+    history_back: ["https://example.com/c"],
+    history_forward: [],
+  });
+  sameRegistry.noteTabCreated("tab-same", "https://example.com/c");
+  const sameHistory = {
+    currentIndex: 0,
+    entries: [{ id: 2, url: "https://example.com/c" }],
+  };
+  let sameFrameTree = { frame: { loaderId: "loader-c1" } };
+  const sameConn = {
+    send: async method => {
+      if (method === "Page.getNavigationHistory") return sameHistory;
+      if (method === "Page.getFrameTree") return { frameTree: sameFrameTree };
+      return {};
+    },
+  };
+  sameRegistry.observe("tab-same", sameHistory, { connection: sameConn, sessionId: "s1" });
+  await sameRegistry.navigateHistory("tab-same", "back", {
+    connection: sameConn,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      sameFrameTree = { frame: { loaderId: "loader-c-err", unreachableUrl: "https://example.com/c" } };
+      return { frameId: "frame-1", loaderId: "loader-c-err", errorText: "net::ERR_NAME_NOT_RESOLVED" };
+    },
+  });
+  const afterSameError = sameRegistry.observe("tab-same", sameHistory, { connection: sameConn, sessionId: "s1" });
+  assert.equal(afterSameError.can_go_back, false);
+  assert.equal(afterSameError.can_go_forward, true);
+  assert.deepEqual(sameRegistry.serialize("tab-same", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: [],
+    forward: ["https://example.com/c"],
+  });
 });
 
 test("BrowserHeaderState ignores late Page.getNavigationHistory replies from retired documents", async () => {
