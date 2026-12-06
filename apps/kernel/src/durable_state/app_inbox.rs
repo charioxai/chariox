@@ -43,6 +43,19 @@ pub(crate) enum AppInboxOperation {
         installation: String,
         route_id: String,
     },
+    /// One route paired with its unique durable route instance identifier.
+    RouteInstance {
+        owner: String,
+        installation: String,
+        route_id: String,
+    },
+    /// Prunes an exact scheduled-slot receipt strictly after its outbox row is acked.
+    PruneScheduledReceipt {
+        owner: String,
+        installation: String,
+        route_id: String,
+        slot_ms: i64,
+    },
     /// The payload was validated against the incoming schema of `generation`,
     /// which must still be the active one.
     Accept {
@@ -96,6 +109,7 @@ pub(crate) enum AppInboxOperation {
 pub(crate) enum AppInboxOutcome {
     Routes(Vec<(InboxRoute, InboxCounts)>),
     Route(Option<InboxRoute>),
+    RouteInstance(Option<(InboxRoute, String)>),
     Accepted(Accepted),
     Due(Vec<InboxItem>),
     Claimed(Option<u64>),
@@ -199,6 +213,38 @@ fn apply(
             &installation,
             &route_id,
         )?)),
+        AppInboxOperation::RouteInstance {
+            owner,
+            installation,
+            route_id,
+        } => {
+            let route = app_inbox::route(connection, &owner, &installation, &route_id)?;
+            let pair = match route {
+                Some(r) => {
+                    let instance_id =
+                        app_inbox::route_instance_id(connection, &owner, &installation, &route_id)?
+                            .unwrap_or_default();
+                    Some((r, instance_id))
+                }
+                None => None,
+            };
+            Ok(AppInboxOutcome::RouteInstance(pair))
+        }
+        AppInboxOperation::PruneScheduledReceipt {
+            owner,
+            installation,
+            route_id,
+            slot_ms,
+        } => {
+            app_inbox::prune_scheduled_receipt_in(
+                connection,
+                &owner,
+                &installation,
+                &route_id,
+                slot_ms,
+            )?;
+            Ok(AppInboxOutcome::Recorded(None))
+        }
         AppInboxOperation::Accept {
             owner,
             installation,

@@ -281,7 +281,7 @@ impl Fixture {
     pub fn spawn_blocking(
         &self,
         mode: Mode,
-        package: &chariox_app_package::VerifiedPackage<'_>,
+        package: &impl chariox_app_package::VerifiedApp,
     ) -> Result<(WorkerProcess, Observation), WorkerError> {
         self.spawn_for_installation_blocking(
             mode,
@@ -298,7 +298,7 @@ impl Fixture {
     pub fn spawn_for_installation_blocking(
         &self,
         mode: Mode,
-        package: &chariox_app_package::VerifiedPackage<'_>,
+        package: &impl chariox_app_package::VerifiedApp,
         installation: &str,
     ) -> Result<(WorkerProcess, Observation), WorkerError> {
         self.spawn_for_generation_blocking(mode, package, installation, 1)
@@ -308,7 +308,7 @@ impl Fixture {
     pub fn spawn_for_generation_blocking(
         &self,
         mode: Mode,
-        package: &chariox_app_package::VerifiedPackage<'_>,
+        package: &impl chariox_app_package::VerifiedApp,
         installation: &str,
         generation: u64,
     ) -> Result<(WorkerProcess, Observation), WorkerError> {

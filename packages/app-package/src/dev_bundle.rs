@@ -191,6 +191,7 @@ mod tests {
             v2::RequiredFeature::DirectedEvents,
             v2::RequiredFeature::CredentialedHttp,
             v2::RequiredFeature::EventRouting,
+            v2::RequiredFeature::Schedules,
             v2::RequiredFeature::Workspace,
             v2::RequiredFeature::TcpTls,
             v2::RequiredFeature::Voice,

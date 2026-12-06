@@ -970,6 +970,58 @@ const eventRouting = Object.freeze({
     const res = await brokerCall('routing.list_targets', {});
     return (res.targets ?? []).map(mapTarget);
   },
+  async upsertFilterRule(spec) {
+    requireContract11('event-routing');
+    const res = await brokerCall('routing.upsert_filter_rule', {
+      ruleId: String(spec.ruleId),
+      repository: String(spec.repository),
+      sourceEvent: String(spec.sourceEvent),
+      sourceEventVersion: toSafeInt(spec.sourceEventVersion, 'sourceEventVersion'),
+      targetEvent: String(spec.targetEvent),
+      filter: parseJsonParam(spec.filter, 'filter'),
+      enabled: spec.enabled == null ? true : Boolean(spec.enabled),
+      attestationRef: spec.attestationRef == null ? null : String(spec.attestationRef),
+    });
+    return {
+      ruleId: String(res.ruleId),
+      routeId: String(res.routeId),
+      sourceEvent: String(res.sourceEvent),
+      targetEvent: String(res.targetEvent),
+      enabled: Boolean(res.enabled),
+    };
+  },
+});
+
+function mapSchedule(s) {
+  return {
+    scheduleId: String(s.scheduleId),
+    eventName: String(s.eventName),
+    enabled: Boolean(s.enabled),
+    nextFireAtMs: BigInt(s.nextFireAtMs),
+  };
+}
+
+const schedules = Object.freeze({
+  async upsertSchedule(spec) {
+    requireContract11('schedules');
+    const res = await brokerCall('schedules.upsert_schedule', {
+      scheduleId: String(spec.scheduleId),
+      eventName: String(spec.eventName),
+      spec: parseJsonParam(spec.spec, 'spec'),
+      enabled: spec.enabled == null ? true : Boolean(spec.enabled),
+      attestationRef: spec.attestationRef == null ? null : String(spec.attestationRef),
+    });
+    return mapSchedule(res);
+  },
+  async removeSchedule(scheduleId) {
+    requireContract11('schedules');
+    await brokerCall('schedules.remove_schedule', { scheduleId: String(scheduleId) });
+  },
+  async listSchedules() {
+    requireContract11('schedules');
+    const res = await brokerCall('schedules.list_schedules', {});
+    return (res.schedules ?? []).map(mapSchedule);
+  },
 });
 
 const workspace = Object.freeze({
@@ -1569,6 +1621,7 @@ const broker = Object.freeze({
   host,
   validation,
   eventRouting,
+  schedules,
   workspace,
   tcp,
   dns,
@@ -1620,7 +1673,12 @@ const VIRTUAL_MODULES_1_1 = {
       'ensureRoute', 'removeRoute', 'setRouteActive', 'listRoutes',
       'connectionStatus', 'connectionResources', 'startAuthorization',
       'bindAgent', 'bindWorkflow', 'unbindTarget', 'listTargets',
+      'upsertFilterRule',
     ],
+  },
+  'chariox:app/schedules@1.1.0': {
+    prop: 'schedules',
+    exports: ['upsertSchedule', 'removeSchedule', 'listSchedules'],
   },
   'chariox:app/workspace@1.1.0': { prop: 'workspace', exports: ['changes', 'commit', 'push'] },
 };

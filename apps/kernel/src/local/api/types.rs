@@ -751,4 +751,6 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
+/// Local 1025 (additive): adds signed `capabilities.schedules` manifest declarations, `RequiredFeature::Schedules`,
+/// and the guest WIT `chariox:app/schedules@1.1.0` + `event-routing.upsert-filter-rule` interfaces for packaged Apps.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;

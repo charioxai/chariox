@@ -24,6 +24,7 @@ pub enum RequiredFeature {
     DirectedEvents,
     CredentialedHttp,
     EventRouting,
+    Schedules,
     Workspace,
     TcpTls,
     Voice,
@@ -170,6 +171,9 @@ impl ManifestV2 {
         if self.capabilities.event_routing.is_some() {
             features.push(RequiredFeature::EventRouting);
         }
+        if self.capabilities.schedules.is_some() {
+            features.push(RequiredFeature::Schedules);
+        }
         if self.capabilities.workspace.is_some() {
             features.push(RequiredFeature::Workspace);
         }
@@ -214,8 +218,9 @@ impl ManifestV2 {
                 "idempotentTools must contain sorted, unique tool names",
             ));
         }
-        let needs_1_1 =
-            self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some();
+        let needs_1_1 = self.capabilities.event_routing.is_some()
+            || self.capabilities.schedules.is_some()
+            || self.capabilities.workspace.is_some();
         let needs_1_2 = self.capabilities.tcp.is_some();
         match &self.runtime {
             RuntimeV2::Wasm { component } => {
@@ -232,7 +237,7 @@ impl ManifestV2 {
                 WorldId::parse(world)?;
                 if needs_1_1 && world != super::APP_WORLD_1_1 {
                     return Err(invalid(
-                        "eventRouting and workspace need the App world chariox:app/app@1.1.0",
+                        "eventRouting, schedules and workspace need the App world chariox:app/app@1.1.0",
                     ));
                 }
                 validate_path(component, limits)?;
@@ -264,7 +269,7 @@ impl ManifestV2 {
                 }
                 if needs_1_1 && ![BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2].contains(&contract) {
                     return Err(invalid(
-                        "eventRouting and workspace need brokerContract 1.1.0 or newer",
+                        "eventRouting, schedules and workspace need brokerContract 1.1.0 or newer",
                     ));
                 }
                 validate_path(entry, limits)?;
