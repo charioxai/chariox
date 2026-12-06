@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { OwnerInteraction, OwnerInteractionsListedResponse } from "@chariox/kernel-client/kernel-types"
 import { CommandFailure, parseArguments, usageOf } from "./agent-command-table.js"
 import { reportFailure, withKernel } from "./kernels-command.js"
@@ -6,10 +7,27 @@ import { reportFailure, withKernel } from "./kernels-command.js"
 const ACQUIRE_SECONDS = 330
 const REQUEST_SECONDS = 60
 const CARD_POLL_MS = 1500
+const MACHINE_CARD_PREFIX = "machine-acquisition-"
+const TAGGED_MACHINE_CARD = /^machine-acquisition-[ra][0-9a-f]{16}-/
+const ANONYMOUS_REQUEST_ID = /^machine-(a[0-9a-f]{16})-[0-9a-f]{32}$/
 const USAGE = ["machine options", "machine acquire", "machine status", "machine release", "machine limits"].map(usageOf).join(" | ")
 
 type Send = (body: Record<string, unknown>) => Promise<unknown>
 type Flags = Map<string, string | true>
+type PendingCardTarget = { prefix: string; classId: string | undefined; region: string | undefined }
+
+function shortHash(input: string): string {
+  return createHash("sha256").update(input).digest("hex").slice(0, 16)
+}
+
+export function machineAcquisitionCardPrefix(request: { requestId?: string | undefined; classId?: string | undefined; region?: string | undefined }): string {
+  if (request.requestId !== undefined) {
+    const anonymous = ANONYMOUS_REQUEST_ID.exec(request.requestId)
+    if (anonymous) return `${MACHINE_CARD_PREFIX}${anonymous[1]}-`
+    return `${MACHINE_CARD_PREFIX}r${shortHash(`request\0${request.requestId}`)}-`
+  }
+  return `${MACHINE_CARD_PREFIX}a${shortHash(`anonymous\0${request.classId ?? ""}\0${request.region ?? ""}`)}-`
+}
 
 function timeoutOf(flags: Flags, fallback: number): number {
   const value = flags.get("--timeout")
@@ -24,20 +42,32 @@ async function acquisition(flags: Flags, fallbackSeconds: number, request: Recor
   console.log(JSON.stringify((result as { MachineAcquisition: { result: unknown } }).MachineAcquisition.result, null, 2))
 }
 
+function matchesLegacyCard(card: OwnerInteraction, classId: string | undefined, region: string | undefined): boolean {
+  if (!card.interaction_id.startsWith(MACHINE_CARD_PREFIX) || TAGGED_MACHINE_CARD.test(card.interaction_id)) return false
+  if (classId && !card.message.includes(classId)) return false
+  if (region && !card.message.includes(region)) return false
+  return true
+}
 
-async function pendingCard(send: Send): Promise<OwnerInteraction | undefined> {
+async function pendingCard(send: Send, target: PendingCardTarget): Promise<OwnerInteraction | undefined> {
   const listed = (await send({ ListOwnerInteractions: {} })) as OwnerInteractionsListedResponse
-  return listed.OwnerInteractionsListed.interactions.find(card => card.interaction_id.startsWith("machine-acquisition-"))
+  const interactions = listed.OwnerInteractionsListed.interactions
+  return interactions.find(card => card.interaction_id.startsWith(target.prefix))
+    ?? interactions.find(card => matchesLegacyCard(card, target.classId, target.region))
 }
 
 // An agent acting for the owner gets the owner's card; say so once while the kernel waits for the answer.
-async function reportPendingCard(send: Send, answered: Promise<unknown>): Promise<void> {
+async function reportPendingCard(send: Send, answered: Promise<unknown>, target: PendingCardTarget): Promise<void> {
   let settled = false
-  void answered.then(() => { settled = true }, () => { settled = true })
+  let wake: (() => void) | undefined
+  void answered.then(() => { settled = true; wake?.() }, () => { settled = true; wake?.() })
   while (!settled) {
-    await new Promise(resolve => setTimeout(resolve, CARD_POLL_MS))
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => { wake = undefined; resolve() }, CARD_POLL_MS)
+      wake = () => { clearTimeout(timer); wake = undefined; resolve() }
+    })
     if (settled) return
-    const card = await pendingCard(send).catch(() => undefined)
+    const card = await pendingCard(send, target).catch(() => undefined)
     if (card) {
       console.error(`Waiting for the owner to approve this machine (card ${card.interaction_id}).`)
       return
@@ -54,10 +84,17 @@ async function acquire(argv: string[]): Promise<void> {
   const { flags, positionals: [classId] } = parseArguments("machine acquire", argv)
   const region = flags.get("--region")
   const requestId = flags.get("--request-id")
-  const request = { action: "acquire", class_id: classId, ...(typeof region === "string" ? { region } : {}), ...(typeof requestId === "string" ? { request_id: requestId } : {}) }
+  const regionName = typeof region === "string" ? region : undefined
+  const requestIdName = typeof requestId === "string" ? requestId : undefined
+  const request = { action: "acquire", class_id: classId, ...(regionName !== undefined ? { region: regionName } : {}), ...(requestIdName !== undefined ? { request_id: requestIdName } : {}) }
+  const target: PendingCardTarget = {
+    prefix: machineAcquisitionCardPrefix({ requestId: requestIdName, classId, region: regionName }),
+    classId,
+    region: regionName,
+  }
   await acquisition(flags, ACQUIRE_SECONDS, request, async send => {
     const answered = send({ MachineAcquisition: request })
-    const [result] = await Promise.all([answered, reportPendingCard(send, answered)])
+    const [result] = await Promise.all([answered, reportPendingCard(send, answered, target)])
     return result
   })
 }

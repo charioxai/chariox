@@ -1775,3 +1775,300 @@ async fn preflight_single_use_carry_hold_is_honored_after_second_export_finishes
             .unlocked
     );
 }
+
+async fn answer_user_domain_card(state: &KernelRuntimeState, card_id: &str, choice: &str) {
+    state
+        .with_interaction_answerer(&KernelCaller {
+            caller_kind: KernelCallerKind::LocalClient,
+            connection_class: Some(KernelConnectionClass::Terminal),
+            ..KernelCaller::default()
+        })
+        .answer_terminal_runtime_interaction(
+            "",
+            card_id,
+            choice,
+            None,
+            Some(&state.kernel_owner_user_id()),
+            None,
+            None,
+            Some(KernelConnectionClass::Terminal),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_grant_acquires_with_distinct_request_ids_tag_each_card_distinctly() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(false);
+    state.owned.config_projection.update(config);
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let grant = state.insert_access_grant_for_test(runs[0].session_id());
+
+    let request_ids = ["req-1", "req-2", "req-3"];
+    let mut tasks = Vec::new();
+    for rid in request_ids {
+        let asking = state.clone();
+        let grant = grant.clone();
+        tasks.push(tokio::spawn(async move {
+            acquisition(
+                &asking,
+                rent(rid, Some("small"), Some("south")),
+                Some(&grant),
+            )
+            .await
+        }));
+    }
+
+    let cards = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let open: Vec<_> = state
+                .list_owner_interactions(&state.kernel_owner_user_id())
+                .into_iter()
+                .filter(|card| card.interaction_id.starts_with("machine-acquisition-"))
+                .collect();
+            if open.len() == 3 {
+                break open;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("three distinct cards open for three distinct request_ids");
+
+    for rid in request_ids {
+        let expected_tag = format!(
+            "machine-acquisition-r{}-",
+            &format!(
+                "{:x}",
+                sha2::Sha256::digest(format!("request\0{rid}").as_bytes())
+            )[..16]
+        );
+        let matching: Vec<_> = cards
+            .iter()
+            .filter(|card| card.interaction_id.starts_with(&expected_tag))
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected exactly one card with prefix {expected_tag}, got {:?}",
+            cards.iter().map(|c| &c.interaction_id).collect::<Vec<_>>()
+        );
+    }
+
+    for card in &cards {
+        answer_user_domain_card(&state, &card.interaction_id, "deny").await;
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().is_err());
+    }
+}
+
+#[tokio::test]
+async fn repeated_acquire_without_request_id_reuses_open_card_and_does_not_open_duplicate() {
+    let service = service(
+        vec![option("small", "south", true), option("big", "north", true)],
+        &[],
+    )
+    .await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(false);
+    state.owned.config_projection.update(config);
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let grant = state.insert_access_grant_for_test(runs[0].session_id());
+
+    let anonymous_small = || MachineAcquisitionRequest::Acquire {
+        request_id: None,
+        class_id: Some("small".into()),
+        region: Some("south".into()),
+        timeout_s: None,
+        purpose: None,
+    };
+
+    let asking = state.clone();
+    let grant_1 = grant.clone();
+    let first =
+        tokio::spawn(async move { acquisition(&asking, anonymous_small(), Some(&grant_1)).await });
+
+    let first_card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = state
+                .list_owner_interactions(&state.kernel_owner_user_id())
+                .into_iter()
+                .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+            {
+                break card.interaction_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first anonymous acquire opens one card");
+
+    // Repeated acquire without request_id joins the open card instead of creating a duplicate.
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        acquisition(&state, anonymous_small(), Some(&grant)),
+    )
+    .await
+    .expect(
+        "repeated anonymous acquire must return waiting_for_owner without opening a second card",
+    );
+    match second {
+        Err(DaemonError::MachineRequest { code, message }) => {
+            assert_eq!(
+                code,
+                super::super::owner_wait::WAITING_FOR_OWNER,
+                "{message}"
+            );
+            assert!(
+                message.contains(&first_card),
+                "waiting_for_owner message should name open card {first_card}, got: {message}"
+            );
+        }
+        other => panic!("expected waiting_for_owner for repeated anonymous acquire, got {other:?}"),
+    }
+    let open_after_repeat: Vec<_> = state
+        .list_owner_interactions(&state.kernel_owner_user_id())
+        .into_iter()
+        .filter(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .map(|card| card.interaction_id)
+        .collect();
+    assert_eq!(open_after_repeat, vec![first_card.clone()]);
+
+    // A distinct anonymous acquire (different class/region) still opens its own separate card.
+    let asking_big = state.clone();
+    let grant_big = grant.clone();
+    let distinct = tokio::spawn(async move {
+        acquisition(
+            &asking_big,
+            MachineAcquisitionRequest::Acquire {
+                request_id: None,
+                class_id: Some("big".into()),
+                region: Some("north".into()),
+                timeout_s: None,
+                purpose: None,
+            },
+            Some(&grant_big),
+        )
+        .await
+    });
+    let big_card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = state
+                .list_owner_interactions(&state.kernel_owner_user_id())
+                .into_iter()
+                .find(|card| {
+                    card.interaction_id.starts_with("machine-acquisition-")
+                        && card.interaction_id != first_card
+                })
+            {
+                break card.interaction_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("distinct anonymous acquire opens its own card");
+
+    answer_user_domain_card(&state, &big_card, "deny").await;
+    assert!(distinct.await.unwrap().is_err());
+
+    answer_user_domain_card(&state, &first_card, "approve").await;
+    let rented = first.await.unwrap().unwrap();
+    assert_eq!(allocation_ref(&rented), "allocation-1");
+
+    // Once the first card has closed, a later anonymous acquire opens a fresh card.
+    let asking_after = state.clone();
+    let grant_after = grant.clone();
+    let after = tokio::spawn(async move {
+        acquisition(&asking_after, anonymous_small(), Some(&grant_after)).await
+    });
+    let fresh_card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = state
+                .list_owner_interactions(&state.kernel_owner_user_id())
+                .into_iter()
+                .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+            {
+                break card.interaction_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fresh anonymous acquire after previous card closed opens a new card");
+    assert_ne!(fresh_card, first_card);
+    answer_user_domain_card(&state, &fresh_card, "deny").await;
+    assert!(after.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn concurrent_acquires_without_request_id_open_only_one_card() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(false);
+    state.owned.config_projection.update(config);
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let grant = state.insert_access_grant_for_test(runs[0].session_id());
+
+    let anon = || MachineAcquisitionRequest::Acquire {
+        request_id: None,
+        class_id: Some("small".into()),
+        region: Some("south".into()),
+        timeout_s: None,
+        purpose: None,
+    };
+    let (s1, g1) = (state.clone(), grant.clone());
+    let (s2, g2) = (state.clone(), grant.clone());
+    let mut t1 = tokio::spawn(async move { acquisition(&s1, anon(), Some(&g1)).await });
+    let mut t2 = tokio::spawn(async move { acquisition(&s2, anon(), Some(&g2)).await });
+
+    let (loser_result, winner_task) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            res = &mut t1 => (res.unwrap(), t2),
+            res = &mut t2 => (res.unwrap(), t1),
+        }
+    })
+    .await
+    .expect("one concurrent anonymous acquire returns waiting_for_owner promptly");
+
+    let open: Vec<_> = state
+        .list_owner_interactions(&state.kernel_owner_user_id())
+        .into_iter()
+        .filter(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .map(|card| card.interaction_id)
+        .collect();
+    assert_eq!(open.len(), 1, "must open only one card, got {open:?}");
+    let single_card = open[0].clone();
+
+    match loser_result {
+        Err(DaemonError::MachineRequest { code, message }) => {
+            assert_eq!(
+                code,
+                super::super::owner_wait::WAITING_FOR_OWNER,
+                "{message}"
+            );
+            assert!(message.contains(&single_card), "{message}");
+        }
+        other => panic!("expected waiting_for_owner from concurrent duplicate, got {other:?}"),
+    }
+
+    answer_user_domain_card(&state, &single_card, "approve").await;
+    let rented = winner_task.await.unwrap().unwrap();
+    assert_eq!(allocation_ref(&rented), "allocation-1");
+    assert_eq!(service.acquires.lock().unwrap().len(), 1);
+}

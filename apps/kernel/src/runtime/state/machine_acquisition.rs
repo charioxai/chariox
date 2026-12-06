@@ -294,12 +294,7 @@ impl KernelRuntimeState {
                     })
                     .unwrap_or_else(|| agent.to_owned())
             }),
-            self.owned
-                .acquire_purposes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(request_id)
-                .cloned(),
+            self.owned.pending_machine_acquires.purpose(request_id),
         );
         let timeout_s = match request {
             ControlPlaneRequest::Acquire { timeout_s, .. } => *timeout_s,
@@ -321,9 +316,24 @@ impl KernelRuntimeState {
         if room.is_empty() {
             interaction = interaction.with_timeout_sec(ACQUISITION_DECISION_SECONDS);
         }
-        let receiver = self
+        let receiver = match self
             .create_kernel_operation_interaction(kind, &room, &owner, interaction)
-            .await?;
+            .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                if let Some(waiting) = self.open_owner_wait(&room, &id) {
+                    return Err(acquisition_error(
+                        super::owner_wait::WAITING_FOR_OWNER,
+                        &waiting,
+                    ));
+                }
+                return Err(error);
+            }
+        };
+        self.owned
+            .pending_machine_acquires
+            .record_card(request_id, &id);
         let wait = super::owner_wait::OwnerWait {
             room: room.clone(),
             agent: agent.map(str::to_owned),
@@ -492,10 +502,14 @@ impl KernelRuntimeState {
             &LocalDaemonRequest::ControlPlane(request.clone()),
         )
         .durable_request_fingerprint();
-        let id = format!(
-            "{ACQUISITION_DECISION_PREFIX}{:x}",
+        let hash = format!(
+            "{:x}",
             sha2::Sha256::digest(format!("{digest}:{}", agent.unwrap_or_default()).as_bytes())
         );
+        let id = match self.owned.pending_machine_acquires.card_tag(request_id) {
+            Some(tag) => format!("{ACQUISITION_DECISION_PREFIX}{tag}-{hash}"),
+            None => format!("{ACQUISITION_DECISION_PREFIX}{hash}"),
+        };
         let identity = format!(
             "{ACQUISITION_SENT_PREFIX}{:x}",
             sha2::Sha256::digest(
@@ -653,43 +667,6 @@ fn machine_request_title(agent: Option<String>, purpose: Option<String>) -> Stri
             format!("{who} asks for a machine. Purpose: {purpose}{end}")
         }
         None => format!("{who} asks for a machine and gave no purpose."),
-    }
-}
-
-/// The purpose an agent gave with one acquire, readable by the owner's card while the request is in flight.
-struct AcquirePurpose(Option<(KernelRuntimeState, String)>);
-impl AcquirePurpose {
-    /// One line of at most 200 characters; an empty purpose is none.
-    fn hold(state: &KernelRuntimeState, request_id: &str, purpose: Option<&str>) -> Self {
-        let purpose = purpose
-            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|text| !text.is_empty())
-            .map(|text| match text.char_indices().nth(200) {
-                Some((end, _)) => format!("{}…", &text[..end]),
-                None => text,
-            });
-        let Some(purpose) = purpose else {
-            return Self(None);
-        };
-        state
-            .owned
-            .acquire_purposes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(request_id.to_owned(), purpose);
-        Self(Some((state.clone(), request_id.to_owned())))
-    }
-}
-impl Drop for AcquirePurpose {
-    fn drop(&mut self) {
-        if let Some((state, request_id)) = self.0.take() {
-            state
-                .owned
-                .acquire_purposes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&request_id);
-        }
     }
 }
 
@@ -866,15 +843,10 @@ impl KernelRuntimeState {
                 .clone()
                 .ok_or_else(|| acquisition_error("invalid_request", "allocation_ref is required"))
         };
-        // The agent retries with this id, so it is chosen here when the agent gave none.
-        let request_id = args
-            .request_id
-            .clone()
-            .unwrap_or_else(|| format!("machine-{:032x}", rand::random::<u128>()));
         let request = match tool {
             "chariox.machines.options" => MachineAcquisitionRequest::Options {},
             "chariox.machines.acquire" => MachineAcquisitionRequest::Acquire {
-                request_id: Some(request_id.clone()),
+                request_id: args.request_id.clone(),
                 class_id: args.class_id.clone(),
                 region: args.region.clone(),
                 timeout_s: args.timeout_s,
@@ -911,11 +883,13 @@ impl KernelRuntimeState {
                 owner: reach.owner_user_id.clone(),
                 agent: Some(reach.agent_id.clone()),
             });
+        let mut resolved_request_id = args.request_id.clone();
         let result = match self
-            .machine_acquire(
+            .machine_acquire_with_id(
                 &reach.agent_id,
                 request,
                 caller,
+                Some(&mut resolved_request_id),
                 |request, command_id| async move {
                     self.job_control_plane(origin, &request, &command_id).await
                 },
@@ -930,7 +904,9 @@ impl KernelRuntimeState {
                 return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
                     payload: serde_json::json!({
-                        "status": code, "request_id": request_id, "message": message,
+                        "status": code,
+                        "request_id": resolved_request_id.unwrap_or_default(),
+                        "message": message,
                     }),
                 });
             }
@@ -964,6 +940,22 @@ impl KernelRuntimeState {
         key: &str,
         request: MachineAcquisitionRequest,
         caller: Option<AgentCaller>,
+        plane: P,
+    ) -> Result<MachineAcquisitionResult, DaemonError>
+    where
+        P: Fn(ControlPlaneRequest, String) -> F,
+        F: std::future::Future<Output = Result<crate::local::ControlPlaneResponse, DaemonError>>,
+    {
+        self.machine_acquire_with_id(key, request, caller, None, plane)
+            .await
+    }
+
+    async fn machine_acquire_with_id<P, F>(
+        &self,
+        key: &str,
+        request: MachineAcquisitionRequest,
+        caller: Option<AgentCaller>,
+        resolved_request_id: Option<&mut Option<String>>,
         plane: P,
     ) -> Result<MachineAcquisitionResult, DaemonError>
     where
@@ -1071,16 +1063,64 @@ impl KernelRuntimeState {
                 timeout_s,
                 purpose,
             } => {
-                let request_id = request_id
-                    .unwrap_or_else(|| format!("machine-{:032x}", rand::random::<u128>()));
+                let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+                let (request_id, service_request_id, _anonymous_guard) = match request_id {
+                    Some(request_id) => {
+                        let service_request_id =
+                            choice::service_request_id(&daemon_id, key, &request_id);
+                        (request_id, service_request_id, None)
+                    }
+                    None => {
+                        let preview =
+                            choice::acquire_choice(&capability, class_id.clone(), region.clone())?;
+                        if let Some(ref caller) = caller {
+                            let anon_key = pending::AnonymousAcquireKey {
+                                key: key.to_owned(),
+                                room: caller.room.clone(),
+                                owner: caller.owner.clone(),
+                                agent: caller.agent.clone(),
+                                raw_class_id: class_id.clone(),
+                                raw_region: region.clone(),
+                                option_class_id: preview.class_id().map(str::to_owned),
+                                option_region: preview.region().map(str::to_owned),
+                                timeout_s,
+                                purpose: pending::normalize_purpose(purpose.as_deref()),
+                            };
+                            let join_in_flight = !self.no_ask_enabled();
+                            let (request_id, service_request_id, guard) = self
+                                .owned
+                                .pending_machine_acquires
+                                .acquire_or_join_anonymous(
+                                    self.clone(),
+                                    anon_key,
+                                    &daemon_id,
+                                    join_in_flight,
+                                );
+                            (request_id, service_request_id, Some(guard))
+                        } else {
+                            let tag =
+                                pending::anonymous_card_tag(class_id.as_deref(), region.as_deref());
+                            let request_id =
+                                format!("machine-{tag}-{:032x}", rand::random::<u128>());
+                            let service_request_id =
+                                choice::service_request_id(&daemon_id, key, &request_id);
+                            (request_id, service_request_id, None)
+                        }
+                    }
+                };
+                if let Some(slot) = resolved_request_id {
+                    *slot = Some(request_id.clone());
+                }
                 let option =
                     self.acquire_option(key, &request_id, &capability, class_id, region)?;
-                let service_request_id = choice::service_request_id(
-                    &self.owned.config_projection.snapshot().daemon_id,
-                    key,
-                    &request_id,
-                );
-                let _purpose = AcquirePurpose::hold(self, &service_request_id, purpose.as_deref());
+                let _card_tag = self
+                    .owned
+                    .pending_machine_acquires
+                    .hold_card_tag(&service_request_id, pending::request_card_tag(&request_id));
+                let _purpose = self
+                    .owned
+                    .pending_machine_acquires
+                    .hold_purpose(&service_request_id, purpose.as_deref());
                 let allocation = match plane(
                     ControlPlaneRequest::Acquire {
                         capability_revision: capability.revision.clone(),
@@ -1217,6 +1257,7 @@ mod choice;
 pub(crate) mod limits;
 #[cfg(test)]
 mod limits_tests;
+pub(in crate::runtime::state) mod pending;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

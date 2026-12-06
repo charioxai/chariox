@@ -80,7 +80,11 @@ impl KernelRuntimeState {
             Some(agent) => self.arm_owner_wait(&wait, agent)?,
             None => None,
         };
-        let message = waiting_message(registration.as_ref().map(|(_, id)| id.as_str()));
+        let message = waiting_message(
+            &wait.card_id,
+            &wait.room,
+            registration.as_ref().map(|(_, id)| id.as_str()),
+        );
         let state = self.clone();
         let (room, card_id) = (wait.room.clone(), wait.card_id.clone());
         tokio::spawn(async move {
@@ -139,7 +143,7 @@ impl KernelRuntimeState {
                     && wake.detail["interaction_id"] == card_id
             })
             .map(|wake| wake.registration_id);
-        Some(waiting_message(registration.as_deref()))
+        Some(waiting_message(card_id, room, registration.as_deref()))
     }
 
     /// The wake the answer arrives on, when the agent has a running turn to own it.
@@ -235,12 +239,17 @@ fn expired(asked: std::time::Instant) -> OwnerAnswer {
     }
 }
 
-fn waiting_message(registration: Option<&str>) -> String {
+fn waiting_message(card_id: &str, room: &str, registration: Option<&str>) -> String {
     match registration {
         Some(registration) => format!(
-            "Waiting for the owner to answer the card in the Room. Keep working: the answer arrives in your inbox (registration {registration}); yield on it when you need it."
+            "Waiting for the owner to answer card {card_id} in the Room. Keep working: the answer arrives in your inbox (registration {registration}); yield on it when you need it."
         ),
-        None => "Waiting for the owner to answer the card in the Room. Ask again with the same request to read the answer.".into(),
+        None if room.is_empty() => format!(
+            "Waiting for the owner to approve this machine (card {card_id}). Ask again with the same request once the owner has answered."
+        ),
+        None => format!(
+            "Waiting for the owner to answer card {card_id} in the Room. Ask again with the same request to read the answer."
+        ),
     }
 }
 

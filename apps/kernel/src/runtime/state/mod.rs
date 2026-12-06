@@ -362,8 +362,8 @@ struct KernelRuntimeOwnedState {
     agent_auth_registrations: agent_auth::RegistrationClaims,
     /// Window timer proof of life: entry -> (armed revision, alerted revision).
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
-    /// The purpose an agent gave with its machine request, by the service request id, while the owner's card is open.
-    acquire_purposes: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// In-flight machine acquisition card tags, purposes, and anonymous-acquire deduplication.
+    pending_machine_acquires: Arc<machine_acquisition::pending::PendingAcquires>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -1385,7 +1385,7 @@ impl KernelRuntimeState {
                 sudo_turns: sudo_windows.store(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
-                acquire_purposes: Default::default(),
+                pending_machine_acquires: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),
