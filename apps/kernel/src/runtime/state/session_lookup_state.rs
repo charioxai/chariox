@@ -129,7 +129,10 @@ impl KernelRuntimeState {
             .list_sessions()
             .into_iter()
             .map(|mut session| {
-                session.set_agents(self.owned.agent_store.get_session_agents(session.id()));
+                let mut agents = self.owned.agent_store.get_session_agents(session.id());
+                self.owned
+                    .clear_focus_on_stopped_deadline_agents(session.id(), &mut agents);
+                session.set_agents(agents);
                 session
             })
             .collect()
@@ -206,6 +209,23 @@ impl KernelRuntimeState {
             let activity = self.agent_activity_status_for_session(&session);
             crate::runtime::projection::apply_runtime_activity_to_agents(&mut agents, &activity);
         }
+        self.owned
+            .clear_focus_on_stopped_deadline_agents(&request.session_id, &mut agents);
         LocalDaemonResponse::AgentsListed { agents }
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// Agents stopped by a kernel deadline never project as `Focused` in Room or agent listings.
+    pub(super) fn clear_focus_on_stopped_deadline_agents(
+        &self,
+        session_id: &str,
+        agents: &mut [crate::agent::AgentInstance],
+    ) {
+        crate::runtime::projection::clear_focus_on_stopped_deadline_agents(
+            &self.durable_state_store,
+            session_id,
+            agents,
+        );
     }
 }

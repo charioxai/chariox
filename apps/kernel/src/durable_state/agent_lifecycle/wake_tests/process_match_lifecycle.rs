@@ -502,6 +502,7 @@ fn retire_wakes_marks_accepted_process_match_so_unread_steer_expires() {
         room: "room".into(),
         agent: Some("agent".into()),
         now: 2_000,
+        deadline: false,
     });
     f.apply(Operation::Settle {
         room: "room".into(),

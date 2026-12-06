@@ -1298,6 +1298,7 @@ fn a03_teardown_retires_wakes_without_owner_authority() {
         room: "room".into(),
         agent: Some("agent".into()),
         now: 30,
+        deadline: false,
     });
     assert_eq!(retired.len(), 2);
     assert_eq!(f.wake("t1").state, "cancelled");
@@ -1375,6 +1376,7 @@ fn teardown_settles_inflight_deliveries(state: &str) {
                 room: "room".into(),
                 agent: agent.map(str::to_owned),
                 now: 2_000 + DELIVERY_TIMEOUT_MS,
+                deadline: false,
             });
         }
         f.apply(Operation::Sweep {
@@ -2772,6 +2774,7 @@ mod driver_sources {
             room: "room".into(),
             agent: Some("agent".into()),
             now: 30,
+            deadline: false,
         });
         assert_eq!(retired.len(), 2);
         assert_eq!(f.wake("t1").state, "cancelled");
@@ -2844,6 +2847,7 @@ mod driver_sources {
                     room: "room".into(),
                     agent: agent.map(str::to_owned),
                     now: 2_000 + DELIVERY_TIMEOUT_MS,
+                    deadline: false,
                 });
             }
             f.apply(Operation::Sweep {

@@ -7,11 +7,33 @@ impl KernelRuntimeOwnedState {
     /// Best-effort: a wake-ledger failure is reported but never blocks Room
     /// or agent teardown, and watched processes are stopped regardless.
     pub(super) fn cancel_owned_agent_wakes(&self, room: &str, agent: Option<&str>) {
+        let _ = self.retire_owned_agent_wakes(room, agent, false);
+    }
+
+    /// Kernel deadline stop: atomically cancels all unfinished tasks for `(room, agent)` with
+    /// the deadline reason and retires owned wakes/deliveries, still terminating watched
+    /// processes even if the ledger write fails.
+    pub(super) fn cancel_deadline_agent_wakes(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<(), DaemonError> {
+        self.retire_owned_agent_wakes(room, Some(agent), true)
+    }
+
+    fn retire_owned_agent_wakes(
+        &self,
+        room: &str,
+        agent: Option<&str>,
+        deadline: bool,
+    ) -> Result<(), DaemonError> {
         let store = &self.durable_state_store;
+        let mut retire_error = None;
         match store.agent_lifecycle(Operation::RetireWakes {
             room: room.into(),
             agent: agent.map(str::to_owned),
             now: crate::session::unix_epoch_ms(),
+            deadline,
         }) {
             // Timers are settled; a driver-held source is stopped physically
             // and settled once its driver has stopped it. Watched processes
@@ -50,6 +72,7 @@ impl KernelRuntimeOwnedState {
                     self.attachment_store.list_session_attachment_ids(room),
                     "Wake alert: armed wakes could not be retired from the durable ledger during teardown; watched processes are still stopped",
                 );
+                retire_error = Some(error);
             }
         }
         // Worker receipt sources share the same guarded supervisor and teardown.
@@ -71,6 +94,7 @@ impl KernelRuntimeOwnedState {
                 tracing::warn!(%error, "MP-09 A03: watched processes unavailable during teardown")
             }
         }
+        retire_error.map_or(Ok(()), Err)
     }
 }
 

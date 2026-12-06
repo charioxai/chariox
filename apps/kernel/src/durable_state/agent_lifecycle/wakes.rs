@@ -1324,9 +1324,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             save_wake(tx, &wake)?;
             Ok(Outcome::Wakes(vec![wake]))
         }
-        Operation::RetireWakes { room, agent, now } => {
+        Operation::RetireWakes {
+            room,
+            agent,
+            now,
+            deadline,
+        } => {
             let removed = |r: &str, a: &str| r == room && agent.as_deref().is_none_or(|x| x == a);
-            // The recipient is going away, so its tasks can never progress.
+            // The recipient is going away, or its time limit ended, so its tasks can never progress.
             for mut t in room_tasks(tx, &room, agent.as_deref())? {
                 if removed(&t.room_id, &t.agent_id) {
                     if matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled) {
@@ -1354,8 +1359,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         }
                         continue;
                     }
-                    super::supervision::cancel_intent(tx, &mut t, false)?;
-                    t.reason = "Room ended or agent removed".into();
+                    let reason = if deadline {
+                        super::supervision::CancelReason::Deadline
+                    } else {
+                        super::supervision::CancelReason::Owner
+                    };
+                    super::supervision::cancel_intent(tx, &mut t, reason)?;
+                    if !deadline {
+                        t.reason = "Room ended or agent removed".into();
+                    }
                     t.revision += 1;
                     save(tx, &t)?;
                 }
