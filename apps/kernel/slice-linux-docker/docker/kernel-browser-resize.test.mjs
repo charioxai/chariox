@@ -2,6 +2,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {resizeBrowserPage} from './kernel-browser-resize.mjs';
 import {KernelBrowserHost} from './kernel-browser-host.mjs';
+import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 const command={op:'resize',tab_id:'t',generation:1,width:900,height:600};
 function fixture(){
  const calls=[],tab={tab_id:'t',target_id:'T'},old={width:1280,height:800},bounds={width:1280,height:888,windowState:'normal'};
@@ -138,4 +139,147 @@ for(const resized of [false,true])test('MP-08/MP-10 headless resize measures the
  const host={start:async()=>{},generation:1,protection:{unknown:false},streams:new Map(),target:async()=>tab,displayTarget:async()=>tab,appForInput:()=>null,tabs:new Map([['new',tab]]),displays:new Map(),windowLayout:resized?{width:506,height:622}:null,pageSize:()=>({width:1280,height:800}),browser:{resolvePageTarget:async()=>({connection,sessionId:'s'})},chromium:{desktop:{binding:()=>null}},chromeWindows:{retire:()=>{}},closeCompositors:async()=>{},setLayout:async(t,owner,size)=>layouts.push(size),stateSignal:{notify(){}},rebindWindows:async()=>{}};
  assert.deepEqual(await KernelBrowserHost.prototype.requestNow.call(host,{op:'resize',tab_id:'new',generation:1,width:900,height:600}),{width:900,height:600});
  assert.equal(bounds.width,900);assert.equal(bounds.height,687);assert.deepEqual(layouts,[{width:900,height:600}]);
+});
+
+for(const scale of [1,2])test(`row 634: transient native window lease retirement during measure retries cleanly at DPR ${scale}`,async()=>{
+ const {host,tab,calls}=fixture();
+ let resolves=0,reads=0;
+ host.chromeWindows.resolve=async()=>{
+  resolves++;
+  if(resolves===1)throw Error('MP-11: native window inventory lease');
+ };
+ host.chromeWindows.current=()=>{
+  reads++;
+  if(reads===1)throw new UserDomainRefusal('stale_reference');
+  return {tabbed:{scale,page_rect:{width:1280*scale,height:800*scale}}};
+ };
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert.equal(resolves,3,'retried after inventory lease error and stale current()');
+ assert.equal(reads,2);
+ assert.deepEqual(calls.find(call=>Array.isArray(call)&&call[0]==='Browser.setWindowBounds'),['Browser.setWindowBounds',{windowId:7,bounds:{width:900,height:688}}]);
+ assert.deepEqual(host.resizeSettled,{width:900,height:600});
+});
+
+test('row 634: transient native window lease retirement during rebindWindows retries and settles resizeSettled',async()=>{
+ const {host,tab}=fixture();
+ let rebinds=0;
+ host.rebindWindows=async()=>{
+  rebinds++;
+  if(rebinds===1)throw Error('MP-11: native window inventory lease');
+  if(rebinds===2)throw new UserDomainRefusal('stale_reference');
+ };
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert.equal(rebinds,3);
+ assert.deepEqual(host.resizeSettled,{width:900,height:600});
+});
+
+test('row 634: rebindWindows retries when real chromeWindows.bound has not settled yet after setWindowBounds',async()=>{
+ const {host,tab}=fixture();
+ host.chromeWindows.bound=null;
+ let rebinds=0;
+ host.rebindWindows=async()=>{
+  rebinds++;
+  if(rebinds>=2)host.chromeWindows.bound={tabbed:{isCurrent:()=>true}};
+ };
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert.equal(rebinds,2);
+ assert.deepEqual(host.resizeSettled,{width:900,height:600});
+});
+
+for(const failure of [
+ ['inventory_lease',()=>Error('MP-11: native window inventory lease')],
+ ['stale_reference',()=>new UserDomainRefusal('stale_reference')],
+])test(`row 634: persistent ${failure[0]} in measure reports a plain actionable refusal through host.handle`,async()=>{
+ const {host,tab,calls}=fixture();
+ let attempts=0;
+ const marks=[];
+ host.chromeWindows.resolve=async()=>{attempts++;throw failure[1]();};
+ Object.assign(host,{
+  timing:label=>marks.push(label),
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async(params,{signal})=>resizeBrowserPage(host,tab,params,signal),
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:634,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert.match(reply.error.message,/native window lease retired/i);
+ assert.match(reply.error.message,/refresh the browser view/i);
+ assert(!reply.error.message.includes('MP-11:'),reply.error.message);
+ assert(!reply.error.message.includes('User-domain request refused'),reply.error.message);
+ assert(!reply.error.message.includes('MD-2: host browser operation failed'),reply.error.message);
+ assert.equal(attempts,4,'initial attempt plus bounded retries');
+ assert(!calls.some(call=>Array.isArray(call)&&call[0]==='Browser.setWindowBounds'),'no native resize mutation after failed measure');
+ assert(marks.some(mark=>mark.includes('native_window_inventory_retired')),`expected retired inventory diagnostic in ${JSON.stringify(marks)}`);
+});
+
+test('row 634: persistent lease retirement in rebindWindows reports a plain refusal and leaves resizeSettled unset',async()=>{
+ const {host,tab}=fixture();
+ let rebinds=0;
+ host.rebindWindows=async()=>{rebinds++;throw Error('MP-11: native window inventory lease');};
+ Object.assign(host,{
+  timing:()=>{},
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async(params,{signal})=>resizeBrowserPage(host,tab,params,signal),
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:635,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert.match(reply.error.message,/native window lease retired/i);
+ assert(!reply.error.message.includes('MP-11:'),reply.error.message);
+ assert(!reply.error.message.includes('MD-2: host browser operation failed'),reply.error.message);
+ assert.equal(rebinds,4);
+ assert.equal(host.resizeSettled,undefined);
+});
+
+test('row 634: cancellation and generation retirement abort lease retries immediately',async()=>{
+ {
+  const {host,tab}=fixture(),abort=new AbortController();
+  let attempts=0;
+  host.chromeWindows.resolve=async()=>{attempts++;abort.abort();throw Error('MP-11: native window inventory lease');};
+  await assert.rejects(resizeBrowserPage(host,tab,command,abort.signal),error=>error?.code==='browser_action_cancelled');
+  assert.equal(attempts,1);
+ }
+ {
+  const {host,tab}=fixture();
+  let attempts=0;
+  host.chromeWindows.resolve=async()=>{attempts++;host.generation=2;throw Error('MP-11: native window inventory lease');};
+  await assert.rejects(resizeBrowserPage(host,tab,command),/target retired/);
+  assert.equal(attempts,1);
+ }
+});
+
+test('row 634: tall resize after transient lease retirement updates layout for y > 800 clicks',async()=>{
+ const {host,tab}=fixture();
+ let resolves=0;
+ host.chromeWindows.resolve=async()=>{if(++resolves===1)throw Error('MP-11: native window inventory lease');};
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1280,height:1040}),{width:1280,height:1040});
+ assert.deepEqual(host.pageSize(tab.tab_id),{width:1280,height:1040});
+ const {inputHostTab}=await import('./kernel-browser-input.mjs');
+ const sent=[];
+ const cdp={send:async(method,params)=>{sent.push([method,params]);if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'d'}}};return {};}};
+ const browser={resolvePageTarget:async()=>({connection:cdp,sessionId:'s'}),resolveInputTarget:async()=>({connection:cdp,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+ await inputHostTab(browser,{...tab,document_id:'d'},{kind:'click',x:120,y:950},{viewport:{css_width:host.pageSize(tab.tab_id).width,css_height:host.pageSize(tab.tab_id).height}});
+ const press=sent.find(([m,p])=>m==='Input.dispatchMouseEvent'&&p.type==='mousePressed');
+ assert(press,'click at y=950 (> 800) dispatched cleanly');
+ assert.deepEqual([press[1].x,press[1].y],[120,950]);
+});
+
+test('row 634: spoofed plain Error cannot impersonate ResizeRefusal through host.handle',async()=>{
+ const {host}=fixture();
+ Object.assign(host,{
+  timing:()=>{},
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async()=>{throw Error('spoofed private-canary');},
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:636,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert(!reply.error.message.includes('private-canary'),reply.error.message);
+ assert.match(reply.error.message,/MD-2: host browser operation failed/);
 });

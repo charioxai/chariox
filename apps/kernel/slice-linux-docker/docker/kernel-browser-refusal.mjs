@@ -58,3 +58,22 @@ export class AgentToolRefusal extends Error {
     this.reason = reason;
   }
 }
+// MP-08/MP-10/MP-11: fixed, actionable resize refusals. Never carry exception text, URLs or private paths.
+const resizeReasons = new Map([
+  ['viewport_bounds', 'browser resize needs a viewport between 320x200 and 3840 per side (3840x2400 in area); adjust the browser area'],
+  ['even_dimensions', 'browser resize needs even width and height for video; round down to an even viewport size'],
+  ['target_retired', 'browser resize target retired; refresh the browser view and try again'],
+  ['window_not_normal', 'restore the browser window before resizing'],
+  ['geometry_unavailable', 'browser window geometry unavailable; refresh the browser view and resize again'],
+  ['window_lease_retired', 'browser resize unavailable because the native window lease retired; refresh the browser view and resize again'],
+]);
+export class ResizeRefusal extends Error {
+  constructor(reason, cause) {
+    const text = resizeReasons.get(reason);
+    if (!text) throw new TypeError('Unknown resize refusal');
+    super(text);
+    this.code = 'kernel_browser_failed';
+    this.reason = reason;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
