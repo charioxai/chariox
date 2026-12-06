@@ -378,7 +378,7 @@ export class KernelBrowserHost {
         const defer = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
         if (defer) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-") && tab.opener_tab_id !== tab.tab_id) {
-          this.restoredOpeners.set(tab.tab_id, { openerTabId: tab.opener_tab_id, url, loaded: false, generation: this.generation });
+          this.restoredOpeners.set(tab.tab_id, { openerTabId: tab.opener_tab_id, generation: this.generation });
         }
         await this.createTab(defer ? "about:blank" : url, tab.tab_id, {
           signal,
@@ -890,13 +890,7 @@ export class KernelBrowserHost {
     for (const [id, entry] of [...this.restoredOpeners]) {
       const tab = this.tabs.get(id);
       const savedOpenerId = typeof entry === "string" ? entry : entry?.openerTabId;
-      if (!tab || (savedOpenerId && openersWithLivePopup.has(savedOpenerId))) { this.restoredOpeners.delete(id); continue; }
-      if (typeof entry === "object" && entry !== null && typeof entry.url === "string") {
-        const currentUrl = typeof tab.url === "string" ? tab.url : "";
-        const matchesRestored = currentUrl === entry.url || restorationUrl(currentUrl) === entry.url;
-        if (matchesRestored) entry.loaded = true;
-        else if (entry.loaded || (currentUrl && currentUrl !== "about:blank")) this.restoredOpeners.delete(id);
-      }
+      if (!tab || (savedOpenerId && openersWithLivePopup.has(savedOpenerId))) this.restoredOpeners.delete(id);
     }
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);

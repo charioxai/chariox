@@ -1008,7 +1008,7 @@ test('691 rebindCardRegion validates command guards before checking popupOpenerL
   host.tabs.set(popup.tab_id, popup);
   host.target = async command => {
     const found = host.tabs.get(command.tab_id);
-    return found ? { ...found, document_id: state.document_id } : undefined;
+    return found ? { ...found } : undefined;
   };
   host.restoredOpeners.set('popup', { openerTabId: 'opener', url: popup.url, loaded: true, generation: 1 });
 

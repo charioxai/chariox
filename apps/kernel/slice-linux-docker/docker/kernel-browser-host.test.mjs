@@ -4740,7 +4740,7 @@ test('row 691: cold restart marks restored OAuth popup as interrupted (opener lo
   assert.equal(freshPopup.popup_interrupted_reason, undefined, 'fresh popup is not marked interrupted');
 }));
 
-test('row 691: navigating a restored popup tab (explicit or native URL change) or opening a fresh popup clears opener_lost_on_restart', () => using(async ({ host, pages }) => {
+test('row 691: explicit navigate or fresh popup clears opener_lost_on_restart while passive OAuth redirects preserve it', () => using(async ({ host, pages }) => {
   const coldRestart = async () => {
     await host.save();
     await host.stop({ recovering: true });
@@ -4769,24 +4769,28 @@ test('row 691: navigating a restored popup tab (explicit or native URL change) o
   assert.equal(reusedSnap.opener_lost_on_restart, undefined);
   assert.equal(reusedSnap.popup_interrupted_reason, undefined);
 
-  // Native/address-bar URL change detected by reconcile clears opener_lost_on_restart.
-  pages.set('oauth-popup-native', { url: 'https://accounts.google.com/o/oauth2/auth?native=1', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  // Passive OAuth redirects (same-origin and cross-origin SSO/callback chains) after cold restart MUST preserve restoredOpeners.
+  pages.set('oauth-popup-redirect', { url: 'https://accounts.google.com/o/oauth2/auth?redirect=1', opener_target_id: host.tabs.get(opened.tab_id).target_id });
   const liveState2 = await host.request({ op: 'state' });
-  const livePopup2 = liveState2.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?native=1');
+  const livePopup2 = liveState2.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?redirect=1');
   assert.ok(livePopup2);
-  pages.delete('oauth-popup-native');
+  pages.delete('oauth-popup-redirect');
   const afterRestart2 = await coldRestart();
   const restoredPopup2 = afterRestart2.tabs.find(tab => tab.tab_id === livePopup2.tab_id);
   assert.equal(restoredPopup2?.opener_lost_on_restart, true);
 
-  const nativeTarget = host.tabs.get(restoredPopup2.tab_id).target_id;
-  pages.set(nativeTarget, { ...pages.get(nativeTarget), url: 'https://example.com/native-address-bar' });
-  const afterNativeNav = await host.request({ op: 'state' });
-  const nativeNavTab = afterNativeNav.tabs.find(tab => tab.tab_id === restoredPopup2.tab_id);
-  assert.equal(nativeNavTab?.opener_lost_on_restart, undefined, 'native URL change clears opener_lost_on_restart');
-  assert.equal(nativeNavTab?.popup_interrupted_reason, undefined);
-  assert.equal(nativeNavTab?.opener_tab_id, undefined);
-  assert.equal(host.restoredOpeners.has(restoredPopup2.tab_id), false);
+  const redirectTarget = host.tabs.get(restoredPopup2.tab_id).target_id;
+  pages.set(redirectTarget, { ...pages.get(redirectTarget), url: 'https://accounts.google.com/v3/signin/identifier?flowName=GlifWebSignIn' });
+  const afterSameOriginRedirect = await host.request({ op: 'state' });
+  const redirectedTab1 = afterSameOriginRedirect.tabs.find(tab => tab.tab_id === restoredPopup2.tab_id);
+  assert.equal(redirectedTab1?.opener_lost_on_restart, true, 'same-origin OAuth redirect preserves opener_lost_on_restart');
+  assert.equal(host.restoredOpeners.has(restoredPopup2.tab_id), true);
+
+  pages.set(redirectTarget, { ...pages.get(redirectTarget), url: 'https://sso.corp.example/login/callback?code=abc' });
+  const afterCrossOriginRedirect = await host.request({ op: 'state' });
+  const redirectedTab2 = afterCrossOriginRedirect.tabs.find(tab => tab.tab_id === restoredPopup2.tab_id);
+  assert.equal(redirectedTab2?.opener_lost_on_restart, true, 'cross-origin OAuth redirect preserves opener_lost_on_restart');
+  assert.ok(host.interruptedPopupForOpener(opened.tab_id), 'opener interruption survives OAuth redirect until explicit navigate or fresh popup');
 
   // Opening a fresh popup from the same opener clears stale restoredOpeners even while the old popup stays open.
   pages.set('oauth-popup-fresh', { url: 'https://accounts.google.com/o/oauth2/auth?stale=1', opener_target_id: host.tabs.get(opened.tab_id).target_id });
