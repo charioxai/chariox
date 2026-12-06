@@ -1011,3 +1011,434 @@ async fn overlapping_list_takes_over_when_in_flight_ask_is_dropped() {
         "second list missed the hold after takeover: {listed:?}"
     );
 }
+
+/// Helper for multi-placement overlapping-list tests: places `silent_count` silent launches plus a
+/// fast responsive launch (`delay: 0`) and a slower responsive launch (`delay: slow_delay`), and
+/// waits until every launch is held by its other kernel.
+async fn placed_siblings_with_silent_peers(
+    first: &RoomExecService,
+    home: &Path,
+    away: &Path,
+    silent_count: usize,
+    slow_delay: Duration,
+) -> (
+    String,
+    Arc<Counted>,
+    String,
+    Arc<Counted>,
+    Vec<Arc<Counted>>,
+) {
+    let mut ids = (0..silent_count + 2)
+        .map(|_| open_held(first, home, "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(first, id).await;
+    }
+    ids.sort();
+    let slow_id = ids.pop().unwrap();
+    let fast_id = ids.pop().unwrap();
+    let mut silent_targets = Vec::new();
+    for silent_id in &ids {
+        let target = Arc::new(Counted {
+            inner: Arc::new(SecondKernel {
+                service: limited(0, u64::MAX / 2),
+                cwd: away.to_path_buf(),
+                refuse: false,
+                silent: true,
+            }),
+            asks: Default::default(),
+            delay: Duration::ZERO,
+        });
+        first
+            .place("room", silent_id, "kernel-a", target.clone())
+            .unwrap();
+        silent_targets.push(target);
+    }
+    let fast_target = Arc::new(Counted {
+        inner: Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.to_path_buf(),
+            refuse: false,
+            silent: false,
+        }),
+        asks: Default::default(),
+        delay: Duration::ZERO,
+    });
+    first
+        .place("room", &fast_id, "kernel-a", fast_target.clone())
+        .unwrap();
+    let slow_target = Arc::new(Counted {
+        inner: Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.to_path_buf(),
+            refuse: false,
+            silent: false,
+        }),
+        asks: Default::default(),
+        delay: slow_delay,
+    });
+    first
+        .place("room", &slow_id, "kernel-a", slow_target.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fast_target
+            .inner
+            .service
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || !slow_target
+                .inner
+                .service
+                .list("room")
+                .iter()
+                .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || silent_targets.iter().any(|target| {
+                !target
+                    .inner
+                    .service
+                    .list("room")
+                    .iter()
+                    .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            })
+            || first
+                .list("room")
+                .iter()
+                .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is held by its other kernel");
+    (fast_id, fast_target, slow_id, slow_target, silent_targets)
+}
+
+/// Row 842 (r1 P2): when both a fast (20 ms) and a slower (250 ms) responsive placement are in
+/// flight alongside silent peers, an overlapping list does not drop the slower responsive sibling
+/// on the first fast answer, and still finishes well before the silent peers' 5 s probe timeout.
+#[tokio::test]
+async fn overlapping_list_captures_slower_in_flight_sibling_when_both_are_in_flight() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let (fast_id, fast_target, slow_id, slow_target, silent_targets) =
+        placed_siblings_with_silent_peers(
+            &first,
+            home.path(),
+            away.path(),
+            PLACED_STATE_ASKS - 2,
+            Duration::from_millis(250),
+        )
+        .await;
+
+    let bg_service = first.clone();
+    let slow_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fast_target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+            || slow_target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+            || silent_targets
+                .iter()
+                .any(|target| target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first list started all probes");
+
+    let second = tokio::time::timeout(Duration::from_millis(1500), first.list_with_placed("room"))
+        .await
+        .expect("second list returned well before silent peers' timeout");
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == fast_id && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list missed fast sibling: {second:?}"
+    );
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == slow_id && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list dropped slower in-flight sibling: {second:?}"
+    );
+    assert_eq!(
+        fast_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "shared fast sibling's in-flight ask"
+    );
+    assert_eq!(
+        slow_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "shared slower sibling's in-flight ask"
+    );
+
+    slow_list.abort();
+    let _ = slow_list.await;
+}
+
+/// Row 842 (r1 P2): when a first list already finished probing a fast sibling while still probing
+/// a slower sibling (250 ms) and silent peers, an overlapping list probes the free fast sibling
+/// AND still waits within a bounded grace window to capture the slower in-flight sibling without
+/// waiting 5 s on the silent peers.
+#[tokio::test]
+async fn overlapping_list_captures_in_flight_sibling_after_probing_free_fast_launch() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let (fast_id, fast_target, slow_id, slow_target, silent_targets) =
+        placed_siblings_with_silent_peers(
+            &first,
+            home.path(),
+            away.path(),
+            PLACED_STATE_ASKS - 2,
+            Duration::from_millis(250),
+        )
+        .await;
+    let fast_placed = first.inner.records.lock().unwrap()[&fast_id]
+        .place
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .clone();
+    let slow_placed = first.inner.records.lock().unwrap()[&slow_id]
+        .place
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .clone();
+
+    let bg_service = first.clone();
+    let slow_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fast_placed.last_seen_there().is_none()
+            || slow_target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+            || silent_targets
+                .iter()
+                .any(|target| target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first list finished fast probe while slow and silent probes remain in flight");
+    assert!(
+        slow_placed.last_seen_there().is_none(),
+        "slower sibling should still be in flight when second list starts"
+    );
+
+    let second = tokio::time::timeout(Duration::from_millis(1500), first.list_with_placed("room"))
+        .await
+        .expect("second list returned well before silent peers' timeout");
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == fast_id && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list missed free fast sibling: {second:?}"
+    );
+    assert!(
+        second.iter().any(|exec| {
+            exec.exec_id == slow_id && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "second list skipped waiting for slower in-flight sibling after probing free fast launch: {second:?}"
+    );
+    assert_eq!(
+        fast_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "second list probed the already-free fast sibling"
+    );
+    assert_eq!(
+        slow_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second list shared the slower sibling's in-flight ask"
+    );
+
+    slow_list.abort();
+    let _ = slow_list.await;
+}
+
+/// Row 842 (r1 P2): with zero silent peers, an overlapping list captures both fast (20 ms) and
+/// slower (250 ms) in-flight siblings and returns as soon as the slower sibling answers (without
+/// waiting out the grace window).
+#[tokio::test]
+async fn overlapping_list_captures_both_responsive_siblings_without_silent_peers() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let (fast_id, fast_target, slow_id, slow_target, _) = placed_siblings_with_silent_peers(
+        &first,
+        home.path(),
+        away.path(),
+        0,
+        Duration::from_millis(250),
+    )
+    .await;
+
+    let bg_service = first.clone();
+    let first_list = tokio::spawn(async move { bg_service.list_with_placed("room").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fast_target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+            || slow_target.asks.load(std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first list started both probes");
+
+    let started = std::time::Instant::now();
+    let second = tokio::time::timeout(Duration::from_millis(1000), first.list_with_placed("room"))
+        .await
+        .expect("second list returned promptly");
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "second list waited longer than needed after all in-flight asks ended: {:?}",
+        started.elapsed()
+    );
+    for id in [&fast_id, &slow_id] {
+        assert!(
+            second
+                .iter()
+                .any(|exec| &exec.exec_id == id && matches!(exec.state, ExecState::Queued { .. })),
+            "second list missed sibling {id}: {second:?}"
+        );
+    }
+    assert_eq!(
+        fast_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        slow_target.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let _ = first_list.await;
+}
+
+/// Row 842 (r1 P3): dropping a `try_ask` future at/past its deadline after a substantial probe
+/// budget records `AskEnd::Settled` rather than `AskEnd::Interrupted`, so a waiting list does not
+/// immediately retry the silent target. Dropping before `deadline` or with an insufficient budget
+/// still records `AskEnd::Interrupted` so a waiting list takes over.
+#[tokio::test]
+async fn in_flight_guard_dropped_at_deadline_records_settled_when_budget_was_substantial() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let id = open_held(&first, home.path(), "true", None);
+    queued(&first, &id).await;
+    let silent = Arc::new(Counted {
+        inner: Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: true,
+        }),
+        asks: Default::default(),
+        delay: Duration::ZERO,
+    });
+    first
+        .place("room", &id, "kernel-a", silent.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while first.list("room")[0].state != ExecState::Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("placed launch taken by target");
+    let placed = first.inner.records.lock().unwrap()[&id]
+        .place
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .clone();
+
+    tokio::time::pause();
+
+    // Case 1: substantial budget (full PLACED_STATE_WAIT), dropped AT deadline without polling
+    // its inner timeout error branch -> must record Settled so the waiting list does NOT retry.
+    let listed_at = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
+    let mut ask = Box::pin(placed.try_ask(listed_at, deadline));
+    tokio::select! {
+        biased;
+        _ = &mut ask => panic!("silent probe must not complete before deadline"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(silent.asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Start a waiting list slightly later so its own deadline extends past `deadline`.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let waiting_service = first.clone();
+    let waiting_list = tokio::spawn(async move { waiting_service.list_with_placed("room").await });
+    tokio::time::advance(Duration::from_millis(10)).await;
+
+    // Advance right to `deadline` and drop `ask` without polling it again.
+    tokio::time::advance(PLACED_STATE_WAIT - Duration::from_millis(110)).await;
+    drop(ask);
+
+    let listed = tokio::time::timeout(Duration::from_millis(200), waiting_list)
+        .await
+        .expect("waiting list completed")
+        .unwrap();
+    assert_eq!(listed[0].state, ExecState::Starting);
+    assert_eq!(
+        silent.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "settled ask dropped at deadline must not trigger an immediate retry"
+    );
+
+    // Case 2: insufficient budget (< PLACED_STATE_WAIT / 2), dropped at deadline -> must record
+    // Interrupted so a waiting list takes over and probes the target.
+    let short_budget = PLACED_STATE_WAIT / 4;
+    let short_listed_at = std::time::Instant::now();
+    let short_deadline = tokio::time::Instant::now() + short_budget;
+    let mut short_ask = Box::pin(placed.try_ask(short_listed_at, short_deadline));
+    tokio::select! {
+        biased;
+        _ = &mut short_ask => panic!("silent probe must not complete before short deadline"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(silent.asks.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let waiting_service = first.clone();
+    let retrying_list = tokio::spawn(async move { waiting_service.list_with_placed("room").await });
+    tokio::time::advance(Duration::from_millis(10)).await;
+
+    tokio::time::advance(short_budget - Duration::from_millis(60)).await;
+    drop(short_ask);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(
+        silent.asks.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "insufficient-budget ask dropped at deadline must stay Interrupted and allow takeover"
+    );
+    retrying_list.abort();
+    let _ = retrying_list.await;
+
+    // Case 3: substantial budget, genuinely cancelled BEFORE deadline -> must record Interrupted
+    // so a waiting list takes over.
+    let cancel_listed_at = std::time::Instant::now();
+    let cancel_deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
+    let mut cancel_ask = Box::pin(placed.try_ask(cancel_listed_at, cancel_deadline));
+    tokio::select! {
+        biased;
+        _ = &mut cancel_ask => panic!("silent probe must not complete before cancel"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(silent.asks.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    let waiting_service = first.clone();
+    let takeover_list = tokio::spawn(async move { waiting_service.list_with_placed("room").await });
+    tokio::time::advance(Duration::from_millis(500)).await;
+    drop(cancel_ask);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(
+        silent.asks.load(std::sync::atomic::Ordering::SeqCst),
+        5,
+        "ask cancelled before deadline must stay Interrupted and allow takeover"
+    );
+    takeover_list.abort();
+    let _ = takeover_list.await;
+}

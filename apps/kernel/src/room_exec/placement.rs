@@ -85,7 +85,8 @@ pub(super) enum AskOutcome {
     Answered,
     /// This launch did not yield a usable answer within this list's attempt.
     Unresolved,
-    /// Another list is currently asking this launch; join only while this list has no answer yet.
+    /// Another list is currently asking this launch; join until it finishes or the list's wait
+    /// bound expires.
     InFlight(InFlightAsk),
 }
 
@@ -105,47 +106,62 @@ enum InFlightResult {
 
 type InFlightFuture = Pin<Box<dyn Future<Output = InFlightResult> + Send>>;
 
-/// Waits on other lists' in-flight asks only until the first usable answer arrives, all joined
-/// asks finish, or `deadline` expires. Interrupted asks are retried up to `max_asks` at a time.
-pub(super) async fn wait_for_first_usable(
+/// Waits on other lists' in-flight asks until all joined asks finish or the list's wait bound
+/// expires. Once this list has at least one usable answer (`already_answered` or a joined
+/// `Answered`), remaining in-flight asks get a bounded `PLACED_IN_FLIGHT_GRACE` window (clamped
+/// to `deadline`) so slower responsive siblings are captured without blocking for the full
+/// `PLACED_STATE_WAIT` on silent peers. Interrupted asks are retried up to `max_asks` at a time.
+pub(super) async fn wait_for_in_flight(
     in_flight: Vec<InFlightAsk>,
     listed_at: Instant,
     deadline: tokio::time::Instant,
+    already_answered: bool,
     max_asks: usize,
 ) {
-    if in_flight.is_empty() || tokio::time::Instant::now() >= deadline {
+    let now = tokio::time::Instant::now();
+    if in_flight.is_empty() || now >= deadline {
         return;
     }
+    let mut answered = already_answered;
+    let mut wait_deadline = if already_answered {
+        deadline.min(now + super::PLACED_IN_FLIGHT_GRACE)
+    } else {
+        deadline
+    };
     let permits = Arc::new(Semaphore::new(max_asks));
     let mut waiting: FuturesUnordered<InFlightFuture> = in_flight
         .into_iter()
         .map(|ask| Box::pin(ask.wait_for_end(listed_at)) as InFlightFuture)
         .collect();
-    let _ = tokio::time::timeout_at(deadline, async {
-        while let Some(result) = waiting.next().await {
-            match result {
-                InFlightResult::Answered => break,
-                InFlightResult::Done => {}
-                InFlightResult::Retry(placed) => {
-                    let permits = Arc::clone(&permits);
-                    waiting.push(Box::pin(async move {
-                        let Ok(permit) = permits.acquire_owned().await else {
-                            return InFlightResult::Done;
-                        };
-                        match placed.try_ask(listed_at, deadline).await {
-                            AskOutcome::Answered => InFlightResult::Answered,
-                            AskOutcome::Unresolved => InFlightResult::Done,
-                            AskOutcome::InFlight(ask) => {
-                                drop(permit);
-                                ask.wait_for_end(listed_at).await
-                            }
-                        }
-                    }));
+    while let Ok(Some(result)) = tokio::time::timeout_at(wait_deadline, waiting.next()).await {
+        match result {
+            InFlightResult::Answered => {
+                if !answered {
+                    answered = true;
+                    wait_deadline = wait_deadline
+                        .min(tokio::time::Instant::now() + super::PLACED_IN_FLIGHT_GRACE);
                 }
             }
+            InFlightResult::Done => {}
+            InFlightResult::Retry(placed) => {
+                let permits = Arc::clone(&permits);
+                let retry_deadline = wait_deadline;
+                waiting.push(Box::pin(async move {
+                    let Ok(permit) = permits.acquire_owned().await else {
+                        return InFlightResult::Done;
+                    };
+                    match placed.try_ask(listed_at, retry_deadline).await {
+                        AskOutcome::Answered => InFlightResult::Answered,
+                        AskOutcome::Unresolved => InFlightResult::Done,
+                        AskOutcome::InFlight(ask) => {
+                            drop(permit);
+                            ask.wait_for_end(listed_at).await
+                        }
+                    }
+                }));
+            }
         }
-    })
-    .await;
+    }
 }
 
 fn is_usable_state(state: &Option<ExecState>) -> bool {
@@ -157,10 +173,26 @@ fn is_usable_state(state: &Option<ExecState>) -> bool {
 
 struct InFlightGuard<'a> {
     placed: &'a Placed,
+    deadline: tokio::time::Instant,
+    ask_budget: Duration,
     finished: bool,
 }
 
 impl<'a> InFlightGuard<'a> {
+    fn new(placed: &'a Placed, deadline: tokio::time::Instant) -> Self {
+        let ask_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        Self {
+            placed,
+            deadline,
+            ask_budget,
+            finished: false,
+        }
+    }
+
+    fn timeout_is_settled(&self) -> bool {
+        self.ask_budget >= super::PLACED_STATE_WAIT / 2
+    }
+
     fn finish(mut self, settled: bool, answer: Option<Option<ExecState>>) -> bool {
         self.finished = true;
         let mut state = self.placed.state.lock().expect("placed launch poisoned");
@@ -187,9 +219,14 @@ impl Drop for InFlightGuard<'_> {
         if self.finished {
             return;
         }
+        let settled = tokio::time::Instant::now() >= self.deadline && self.timeout_is_settled();
         let mut state = self.placed.state.lock().expect("placed launch poisoned");
         state.in_flight = false;
-        state.last_end = Some(AskEnd::Interrupted);
+        state.last_end = Some(if settled {
+            AskEnd::Settled(Instant::now())
+        } else {
+            AskEnd::Interrupted
+        });
         self.placed.ask_events.send_modify(|rev| *rev += 1);
     }
 }
@@ -277,11 +314,7 @@ impl Placed {
             state.asked_at = Some(Instant::now());
             remote_id
         };
-        let guard = InFlightGuard {
-            placed: self,
-            finished: false,
-        };
-        let ask_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let guard = InFlightGuard::new(self, deadline);
         match tokio::time::timeout_at(deadline, self.target.state(remote_id)).await {
             Ok(Ok(there)) => {
                 if guard.finish(true, Some(there)) {
@@ -297,7 +330,7 @@ impl Placed {
             Err(_) => {
                 // Only mark a timeout settled when this ask gave the target a substantial probe
                 // window; a probe cut short by a nearly-spent list deadline may still be retried.
-                let settled = ask_budget >= super::PLACED_STATE_WAIT / 2;
+                let settled = guard.timeout_is_settled();
                 guard.finish(settled, None);
                 AskOutcome::Unresolved
             }

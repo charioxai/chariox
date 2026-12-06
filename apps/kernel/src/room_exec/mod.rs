@@ -75,6 +75,9 @@ pub enum CommandExit {
 
 /// How long a list waits for the other kernels to say how they hold the launches placed there.
 const PLACED_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounded grace window after a list has a usable answer to still catch slower responsive siblings
+/// already in flight without waiting a full `PLACED_STATE_WAIT` on silent peers.
+const PLACED_IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// How many other kernels one list asks at a time.
 const PLACED_STATE_ASKS: usize = 8;
 
@@ -621,8 +624,9 @@ impl RoomExecService {
     /// answer yet, or still starting there), it reads as starting, never as running. One list asks
     /// the other kernels within one bound, at most a few at a time, the launches asked least
     /// recently first; a launch is asked by one list at a time, a list asks free launches without
-    /// blocking on another list's slow asks, waits on other lists' in-flight asks only until the
-    /// first usable answer (never past its own bound), and every answer stays with its launch.
+    /// blocking on another list's slow asks, gives remaining in-flight asks a bounded grace window
+    /// after the first usable answer (never past its own bound), and every answer stays with its
+    /// launch.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
         use futures_util::StreamExt as _;
         use placement::AskOutcome;
@@ -666,10 +670,14 @@ impl RoomExecService {
                 AskOutcome::InFlight(ask) => in_flight.push(ask),
             }
         }
-        if !got_answer {
-            placement::wait_for_first_usable(in_flight, listed_at, deadline, PLACED_STATE_ASKS)
-                .await;
-        }
+        placement::wait_for_in_flight(
+            in_flight,
+            listed_at,
+            deadline,
+            got_answer,
+            PLACED_STATE_ASKS,
+        )
+        .await;
         for (_, row, placed) in unconfirmed {
             match placed.last_seen_there() {
                 Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
