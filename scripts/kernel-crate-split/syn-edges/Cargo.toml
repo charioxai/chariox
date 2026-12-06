@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "chariox-kernel-crate-split-edges"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+proc-macro2 = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+syn = { version = "2.0", features = ["full", "visit"] }
