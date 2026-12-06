@@ -116,10 +116,28 @@ fn meta_commands() -> impl Iterator<Item = &'static MetaCommandDoc> {
 const MAX_SEARCH_RESULTS: usize = 5;
 
 pub(crate) fn search_commands(args: MetaCommandSearchArgs) -> Vec<serde_json::Value> {
+    let exact_query = args
+        .query
+        .as_deref()
+        .map(normalized_exact_query)
+        .filter(|query| !query.is_empty());
     let terms = args.query.as_deref().map(search_terms).unwrap_or_default();
-    let mut matches = filtered_commands(args.tag, args.scope, args.mutates, args.policy)
-        .filter_map(|command| score_command(command, &terms).map(|score| (command, score)))
-        .collect::<Vec<_>>();
+    let filtered =
+        filtered_commands(args.tag, args.scope, args.mutates, args.policy).collect::<Vec<_>>();
+    let mut matches = if let Some(exact) = exact_query
+        .as_deref()
+        .and_then(|query| exact_command_matches(&filtered, query))
+    {
+        exact
+            .into_iter()
+            .map(|command| (command, score_command(command, &terms).unwrap_or(100)))
+            .collect::<Vec<_>>()
+    } else {
+        filtered
+            .into_iter()
+            .filter_map(|command| score_command(command, &terms).map(|score| (command, score)))
+            .collect::<Vec<_>>()
+    };
     if !terms.is_empty() {
         matches.sort_by(|(left, left_score), (right, right_score)| {
             right_score
@@ -145,6 +163,55 @@ pub(crate) fn search_commands(args: MetaCommandSearchArgs) -> Vec<serde_json::Va
             })
         })
         .collect()
+}
+
+fn normalized_exact_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Returns exact command matches for a normalized query when it names one specific
+/// command or alias (preferring canonical `name` over secondary `aliases`). Single-word
+/// command family prefixes (such as `"workflow"` or `"mcp"`) that have subcommands in
+/// `filtered` return `None` so callers keep multi-command discovery.
+fn exact_command_matches(
+    filtered: &[&'static MetaCommandDoc],
+    exact: &str,
+) -> Option<Vec<&'static MetaCommandDoc>> {
+    if !exact.contains(' ')
+        && filtered.iter().any(|command| {
+            command
+                .name
+                .as_bytes()
+                .get(..exact.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(exact.as_bytes()))
+                && command.name.as_bytes().get(exact.len()) == Some(&b' ')
+        })
+    {
+        return None;
+    }
+    let exact_names = filtered
+        .iter()
+        .copied()
+        .filter(|command| command.name.eq_ignore_ascii_case(exact))
+        .collect::<Vec<_>>();
+    if !exact_names.is_empty() {
+        return Some(exact_names);
+    }
+    let exact_aliases = filtered
+        .iter()
+        .copied()
+        .filter(|command| {
+            command
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(exact))
+        })
+        .collect::<Vec<_>>();
+    (!exact_aliases.is_empty()).then_some(exact_aliases)
 }
 
 pub(crate) fn list_commands(args: MetaCommandListArgs) -> Vec<serde_json::Value> {
