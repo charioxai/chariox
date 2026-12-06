@@ -259,6 +259,7 @@ enum DurableWriterRequest {
     AppWake(Box<app_wakes::AppWakeRequest>),
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
+    AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
@@ -1922,6 +1923,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::AppLog(request) => {
                 app_logs::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::AppKernelEntries(request) => {
+                app_logs::execute_kernel_entries(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppOwnerEnrollment(request) => {

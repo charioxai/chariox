@@ -298,6 +298,7 @@ impl HttpRequest {
                 let reply = Arc::new(Mutex::new(Some(response)));
                 let task_reply = reply.clone();
                 let execution = budget.fork(|| false);
+                let redirects = group.0.scope.redirects.clone();
                 #[cfg(test)]
                 let network = group.0.fixture.lock().unwrap().clone();
                 // Spent once every local admission check passed, and durable
@@ -333,7 +334,7 @@ impl HttpRequest {
                             return network.run(exchange, stopped).await;
                         }
                         transport
-                            .run(target, exchange, stopped, lease, admitted)
+                            .run(target, exchange, stopped, lease, admitted, &redirects)
                             .await
                     },
                 );

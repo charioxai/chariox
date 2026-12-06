@@ -152,6 +152,8 @@ impl Fixture {
             self.data.as_ref().unwrap().clone(),
             self.limits.clone(),
             runtime,
+            // These streams run a fixture network, which never redirects.
+            Arc::new(|_| Ok(())),
         )
         .unwrap()
     }

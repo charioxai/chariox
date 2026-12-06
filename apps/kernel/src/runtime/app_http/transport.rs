@@ -5,8 +5,11 @@ mod progress;
 pub(super) mod scrub;
 
 use super::{
-    dns::DnsConfig, limits::LifetimeLease, policy::ApprovedTarget, HttpError, Result, CHUNK_BYTES,
-    MAX_RESPONSE_BYTES, NETWORK_INACTIVITY, STREAM_LIFETIME,
+    dns::DnsConfig,
+    limits::LifetimeLease,
+    policy::ApprovedTarget,
+    redirect_log::{self, RedirectLeg, RedirectLog},
+    HttpError, Result, CHUNK_BYTES, MAX_RESPONSE_BYTES, NETWORK_INACTIVITY, STREAM_LIFETIME,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -163,9 +166,17 @@ impl HttpTransport {
         mut stopped: watch::Receiver<bool>,
         lease: LifetimeLease,
         admitted: Instant,
+        redirects: &RedirectLog,
     ) -> Result<()> {
         let result = self
-            .perform_following(&target, &mut exchange, &mut stopped, &lease, admitted)
+            .perform_following(
+                &target,
+                &mut exchange,
+                &mut stopped,
+                &lease,
+                admitted,
+                redirects,
+            )
             .await;
         if let Err(error) = result {
             if let Some(headers) = exchange.headers.take() {
@@ -183,7 +194,8 @@ impl HttpTransport {
 
     /// One exchange, and the one more a redirect to a host the signed route
     /// declares asks for. The redirected exchange has its own connection and
-    /// connect deadline, and is bound by the same lifetime.
+    /// connect deadline, and is bound by the same lifetime. Both legs are on
+    /// the App log before the redirected one is sent.
     async fn perform_following(
         &self,
         target: &ApprovedTarget,
@@ -191,6 +203,7 @@ impl HttpTransport {
         stopped: &mut watch::Receiver<bool>,
         lease: &LifetimeLease,
         admitted: Instant,
+        redirects: &RedirectLog,
     ) -> Result<()> {
         let Some(next) = self
             .perform(target, exchange, stopped, lease, admitted, admitted)
@@ -198,6 +211,7 @@ impl HttpTransport {
         else {
             return Ok(());
         };
+        redirect_log::record(redirects, RedirectLeg::pair(target, &next)).await?;
         self.perform(&next, exchange, stopped, lease, admitted, Instant::now())
             .await?;
         Ok(())

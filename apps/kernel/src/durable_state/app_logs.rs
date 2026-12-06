@@ -36,6 +36,21 @@ pub(super) struct AppLogRequest {
     dropped: u32,
     response: mpsc::Sender<Result<(), &'static str>>,
 }
+/// Kernel entries about one installation, written together.
+pub(super) struct AppKernelEntriesRequest {
+    owner: String,
+    installation: String,
+    level: &'static str,
+    entries: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    response: mpsc::Sender<Result<(), &'static str>>,
+}
+
+impl std::fmt::Debug for AppKernelEntriesRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppKernelEntriesRequest(..)")
+    }
+}
+
 impl std::fmt::Debug for AppLogRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AppLogRequest(..)")
@@ -135,6 +150,31 @@ impl DurableKernelStateStore {
         crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
+    /// The kernel's own entries about the installation (each marked
+    /// `kernel`, redacted like every notice), all in one transaction: either
+    /// every entry is kept or none is.
+    pub(crate) fn append_app_kernel_entries(
+        &self,
+        owner: &str,
+        installation: &str,
+        level: &'static str,
+        entries: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<(), &'static str> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::AppKernelEntries(Box::new(
+                AppKernelEntriesRequest {
+                    owner: owner.into(),
+                    installation: installation.into(),
+                    level,
+                    entries,
+                    response,
+                },
+            )))
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+    }
+
     /// Entries after `after` (oldest first), at most `limit`.
     pub(crate) fn app_logs(
         &self,
@@ -212,6 +252,30 @@ pub(super) fn execute(connection: &mut Connection, request: AppLogRequest) {
     let _ = request.response.send(result);
 }
 
+pub(super) fn execute_kernel_entries(
+    connection: &mut Connection,
+    request: AppKernelEntriesRequest,
+) {
+    let result = (|| -> rusqlite::Result<()> {
+        let transaction = connection.transaction()?;
+        let now = crate::session::unix_epoch_ms();
+        for (message, fields) in request.entries {
+            append_kernel_entry_in(
+                &transaction,
+                &request.owner,
+                &request.installation,
+                now,
+                request.level,
+                &message,
+                fields,
+            )?;
+        }
+        transaction.commit()
+    })()
+    .map_err(|_| "STORAGE_UNAVAILABLE");
+    let _ = request.response.send(result);
+}
+
 /// A kernel notice about the installation, in the caller's transaction.
 /// Redacted too: a notice can quote an App's error text.
 pub(super) fn append_kernel_notice_in(
@@ -219,6 +283,26 @@ pub(super) fn append_kernel_notice_in(
     owner: &str,
     installation: &str,
     at_ms: u64,
+    message: &str,
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> rusqlite::Result<()> {
+    append_kernel_entry_in(
+        transaction,
+        owner,
+        installation,
+        at_ms,
+        "warn",
+        message,
+        fields,
+    )
+}
+
+fn append_kernel_entry_in(
+    transaction: &Connection,
+    owner: &str,
+    installation: &str,
+    at_ms: u64,
+    level: &str,
     message: &str,
     fields: serde_json::Map<String, serde_json::Value>,
 ) -> rusqlite::Result<()> {
@@ -232,7 +316,7 @@ pub(super) fn append_kernel_notice_in(
         owner,
         installation,
         at_ms,
-        "warn",
+        level,
         &redact_secrets(message),
         &fields.to_string(),
     )
