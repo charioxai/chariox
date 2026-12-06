@@ -812,11 +812,18 @@ test("MP-10: review #941-3 typing and checkbox changes inside an open shadow roo
 }));
 
 // UX-first (r72): a person's click is delivered where they clicked; the native page decides who receives it (as in Chrome).
+// Row 662 review: a right click there reports the overlay's menu context, never the covered link's URL or field.
 test("MP-11: a click on a node the native page covers with an overlay lands on the overlay, not a refusal", () => mirrored(
-  '<button id="b" style="position:absolute;left:10px;top:10px;width:80px;height:30px">b</button><div id="o" style="position:fixed;inset:0"></div><script>window.hits=[];addEventListener("click",e=>hits.push(e.target.id),true)</script>', async ({ next, evaluate, input }) => {
-    const snapshot = await next(), [button] = elements(snapshot).find(([, , attrs]) => attrs.id === "b");
-    await input(snapshot.sequence, { kind: "click", node_id: button, x: 5, y: 5 });
+  '<button id="b" style="position:absolute;left:10px;top:10px;width:80px;height:30px">b</button><a id="l" href="/covered" style="position:absolute;left:10px;top:60px;width:80px;height:30px">l</a><input id="t" value="covered text" style="position:absolute;left:10px;top:110px;width:120px"><div id="o" style="position:fixed;inset:0"></div><script>window.hits=[];addEventListener("click",e=>hits.push(e.target.id),true);addEventListener("contextmenu",e=>hits.push("ctx:"+e.target.id),true)</script>', async ({ next, evaluate, input }) => {
+    const snapshot = await next(), id = name => elements(snapshot).find(([, , attrs]) => attrs.id === name)?.[0];
+    await input(snapshot.sequence, { kind: "click", node_id: id("b"), x: 5, y: 5 });
     assert.deepEqual(await evaluate("hits"), ["o"]);
+    const onLink = await input(snapshot.sequence, { kind: "click", node_id: id("l"), x: 5, y: 5, button: "right" });
+    assert.deepEqual(onLink.context_menu, { handled: false, editable: false }, "the covered link's URL is not offered");
+    await evaluate('(()=>{t.focus();t.setSelectionRange(0,7)})()');
+    const onField = await input(snapshot.sequence, { kind: "click", node_id: id("t"), x: 5, y: 5, button: "right" });
+    assert.deepEqual(onField.context_menu, { handled: false, editable: false }, "the covered field's editing and selection are not offered");
+    assert.deepEqual(await evaluate("hits"), ["o", "ctx:o", "ctx:o"]);
   }));
 
 test("MP-11: a click inside a transformed same-origin frame is delivered at the frame's bounding box", () => mirrored(
@@ -3638,4 +3645,66 @@ test('Row 497: opaque tiles retain fractional untransformed border-box sizes', (
     for (const name of ['v', 'c']) assert.deepEqual(records.find(r => r.attrs?.id === name)?.size, [344.25, 612.25], name + ': CSS precision survives, independent of transform');
     assert.deepEqual(records.find(r => r.attrs?.id === 'p')?.size, [104.5, 54.5], 'content-box padding and border are included without rounding');
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' }
+));
+
+test('Row 662: mirror right-click reports page-handled status, resolved link URL, editability, and safe selection', () => mirrored(
+  `<body style="margin:0;font:16px sans-serif">
+    <a id="lnk" href="/target" style="display:inline-block;padding:8px">Open target</a>
+    <button id="custom" style="display:inline-block;padding:8px">Custom menu</button>
+    <input id="txt" type="text" value="hello world" style="display:block;margin:8px;width:200px">
+    <input id="pw" type="password" value="s3cr3t!" style="display:block;margin:8px;width:200px">
+    <iframe id="cross" src="http://localhost:PORT/frame" style="display:block;width:220px;height:60px;border:0"></iframe>
+    <script>
+      document.querySelector('#custom').addEventListener('contextmenu', e => e.preventDefault());
+    </script>
+  </body>`,
+  async ({ next, evaluate, input }) => {
+    await settle(600);
+    const snapshot = await next(600);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const linkId = byId('lnk'), customId = byId('custom'), txtId = byId('txt'), pwId = byId('pw');
+    const crossLinkId = all.find(([id, , attrs]) => attrs.id === 'flnk' && Number(id.slice(1)) >= 1e9)?.[0];
+    assert(linkId && customId && txtId && pwId && crossLinkId, `all targets mirrored: ${JSON.stringify({ linkId, customId, txtId, pwId, crossLinkId })}`);
+    const origin = await evaluate('location.origin');
+
+    // 1. Plain link: unhandled by page -> returns resolved http URL.
+    const onLink = await input(snapshot.sequence, { kind: 'click', node_id: linkId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onLink.context_menu, { handled: false, link_url: `${origin}/target`, editable: false });
+
+    // 2. Page custom contextmenu calling preventDefault(): handled === true so viewer does not open browser menu.
+    const onCustom = await input(snapshot.sequence, { kind: 'click', node_id: customId, x: 12, y: 10, button: 'right' });
+    assert.equal(onCustom.context_menu?.handled, true);
+
+    // 3. Editable text field with selection: returns editable: true and selected text.
+    await evaluate('(()=>{const el=document.querySelector("#txt");el.focus();el.setSelectionRange(0,5)})()');
+    const onTxt = await input(snapshot.sequence, { kind: 'click', node_id: txtId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onTxt.context_menu, { handled: false, editable: true, selection_text: 'hello' });
+
+    // 4. Password input with selection: editable: true, NEVER echoes password text.
+    await evaluate('(()=>{const el=document.querySelector("#pw");el.focus();el.setSelectionRange(0,7)})()');
+    const onPw = await input(snapshot.sequence, { kind: 'click', node_id: pwId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onPw.context_menu, { handled: false, editable: true });
+
+    // 5. Cross-origin iframe link: resolves link URL relative to the frame's own origin.
+    const port = new URL(origin).port;
+    const onCross = await input(snapshot.sequence, { kind: 'click', node_id: crossLinkId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onCross.context_menu, { handled: false, link_url: `http://localhost:${port}/inside`, editable: false });
+  },
+  { '/frame': { type: 'text/html', body: '<!doctype html><body style="margin:0"><a id="flnk" href="/inside" style="display:inline-block;padding:8px">Frame link</a></body>' } },
+));
+
+// Row 662 review: a page listener that only stops the contextmenu's propagation keeps Chrome's own menu, so the viewer
+// offers its menu; a listener that also cancels it is the page's own menu.
+test('Row 662: a right click whose contextmenu the page only stops is not page-handled', () => mirrored(
+  `<body style="margin:0"><a id="stop" href="/stop" style="display:block;width:120px;height:30px">stop</a><button id="own" style="display:block;width:120px;height:30px">own</button><script>window.ev=[];for (const [id, cancel] of [["stop", false], ["own", true]]) document.getElementById(id).addEventListener("contextmenu", e => { e.stopPropagation(); if (cancel) e.preventDefault(); ev.push(id + ":" + e.defaultPrevented); });</script></body>`,
+  async ({ next, evaluate, input }) => {
+    const snapshot = await next(), id = name => elements(snapshot).find(([, , attrs]) => attrs.id === name)?.[0];
+    const origin = await evaluate('location.origin');
+    const onStop = await input(snapshot.sequence, { kind: 'click', node_id: id('stop'), x: 5, y: 5, button: 'right' });
+    assert.deepEqual(onStop.context_menu, { handled: false, link_url: `${origin}/stop`, editable: false }, 'stopped propagation is not a page menu');
+    const onOwn = await input(snapshot.sequence, { kind: 'click', node_id: id('own'), x: 5, y: 5, button: 'right' });
+    assert.equal(onOwn.context_menu?.handled, true, 'a stopped and cancelled contextmenu is the page menu');
+    assert.deepEqual(await evaluate('ev'), ['stop:false', 'own:true'], 'the page saw both contextmenus');
+  },
 ));

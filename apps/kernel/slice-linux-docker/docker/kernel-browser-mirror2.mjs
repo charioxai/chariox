@@ -1607,10 +1607,23 @@ export class Mirror2 {
         else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`);
         checked = true;
       };
-      // B4: Chrome's own menu would open in the kernel's window, where no viewer shows it: a one-shot listener in the
-      // target document's window (its frame's world for a mirrored frame) cancels the contextmenu the right click fires,
-      // after the page's own listeners saw it.
-      if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...pt, button: 'right' }, fenced: true, ...(visible ? { visible: true } : {}), guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
+      // B4 / Row 662: Chrome's own menu would open in the kernel's window, where no viewer shows it: a one-shot
+      // listener in the target document's window (its frame's world for a mirrored frame) cancels the contextmenu
+      // after the page's own listeners saw it, and reports whether the page handled it plus safe menu context.
+      if (action.kind === 'click' && action.button === 'right') return {
+        input: { kind: 'click', ...pt, button: 'right' },
+        fenced: true,
+        ...(visible ? { visible: true } : {}),
+        guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); },
+        after: async () => {
+          try {
+            const menu = entry ? await inFrame(entry, `${m}.menuResult()`) : await call(`${m}.menuResult()`);
+            return menu && typeof menu === 'object' ? { context_menu: menu } : undefined;
+          } catch {
+            return { context_menu: { handled: true, editable: false } };
+          }
+        },
+      };
       if (action.kind === 'click') return { input: { kind: 'click', ...pt }, fenced: true, ...(visible ? { visible: true } : {}), guard };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
       return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
