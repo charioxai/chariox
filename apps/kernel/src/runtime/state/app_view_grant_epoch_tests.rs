@@ -620,5 +620,33 @@ async fn mp11_app_installation_revoke_regrant_cancels_a_pending_worker_reply() {
     assert!(cancelled, "the worker receives Cancel");
 }
 
+#[tokio::test]
+async fn execute_app_view_request_rejects_empty_session_inspect_for_non_terminal_caller() {
+    let (state, _session, _cleanup) = fixture_for_owner_with_turn("alice", false);
+    let request = LocalDaemonRequest::InspectAppView(crate::local::InspectAppViewRequest {
+        session_id: String::new(),
+        target_id: None,
+    });
+    let mut command =
+        KernelCommand::from_local_request("inspect-non-terminal", None, None, &request);
+    command.caller.user_id = Some("alice".into());
+    command.caller.metaagent_id = Some("agent-1".into());
+    assert!(!command.is_terminal_caller());
+
+    let result = state
+        .execute_app_view_request(&command, &request)
+        .await
+        .expect("InspectAppView must be handled");
+    assert!(
+        matches!(
+            result,
+            Err(DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted,
+            })
+        ),
+        "handler-level InspectAppView guard must refuse empty session_id for non-terminal callers: {result:?}"
+    );
+}
+
 #[path = "app_host_concurrency_tests.rs"]
 mod host_concurrency_tests;

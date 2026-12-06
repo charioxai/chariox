@@ -1193,3 +1193,79 @@ fn row536_three_active_agents_provider_usage_snapshot_lists_top_agents_with_labe
     assert_eq!(top_agents[2]["window_percent"], 6.0);
     let _ = sessions;
 }
+
+#[test]
+fn usage_snapshot_dispatch_offloads_sqlite_reads_off_async_worker() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("usage-snapshot-blocking");
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let worktree_path = worktree.path().to_string_lossy().to_string();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(&worktree_path, &worktree_path).with_alias("blocking"),
+        )
+        .expect("create session");
+    let history = app.operational_history_store();
+    let provider_runtime_lanes = app.provider_run_operation_lanes();
+    let app = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity_and_provider_lanes(
+            std::sync::Arc::clone(&app),
+            16,
+            provider_runtime_lanes,
+        );
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_holder = std::sync::Arc::clone(&released);
+    let holder = std::thread::spawn(move || {
+        let guards: Vec<_> = (0..4)
+            .map(|_| history.lock_read_connection(None).unwrap())
+            .collect();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        released_holder.store(true, std::sync::atomic::Ordering::Release);
+        drop(guards);
+    });
+    locked_rx.recv().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request =
+        LocalDaemonRequest::GetAgentUsageSnapshot(crate::local::GetAgentUsageSnapshotRequest {
+            session_id: session.id().to_string(),
+            agent_id: agent.id().to_string(),
+        });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "usage-snapshot-offload",
+        None,
+        None,
+        &request,
+    );
+    let (dispatch_result, tick_ran_before_release) = rt.block_on(async {
+        let released_tick = std::sync::Arc::clone(&released);
+        let tick = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            !released_tick.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let response = router.dispatch(command, request).await;
+        let ran_before_release = tick.await.unwrap();
+        (response, ran_before_release)
+    });
+    holder.join().unwrap();
+
+    assert!(
+        matches!(
+            dispatch_result,
+            Ok(LocalDaemonResponse::AgentUsageSnapshot { .. })
+        ),
+        "usage snapshot should succeed once read connections unlock: {dispatch_result:?}"
+    );
+    assert!(
+        tick_ran_before_release,
+        "GetAgentUsageSnapshot must offload synchronous SQLite reads via spawn_blocking so async tasks keep making progress"
+    );
+}

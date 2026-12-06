@@ -284,8 +284,15 @@ impl CommandRouter {
             }
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
-                self.runtime_state
-                    .agent_usage_snapshot_response(request, &kernels)
+                let runtime_state = self.runtime_state.clone();
+                tokio::task::spawn_blocking(move || {
+                    runtime_state.agent_usage_snapshot_response(request, &kernels)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "read agent usage snapshot",
+                    message: format!("agent usage snapshot worker failed: {error}"),
+                })?
             }),
             request @ (LocalDaemonRequest::GetProviderRun(_)
             | LocalDaemonRequest::UpdateProviderRunSelection(_)) => boxed_handler(|| async move {
