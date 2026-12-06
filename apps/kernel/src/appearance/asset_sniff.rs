@@ -92,8 +92,6 @@ struct SniffPatterns {
     danger_script: Regex,
     danger_data_html: Regex,
     external_url: Regex,
-    xml_comment: Regex,
-    cdata_strip: Regex,
 }
 
 fn patterns() -> &'static SniffPatterns {
@@ -114,11 +112,9 @@ fn patterns() -> &'static SniffPatterns {
             css_url: compile(r"(?i)url\s*\(([^)]*)\)"),
             danger_script: compile(r#"(?i)(?:^|[\s("';,])(?:javascript|vbscript)\s*:"#),
             danger_data_html: compile(
-                r#"(?i)(?:^|[\s("';,])data\s*:\s*(?:text\s*/\s*html|application\s*/\s*xhtml\+xml|text\s*/\s*javascript|application\s*/\s*javascript)\b"#,
+                r#"(?i)(?:^|[\s("';,])data\s*:\s*(?:text\s*/\s*html|application\s*/\s*xhtml\+xml|text\s*/\s*javascript|application\s*/\s*javascript|image\s*/\s*svg\+xml|text\s*/\s*xml|application\s*/\s*xml)\b"#,
             ),
             external_url: compile(r"(?i)^(?:https?://|//)"),
-            xml_comment: compile(r"(?s)<!--.*?-->"),
-            cdata_strip: compile(r"(?s)<!\[CDATA\[(.*?)\]\]>"),
         }
     })
 }
@@ -309,7 +305,7 @@ fn is_svg_root(text: &str, root_at: Option<usize>) -> bool {
 
 fn looks_like_html(text: &str, root_at: Option<usize>) -> bool {
     let trimmed = text.trim_start();
-    if trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case("<!doctype html") {
+    if starts_with_ignore_ascii_case(trimmed, 0, "<!doctype html") {
         return true;
     }
     let Some(at) = root_at else {
@@ -409,15 +405,9 @@ fn is_external_url(value: &str) -> bool {
     patterns().external_url.is_match(cleaned.trim())
 }
 
-fn check_css_safety(raw_css: &str) -> Option<String> {
+fn check_css_urls(raw_css: &str) -> Option<String> {
     let patterns = patterns();
     let css = decode_css_escapes(raw_css);
-    if patterns.css_import.is_match(&css) {
-        return Some("SVG stylesheet contains an unsafe @import rule.".into());
-    }
-    if patterns.css_active.is_match(&css) {
-        return Some("SVG stylesheet contains unsafe active CSS.".into());
-    }
     for caps in patterns.css_url.captures_iter(&css) {
         let raw_target = caps.get(1).map_or("", |m| m.as_str()).trim();
         let unquoted = raw_target.strip_prefix(['"', '\'']).unwrap_or(raw_target);
@@ -435,6 +425,18 @@ fn check_css_safety(raw_css: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn check_css_safety(raw_css: &str) -> Option<String> {
+    let patterns = patterns();
+    let css = decode_css_escapes(raw_css);
+    if patterns.css_import.is_match(&css) {
+        return Some("SVG stylesheet contains an unsafe @import rule.".into());
+    }
+    if patterns.css_active.is_match(&css) {
+        return Some("SVG stylesheet contains unsafe active CSS.".into());
+    }
+    check_css_urls(raw_css)
 }
 
 fn is_forbidden_svg_element(local_tag: &str) -> bool {
@@ -558,6 +560,10 @@ fn check_tag_attributes(tag_name: &str, body: &str) -> Option<String> {
             if let Some(css_error) = check_css_safety(&decoded) {
                 return Some(css_error);
             }
+        } else if !is_xmlns {
+            if let Some(css_error) = check_css_urls(&decoded) {
+                return Some(css_error);
+            }
         }
     }
     None
@@ -605,23 +611,61 @@ fn check_doctype_declarations(svg: &str) -> Option<String> {
     None
 }
 
-fn find_closing_style_tag(rest: &str, raw_tag_name: &str) -> Option<(usize, usize)> {
-    let prefix = format!("</{}", raw_tag_name.to_ascii_lowercase());
-    let lower = rest.to_ascii_lowercase();
-    let mut search = 0usize;
-    while let Some(rel) = lower[search..].find(&prefix) {
-        let start = search + rel;
-        let mut cursor = start + prefix.len();
-        let bytes = rest.as_bytes();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+/// Scans the body of an SVG `<style>` element using XML structure: comments and PIs are skipped,
+/// `<![CDATA[...]]>` payloads are collected as CSS text (so `</style>` inside CDATA does not
+/// prematurely end the element), and nested elements or unclosed constructs are refused.
+fn scan_svg_style_element(
+    svg: &str,
+    content_start: usize,
+    raw_tag_name: &str,
+) -> Result<(String, usize), String> {
+    let mut style_text = String::new();
+    let mut cursor = content_start;
+    let bytes = svg.as_bytes();
+    while cursor < svg.len() {
+        let Some(rel_open) = svg[cursor..].find('<') else {
+            return Err("SVG contains an unclosed <style> element.".into());
+        };
+        let open = cursor + rel_open;
+        style_text.push_str(&svg[cursor..open]);
+
+        if svg[open..].starts_with("<!--") {
+            let Some(rel_end) = svg[open + 4..].find("-->") else {
+                return Err("SVG contains an unclosed comment.".into());
+            };
+            cursor = open + 4 + rel_end + 3;
+            continue;
         }
-        if cursor < bytes.len() && bytes[cursor] == b'>' {
-            return Some((start, cursor + 1));
+        if svg[open..].starts_with("<![CDATA[") {
+            let Some(rel_end) = svg[open + 9..].find("]]>") else {
+                return Err("SVG contains an unclosed CDATA section.".into());
+            };
+            style_text.push_str(&svg[open + 9..open + 9 + rel_end]);
+            cursor = open + 9 + rel_end + 3;
+            continue;
         }
-        search = start + 2;
+        if svg[open..].starts_with("<?") {
+            let Some(rel_end) = svg[open + 2..].find("?>") else {
+                return Err("SVG contains an unclosed processing instruction.".into());
+            };
+            cursor = open + 2 + rel_end + 2;
+            continue;
+        }
+        if svg[open..].starts_with("</") {
+            if starts_with_ignore_ascii_case(svg, open + 2, raw_tag_name) {
+                let mut end = open + 2 + raw_tag_name.len();
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'>' {
+                    return Ok((style_text, end + 1));
+                }
+            }
+            return Err("SVG <style> contains an unexpected closing tag.".into());
+        }
+        return Err("SVG <style> contains an unexpected nested element.".into());
     }
-    None
+    Err("SVG contains an unclosed <style> element.".into())
 }
 
 fn svg_safety_failure(svg: &str) -> Option<String> {
@@ -636,53 +680,55 @@ fn svg_safety_failure(svg: &str) -> Option<String> {
         return Some("SVG contains an unsafe <?xml-stylesheet processing instruction.".into());
     }
 
-    let without_comments = patterns.xml_comment.replace_all(svg, "");
-    if without_comments.contains("<!--") {
-        return Some("SVG contains an unclosed comment.".into());
-    }
-
     let mut at = 0usize;
-    while at < without_comments.len() {
-        let Some(rel_open) = without_comments[at..].find('<') else {
+    while at < svg.len() {
+        let Some(rel_open) = svg[at..].find('<') else {
             break;
         };
         let open = at + rel_open;
-        if without_comments[open..].starts_with("<![CDATA[") {
-            let Some(rel_end) = without_comments[open + 9..].find("]]>") else {
+        if svg[open..].starts_with("<!--") {
+            let Some(rel_end) = svg[open + 4..].find("-->") else {
+                return Some("SVG contains an unclosed comment.".into());
+            };
+            at = open + 4 + rel_end + 3;
+            continue;
+        }
+        if svg[open..].starts_with("<![CDATA[") {
+            let Some(rel_end) = svg[open + 9..].find("]]>") else {
                 return Some("SVG contains an unclosed CDATA section.".into());
             };
             at = open + 9 + rel_end + 3;
             continue;
         }
-        if without_comments[open..].starts_with("<?") {
-            let Some(rel_end) = without_comments[open + 2..].find("?>") else {
+        if svg[open..].starts_with("<?") {
+            let Some(rel_end) = svg[open + 2..].find("?>") else {
                 return Some("SVG contains an unclosed processing instruction.".into());
             };
             at = open + 2 + rel_end + 2;
             continue;
         }
-        if starts_with_ignore_ascii_case(&without_comments, open, "<!doctype") {
-            let Some(doc_end) = end_of_doctype(&without_comments, open) else {
+        if starts_with_ignore_ascii_case(svg, open, "<!doctype") {
+            let Some(doc_end) = end_of_doctype(svg, open) else {
                 return Some("SVG contains an unclosed DOCTYPE declaration.".into());
             };
             at = doc_end;
             continue;
         }
-        if without_comments[open..].starts_with("</") {
-            let Some(rel_end) = without_comments[open + 2..].find('>') else {
+        if svg[open..].starts_with("</") {
+            let Some(rel_end) = svg[open + 2..].find('>') else {
                 break;
             };
             at = open + 2 + rel_end + 1;
             continue;
         }
-        if without_comments[open..].starts_with("<!") {
+        if svg[open..].starts_with("<!") {
             return Some("SVG contains an unsafe XML declaration.".into());
         }
 
-        let Some(close) = end_of_tag(&without_comments, open) else {
+        let Some(close) = end_of_tag(svg, open) else {
             return Some("SVG contains an unclosed element tag.".into());
         };
-        let inside = &without_comments[open + 1..close];
+        let inside = &svg[open + 1..close];
         let name_end = inside
             .bytes()
             .position(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
@@ -717,12 +763,10 @@ fn svg_safety_failure(svg: &str) -> Option<String> {
         }
 
         if local_tag == "style" && !self_closing {
-            let rest = &without_comments[close + 1..];
-            let (style_raw, next_at) = match find_closing_style_tag(rest, raw_tag_name) {
-                Some((start, end)) => (&rest[..start], close + 1 + end),
-                None => (rest, without_comments.len()),
+            let (style_text, next_at) = match scan_svg_style_element(svg, close + 1, raw_tag_name) {
+                Ok(scanned) => scanned,
+                Err(error) => return Some(error),
             };
-            let style_text = patterns.cdata_strip.replace_all(style_raw, "$1");
             if let Some(css_error) = check_css_safety(&decode_xml_entities(&style_text)) {
                 return Some(css_error);
             }

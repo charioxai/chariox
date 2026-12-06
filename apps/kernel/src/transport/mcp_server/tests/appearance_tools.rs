@@ -864,3 +864,206 @@ async fn appearance_export_and_import_are_deferred_not_upfront_for_claude() {
         );
     }
 }
+
+#[tokio::test]
+async fn appearance_export_routes_service_image_overrides_keeps_none_builtin_and_drops_superseded_assets(
+) {
+    let source = kernel();
+    let superseded_png_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut webp = b"RIFF".to_vec();
+    webp.extend_from_slice(&[0x24, 0x00, 0x00, 0x00]);
+    webp.extend_from_slice(b"WEBP");
+    webp.extend_from_slice(b"VP8 ");
+    let webp_hash = source.write_asset(&webp).await;
+
+    // Own theme has a PNG global background whose blob is intentionally absent from the store,
+    // overridden to "none", plus a service image override (WebP) and a service "builtin:" override.
+    source
+        .sync(vec![
+            json!({"by": "you", "op": "add", "path": "themes.aurora", "stamp": {"ms": 1000, "n": 0, "r": "00000000000000aa"}}),
+            by_person("themes.aurora.name", json!("Aurora"), 1001),
+            by_person("themes.aurora.base", json!("dark"), 1002),
+            by_person(
+                "themes.aurora.tokens.global.background-image",
+                json!({"sha256": superseded_png_hash, "size": 12, "type": "image/png"}),
+                1003,
+            ),
+            by_person(
+                "themes.aurora.tokens.services.panes.background-image",
+                json!({"sha256": superseded_png_hash, "size": 12, "type": "image/png"}),
+                1004,
+            ),
+            by_person(
+                "appearance.overrides.aurora.background-image",
+                json!("none"),
+                1005,
+            ),
+            by_person(
+                "appearance.overrides.aurora.pane-background-image",
+                json!({"sha256": webp_hash, "size": webp.len(), "type": "image/webp"}),
+                1006,
+            ),
+            by_person(
+                "appearance.overrides.aurora.ap-background-image",
+                json!("builtin:grid"),
+                1007,
+            ),
+            by_person("appearance.active", json!("aurora"), 1008),
+        ])
+        .await;
+
+    let export_path = source._root.path().join("aurora-overrides.chariox-theme");
+    let (ok, exported) = source
+        .call(
+            OWNER,
+            "chariox.appearance_export",
+            json!({"path": export_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(
+        ok,
+        "export should ignore superseded missing PNG: {exported}"
+    );
+    assert_eq!(
+        exported["assets"], 1,
+        "only the active WebP should be packed"
+    );
+
+    // Re-import onto a fresh kernel and verify the effective tokens round-trip into the right layers.
+    let dest = kernel();
+    let (ok, imported) = dest
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": export_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "re-import must succeed cleanly: {imported}");
+    let entries = dest.entries().await;
+    let by_path = |path: &str| {
+        entries
+            .iter()
+            .rev()
+            .find(|e| e["path"] == path)
+            .and_then(|e| e.get("value"))
+            .cloned()
+    };
+    assert_eq!(
+        by_path("themes.aurora.tokens.global.background-image"),
+        Some(json!("none"))
+    );
+    assert_eq!(
+        by_path("themes.aurora.tokens.global.pane-background-image"),
+        None,
+        "service image override must not leak into tokens.global"
+    );
+    assert_eq!(
+        by_path("themes.aurora.tokens.services.panes.background-image"),
+        Some(json!({"sha256": webp_hash, "size": webp.len(), "type": "image/webp"}))
+    );
+    assert_eq!(
+        by_path("themes.aurora.tokens.services.agent-pane.background-image"),
+        Some(json!("builtin:grid"))
+    );
+}
+
+#[tokio::test]
+async fn appearance_import_does_not_reuse_previously_removed_theme_id() {
+    let kernel = kernel();
+    kernel
+        .sync(vec![
+            json!({"by": "you", "op": "add", "path": "themes.sunset", "stamp": {"ms": 1000, "n": 0, "r": "00000000000000aa"}}),
+            by_person("themes.sunset.name", json!("Old Sunset"), 1001),
+            by_person("themes.sunset.base", json!("dark"), 1002),
+            by_person("themes.sunset.tokens.global.accent", json!("#ff00aa"), 1003),
+            by_person("appearance.overrides.sunset.accent", json!("#112233"), 1004),
+            json!({"by": "you", "op": "remove", "path": "themes.sunset", "seen": [{"ms": 1000, "n": 0, "r": "00000000000000aa"}], "stamp": {"ms": 1005, "n": 0, "r": "00000000000000aa"}}),
+        ])
+        .await;
+
+    let theme_json = serde_json::to_vec(&json!({
+        "schema": 1,
+        "id": "sunset",
+        "name": "Fresh Sunset",
+        "base": "light",
+        "tokens": { "global": {} }
+    }))
+    .unwrap();
+    let zip = build_test_zip(&[("theme.json", &theme_json, None)]);
+    let path = kernel._root.path().join("sunset.chariox-theme");
+    std::fs::write(&path, &zip).unwrap();
+
+    let (ok, imported) = kernel
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "{imported}");
+    assert_eq!(
+        imported["id"], "sunset-2",
+        "must allocate a fresh slug instead of resurrecting deleted theme's historical entries"
+    );
+}
+
+#[tokio::test]
+async fn appearance_import_refuses_unregistered_image_token_names_and_unsafe_cursor_hotspots() {
+    let kernel = kernel();
+    let png = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ];
+    let theme_json = serde_json::to_vec(&json!({
+        "schema": 1,
+        "id": "bad-keys",
+        "name": "Bad Keys",
+        "base": "dark",
+        "tokens": {
+            "global": {
+                "bad.key-background-image": "none",
+                "foo-background-image": "none"
+            },
+            "services": {
+                "panes": {
+                    "extra-background-image": "none"
+                }
+            }
+        },
+        "assets": {
+            "cursors": {
+                "pointer": {
+                    "file": "c.png",
+                    "hotspot": [9007199254740992u64, 0]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let zip = build_test_zip(&[("theme.json", &theme_json, None), ("c.png", &png, None)]);
+    let path = kernel._root.path().join("bad-keys.chariox-theme");
+    std::fs::write(&path, &zip).unwrap();
+
+    let (ok, refused) = kernel
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await;
+    assert!(!ok, "{refused}");
+    assert_eq!(
+        refused["code"], "refused",
+        "must be structured refusal, not internal error: {refused}"
+    );
+    let joined = refused["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("bad.key-background-image"), "{joined}");
+    assert!(joined.contains("foo-background-image"), "{joined}");
+    assert!(joined.contains("extra-background-image"), "{joined}");
+    assert!(joined.contains("hotspot"), "{joined}");
+}

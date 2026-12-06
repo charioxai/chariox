@@ -408,6 +408,36 @@ fn refuses_unsafe_svgs_with_clear_reasons() {
             r##"<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="#x"/></svg>"##,
             "animation",
         ),
+        (
+            "CDATA comment delimiters wrapping <script>",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[<!--]]></desc><script>alert(1)</script><desc><![CDATA[-->]]></desc></svg>"#,
+            "script",
+        ),
+        (
+            "CDATA </style> breakout hiding @import",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style><![CDATA[.x{content:"</style>"} @import url("https://evil.example/a.css");]]></style></svg>"#,
+            "@import",
+        ),
+        (
+            "nested element inside <style>",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style><script>alert(1)</script></style></svg>"#,
+            "nested",
+        ),
+        (
+            "unclosed <style> element",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red}"#,
+            "unclosed",
+        ),
+        (
+            "presentation attribute external url()",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/g.svg#a)"/></svg>"#,
+            "external URL",
+        ),
+        (
+            "data:image/svg+xml URI",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/svg+xml,<svg/>"/></svg>"#,
+            "HTML URI",
+        ),
     ];
     for (label, svg, expected) in cases {
         let err = sniff_person_asset_bytes(svg.as_bytes(), Some("image/svg+xml")).unwrap_err();
@@ -416,4 +446,17 @@ fn refuses_unsafe_svgs_with_clear_reasons() {
             "{label}: expected {expected:?} in {err:?}"
         );
     }
+}
+
+#[test]
+fn allows_clean_svg_with_literal_comment_tokens_in_cdata_and_does_not_panic_on_multibyte_utf8() {
+    let cdata_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[<!-- not a comment]]></desc><rect width="4" height="4"/></svg>"#;
+    assert_eq!(
+        sniff_person_asset_bytes(cdata_svg, Some("image/svg+xml")),
+        Ok(PersonAssetMime::ImageSvgXml)
+    );
+
+    // Byte 14 lands inside the 2-byte UTF-8 sequence for 'é' (13 ASCII bytes + 0xc3 0xa9).
+    let non_ascii = "<aaaaaaaaaaaaé".as_bytes();
+    assert!(sniff_person_asset_bytes(non_ascii, Some("image/*")).is_err());
 }

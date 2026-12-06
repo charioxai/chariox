@@ -9,15 +9,16 @@ use flate2::{Compression, Crc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::asset_sniff::sniff_person_asset_bytes;
+use super::asset_sniff::{sniff_person_asset_bytes, PersonAssetMime};
 use super::edit::HeldCopy;
 use super::registry::registry;
 use super::token_value::fits;
-use crate::local::PERSON_ASSET_MAX_BYTES;
+use crate::local::{PERSON_ASSETS_MAX_TOTAL_BYTES, PERSON_ASSET_MAX_BYTES};
 use crate::person_assets::PersonAssetStore;
 use crate::person_doc::{self, Entry, Stamp};
 
 const MAX_THEME_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const ZIP_LOCAL_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
@@ -79,8 +80,10 @@ pub(crate) fn export_theme_archive(
         (b.name.clone(), b.base.as_str().to_owned())
     };
 
-    let mut global_tokens = Map::new();
-    let mut service_tokens: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    // Resolve the effective token maps first (own theme + overrides on `theme_id`) so superseded
+    // image overrides never leak orphaned asset hashes into the ZIP.
+    let mut global_raw: BTreeMap<String, Value> = BTreeMap::new();
+    let mut service_raw: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     let mut fonts_out = Map::new();
     let mut cursors_out = Map::new();
     let mut tiles_out = Map::new();
@@ -89,28 +92,12 @@ pub(crate) fn export_theme_archive(
 
     if let Some(resolved) = own {
         for (token, value) in &resolved.tokens.global {
-            if let Some((sha256, mime)) = asset_ref_parts(value) {
-                let rel = if token == "background-image" {
-                    format!("background.{}", ext_for_mime(mime))
-                } else {
-                    format!("images/{token}.{}", ext_for_mime(mime))
-                };
-                asset_files.insert(rel.clone(), sha256.to_owned());
-                global_tokens.insert(token.clone(), Value::String(rel));
-            } else {
-                global_tokens.insert(token.clone(), value.clone());
-            }
+            global_raw.insert(token.clone(), value.clone());
         }
         for (service, map) in &resolved.tokens.services {
-            let entry = service_tokens.entry(service.clone()).or_default();
+            let entry = service_raw.entry(service.clone()).or_default();
             for (token, value) in map {
-                if let Some((sha256, mime)) = asset_ref_parts(value) {
-                    let rel = format!("images/{service}-{token}.{}", ext_for_mime(mime));
-                    asset_files.insert(rel.clone(), sha256.to_owned());
-                    entry.insert(token.clone(), Value::String(rel));
-                } else {
-                    entry.insert(token.clone(), value.clone());
-                }
+                entry.insert(token.clone(), value.clone());
             }
         }
         for (key, font) in &resolved.assets.fonts {
@@ -144,32 +131,85 @@ pub(crate) fn export_theme_archive(
         }
     }
 
-    // Fold any overrides on `theme_id` into the exported tokens so customizations travel with it.
+    // Fold any overrides on `theme_id` into the effective token maps so customizations travel with it.
     if let Some(overrides) = doc.appearance.overrides.get(theme_id) {
         for (name, value) in overrides {
-            if let Some((sha256, mime)) = asset_ref_parts(value) {
-                let rel = if name == "background-image" {
-                    format!("background.{}", ext_for_mime(mime))
+            if name == "background-image" {
+                if value.is_null() {
+                    global_raw.remove(name);
                 } else {
-                    format!("images/{name}.{}", ext_for_mime(mime))
-                };
-                asset_files.insert(rel.clone(), sha256.to_owned());
-                global_tokens.insert(name.clone(), Value::String(rel));
+                    global_raw.insert(name.clone(), value.clone());
+                }
+                continue;
+            }
+            if let Some(service) = service_for_image_override(name) {
+                if value.is_null() {
+                    if let Some(map) = service_raw.get_mut(service) {
+                        map.remove("background-image");
+                    }
+                } else {
+                    service_raw
+                        .entry(service.to_owned())
+                        .or_default()
+                        .insert("background-image".to_owned(), value.clone());
+                }
                 continue;
             }
             if let Some(token) = registry().token(name) {
                 if let Some(service) = &token.service {
                     if let Some(prefix) = registry().services.get(service) {
                         if let Some(short) = name.strip_prefix(prefix) {
-                            service_tokens
-                                .entry(service.clone())
-                                .or_default()
-                                .insert(short.to_owned(), value.clone());
+                            if value.is_null() {
+                                if let Some(map) = service_raw.get_mut(service) {
+                                    map.remove(short);
+                                }
+                            } else {
+                                service_raw
+                                    .entry(service.clone())
+                                    .or_default()
+                                    .insert(short.to_owned(), value.clone());
+                            }
                             continue;
                         }
                     }
                 }
-                global_tokens.insert(name.clone(), value.clone());
+                if value.is_null() {
+                    global_raw.remove(name);
+                } else {
+                    global_raw.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    let mut global_tokens = Map::new();
+    for (token, value) in global_raw {
+        if let Some((sha256, mime)) = asset_ref_parts(&value) {
+            let rel = if token == "background-image" {
+                format!("background.{}", ext_for_mime(mime))
+            } else {
+                format!("images/{token}.{}", ext_for_mime(mime))
+            };
+            asset_files.insert(rel.clone(), sha256.to_owned());
+            global_tokens.insert(token, Value::String(rel));
+        } else {
+            global_tokens.insert(token, value);
+        }
+    }
+
+    let mut service_tokens: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for (service, map) in service_raw {
+        if map.is_empty() {
+            continue;
+        }
+        let entry = service_tokens.entry(service.clone()).or_default();
+        for (token, value) in map {
+            if let Some((sha256, mime)) = asset_ref_parts(&value) {
+                let rel = format!("images/{service}-{token}.{}", ext_for_mime(mime));
+                asset_files.insert(rel.clone(), sha256.to_owned());
+                entry.insert(token, Value::String(rel));
+            } else {
+                entry.insert(token, value);
             }
         }
     }
@@ -315,7 +355,7 @@ pub(crate) fn parse_and_validate_theme_archive(
     let mut fonts = BTreeMap::new();
     let mut cursors = BTreeMap::new();
     let mut tiles = BTreeMap::new();
-    let mut blobs_by_hash: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut asset_budget = AssetBudget::new(PERSON_ASSETS_MAX_TOTAL_BYTES);
 
     match root.get("tokens") {
         Some(Value::Object(tokens_obj)) => {
@@ -328,12 +368,12 @@ pub(crate) fn parse_and_validate_theme_archive(
                 match global.as_object() {
                     Some(map) => {
                         for (key, value) in map {
-                            if is_image_token(key) {
+                            if key == "background-image" {
                                 if let Some(resolved) = validate_image_token_value(
                                     &archive,
                                     value,
                                     &format!("tokens.global.{key}"),
-                                    &mut blobs_by_hash,
+                                    &mut asset_budget,
                                     &mut problems,
                                 ) {
                                     global_tokens.insert(key.clone(), resolved);
@@ -381,12 +421,12 @@ pub(crate) fn parse_and_validate_theme_archive(
                             };
                             let out = service_tokens.entry(service_id.clone()).or_default();
                             for (key, value) in map {
-                                if is_image_token(key) {
+                                if key == "background-image" {
                                     if let Some(resolved) = validate_image_token_value(
                                         &archive,
                                         value,
                                         &format!("tokens.services.{service_id}.{key}"),
-                                        &mut blobs_by_hash,
+                                        &mut asset_budget,
                                         &mut problems,
                                     ) {
                                         out.insert(key.clone(), resolved);
@@ -439,7 +479,7 @@ pub(crate) fn parse_and_validate_theme_archive(
                                     rel,
                                     "image/*",
                                     "assets.background",
-                                    &mut blobs_by_hash,
+                                    &mut asset_budget,
                                     &mut problems,
                                 ) {
                                     global_tokens
@@ -459,7 +499,7 @@ pub(crate) fn parse_and_validate_theme_archive(
                         &archive,
                         fonts_val,
                         &mut fonts,
-                        &mut blobs_by_hash,
+                        &mut asset_budget,
                         &mut problems,
                     );
                 }
@@ -468,7 +508,7 @@ pub(crate) fn parse_and_validate_theme_archive(
                         &archive,
                         cursors_val,
                         &mut cursors,
-                        &mut blobs_by_hash,
+                        &mut asset_budget,
                         &mut problems,
                     );
                 }
@@ -477,7 +517,7 @@ pub(crate) fn parse_and_validate_theme_archive(
                         &archive,
                         tiles_val,
                         &mut tiles,
-                        &mut blobs_by_hash,
+                        &mut asset_budget,
                         &mut problems,
                     );
                 }
@@ -487,7 +527,8 @@ pub(crate) fn parse_and_validate_theme_archive(
     }
 
     // Check total 2 GiB cap against the asset store before accepting the import.
-    let batch_sizes: Vec<(String, u64)> = blobs_by_hash
+    let batch_sizes: Vec<(String, u64)> = asset_budget
+        .blobs
         .iter()
         .map(|(sha256, bytes)| (sha256.clone(), bytes.len() as u64))
         .collect();
@@ -508,14 +549,30 @@ pub(crate) fn parse_and_validate_theme_archive(
         fonts,
         cursors,
         tiles,
-        blobs: blobs_by_hash.into_iter().collect(),
+        blobs: asset_budget.blobs.into_iter().collect(),
     })
 }
 
-/// Allocates a non-colliding own theme slug (never mutating a built-in or existing own theme).
+/// Allocates a non-colliding own theme slug (never mutating a built-in, existing, or previously
+/// removed theme whose historical entries still live in the append-only person document).
 pub(crate) fn allocate_theme_id(copy: &HeldCopy, requested_id: &str) -> String {
+    let mut historical: BTreeSet<&str> = BTreeSet::new();
+    for entry in copy.entries() {
+        let mut parts = entry.path().split('.');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("themes"), Some(id), _) if !id.is_empty() => {
+                historical.insert(id);
+            }
+            (Some("appearance"), Some("overrides"), Some(id)) if !id.is_empty() => {
+                historical.insert(id);
+            }
+            _ => {}
+        }
+    }
     let collides = |candidate: &str| {
-        registry().built_in(candidate).is_some() || copy.document().themes.contains_key(candidate)
+        registry().built_in(candidate).is_some()
+            || copy.document().themes.contains_key(candidate)
+            || historical.contains(candidate)
     };
     if !collides(requested_id) {
         return requested_id.to_owned();
@@ -615,11 +672,29 @@ pub(crate) fn plan_import_entries(
     Ok(entries)
 }
 
+struct AssetBudget {
+    blobs: BTreeMap<String, Vec<u8>>,
+    by_path: BTreeMap<String, (PersonAssetMime, Value)>,
+    total_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl AssetBudget {
+    fn new(max_total_bytes: u64) -> Self {
+        Self {
+            blobs: BTreeMap::new(),
+            by_path: BTreeMap::new(),
+            total_bytes: 0,
+            max_total_bytes,
+        }
+    }
+}
+
 fn validate_image_token_value(
     archive: &ZipArchive<'_>,
     value: &Value,
     where_label: &str,
-    blobs: &mut BTreeMap<String, Vec<u8>>,
+    budget: &mut AssetBudget,
     problems: &mut Vec<String>,
 ) -> Option<Value> {
     let Some(text) = value.as_str() else {
@@ -631,14 +706,14 @@ fn validate_image_token_value(
     if text == "none" || text.starts_with("builtin:") {
         return Some(Value::String(text.to_owned()));
     }
-    validate_zip_asset(archive, text, "image/*", where_label, blobs, problems)
+    validate_zip_asset(archive, text, "image/*", where_label, budget, problems)
 }
 
 fn validate_fonts_section(
     archive: &ZipArchive<'_>,
     value: &Value,
     out: &mut BTreeMap<String, Value>,
-    blobs: &mut BTreeMap<String, Vec<u8>>,
+    budget: &mut AssetBudget,
     problems: &mut Vec<String>,
 ) {
     let mut validate_one = |key: String, item: &Value, label: &str| {
@@ -676,7 +751,7 @@ fn validate_fonts_section(
             problems.push(format!("{label}: missing relative \"file\" path."));
             return;
         };
-        if let Some(asset_ref) = validate_zip_asset(archive, rel, "font/*", label, blobs, problems)
+        if let Some(asset_ref) = validate_zip_asset(archive, rel, "font/*", label, budget, problems)
         {
             let mut font_val = Map::new();
             font_val.insert("family".into(), Value::String(family));
@@ -720,7 +795,7 @@ fn validate_cursors_section(
     archive: &ZipArchive<'_>,
     value: &Value,
     out: &mut BTreeMap<String, Value>,
-    blobs: &mut BTreeMap<String, Vec<u8>>,
+    budget: &mut AssetBudget,
     problems: &mut Vec<String>,
 ) {
     let Some(map) = value.as_object() else {
@@ -745,12 +820,17 @@ fn validate_cursors_section(
             }
         }
         let hotspot = match obj.get("hotspot").and_then(Value::as_array) {
-            Some(pair) if pair.len() == 2 && pair.iter().all(|v| v.as_u64().is_some()) => {
+            Some(pair)
+                if pair.len() == 2
+                    && pair
+                        .iter()
+                        .all(|v| v.as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER)) =>
+            {
                 Value::Array(pair.clone())
             }
             _ => {
                 problems.push(format!(
-                    "{label}: \"hotspot\" must be [x, y] of non-negative integers."
+                    "{label}: \"hotspot\" must be [x, y] of non-negative integers up to {MAX_SAFE_INTEGER}."
                 ));
                 continue;
             }
@@ -760,7 +840,7 @@ fn validate_cursors_section(
             continue;
         };
         if let Some(asset_ref) =
-            validate_zip_asset(archive, rel, "image/*", &label, blobs, problems)
+            validate_zip_asset(archive, rel, "image/*", &label, budget, problems)
         {
             out.insert(role.clone(), json!({"file": asset_ref, "hotspot": hotspot}));
         }
@@ -771,7 +851,7 @@ fn validate_tiles_section(
     archive: &ZipArchive<'_>,
     value: &Value,
     out: &mut BTreeMap<String, Value>,
-    blobs: &mut BTreeMap<String, Vec<u8>>,
+    budget: &mut AssetBudget,
     problems: &mut Vec<String>,
 ) {
     let Some(map) = value.as_object() else {
@@ -791,7 +871,7 @@ fn validate_tiles_section(
             continue;
         };
         if let Some(asset_ref) =
-            validate_zip_asset(archive, rel, "image/*", &label, blobs, problems)
+            validate_zip_asset(archive, rel, "image/*", &label, budget, problems)
         {
             out.insert(app.clone(), asset_ref);
         }
@@ -803,7 +883,7 @@ fn validate_zip_asset(
     rel_path: &str,
     expected_category: &str,
     where_label: &str,
-    blobs: &mut BTreeMap<String, Vec<u8>>,
+    budget: &mut AssetBudget,
     problems: &mut Vec<String>,
 ) -> Option<Value> {
     if !is_safe_zip_rel_path(rel_path) {
@@ -811,6 +891,21 @@ fn validate_zip_asset(
             "{where_label} ({rel_path}): asset path must be a relative path inside the archive (no URLs or '..')."
         ));
         return None;
+    }
+    if let Some((mime, cached_ref)) = budget.by_path.get(rel_path) {
+        let category_ok = match expected_category {
+            "image/*" => mime.is_image(),
+            "font/*" => mime.is_font(),
+            _ => true,
+        };
+        if !category_ok {
+            problems.push(format!(
+                "{where_label} ({rel_path}): File contents are {}, not {expected_category}.",
+                mime.as_str()
+            ));
+            return None;
+        }
+        return Some(cached_ref.clone());
     }
     let Some(entry) = archive.entry(rel_path) else {
         problems.push(format!(
@@ -825,7 +920,16 @@ fn validate_zip_asset(
         ));
         return None;
     }
-    let bytes = match archive.read_entry(rel_path, PERSON_ASSET_MAX_BYTES) {
+    let remaining = budget.max_total_bytes.saturating_sub(budget.total_bytes);
+    if entry.uncompressed_size as u64 > remaining {
+        problems.push(format!(
+            "{where_label} ({rel_path}): archive assets exceed the 2 GiB ({} bytes) total limit.",
+            budget.max_total_bytes
+        ));
+        return None;
+    }
+    let read_limit = PERSON_ASSET_MAX_BYTES.min(remaining);
+    let bytes = match archive.read_entry(rel_path, read_limit) {
         Ok(bytes) => bytes,
         Err(reason) => {
             problems.push(format!("{where_label} ({rel_path}): {reason}"));
@@ -841,16 +945,25 @@ fn validate_zip_asset(
     };
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
     let size = bytes.len();
-    blobs.entry(sha256.clone()).or_insert(bytes);
-    Some(json!({
+    if !budget.blobs.contains_key(&sha256) {
+        budget.total_bytes = budget.total_bytes.saturating_add(size as u64);
+        budget.blobs.insert(sha256.clone(), bytes);
+    }
+    let asset_ref = json!({
         "sha256": sha256,
         "size": size,
         "type": mime.as_str(),
-    }))
+    });
+    budget
+        .by_path
+        .insert(rel_path.to_owned(), (mime, asset_ref.clone()));
+    Some(asset_ref)
 }
 
-fn is_image_token(name: &str) -> bool {
-    name == "background-image" || name.ends_with("-background-image")
+fn service_for_image_override(name: &str) -> Option<&'static str> {
+    registry().services.iter().find_map(|(service, prefix)| {
+        (name.strip_prefix(prefix.as_str()) == Some("background-image")).then_some(service.as_str())
+    })
 }
 
 fn is_theme_slug(text: &str) -> bool {
@@ -1155,4 +1268,74 @@ fn read_u16_le(data: &[u8], at: usize) -> Option<u16> {
 fn read_u32_le(data: &[u8], at: usize) -> Option<u32> {
     let bytes: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_asset_budget_refuses_archive_before_decompressing_over_cap() {
+        let png_a = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let png_b = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x02,
+        ];
+        let png_c = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x03,
+        ];
+        let zip_bytes = build_zip(&[
+            ("a.png".into(), png_a.clone()),
+            ("b.png".into(), png_b.clone()),
+            ("c.png".into(), png_c.clone()),
+        ]);
+        let archive = ZipArchive::parse(&zip_bytes).expect("valid zip");
+        // Budget allows two 12-byte PNGs (24 bytes), not a third (36 bytes).
+        let mut budget = AssetBudget::new(24);
+        let mut problems = Vec::new();
+        assert!(validate_zip_asset(
+            &archive,
+            "a.png",
+            "image/*",
+            "a",
+            &mut budget,
+            &mut problems
+        )
+        .is_some());
+        assert!(validate_zip_asset(
+            &archive,
+            "b.png",
+            "image/*",
+            "b",
+            &mut budget,
+            &mut problems
+        )
+        .is_some());
+        // Duplicate reference to a.png uses cached entry without consuming extra budget.
+        assert!(validate_zip_asset(
+            &archive,
+            "a.png",
+            "image/*",
+            "a2",
+            &mut budget,
+            &mut problems
+        )
+        .is_some());
+        assert!(validate_zip_asset(
+            &archive,
+            "c.png",
+            "image/*",
+            "c",
+            &mut budget,
+            &mut problems
+        )
+        .is_none());
+        assert_eq!(budget.blobs.len(), 2);
+        assert_eq!(budget.total_bytes, 24);
+        assert!(
+            problems.iter().any(|p| p.contains("total limit")),
+            "expected incremental total-limit refusal, got {problems:?}"
+        );
+    }
 }
