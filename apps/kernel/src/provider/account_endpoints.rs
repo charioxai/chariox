@@ -54,17 +54,11 @@ impl ManagedAccountEndpoint {
     fn tree_rss_bytes(&mut self) -> u64 {
         #[cfg(target_os = "linux")]
         {
-            if let Some(witnesses) = self.witnesses.as_ref() {
-                let mut total = 0_u64;
-                for pid in witnesses.owned_pids() {
-                    if let Some(rss) =
-                        crate::runtime::process_health::resident_set_bytes_for_pid(pid)
-                    {
-                        total = total.saturating_add(rss);
+            if let Some(witnesses) = self.witnesses.as_mut() {
+                if let Ok(total) = witnesses.live_tree_rss_bytes() {
+                    if total > 0 {
+                        return total;
                     }
-                }
-                if total > 0 {
-                    return total;
                 }
             }
         }
@@ -1028,6 +1022,61 @@ mod tests {
         assert!(
             !survived,
             "endpoint exceeding max_rss_bytes must be retired by supervisor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rss_limit_retires_endpoint_when_descendant_exceeds_memory_ceiling() {
+        // Direct child is a lightweight `/bin/sh` (~2 MiB) well below the 8 MiB ceiling;
+        // its Python descendant allocates 24 MiB, proving Linux descendant-tree RSS summing.
+        let mut command = crate::process_spawn::command("/bin/sh");
+        command
+            .args([
+                "-c",
+                "python3 -c \"buf = bytearray(24 * 1024 * 1024)\nfor i in range(0, len(buf), 4096): buf[i] = 1\nprint('ready', flush=True)\nimport time; time.sleep(30)\" & wait",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        in_own_session(&mut command);
+        let mut endpoint = spawned(command);
+        let mut line = String::new();
+        std::io::BufReader::new(endpoint.child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let leader_rss =
+            crate::runtime::process_health::resident_set_bytes_for_pid(endpoint.child.id())
+                .unwrap_or(0);
+        assert!(
+            leader_rss < 8 * 1024 * 1024,
+            "direct shell leader ({leader_rss} bytes) must stay below 8 MiB so retirement requires descendant RSS"
+        );
+        let mut cleanup =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&endpoint.child)
+                .unwrap();
+        let owner = AccountEndpoints::with_limits(
+            "rss-descendant-limit-fixture",
+            None,
+            Some(8 * 1024 * 1024),
+        );
+        owner
+            .ensure(
+                "heavy-descendant".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(endpoint),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "endpoint whose descendant exceeds max_rss_bytes must be retired by supervisor"
         );
     }
 }

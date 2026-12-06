@@ -216,9 +216,7 @@ fn bind_launch_to_parent_death(launch: &mut crate::provider::ProviderLaunchResul
         return;
     }
     if let Some(program) = launch.pty_program.take() {
-        let setpriv = ["/usr/bin/setpriv", "/bin/setpriv"]
-            .into_iter()
-            .find(|candidate| std::path::Path::new(candidate).is_file());
+        let setpriv = find_setpriv_executable();
         if let Some(setpriv) = setpriv {
             let mut wrapped = vec![
                 "--pdeathsig".to_string(),
@@ -227,12 +225,27 @@ fn bind_launch_to_parent_death(launch: &mut crate::provider::ProviderLaunchResul
                 program,
             ];
             wrapped.append(&mut launch.pty_args);
-            launch.pty_program = Some(setpriv.to_string());
+            launch.pty_program = Some(setpriv.to_string_lossy().to_string());
             launch.pty_args = wrapped;
         } else {
             launch.pty_program = Some(program);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn find_setpriv_executable() -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|directory| directory.join("setpriv"))
+        .find(|candidate| candidate.is_file())
+        .or_else(|| {
+            ["/usr/bin/setpriv", "/bin/setpriv"]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|candidate| candidate.is_file())
+        })
 }
 
 #[cfg(unix)]
@@ -412,7 +425,8 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         apply_catalog_child_pre_exec(&mut command);
-        let child = crate::process_spawn::spawn_command(command).unwrap();
+        let run = crate::runtime::process_resources::Run::new("catalog-test").unwrap();
+        let child = crate::process_spawn::spawn_command(command, &run).unwrap();
         use std::io::Write as _;
         println!("\nCATALOG_CHILD_PID={}", child.id());
         std::io::stdout().flush().unwrap();
@@ -444,5 +458,49 @@ mod tests {
         assert_eq!(launch.pty_args[2], "/usr/bin/bwrap");
         assert_eq!(launch.pty_args[3], "--die-with-parent");
         assert_eq!(launch.pty_args[4], "--dev-bind");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_launch_to_parent_death_resolves_setpriv_from_path() {
+        let _env = crate::env_lock::lock();
+        let previous_path = std::env::var_os("PATH");
+        let root = crate::test_support::TestWorktree::new("opencode-setpriv-path");
+        let fake_setpriv = root.path().join("setpriv");
+        std::fs::write(&fake_setpriv, "#!/bin/sh\nexit 0\n").unwrap();
+        std::env::set_var("PATH", root.path());
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "opencode:catalog".to_string(),
+            pty_target: None,
+            pty_program: Some("/usr/local/bin/opencode".to_string()),
+            pty_args: vec!["serve".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+        bind_launch_to_parent_death(&mut launch);
+
+        match previous_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+
+        assert_eq!(
+            launch.pty_program.as_deref(),
+            Some(fake_setpriv.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch.pty_args,
+            vec![
+                "--pdeathsig",
+                "KILL",
+                "--",
+                "/usr/local/bin/opencode",
+                "serve"
+            ]
+        );
     }
 }
