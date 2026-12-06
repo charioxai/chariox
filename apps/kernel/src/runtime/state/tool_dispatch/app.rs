@@ -12,6 +12,13 @@ mod dev_push;
 mod invocation;
 mod view_agent;
 
+#[cfg(test)]
+pub(super) fn app_builtin_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
+    let mut specs = view_agent::specs();
+    specs.push(dev_push::spec());
+    specs
+}
+
 impl KernelRuntimeState {
     pub(super) fn app_runtime_tool_specs_for_auth_token(
         &self,

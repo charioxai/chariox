@@ -57,6 +57,27 @@ fn params(command: KernelComputerCommand) -> Result<serde_json::Value, DaemonErr
     }
     Ok(value)
 }
+fn kernel_computer_loader_spec() -> RuntimeToolSpec {
+    RuntimeToolSpec {
+        name: LOADER.into(),
+        description: "MP-08: load Computer tools for the user's kernel-owned Linux desktop. Every agent has it; loading needs no approval, no focus and no delegation. Load again when the tools are gone. Room/slice membership grants no host access.".into(),
+        input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+    }
+}
+
+fn kernel_computer_main_spec() -> RuntimeToolSpec {
+    RuntimeToolSpec {
+        name: TOOL.into(),
+        description: "MP-08: control the owned host desktop via fresh surface/generation. snapshot returns scoped AT-SPI targets/tree_revision; stale targets require rediscovery. Input uses only op, target and input. Observer target_id/tree_revision belong only to target_action, never input. OCR and exact protected screenshots are on-demand; captures mask only currently plain fields filled by the kernel Vault; password dots remain visible. Agent input supports text/committed composition, key chords and bounded holds, left/middle/right click, drag, pointer holds, move, scroll and clipboard_write; use integer coordinates and click button 1=left, 2=middle or 3=right. Persistent keycode down/up require the human channel. Text, key and click require a proved native application destination; registered Vault targets refuse ordinary agent input. Native Chrome controls can invoke owner-only extensions without opening a page, so use document-bound Browser tools for Chrome input. Use installed_applications with the current target, then launch_application with one returned application_id. No command strings, environment or free arguments. The kernel owns the application process and cleanup. Human takeover pauses agent mutations. Never use video timing as observation.".into(),
+        input_schema: schema::tool_schema(),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn all_kernel_computer_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
+    vec![kernel_computer_loader_spec(), kernel_computer_main_spec()]
+}
+
 impl KernelRuntimeState {
     pub(super) fn kernel_computer_tool_specs(
         &self,
@@ -68,7 +89,7 @@ impl KernelRuntimeState {
         let [run] = runs else {
             return Vec::new();
         };
-        let loader=RuntimeToolSpec{name:LOADER.into(),description:"MP-08: load Computer tools for the user's kernel-owned Linux desktop. Every agent has it; loading needs no approval, no focus and no delegation. Load again when the tools are gone. Room/slice membership grants no host access.".into(),input_schema:serde_json::json!({"type":"object","properties":{},"additionalProperties":false})};
+        let loader = kernel_computer_loader_spec();
         let Some(agent) = self.kernel_computer_agent(run) else {
             // Every local Room agent may load the Computer; leased and remote runs may not.
             if self.room_agent_tools_enabled() && self.user_domain_agent_placement(run).is_ok() {
@@ -83,7 +104,7 @@ impl KernelRuntimeState {
             agent.id(),
             KernelBrowserCapability::Computer,
         ) {
-            tools.push(RuntimeToolSpec{name:TOOL.into(),description:"MP-08: control the owned host desktop via fresh surface/generation. snapshot returns scoped AT-SPI targets/tree_revision; stale targets require rediscovery. Input uses only op, target and input. Observer target_id/tree_revision belong only to target_action, never input. OCR and exact protected screenshots are on-demand; captures mask only currently plain fields filled by the kernel Vault; password dots remain visible. Agent input supports text/committed composition, key chords and bounded holds, left/middle/right click, drag, pointer holds, move, scroll and clipboard_write; use integer coordinates and click button 1=left, 2=middle or 3=right. Persistent keycode down/up require the human channel. Text, key and click require a proved native application destination; registered Vault targets refuse ordinary agent input. Native Chrome controls can invoke owner-only extensions without opening a page, so use document-bound Browser tools for Chrome input. Use installed_applications with the current target, then launch_application with one returned application_id. No command strings, environment or free arguments. The kernel owns the application process and cleanup. Human takeover pauses agent mutations. Never use video timing as observation.".into(),input_schema:schema::tool_schema()});
+            tools.push(kernel_computer_main_spec());
         }
         tools
     }

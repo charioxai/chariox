@@ -160,7 +160,14 @@ impl KernelRuntimeState {
     pub(super) fn owner_handoff_tool_spec(&self) -> Option<RuntimeToolSpec> {
         self.room_agent_tools_enabled().then(handoff_spec)
     }
+}
 
+#[cfg(test)]
+pub(super) fn owner_handoff_spec_for_test() -> RuntimeToolSpec {
+    handoff_spec()
+}
+
+impl KernelRuntimeState {
     /// The agent side: validate the observed target and create the obligation
     /// plus one owner interaction. Returns only identifiers and expiry.
     pub(super) async fn kernel_browser_handoff(

@@ -1022,10 +1022,15 @@ fn all_runtime_tool_input_schemas_are_provider_compliant() {
     specs.extend(workspace_live_sync_runtime_tool_specs());
     specs.extend(room_runtime_tool_specs());
     specs.extend(notification_tool_specs());
-    specs.extend(crate::runtime::state::machine_acquisition::machine_tool_specs());
-    specs.extend(crate::runtime::state::machine_acquisition::limits_tool_specs());
+    specs.push(permission_prompt_runtime_tool_spec());
+    specs.push(crate::transport::mcp_server::lean_tools_find_spec_for_test());
+    specs.extend(crate::runtime::state::extra_runtime_tool_specs_for_test());
 
-    assert!(!specs.is_empty());
+    assert!(
+        specs.len() >= 60,
+        "expected full built-in runtime tool catalog, got {}",
+        specs.len()
+    );
     let mut violations = Vec::new();
     for spec in &specs {
         let Some(root) = spec.input_schema.as_object() else {
