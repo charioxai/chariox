@@ -272,12 +272,12 @@ fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
         return crate::provider::provider_descriptor_for_launch_id(&info.id)
             .is_none_or(|other| other.id == descriptor.id);
     }
-    let trimmed = provider.trim();
+    let normalized = provider.trim().to_ascii_lowercase();
     let default_backend = descriptor.backends.first().map(|backend| backend.id);
-    if trimmed == descriptor.id || Some(trimmed) == default_backend {
+    if normalized == descriptor.id || Some(normalized.as_str()) == default_backend {
         info.id == descriptor.id || Some(info.id.as_str()) == default_backend
     } else {
-        info.id == trimmed
+        info.id == normalized
     }
 }
 
@@ -690,5 +690,76 @@ mod tests {
                 assert_eq!(resolved.model, model_id);
             }
         }
+    }
+
+    #[test]
+    fn mixed_case_provider_and_backend_ids_match_catalog_entries() {
+        let mut codex_models = BTreeMap::new();
+        codex_models.insert(
+            "gpt-5.4".into(),
+            OpenCodeProviderModel {
+                id: "gpt-5.4".into(),
+                name: "gpt-5.4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let mut claude_models = BTreeMap::new();
+        claude_models.insert(
+            "claude-sonnet-4".into(),
+            OpenCodeProviderModel {
+                id: "claude-sonnet-4".into(),
+                name: "Claude Sonnet 4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let catalog = OpenCodeProviderCatalog {
+            all: vec![
+                OpenCodeProviderInfo {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    remote_machine_aliases: vec![],
+                    models: codex_models,
+                },
+                OpenCodeProviderInfo {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models.clone(),
+                },
+                OpenCodeProviderInfo {
+                    id: "claude-headless".into(),
+                    name: "Claude headless".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models,
+                },
+            ],
+            default: BTreeMap::new(),
+            connected: vec!["codex".into(), "claude".into(), "claude-headless".into()],
+        };
+
+        assert_eq!(
+            choose(&catalog, "Codex", NONE, NONE).unwrap().model,
+            "gpt-5.4"
+        );
+        assert_eq!(
+            choose(&catalog, "Claude", NONE, NONE).unwrap().model,
+            "claude-sonnet-4"
+        );
+        assert_eq!(
+            choose(&catalog, "CLAUDE-HEADLESS", NONE, NONE)
+                .unwrap()
+                .model,
+            "claude-sonnet-4"
+        );
     }
 }
