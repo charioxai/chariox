@@ -620,7 +620,7 @@ fn is_tool_schema_refusal(normalized: &str) -> bool {
         || (normalized.contains("input_schema")
             && [
                 "invalid",
-                "schema",
+                "json schema",
                 "oneof",
                 "anyof",
                 "allof",
@@ -1077,5 +1077,11 @@ mod tests {
             !notice.contains("Check the provider account and model settings"),
             "{notice}"
         );
+
+        let unrelated = TurnOutcome::classify(
+            "opencode",
+            "Upstream request failed while loading input_schema cache: temporary EOF",
+        );
+        assert_ne!(unrelated.kind, TurnOutcomeKind::ModelRefused);
     }
 }

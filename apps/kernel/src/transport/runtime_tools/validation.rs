@@ -66,7 +66,7 @@ pub(crate) fn validate_provider_tool_input_schema(
         }
     }
     JSONSchema::options()
-        .with_draft(jsonschema::Draft::Draft7)
+        .with_draft(jsonschema::Draft::Draft202012)
         .compile(schema)
         .map_err(|error| {
             format!("tool `{tool_name}` input_schema is not valid JSON Schema: {error}")

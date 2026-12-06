@@ -474,9 +474,6 @@ fn is_tool_schema_diagnostic_key(key: &str) -> bool {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    if is_tool_schema_diagnostic_key(key) {
-        return false;
-    }
     let key = key
         .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_')
         .to_ascii_lowercase()
@@ -497,13 +494,10 @@ fn is_sensitive_key(key: &str) -> bool {
         || key == "stdin"
         || key == "stdout"
         || key == "stderr"
-        || key.contains("tool")
+        || (key.contains("tool") && !is_tool_schema_diagnostic_key(&key))
 }
 
 fn sensitive_value_can_contain_spaces(key: &str) -> bool {
-    if is_tool_schema_diagnostic_key(key) {
-        return false;
-    }
     let key = key.to_ascii_lowercase();
     key.contains("authorization")
         || key.contains("prompt")
@@ -513,7 +507,7 @@ fn sensitive_value_can_contain_spaces(key: &str) -> bool {
         || key == "stdin"
         || key == "stdout"
         || key == "stderr"
-        || key.contains("tool")
+        || (key.contains("tool") && !is_tool_schema_diagnostic_key(&key))
 }
 
 fn is_bearer_scheme(token: &str) -> bool {
@@ -772,10 +766,12 @@ mod tests {
         assert!(!sanitized.contains("[redacted]"), "{sanitized}");
 
         let payload_error =
-            "provider error tool_output=private output api_key=sk-live-0123456789abcdef";
+            "provider error tool_output=private output api_key=sk-live-0123456789abcdef tools.0.secret=supersecret tools.0.prompt=private prompt text";
         let redacted = sanitize_provider_failure_message(payload_error);
         assert!(!redacted.contains("private output"), "{redacted}");
         assert!(!redacted.contains("0123456789abcdef"), "{redacted}");
+        assert!(!redacted.contains("supersecret"), "{redacted}");
+        assert!(!redacted.contains("private prompt text"), "{redacted}");
         assert!(redacted.contains("[redacted]"), "{redacted}");
     }
 }
