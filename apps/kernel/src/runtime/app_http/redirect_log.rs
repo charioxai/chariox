@@ -14,7 +14,8 @@ pub(super) struct RedirectLeg {
     leg: u8,
     method: String,
     /// Origin and path. The query is left out: a redirect to a signed URL
-    /// carries its token there.
+    /// carries its token there. The account's value is removed: the path of
+    /// the second leg comes from a server that was sent it.
     destination: String,
     authorization_sent: bool,
 }
@@ -27,10 +28,14 @@ impl RedirectLeg {
 
     fn of(leg: u8, target: &ApprovedTarget) -> Self {
         let url = target.url();
+        let destination = format!("{}{}", url.origin().ascii_serialization(), url.path());
         Self {
             leg,
             method: target.method().as_str().to_owned(),
-            destination: format!("{}{}", url.origin().ascii_serialization(), url.path()),
+            destination: match target.authorization() {
+                Some(value) => super::transport::scrub::boundary(value).scrub(&destination),
+                None => destination,
+            },
             authorization_sent: target.sent_authorization().is_some(),
         }
     }

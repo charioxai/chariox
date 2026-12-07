@@ -68,6 +68,32 @@ fn both_legs_are_kernel_entries_on_the_installation_app_log() {
     assert!(store.app_logs("bob", "app_logs", 0, 10).unwrap().is_empty());
 }
 
+#[test]
+fn the_account_value_echoed_into_the_redirect_path_never_reaches_the_log() {
+    // A token with no vendor prefix, which pattern redaction would keep.
+    let first = fixture_account_get(
+        "https://api.example.com/jobs/7/logs",
+        &["*.blob.core.windows.net"],
+    )
+    .with_authorization(zeroize::Zeroizing::new("Bearer q7Lm2Xv9Rt4Wz8Np".into()));
+    let next = first
+        .redirected("https://logs.blob.core.windows.net/q7Lm2Xv9Rt4Wz8Np/job.txt")
+        .expect("the route allows the host");
+    let root = TestTempDir::new("app-http-redirect-log-echo");
+    let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite")).unwrap();
+    app_log(store.clone(), "alice".into(), "app_logs".into())(&RedirectLeg::pair(&first, &next))
+        .unwrap();
+    let entries = store.app_logs("alice", "app_logs", 0, 10).unwrap();
+    assert_eq!(
+        entries[1].fields["destination"],
+        "https://logs.blob.core.windows.net/[redacted]/job.txt"
+    );
+    for entry in &entries {
+        let text = format!("{} {}", entry.message, entry.fields);
+        assert!(!text.contains("q7Lm2Xv9Rt4Wz8Np"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_redirect_the_log_cannot_keep_is_refused() {
     let (first, next) = followed();
