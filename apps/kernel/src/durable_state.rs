@@ -2585,6 +2585,9 @@ CREATE TABLE IF NOT EXISTS durable_state_events (
 CREATE INDEX IF NOT EXISTS idx_durable_state_events_kind_subject
     ON durable_state_events(kind, subject_id);
 
+CREATE INDEX IF NOT EXISTS idx_durable_state_events_kind_sequence
+    ON durable_state_events(kind, sequence);
+
 CREATE TABLE IF NOT EXISTS durable_state_snapshots (
     snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
     sequence INTEGER NOT NULL,
