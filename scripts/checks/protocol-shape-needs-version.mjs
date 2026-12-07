@@ -1,4 +1,4 @@
-import { gitOut } from '../lib/ratchet.mjs'
+import { gitOut, requireCurrentOriginMain } from '../lib/ratchet.mjs'
 import { u32Constant, wireShapes } from '../lib/rust-wire-shapes.mjs'
 
 // Protocol changes: a serialized shape a client depends on may not change without the version bump and the snapshot update.
@@ -58,13 +58,12 @@ function tryGit(root, ...args) {
 }
 
 function resolveMainCommit(root) {
-  const remoteMain = tryGit(root, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
-  if (remoteMain) return remoteMain
   const remotes = (tryGit(root, 'remote') ?? '').split('\n').filter(Boolean)
   if (remotes.includes('origin')) {
-    tryGit(root, 'fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
-    const fetched = tryGit(root, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
-    if (fetched) return fetched
+    if (!tryGit(root, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')) {
+      tryGit(root, 'fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+    }
+    return requireCurrentOriginMain(root)
   }
   return tryGit(root, 'rev-parse', '--verify', 'refs/heads/main^{commit}')
 }

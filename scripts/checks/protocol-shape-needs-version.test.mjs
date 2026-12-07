@@ -239,3 +239,62 @@ test('a union-based PR in a clone compares against origin/main even without a lo
   })
   assert.match(out, /lint:rules: ok/)
 })
+
+test('a stale origin/main fails closed for both union-based and explicit-main checks instead of relaxing the baseline', t => {
+  const { r, union } = makeUnionRepo({ mainVersion: 10, unionVersion: 11 })
+  t.after(r.dispose)
+  r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
+  r.write(SNAPSHOT, '{"hash":"u2"}\n')
+  r.commit('pr adds field and snapshot on union')
+
+  const clone = mkdtempSync(join(tmpdir(), 'rule-check-stale-origin-'))
+  t.after(() => rmSync(clone, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: clone, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('clone', '-q', r.root, '.')
+  git('checkout', '-q', 'pr-feature')
+
+  // Advance remote main to v11 (catching up to the union) without fetching in clone.
+  r.git('switch', 'main')
+  r.write(VERSION, version(11))
+  const newMain = r.commit('remote main caught up to 11')
+
+  const runCheck = baseCommit => {
+    try {
+      const stdout = execFileSync(process.execPath, [new URL('./run.mjs', import.meta.url).pathname, '--root', clone, '--only', check.name], {
+        env: { ...process.env, CHARIOX_BOUNDARY_BASE: baseCommit },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+      return { status: 0, text: stdout }
+    } catch (error) {
+      return { status: error.status ?? 1, text: `${error.stdout ?? ''}${error.stderr ?? ''}` }
+    }
+  }
+
+  // Case 1: union-based check must reject stale origin/main rather than falsely passing against v10.
+  const staleUnion = runCheck(union)
+  assert.equal(staleUnion.status, 1, staleUnion.text)
+  assert.match(staleUnion.text, /origin\/main is stale/)
+
+  // Case 2: explicit newer main commit with stale origin/main must also fail closed rather than comparing against stale M1.
+  git('fetch', '-q', 'origin', newMain)
+  git('checkout', '-q', '-b', 'pr-on-new-main', newMain)
+  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, TYPES))}, ${JSON.stringify(struct(['id', 'after_m2']))})`])
+  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, SNAPSHOT))}, '{"hash":"m2"}\\n')`])
+  const staleExplicitMain = runCheck(newMain)
+  assert.equal(staleExplicitMain.status, 1, staleExplicitMain.text)
+  assert.match(staleExplicitMain.text, /origin\/main is stale/)
+
+  // Once origin/main is fetched, the explicit-main unbumped wire change is properly caught as missing a version bump.
+  git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+  const freshExplicitMain = runCheck(newMain)
+  assert.equal(freshExplicitMain.status, 1, freshExplicitMain.text)
+  assert.match(freshExplicitMain.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 11 now, 11 at the base\).*without raising/)
+
+  // Case 3: when origin is configured but unreachable, do not fall back to local refs/heads/main.
+  git('remote', 'set-url', 'origin', join(clone, 'missing-remote.git'))
+  git('update-ref', '-d', 'refs/remotes/origin/main')
+  const brokenOrigin = runCheck(newMain)
+  assert.equal(brokenOrigin.status, 1, brokenOrigin.text)
+  assert.match(brokenOrigin.text, /Cannot (resolve local baseline|verify the baseline)/)
+})
