@@ -981,7 +981,10 @@ async fn restart_with_pending_steer(
         "dev-stub",
         "lost-ack-structured",
     );
-    let submit_probe = app.providers_mut().submit_probe_for_run(run.id());
+    let submit_probe = app
+        .providers_mut()
+        .submit_probe_for_run(run.id())
+        .hold_reply();
     assert!(
         submit_probe.submitted_prompt_ids().is_empty(),
         "no provider submit before the trigger fires"

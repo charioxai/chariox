@@ -2,13 +2,43 @@
 //! `provider-run-1`, so the table belongs to one kernel's registry, never to the process.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+
+/// A reply a test holds back stays held at most this long if the test never lets it go.
+const HELD_REPLY_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct HeldReply {
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl HeldReply {
+    pub(super) fn wait_until_released(&self) {
+        let released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(released, HELD_REPLY_LIMIT, |released| !*released);
+    }
+
+    fn release(&self) {
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+}
 
 struct RunProbeEntry {
     prompt_ids: Vec<String>,
     notify: Arc<Notify>,
+    held_reply: Option<Arc<HeldReply>>,
 }
 
 #[derive(Clone, Default)]
@@ -33,6 +63,13 @@ impl SubmitProbes {
         }
     }
 
+    /// The reply a test holds back for this run, if it holds one.
+    pub(super) fn held_reply(&self, run_id: &str) -> Option<Arc<HeldReply>> {
+        self.entries()
+            .get(run_id)
+            .and_then(|entry| entry.held_reply.clone())
+    }
+
     pub(super) fn for_run(&self, run_id: impl Into<String>) -> ProviderSubmitProbe {
         let run_id = run_id.into();
         let notify = Arc::new(Notify::new());
@@ -41,6 +78,7 @@ impl SubmitProbes {
             RunProbeEntry {
                 prompt_ids: Vec::new(),
                 notify: Arc::clone(&notify),
+                held_reply: None,
             },
         );
         ProviderSubmitProbe {
@@ -60,6 +98,15 @@ pub(crate) struct ProviderSubmitProbe {
 }
 
 impl ProviderSubmitProbe {
+    /// The provider takes the prompt but its reply stays unsent until `release_reply` or drop,
+    /// so a test cuts at the in-flight point without racing a timer.
+    pub(crate) fn hold_reply(self) -> Self {
+        if let Some(entry) = self.probes.entries().get_mut(&self.run_id) {
+            entry.held_reply = Some(Arc::default());
+        }
+        self
+    }
+
     pub(crate) fn submitted_prompt_ids(&self) -> Vec<String> {
         self.probes
             .entries()
@@ -93,7 +140,11 @@ impl ProviderSubmitProbe {
 
 impl Drop for ProviderSubmitProbe {
     fn drop(&mut self) {
-        self.probes.entries().remove(&self.run_id);
+        if let Some(entry) = self.probes.entries().remove(&self.run_id) {
+            if let Some(held) = entry.held_reply {
+                held.release();
+            }
+        }
     }
 }
 
