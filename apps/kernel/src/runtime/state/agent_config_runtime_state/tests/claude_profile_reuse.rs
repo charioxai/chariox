@@ -356,12 +356,11 @@ async fn claude_profile_update_clears_stale_home_copy_status_when_worker_lost_co
         matches!(req, RelayPeerRequest::EnsureRemoteProviderAccount { .. }),
         "expected EnsureRemoteProviderAccount probe before UpdateLeasedAgentProfile, got {req:?}"
     );
-    reply_peer_response(
+    crate::transport::relay_client::resolve_pending_peer_error_for_test(
         &relay_state,
         req_id,
-        &target_config.relay_private_key,
-        &home_public_key,
-        &RelayPeerResponse::Error {
+        "worker-1".to_string(),
+        chariox_relay::protocol::RelayError {
             code: REMOTE_PROVIDER_ACCOUNT_MISSING_CODE.to_string(),
             message: "worker lost its Claude copy".to_string(),
             retryable: false,
