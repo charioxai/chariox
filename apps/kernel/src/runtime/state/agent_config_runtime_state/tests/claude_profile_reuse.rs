@@ -269,6 +269,105 @@ async fn assert_reuses_worker_transferred_claude_copy(worker_returned_profile_id
         .expect("Claude profile update should reuse existing worker copy");
     assert_eq!(updated.provider(), "claude");
     assert_eq!(updated.provider_account_profile(), home_profile_id);
+    // Home records Copy = Materialized after worker confirms its transferred copy so the next
+    // launch/prompt reuses it immediately without triggering a conflicting second copy.
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", &home_profile_id)
+        .expect("claude profile should exist");
+    assert!(
+        profile.is_installed_at(ProviderAccountMaterializationTargetKind::Copy, "worker-1"),
+        "confirmed worker copy should be recorded on home so subsequent prompts do not re-copy: {:?}",
+        profile.materializations
+    );
+}
+
+#[tokio::test]
+async fn ensure_agent_account_on_worker_reuses_explicit_worker_copy_without_duplicate_copy() {
+    let (
+        app,
+        runtime,
+        _session_id,
+        agent_id,
+        home_profile_id,
+        target_config,
+        home_public_key,
+        relay_state,
+        mut priority_rx,
+    ) = setup_remote_claude_profile_fixture().await;
+    app.lock()
+        .await
+        .agents_mut()
+        .update_agent_profile(
+            &agent_id,
+            Some("claude".to_string()),
+            Some(home_profile_id.clone()),
+            Some("claude-sonnet-4-6".to_string()),
+            None,
+        )
+        .expect("local agent profile should switch to claude");
+
+    let task = tokio::spawn({
+        let runtime = runtime.clone();
+        let agent_id = agent_id.clone();
+        async move { runtime.ensure_agent_account_on_worker(&agent_id).await }
+    });
+
+    // Prompt/launch path probes the worker with empty files before starting any copy, so an
+    // explicit CopyProviderAccountToKernel copy already on the worker is reused instead of
+    // hitting provider_account_copy_conflict.
+    let (req_id, req) = recv_peer_request(&mut priority_rx, &target_config.relay_private_key).await;
+    let RelayPeerRequest::EnsureRemoteProviderAccount {
+        context,
+        materialization,
+    } = req
+    else {
+        panic!("expected EnsureRemoteProviderAccount probe, got {req:?}");
+    };
+    assert_eq!(context.execution_lease_id, "lease-1");
+    assert_eq!(materialization.profile.provider, "claude");
+    assert_eq!(materialization.profile.profile_id, home_profile_id);
+    assert!(
+        materialization.files.is_empty(),
+        "Rule 8 / Row 274: launch/prompt probe must not transmit Claude credentials"
+    );
+    reply_peer_response(
+        &relay_state,
+        req_id,
+        &target_config.relay_private_key,
+        &home_public_key,
+        &RelayPeerResponse::RemoteProviderAccountEnsured {
+            provider: "claude".to_string(),
+            account_profile: "copy-explicit-worker-copy".to_string(),
+        },
+    )
+    .await;
+
+    task.await
+        .expect("ensure_agent_account_on_worker task should join")
+        .expect("ensure_agent_account_on_worker must reuse existing worker copy without conflict");
+
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", &home_profile_id)
+        .expect("claude profile should exist");
+    assert!(
+        profile.is_installed_at(ProviderAccountMaterializationTargetKind::Copy, "worker-1"),
+        "reused worker copy must be recorded on home"
+    );
+    // Second call hits the home Copy fast path with zero peer RPCs.
+    runtime
+        .ensure_agent_account_on_worker(&agent_id)
+        .await
+        .expect("second ensure_agent_account_on_worker should succeed from recorded Copy status");
+    assert!(
+        priority_rx.try_recv().is_err(),
+        "second call must not issue another peer RPC once Copy is recorded"
+    );
 }
 
 #[tokio::test]
