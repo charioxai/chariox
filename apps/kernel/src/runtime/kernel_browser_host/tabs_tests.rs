@@ -344,3 +344,105 @@ async fn an_unfocused_agent_lists_every_tab_without_prior_leases() {
         "every agent sees the owner's tabs"
     );
 }
+
+#[test]
+fn row952_host_allows_joining_person_and_idle_agent_tabs_and_refuses_active_agent_conflicts() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-row952-host-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let script = root.join("controller.sh");
+    std::fs::write(&script, r#"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"method":"host.browser"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","generation":1,"tabs":[{"tab_id":"person-tab","document_id":"doc-p"},{"tab_id":"page-popup","document_id":"doc-g"}]}}\n' "$id" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+ esac
+done
+"#).unwrap();
+    let host = KernelBrowserHost::new(root.clone());
+    host.install_fixture_backend("alice", &script, &root);
+    host.backend("alice")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .start()
+        .unwrap();
+    let policy = json!({"values":[],"targets":[],"unknown":false});
+    // Seed both tabs (person-opened and page-opened, no agent opener).
+    host.protected_request(
+        "alice",
+        None,
+        "host.browser",
+        json!({"op":"state"}),
+        policy.clone(),
+    )
+    .unwrap();
+    // Agent Mara joins page-popup directly.
+    host.protected_request(
+        "alice",
+        Some("mara"),
+        "host.browser",
+        json!({"op":"navigate","tab_id":"page-popup","generation":1,"url":"https://accounts.google.com/"}),
+        policy.clone(),
+    )
+    .unwrap();
+    // Agent Noor can still read page-popup while Mara is actively using it.
+    host.protected_request(
+        "alice",
+        Some("noor"),
+        "host.browser",
+        json!({"op":"snapshot","tab_id":"page-popup","generation":1}),
+        policy.clone(),
+    )
+    .unwrap();
+    // Agent Noor's mutation on page-popup is refused while Mara is actively using it.
+    let err = host
+        .protected_request(
+            "alice",
+            Some("noor"),
+            "host.browser",
+            json!({"op":"input","tab_id":"page-popup","generation":1,"document_id":"doc-g","input":{"kind":"click","x":10,"y":10}}),
+            policy.clone(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("agent_tab_busy"),
+        "expected agent_tab_busy, got {err}"
+    );
+    // Agent Noor can join person-tab without conflict.
+    host.protected_request(
+        "alice",
+        Some("noor"),
+        "host.browser",
+        json!({"op":"navigate","tab_id":"person-tab","generation":1,"url":"https://example.com/"}),
+        policy.clone(),
+    )
+    .unwrap();
+    // Once Mara finishes its turn, Noor can join and mutate page-popup.
+    host.release_idle_agents("alice", |agent_id| agent_id == "noor");
+    host.protected_request(
+        "alice",
+        Some("noor"),
+        "host.browser",
+        json!({"op":"input","tab_id":"page-popup","generation":1,"document_id":"doc-g","input":{"kind":"click","x":10,"y":10}}),
+        policy.clone(),
+    )
+    .unwrap();
+    // The person can always act on a tab an agent is actively using.
+    host.protected_request(
+        "alice",
+        None,
+        "host.browser",
+        json!({"op":"input","tab_id":"page-popup","generation":1,"document_id":"doc-g","input":{"kind":"click","x":20,"y":20}}),
+        policy,
+    )
+    .unwrap();
+    host.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

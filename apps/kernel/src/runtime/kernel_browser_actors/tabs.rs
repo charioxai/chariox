@@ -1,11 +1,27 @@
-//! MP-08/MP-11: shared opener attribution and agent activity, without input authority.
+//! MP-08/MP-11: shared opener attribution, active agent tab use, and agent activity.
 use crate::session::{EnvironmentActor, EnvironmentActorKind};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// Row 952: how long an agent's active-use hold on a tab lasts without another mutation
+/// when no turn-end release arrived first. Released immediately once the agent's turn ends.
+pub(crate) const AGENT_TAB_ACTIVE_LEASE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct ActiveAgentTabUse {
+    actor: EnvironmentActor,
+    until: Instant,
+    in_flight: usize,
+}
 
 #[derive(Default)]
 pub(super) struct BrowserTabActivity {
     openers: BTreeMap<String, EnvironmentActor>,
+    /// Row 952: tabs an agent is actively mutating or working in right now.
+    active_users: BTreeMap<String, ActiveAgentTabUse>,
+    /// Row 952: tabs held by an open browser-region or hand-off card for a specific agent.
+    card_holders: BTreeMap<String, EnvironmentActor>,
     // MP-08: only controller evidence naming an admitted action can attribute
     // a creation. A persistent opener/document alone says nothing about actor.
     actions: BTreeMap<String, (String, String, EnvironmentActor)>,
@@ -48,10 +64,11 @@ impl BrowserTabActivity {
             tracing::warn!(error = %error, "the browser Tab openers were not saved");
         }
     }
-    // MP-08/MP-10: restored stable Tabs keep their opener attribution. Actions
+    // MP-08/MP-10: restored stable Tabs keep their opener attribution. Actions, active holds
     // and activity belong to the dead browser and cannot attribute new popups.
     pub(super) fn browser_restarted(&mut self) {
         self.actions.clear();
+        self.active_users.clear();
         self.activity = None;
     }
     pub(super) fn retain(&mut self, tabs: &Value) {
@@ -61,6 +78,8 @@ impl BrowserTabActivity {
             if !tabs.is_empty() {
                 let known = self.openers.len();
                 self.openers.retain(|id, _| live(id));
+                self.active_users.retain(|id, _| live(id));
+                self.card_holders.retain(|id, _| live(id));
                 if self.openers.len() != known {
                     self.save();
                 }
@@ -115,12 +134,148 @@ impl BrowserTabActivity {
                 Some(json!({"sequence":self.sequence,"tab_id":tab,"actor":actor_view(actor)}));
         }
     }
-    /// MP-08/MP-11: the native tab strip groups agent Tabs under the agent's name.
-    pub(super) fn agent_groups(&self) -> Value {
+    pub(super) fn prune_expired(&mut self, now: Instant) {
+        self.active_users
+            .retain(|_, use_state| use_state.in_flight > 0 || use_state.until > now);
+    }
+    /// Row 952: returns the other agent currently actively using `tab`, if any.
+    pub(super) fn active_agent_conflict(
+        &mut self,
+        actor_id: &str,
+        tab: &str,
+        now: Instant,
+    ) -> Option<&EnvironmentActor> {
+        self.prune_expired(now);
+        if let Some(holder) = self.card_holders.get(tab) {
+            if holder.kind == EnvironmentActorKind::Agent && holder.actor_id != actor_id {
+                return Some(holder);
+            }
+        }
+        if let Some(active) = self.active_users.get(tab) {
+            if active.actor.actor_id != actor_id && (active.in_flight > 0 || active.until > now) {
+                return Some(&active.actor);
+            }
+        }
+        None
+    }
+    pub(super) fn begin_agent_use(&mut self, actor: &EnvironmentActor, tab: &str, now: Instant) {
+        if actor.kind != EnvironmentActorKind::Agent {
+            return;
+        }
+        let until = now + AGENT_TAB_ACTIVE_LEASE;
+        match self.active_users.get_mut(tab) {
+            Some(entry) if entry.actor.actor_id == actor.actor_id => {
+                entry.actor = actor.clone();
+                entry.in_flight = entry.in_flight.saturating_add(1);
+                entry.until = until;
+            }
+            _ => {
+                self.active_users.insert(
+                    tab.into(),
+                    ActiveAgentTabUse {
+                        actor: actor.clone(),
+                        until,
+                        in_flight: 1,
+                    },
+                );
+            }
+        }
+    }
+    pub(super) fn end_agent_use(&mut self, actor_id: &str, tab: &str, now: Instant) {
+        if let Some(entry) = self.active_users.get_mut(tab) {
+            if entry.actor.actor_id == actor_id {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.until = now + AGENT_TAB_ACTIVE_LEASE;
+            }
+        }
+    }
+    pub(super) fn touch_agent_use(&mut self, actor: &EnvironmentActor, tab: &str, now: Instant) {
+        if actor.kind != EnvironmentActorKind::Agent {
+            return;
+        }
+        let until = now + AGENT_TAB_ACTIVE_LEASE;
+        match self.active_users.get_mut(tab) {
+            Some(entry) if entry.actor.actor_id == actor.actor_id => {
+                entry.actor = actor.clone();
+                entry.until = until;
+            }
+            _ => {
+                self.active_users.insert(
+                    tab.into(),
+                    ActiveAgentTabUse {
+                        actor: actor.clone(),
+                        until,
+                        in_flight: 0,
+                    },
+                );
+            }
+        }
+    }
+    pub(super) fn clear_tab_active_use(&mut self, tab: &str) {
+        self.active_users.remove(tab);
+    }
+    #[cfg(test)]
+    pub(super) fn release_agent(&mut self, actor_id: &str) {
+        self.active_users
+            .retain(|_, entry| entry.actor.actor_id != actor_id || entry.in_flight > 0);
+    }
+    pub(super) fn disconnect_agent(&mut self, actor_id: &str) {
+        self.active_users
+            .retain(|_, entry| entry.actor.actor_id != actor_id);
+        self.card_holders
+            .retain(|_, actor| actor.actor_id != actor_id);
+    }
+    pub(super) fn release_idle_agents(&mut self, is_active: impl Fn(&str) -> bool) {
+        self.active_users.retain(|_, entry| {
+            entry.in_flight > 0
+                || entry
+                    .actor
+                    .actor_id
+                    .strip_prefix("agent:")
+                    .is_some_and(&is_active)
+        });
+    }
+    pub(super) fn set_card_holders(&mut self, holders: BTreeMap<String, EnvironmentActor>) {
+        self.card_holders = holders;
+    }
+    #[cfg(test)]
+    pub(super) fn elapse_active_uses(&mut self) {
+        let past = Instant::now() - AGENT_TAB_ACTIVE_LEASE - Duration::from_secs(1);
+        for entry in self.active_users.values_mut() {
+            entry.until = past;
+        }
+    }
+    fn active_agent_for(&self, tab: &str, now: Instant) -> Option<&EnvironmentActor> {
+        if let Some(active) = self.active_users.get(tab) {
+            if active.in_flight > 0 || active.until > now {
+                return Some(&active.actor);
+            }
+        }
+        self.card_holders
+            .get(tab)
+            .filter(|actor| actor.kind == EnvironmentActorKind::Agent)
+    }
+    /// MP-08/MP-11: the native tab strip groups agent Tabs under the active or opening agent's name.
+    pub(super) fn agent_groups(&self, now: Instant) -> Value {
+        let mut grouped: BTreeMap<&str, &EnvironmentActor> = BTreeMap::new();
+        for (tab, actor) in &self.openers {
+            if actor.kind == EnvironmentActorKind::Agent {
+                grouped.insert(tab.as_str(), actor);
+            }
+        }
+        for (tab, actor) in &self.card_holders {
+            if actor.kind == EnvironmentActorKind::Agent {
+                grouped.insert(tab.as_str(), actor);
+            }
+        }
+        for (tab, active) in &self.active_users {
+            if active.in_flight > 0 || active.until > now {
+                grouped.insert(tab.as_str(), &active.actor);
+            }
+        }
         Value::Array(
-            self.openers
-                .iter()
-                .filter(|(_, actor)| actor.kind == EnvironmentActorKind::Agent)
+            grouped
+                .into_iter()
                 .map(|(tab, actor)| {
                     json!({"tab_id":tab,"label":actor.display_label,"needs_person":self.attention.contains(tab)})
                 })
@@ -133,11 +288,22 @@ impl BrowserTabActivity {
     pub(super) fn activity(&self) -> Value {
         self.activity.clone().unwrap_or(Value::Null)
     }
-    pub(super) fn project(&self, state: &mut Value) {
+    pub(super) fn project(&self, state: &mut Value, now: Instant) {
         if let Some(tabs) = state.get_mut("tabs").and_then(Value::as_array_mut) {
             for tab in tabs {
-                let opener = tab["tab_id"].as_str().and_then(|id| self.openers.get(id));
-                tab["opened_by"] = opener.map(actor_view).unwrap_or(Value::Null);
+                let (opener, active) = match tab["tab_id"].as_str() {
+                    Some(id) => (
+                        self.openers.get(id).map(actor_view),
+                        self.active_agent_for(id, now).map(actor_view),
+                    ),
+                    None => (None, None),
+                };
+                tab["opened_by"] = opener.unwrap_or(Value::Null);
+                if let Some(active) = active {
+                    tab["active_agent"] = active;
+                } else if let Some(object) = tab.as_object_mut() {
+                    object.remove("active_agent");
+                }
             }
             state["agent_activity"] = self.activity();
         }

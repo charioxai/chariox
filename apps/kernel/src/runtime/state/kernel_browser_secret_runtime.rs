@@ -97,10 +97,21 @@ impl KernelRuntimeState {
         params: Value,
         protect: bool,
     ) -> Result<Value, DaemonError> {
-        if method == "host.browser" {
+        if method == "host.browser" || method == "host.secret" {
             self.owned
                 .kernel_browser_host
                 .set_attention(user, self.pending_handoff_tabs(user));
+            self.owned
+                .kernel_browser_host
+                .set_card_holders(user, self.active_browser_card_holders(user));
+            self.owned
+                .kernel_browser_host
+                .release_idle_agents(user, |agent_id| {
+                    self.owned
+                        .agent_store
+                        .get_agent(agent_id)
+                        .is_ok_and(|agent| agent.is_processing())
+                });
         }
         let mut params = params;
         if method == "host.browser" && params["op"] == "input" {

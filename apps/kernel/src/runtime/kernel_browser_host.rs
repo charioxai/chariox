@@ -736,7 +736,9 @@ impl KernelBrowserHost {
                 return Err("MP-11: browser authority revoked".into());
             }
             if admission.is_some_and(|admission| admission.agent.is_some()) {
+                let actor_id = browser_actor(admission, &params).actor_id;
                 ledger.check_dialog_takeover(
+                    Some(&actor_id),
                     params["tab_id"]
                         .as_str()
                         .ok_or("MD-3: browser dialog tab required")?,
@@ -990,6 +992,22 @@ impl KernelBrowserHost {
         if let Ok(model) = self.actor_model(user) {
             if let Ok(mut model) = model.lock() {
                 model.set_attention(tabs);
+            }
+        }
+    }
+    /// Row 952: tabs held by an agent's open browser-region or hand-off card stay reserved for that agent.
+    pub(crate) fn set_card_holders(&self, user: &str, holders: BTreeMap<String, EnvironmentActor>) {
+        if let Ok(model) = self.actor_model(user) {
+            if let Ok(mut model) = model.lock() {
+                model.set_card_holders(holders);
+            }
+        }
+    }
+    /// Row 952: release active tab holds for any agent whose turn has ended so another agent can join the tab.
+    pub(crate) fn release_idle_agents(&self, user: &str, is_active: impl Fn(&str) -> bool) {
+        if let Ok(model) = self.actor_model(user) {
+            if let Ok(mut model) = model.lock() {
+                model.release_idle_agents(is_active);
             }
         }
     }

@@ -95,6 +95,49 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Row 952: tabs currently held by an agent's open hand-off or browser-region card,
+    /// so another agent does not take over or close a tab while the person is acting in that card.
+    pub(super) fn active_browser_card_holders(
+        &self,
+        user: &str,
+    ) -> std::collections::BTreeMap<String, crate::session::EnvironmentActor> {
+        let mut holders = std::collections::BTreeMap::new();
+        let make_actor = |agent_id: &str| {
+            let label = self
+                .owned
+                .agent_store
+                .get_agent(agent_id)
+                .ok()
+                .and_then(|agent| agent.alias().map(str::to_owned))
+                .unwrap_or_else(|| "(no-name)".to_string());
+            crate::session::EnvironmentActor::new(
+                format!("agent:{agent_id}"),
+                crate::session::EnvironmentActorKind::Agent,
+                label,
+            )
+        };
+        for session in self.owned.session_store.list_all_sessions() {
+            if self.provider_account_authority_owner_user_id(session.owner_user_id()) != user {
+                continue;
+            }
+            for card in session.active_interactions() {
+                if let Some(view) = card.view() {
+                    if let Some(agent_id) = card.agent_id().filter(|id| !id.is_empty()) {
+                        holders
+                            .entry(view.browser_region.tab_id.clone())
+                            .or_insert_with(|| make_actor(agent_id));
+                    }
+                }
+            }
+        }
+        if let Ok(handoffs) = self.pending_handoffs_for_owner(user) {
+            for handoff in handoffs {
+                holders.insert(handoff.target.tab_id, make_actor(&handoff.agent_id));
+            }
+        }
+        holders
+    }
+
     fn pending_handoffs_for_owner(&self, user: &str) -> Result<Vec<RuntimeHandoff>, DaemonError> {
         Ok(self
             .owned
