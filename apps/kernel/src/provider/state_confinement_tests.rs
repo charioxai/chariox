@@ -141,7 +141,7 @@ fn write(path: &Path, contents: &str) {
 
 #[test]
 fn a_command_the_kernel_starts_for_an_agent_cannot_read_the_kernels_secrets() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let kernel = DummyKernelHome::new();
@@ -171,7 +171,7 @@ fn a_command_the_kernel_starts_for_an_agent_cannot_read_the_kernels_secrets() {
 /// state, as a managed namespace masks a host home): the command is bound in.
 #[test]
 fn a_job_runs_chariox_by_name_where_its_namespace_masks_the_install() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     use std::os::unix::fs::PermissionsExt;
@@ -234,7 +234,7 @@ fn an_agent_folder_cannot_be_the_kernels_state_folder() {
 
 #[test]
 fn a_fresh_provider_child_keeps_the_confinement() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let kernel = DummyKernelHome::new();
@@ -259,7 +259,7 @@ fn a_fresh_provider_child_keeps_the_confinement() {
 
 #[test]
 fn a_local_provider_can_read_packages_under_a_confined_state_directory() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let kernel = DummyKernelHome::new();
@@ -382,7 +382,7 @@ fn a_vault_that_shares_its_folder_is_refused_at_start() {
 
 #[test]
 fn a_vault_replaced_while_an_agent_runs_stays_hidden() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     crate::test_support::isolated_env_test!();
@@ -428,7 +428,7 @@ fn a_vault_replaced_while_an_agent_runs_stays_hidden() {
 
 #[test]
 fn a_confined_agent_rereads_its_workflow_node_instructions() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let kernel = DummyKernelHome::new();
@@ -449,7 +449,7 @@ fn a_confined_agent_rereads_its_workflow_node_instructions() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_managed_agent_rereads_its_workflow_node_instructions() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     crate::test_support::isolated_env_test!();
@@ -518,7 +518,7 @@ fn assert_writes_reach_the_disk(kernel: &DummyKernelHome, paths: &[PathBuf]) -> 
 
 #[test]
 fn a_write_beside_the_default_state_folder_reaches_the_disk() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     crate::test_support::isolated_env_test!();
@@ -547,7 +547,7 @@ fn a_write_beside_the_default_state_folder_reaches_the_disk() {
 /// reached through symlinks) is on disk after it ends.
 #[test]
 fn exactly_the_declared_secrets_are_hidden() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     crate::test_support::isolated_env_test!();
@@ -686,7 +686,7 @@ fn exactly_the_declared_secrets_are_hidden() {
 /// under TMPDIR first thing, so a hidden scratch folder ends every turn.
 #[test]
 fn a_provider_run_writes_its_scratch_when_the_kernel_home_holds_the_state() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     crate::test_support::isolated_env_test!();
@@ -760,7 +760,7 @@ fn running(pid: u32) -> bool {
 
 #[test]
 fn killing_the_sandbox_ends_the_program_it_confines() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     use std::io::BufRead as _;
@@ -846,7 +846,7 @@ impl Drop for FakeUserSession {
 /// reachable from an agent's shell.
 #[test]
 fn an_agent_shell_cannot_reach_the_user_manager_or_the_session_bus() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let kernel = DummyKernelHome::new();
@@ -890,7 +890,7 @@ fn assert_test_process_dumpable() {
 /// an ordinary user, and the parent only checks that the child's assertions passed.
 #[test]
 fn an_agent_shell_cannot_read_the_kernels_state_through_its_process() {
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     use std::os::unix::process::CommandExt;

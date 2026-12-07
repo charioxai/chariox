@@ -411,7 +411,7 @@ mod tests {
     // MP-11 F14: a realm escape cannot turn the compiler into a process launcher.
     #[test]
     fn security_f14_linux_compiler_cannot_spawn_its_own_node() {
-        if !crate::test_support::has_user_namespaces() {
+        if !crate::test_support::has_unshared_user_namespace() {
             return;
         }
         let node = discover_workflow_code_node_path().unwrap();
@@ -432,7 +432,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
-        if !crate::test_support::has_user_namespaces() {
+        if !crate::test_support::has_unshared_user_namespace() {
             return;
         }
         fn compiler_uid(pid: u32) -> Option<u32> {
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn compiler_isolation_denies_host_files_commands_environment_and_network() {
-        if !crate::test_support::has_user_namespaces() {
+        if !crate::test_support::has_unshared_user_namespace() {
             return;
         }
         let node = discover_workflow_code_node_path().expect("real Node required");
@@ -545,7 +545,7 @@ process.stdout.write('isolated');
 
     #[test]
     fn compiler_isolation_does_not_inherit_parent_file_handles() {
-        if !crate::test_support::has_user_namespaces() {
+        if !crate::test_support::has_unshared_user_namespace() {
             return;
         }
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -601,7 +601,7 @@ process.stdout.write('isolated');
 
     #[test]
     fn compiler_isolation_enforces_async_timeout() {
-        if !crate::test_support::has_user_namespaces() {
+        if !crate::test_support::has_unshared_user_namespace() {
             return;
         }
         let limits = WorkflowCodeLimitsConfig {

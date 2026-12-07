@@ -89,12 +89,27 @@ pub(crate) fn bubblewrap_namespaces_unavailable(stderr: &str) -> bool {
             && (stderr.contains("Operation not permitted") || stderr.contains("Permission denied")))
 }
 
+/// Bubblewrap starts with the mount namespace the ordinary state confinement needs.
 pub(crate) fn has_user_namespaces() -> bool {
+    bubblewrap_probe_passes("bwrap", MOUNT_NAMESPACE_ARGS)
+}
+
+/// Managed isolation and the workflow-code compiler start Bubblewrap with
+/// `--unshare-user`, which a root runner may refuse while it still allows mounts.
+pub(crate) fn has_unshared_user_namespace() -> bool {
+    bubblewrap_probe_passes("bwrap", USER_NAMESPACE_ARGS)
+}
+
+const MOUNT_NAMESPACE_ARGS: &[&str] = &[];
+const USER_NAMESPACE_ARGS: &[&str] = &["--unshare-user"];
+
+fn bubblewrap_probe_passes(program: &str, namespace_args: &[&str]) -> bool {
     #[cfg(target_os = "linux")]
     {
         use crate::runtime::bounded_process::BoundedCommandExt as _;
-        let output = std::process::Command::new("bwrap")
-            .args(["--unshare-user", "--dev-bind", "/", "/", "--", "/bin/true"])
+        let output = std::process::Command::new(program)
+            .args(namespace_args)
+            .args(["--dev-bind", "/", "/", "--", "/bin/true"])
             .bounded_output();
         let output = match output {
             Ok(output) => output,
@@ -116,6 +131,8 @@ pub(crate) fn has_user_namespaces() -> bool {
             );
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (program, namespace_args);
     true
 }
 
@@ -449,7 +466,28 @@ pub(crate) fn expected_relay_peer_protocol_version() -> u32 {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::bubblewrap_namespaces_unavailable;
+    use super::{
+        bubblewrap_namespaces_unavailable, bubblewrap_probe_passes, MOUNT_NAMESPACE_ARGS,
+        USER_NAMESPACE_ARGS,
+    };
+
+    /// A root runner that mounts but may not unshare a user namespace: ordinary state
+    /// confinement runs there, managed isolation does not.
+    #[test]
+    fn the_mount_probe_passes_where_only_the_user_namespace_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::TestTempDir::new("bwrap-without-userns");
+        let bwrap = dir.path().join("bwrap");
+        std::fs::write(
+            &bwrap,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = --unshare-user ]; then\n    echo 'bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2\n    exit 1\n  fi\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bwrap = bwrap.to_str().unwrap();
+        assert!(bubblewrap_probe_passes(bwrap, MOUNT_NAMESPACE_ARGS));
+        assert!(!bubblewrap_probe_passes(bwrap, USER_NAMESPACE_ARGS));
+    }
 
     #[test]
     fn bubblewrap_namespaces_unavailable_recognizes_namespace_refusals_only() {

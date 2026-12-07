@@ -14,7 +14,7 @@ fn protected_slice_accounts_and_github_remain_inside_selected_namespace() {
         );
         return;
     }
-    if !crate::test_support::has_user_namespaces() {
+    if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
     let _env = crate::env_lock::lock();
