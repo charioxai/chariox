@@ -43,8 +43,8 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.ok(!spec.srcdoc.includes('<script>'));
     assert.ok(!spec.srcdoc.includes('onerror='));
     assert.ok(!spec.srcdoc.includes('javascript:alert'));
-    assert.ok(spec.srcdoc.includes('data-blocked-src="https://tracker.test/pixel.png"'));
-    assert.ok(!/\ssrc="https:\/\/tracker\.test\/pixel\.png"/.test(spec.srcdoc));
+    assert.ok(spec.srcdoc.includes('class="chx-blocked-img"'));
+    assert.ok(!spec.srcdoc.includes('tracker.test'), 'a blocked image URL never reaches the frame');
     // Re-sanitizing already-blocked HTML must stay idempotent (never double-prefix)
     const again = buildReaderIframeSpec(spec.srcdoc, { allowRemoteImages: false });
     assert.ok(!again.srcdoc.includes('data-blocked-data-blocked-src'));
@@ -63,6 +63,25 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
       "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid: https: http:; font-src data:;",
     );
     assert.ok(allowedSpec.srcdoc.includes('src="https://cdn.example.com/hero.jpg"'));
+  });
+});
+
+describe('Blocked remote images (row 961)', () => {
+  it('shows each blocked image as a neutral box of its size with its alt text, never a broken image', () => {
+    // The two remote images of Google's "new sign-in" security alert, as the runtime stores them.
+    const stored = '<img data-blocked-src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png" width="74" height="24" alt="Google">'
+      + '<img width="20" height="20" style="border-radius: 50%" data-blocked-src="https://lh3.googleusercontent.com/a/x=s96-c" alt="">';
+    const spec = buildReaderIframeSpec(stored, { allowRemoteImages: false });
+    assert.equal(spec.blockedCount, 2);
+    assert.ok(!/<img\b/i.test(spec.srcdoc), 'no sourceless <img> is left to paint as broken');
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" role="img" aria-label="Google" title="Google" style="width:74px;height:24px;"></span>'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" aria-hidden="true" style="width:20px;height:20px;"></span>'));
+    assert.ok(spec.srcdoc.includes('.chx-blocked-img{display:inline-block;'));
+
+    const loaded = buildReaderIframeSpec(stored, { allowRemoteImages: true });
+    assert.equal(loaded.blockedCount, 0);
+    assert.ok(loaded.srcdoc.includes('src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png"'));
+    assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img"'));
   });
 });
 

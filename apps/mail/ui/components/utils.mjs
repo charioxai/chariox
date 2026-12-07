@@ -260,8 +260,26 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     );
     const preBlocked = (html.match(/\sdata-blocked-src\s*=/gi) ?? []).length;
     if (preBlocked > blockedCount) blockedCount = preBlocked;
+    // A sized <img> without a source paints as a broken image. Show each blocked image as a
+    // neutral box of its own size instead; the stored HTML keeps data-blocked-src for Load once.
+    html = html.replace(/<img\b([^>]*\sdata-blocked-src\s*=[^>]*)>/gi, (_m, attrs) => blockedImagePlaceholder(attrs));
   }
   return { html, blockedCount };
+}
+
+function imageAttribute(attrs, name) {
+  const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(attrs);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
+}
+
+function blockedImagePlaceholder(attrs) {
+  const size = (name) => {
+    const value = Number.parseInt(imageAttribute(attrs, name), 10);
+    return Number.isFinite(value) && value > 0 ? `${name}:${Math.min(value, 2000)}px;` : '';
+  };
+  const alt = imageAttribute(attrs, 'alt');
+  const label = alt ? ` role="img" aria-label="${escapeHtml(alt)}" title="${escapeHtml(alt)}"` : ' aria-hidden="true"';
+  return `<span class="chx-blocked-img"${label} style="${size('width')}${size('height')}"></span>`;
 }
 
 export function buildReaderIframeSpec(rawHtml, {
@@ -290,6 +308,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '<style>',
     `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
+    `.chx-blocked-img{display:inline-block;min-width:16px;min-height:16px;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
     '</style></head>',
