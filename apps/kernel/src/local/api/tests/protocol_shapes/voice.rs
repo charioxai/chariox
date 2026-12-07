@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn voice_dictation_partial_and_call_shapes_roundtrip() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1024);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1025);
     };
 
     let requests = [

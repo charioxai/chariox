@@ -2062,7 +2062,7 @@ fn mp08_local_browser_expires_in_1014_snapshot_and_hash() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "5bddde214e6279cf8bf64ad65a714ec5804afa80a9fa2a653ae842df452efa22"
+        "65db8d5523c7c1ef1e88c51238b4489364393534822ba569f15042f94fb6f3e3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

@@ -752,4 +752,7 @@ pub use workspace::*;
 /// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
 /// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;
+/// Local 1025 (Voice): adds `Voice` (P1 Speak + P3 `capabilities` with `configured` + `bind_app_provider`),
+/// `DictationCommand::TranscribePartial` / `DictationResult::PartialTranscript` (P2 Listen streaming),
+/// and `Call` (P4 Calls).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
