@@ -2898,13 +2898,13 @@ test('Row 924: deferred stylesheets ship immediately during scroll-induced DOM m
   assert.equal(stream.deferredSheets.length, 0, 'deferredSheets drains immediately so the next delta can finish DOM continuation');
 });
 
-test('Row 924: medium-sized near images (< 96 KiB base64) stream crisp bytes immediately while scrolling instead of blurry SVG preview', async () => {
-  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(36_000 - 8, 5)]); // ~48 KiB base64
+test('Row 924: single-packet DPR2 near images (<= 256 KiB base64) stream crisp bytes immediately while scrolling instead of blurry SVG preview', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(150_000 - 8, 5)]); // ~200 KiB base64 (typical DPR2 news card)
   const world = { connection: { send: async method => method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'f' }, resources: [{ url: 'https://x/card.png' }] } } : { base64Encoded: true, content: png.toString('base64') } }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
   const mirror = new Mirror2({ host: {} });
   mirror.evaluate = async (_w, expression) => expression.includes('nearImages') ? { near: [['r1', 400, 250]], all: ['r1'] } : expression.includes('loadedCount') ? 1 : expression.includes('preview(') ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : ['r1'];
   const stream = { resources: new Map(), frameSlots: new Map(), movedAt: Date.now(), inputAt: 0, issued: 1 };
   mirror.register(stream, { resources: [{ key: 'r1', url: 'https://x/card.png', kind: 'image' }] });
   const got = await mirror.materialize(world, stream, null);
-  assert.deepEqual(got.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', undefined]], 'medium news/feed photo delivers crisp real bytes immediately during scroll');
+  assert.deepEqual(got.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', undefined]], 'single-packet DPR2 news/feed photo delivers crisp real bytes immediately during scroll');
 });
