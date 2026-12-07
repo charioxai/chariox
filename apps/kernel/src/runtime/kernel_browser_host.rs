@@ -760,11 +760,19 @@ impl KernelBrowserHost {
             // Reconcile the SAME supervised browser before ledger admission. Takeover
             // uses only the model lock, so it can cancel while CDP holds the backend.
             let skip_preflight = method == "host.browser" && {
-                let ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
+                let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 (params["op"] == "input" && ledger.input_is_current(&params))
                     || (params["op"] == "open"
                         && params["tab_id"].is_null()
-                        && ledger.has_live_tabs())
+                        && ledger.has_live_tabs()
+                        // Row 755: an agent `open` that may reuse its own Tab picks that Tab from the
+                        // model, so the model is refreshed first: a Tab the person closed in Chrome
+                        // (or a browser restarted outside the kernel) is never navigated.
+                        && !(admission.is_some_and(|admission| admission.is_agent())
+                            && params["new_tab"].as_bool() != Some(true)
+                            && ledger
+                                .reusable_agent_tab(&browser_actor(admission, &params).actor_id)
+                                .is_some()))
             };
             if !skip_preflight {
                 let state = backend.host_request_cancellable(

@@ -928,7 +928,10 @@ done
             assert_eq!(tokens["tab_id"], agent_tab);
             assert_eq!(tokens["tab"]["tab_id"], agent_tab);
             assert_eq!(tokens["tab"]["url"], "https://site.example/settings/tokens");
-            assert_eq!(tokens["tab_count"], start_tabs + 1);
+            assert!(
+                tokens.get("tab_count").is_none(),
+                "reusing the tab leaves tab_count unchanged and omitted: {tokens}"
+            );
             assert!(
                 tokens.get("tabs_changed").is_none(),
                 "reusing the tab opens no extra tab: {tokens}"
@@ -944,7 +947,10 @@ done
             .unwrap()
             .payload;
             assert_eq!(create["tab_id"], agent_tab);
-            assert_eq!(create["tab_count"], start_tabs + 1);
+            assert!(
+                create.get("tab_count").is_none(),
+                "reusing the tab leaves tab_count unchanged and omitted: {create}"
+            );
 
             // Owner's original tab is untouched; total tabs = start_tabs + 1.
             let mid = tool(&router, &token_a, json!({"command":{"op":"state"}}))
@@ -985,7 +991,10 @@ done
             .payload;
             assert_eq!(reused_second["tab_id"], second_tab);
             assert_eq!(reused_second["tab"]["url"], "https://docs.example/api");
-            assert_eq!(reused_second["tab_count"], start_tabs + 2);
+            assert!(
+                reused_second.get("tab_count").is_none(),
+                "reusing second_tab leaves tab_count unchanged and omitted: {reused_second}"
+            );
 
             // Closing second_tab makes the next plain open fall back to agent_tab.
             tool(
@@ -1004,7 +1013,10 @@ done
             .unwrap()
             .payload;
             assert_eq!(fallback["tab_id"], agent_tab);
-            assert_eq!(fallback["tab_count"], start_tabs + 1);
+            assert!(
+                fallback.get("tab_count").is_none(),
+                "falling back to agent_tab leaves tab_count unchanged and omitted: {fallback}"
+            );
 
             // A popup link clicked via input still opens a new tab normally.
             let doc_id = fallback["tab"]["document_id"].as_str().unwrap().to_string();
@@ -1064,6 +1076,177 @@ done
                     "new_tab must stay kernel-side: {req}"
                 );
             }
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        })
+    });
+}
+
+#[test]
+fn agent_open_after_its_tab_closed_outside_the_kernel_opens_the_page() {
+    run_test(|| {
+        Box::pin(async {
+            let workspace = crate::test_support::TestWorktree::new("row755-tab-closed-outside");
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = true;
+            let mut app = DaemonApp::bootstrap(config).unwrap();
+            let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(workspace.session_request())
+                .unwrap();
+            let token = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+            )
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let root = std::env::temp_dir().join(format!(
+                "chariox-row755-closed-{:032x}",
+                rand::random::<u128>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let script = root.join("stateful-controller.sh");
+            // The controller refuses a navigate to a Tab it no longer has, as the real one does.
+            std::fs::write(
+                &script,
+                r##"set -eu
+root=$1
+mkdir -p "$root/tabs"
+if [ ! -f "$root/order" ]; then
+  printf 'host-tab-owner\n' > "$root/order"
+  printf 'https://mail.example/|doc-owner\n' > "$root/tabs/host-tab-owner"
+  printf '0\n' > "$root/seq"
+fi
+next_seq() {
+  n=$(cat "$root/seq")
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$root/seq"
+  printf '%s' "$n"
+}
+tabs_json() {
+  out=""
+  while IFS= read -r tid; do
+    [ -n "$tid" ] || continue
+    [ -f "$root/tabs/$tid" ] || continue
+    line=$(cat "$root/tabs/$tid")
+    url=${line%%|*}
+    doc=${line#*|}
+    item=$(printf '{"tab_id":"%s","document_id":"%s","url":"%s"}' "$tid" "$doc" "$url")
+    if [ -n "$out" ]; then out="$out,$item"; else out="$item"; fi
+  done < "$root/order"
+  printf '[%s]' "$out"
+}
+field() {
+  rest=${1##*\"$2\":\"}
+  if [ "$rest" = "$1" ]; then printf ''; else printf '%s' "${rest%%\"*}"; fi
+}
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$root/requests.log"
+  id=${request#*:}; id=${id%%,*}
+  case "$request" in
+    *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+    *'"method":"host.protect"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.browser.retire_input"'*|*'"method":"host.revoke_subscriptions"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+    *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"open"'*)
+      url=$(field "$request" url)
+      n=$(next_seq)
+      tid="host-tab-$n"
+      printf '%s\n' "$tid" >> "$root/order"
+      printf '%s|doc-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"%s","tabs":%s}}\n' "$id" "$tid" "$(tabs_json)" ;;
+    *'"op":"navigate"'*)
+      tid=$(field "$request" tab_id)
+      if [ ! -f "$root/tabs/$tid" ]; then
+        printf '{"id":%s,"ok":false,"error":{"code":"stale_reference","message":"User-domain request refused (reason=stale_reference)"}}\n' "$id"
+        continue
+      fi
+      url=$(field "$request" url)
+      n=$(next_seq)
+      printf '%s|doc-nav-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  esac
+done
+"##,
+            )
+            .unwrap();
+            let owner = agent.owner_user_id().to_string();
+            let runtime_state = router.runtime_state();
+            let host = runtime_state.kernel_browser_host_for_test();
+            host.install_fixture_backend(&owner, &script, &root);
+            host.protected_request(
+                &owner,
+                None,
+                "host.browser",
+                json!({"op":"start"}),
+                json!({"unknown":false,"values":[],"targets":[]}),
+            )
+            .unwrap();
+            tool_named(&router, &token, "chariox.load_kernel_browser", json!({}))
+                .await
+                .unwrap();
+
+            let login = tool(
+                &router,
+                &token,
+                json!({"command":{"op":"open","url":"https://site.example/login"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let agent_tab = login["tab_id"].as_str().unwrap().to_string();
+            assert_eq!(agent_tab, "host-tab-1");
+
+            // The person closes the agent's Tab in Chrome: no kernel reply sees it go.
+            std::fs::remove_file(root.join("tabs").join(&agent_tab)).unwrap();
+
+            // The agent's next open still opens its page, in a new Tab.
+            let next = tool(
+                &router,
+                &token,
+                json!({"command":{"op":"open","url":"https://site.example/settings/tokens"}}),
+            )
+            .await
+            .expect("an open after the agent's Tab closed outside the kernel opens the page")
+            .payload;
+            assert_ne!(next["tab_id"], agent_tab);
+            assert_eq!(next["tab"]["url"], "https://site.example/settings/tokens");
+            assert!(
+                next.get("tab_count").is_none(),
+                "replacing the closed tab keeps the total count at 2 (omitted): {next}"
+            );
+            assert_eq!(next["tabs_changed"]["closed"], json!([agent_tab]));
+            assert_eq!(next["tabs_changed"]["opened"].as_array().unwrap().len(), 1);
+            assert!(
+                host_requests(&root, "navigate").is_empty(),
+                "the closed Tab is never navigated"
+            );
+
+            // With its Tab live again, a later open still reuses it.
+            let again = tool(
+                &router,
+                &token,
+                json!({"command":{"op":"open","url":"https://site.example/settings/tokens/new"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(again["tab_id"], next["tab_id"]);
+            assert!(
+                again.get("tab_count").is_none(),
+                "reusing the replacement tab keeps tab_count unchanged and omitted: {again}"
+            );
+            let final_state = tool(&router, &token, json!({"command":{"op":"state"}}))
+                .await
+                .unwrap()
+                .payload;
+            assert_eq!(final_state["tabs"].as_array().unwrap().len(), 2);
 
             router.runtime_state().shutdown_cleanup().await.unwrap();
             std::fs::remove_dir_all(&root).unwrap();
