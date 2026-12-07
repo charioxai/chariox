@@ -44,7 +44,7 @@ printf '%s\n' 'Error: unsupported model for the failure fixture (ghp_notarealpro
 exit 17"#.to_string(),
         ),
         "runtime-mcp-fixture" => Some(format!(
-            "stty -echo -icanon 2>/dev/null || true; exec node -e {}",
+            "stty -echo -icanon -ixon -ixoff 2>/dev/null || true; exec node -e {}",
             shell_single_quote(concat!(
                 include_str!("runtime_mcp_client.cjs"),
                 "\n",

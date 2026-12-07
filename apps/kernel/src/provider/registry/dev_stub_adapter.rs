@@ -142,7 +142,11 @@ mod tests {
         assert!(launch
             .pty_args
             .iter()
-            .any(|arg| arg.contains("MP11_MCP_REQUEST")));
+            .any(|arg| arg.contains("MP11_MCP_REQUEST") && arg.contains("MP11_MCP_PING")));
+        assert!(launch
+            .pty_args
+            .iter()
+            .any(|arg| arg.contains("-ixon -ixoff")));
         assert!(launch
             .pty_args
             .iter()

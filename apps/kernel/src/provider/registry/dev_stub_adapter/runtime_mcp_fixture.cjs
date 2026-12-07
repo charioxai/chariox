@@ -2,13 +2,25 @@
 const secretForms = runtimeToken ? [runtimeToken, encodeURIComponent(runtimeToken),
   Buffer.from(runtimeToken).toString('base64'), Buffer.from(runtimeToken).toString('base64url')] : []
 const { createHash } = require('node:crypto')
+const { once } = require('node:events')
 let lastInputDigest = null
 let buffered = ''
-let pending = Promise.resolve()
+let writeChain = Promise.resolve()
 function safe(value) {
   let text = JSON.stringify(value)
   for (const secret of secretForms) text = text.split(secret).join('[REDACTED]')
   return text
+}
+function writeFrame(frame) {
+  writeChain = writeChain.then(async () => {
+    const chunkSize = 4096
+    for (let offset = 0; offset < frame.length; offset += chunkSize) {
+      if (!process.stdout.write(frame.slice(offset, offset + chunkSize))) {
+        await once(process.stdout, 'drain')
+      }
+    }
+  }).catch(() => {})
+  return writeChain
 }
 async function call(request) {
   if (request.method === 'fixture/input-digest') return { result: { sha256: lastInputDigest } }
@@ -20,6 +32,12 @@ async function call(request) {
   return requestRuntime(request)
 }
 async function handle(line) {
+  const ping = line.indexOf('MP11_MCP_PING ')
+  if (ping >= 0) {
+    const id = line.slice(ping).trim().split(' ')[1]
+    if (/^[a-f0-9-]{36}$/.test(id ?? '')) await writeFrame(`MP11_MCP_PONG ${id}\n`)
+    return
+  }
   const marker = line.indexOf('MP11_MCP_REQUEST ')
   if (marker < 0) {
     // MP-11: prove terminal handoff receipt without echoing the input.
@@ -36,7 +54,7 @@ async function handle(line) {
   } catch {
     value = { error: { message: 'private provider MCP fixture request failed' } }
   }
-  process.stdout.write(`MP11_MCP_RESULT ${id} ${Buffer.from(safe(value)).toString('base64')}\n`)
+  await writeFrame(`MP11_MCP_RESULT ${id} ${Buffer.from(safe(value)).toString('base64')}\n`)
 }
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', chunk => {
@@ -46,8 +64,8 @@ process.stdin.on('data', chunk => {
   while ((end = buffered.indexOf('\n')) >= 0) {
     const line = buffered.slice(0, end)
     buffered = buffered.slice(end + 1)
-    pending = pending.then(() => handle(line)).catch(() => {})
+    void handle(line).catch(() => {})
   }
 })
-process.stdout.write('MP11_MCP_FIXTURE_READY\n')
+void writeFrame('MP11_MCP_FIXTURE_READY\n')
 process.stdin.resume()
