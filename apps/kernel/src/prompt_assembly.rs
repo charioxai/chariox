@@ -1699,6 +1699,14 @@ mod tests {
 
     #[test]
     fn prompt_note_and_budget_tests_wait_for_env_lock_during_slice_machine_override() {
+        crate::test_support::isolated_env_test!();
+        assert!(
+            crate::test_support::environment_test_isolated(),
+            "the slice machine override must never reach the shared parallel test process"
+        );
+        // The lock is a no-op inside an isolated child. This child is a process of its own, and
+        // the lock is what the two tests below are proven to wait for.
+        crate::test_support::leave_environment_isolation();
         let guard = env_lock::lock();
         std::env::set_var("CHARIOX_MACHINE_ID", "slice:race-probe");
         std::env::remove_var("CHARIOX_SLICE_MACHINE_ID");
