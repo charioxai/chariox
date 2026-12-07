@@ -9,19 +9,19 @@ pub(crate) fn stamp(command: &mut std::process::Command) {
     };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn current_marker() -> Option<String> {
     marker_for_pid(std::process::id())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn current_marker() -> Option<String> {
     None
 }
 
 /// Match the actual kernel home across restarts, including when another
 /// mount namespace presents a different copy at the same path.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn home_identity() -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
     let home = std::fs::metadata(crate::credential::chariox_home()?).ok()?;
@@ -38,6 +38,33 @@ pub(crate) fn boot_id() -> Option<&'static str> {
     .as_deref()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_id() -> Option<&'static str> {
+    static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        // SAFETY: timeval is plain data initialized to zero before sysctl writes it.
+        let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        // SAFETY: `boottime` is writable for `size` bytes.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::addr_of_mut!(boottime).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || size != std::mem::size_of::<libc::timeval>() {
+            return None;
+        }
+        Some(format!("{}.{}", boottime.tv_sec, boottime.tv_usec))
+    })
+    .as_deref()
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn marker_for_pid(pid: u32) -> Option<String> {
     let start = crate::runtime::owned_process_signals::linux_start(pid).ok()??;
@@ -46,6 +73,16 @@ pub(crate) fn marker_for_pid(pid: u32) -> Option<String> {
         "{pid}:{start}:{}:{}:{}",
         boot_id()?,
         namespace.to_str()?,
+        home_identity()?
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn marker_for_pid(pid: u32) -> Option<String> {
+    let start = crate::runtime::containment::process(pid).ok()?.start;
+    Some(format!(
+        "{pid}:{start}:{}:host:{}",
+        boot_id()?,
         home_identity()?
     ))
 }

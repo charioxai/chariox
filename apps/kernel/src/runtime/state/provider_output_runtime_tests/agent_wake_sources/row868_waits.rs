@@ -7,12 +7,12 @@
 //! RED on main: every cell (no `pid` hand-over, no declared wait, the net skipped commands below
 //! the provider, an adopted command's end carried no exit code and a cancel never stopped it).
 use super::super::child_finished::{team_with, Team};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::durable_state::agent_lifecycle::AgentWake;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::runtime::state::adopted_process_wake::{self as adopted, Adoption};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wakes(team: &Team) -> Vec<AgentWake> {
     team.runtime
         .owned
@@ -21,7 +21,7 @@ fn wakes(team: &Team) -> Vec<AgentWake> {
         .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(team: &Team) -> crate::provider::RuntimeProviderRun {
     team.runtime
         .owned
@@ -30,22 +30,25 @@ fn run(team: &Team) -> crate::provider::RuntimeProviderRun {
         .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A command of the agent's run, still the test's child so its zombie keeps its exit status.
 fn command_of_run(team: &Team, script: &str) -> std::process::Child {
-    std::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(script)
-        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run)
-        .envs(
-            crate::provider::process_owner::current_marker()
-                .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
-        )
-        .spawn()
-        .expect("sh starts")
+        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run);
+    match crate::provider::process_owner::current_marker() {
+        Some(owner) => {
+            cmd.env(crate::provider::process_owner::OWNER_ENV, owner);
+        }
+        None => {
+            cmd.env_remove(crate::provider::process_owner::OWNER_ENV);
+        }
+    }
+    cmd.spawn().expect("sh starts")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn until_ended(team: &Team, wake: &str) -> AgentWake {
     let store = &team.runtime.owned.durable_state_store;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -60,7 +63,7 @@ async fn until_ended(team: &Team, wake: &str) -> AgentWake {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ended_payload(team: &Team, wake: &str) -> serde_json::Value {
     team.runtime
         .owned
@@ -73,7 +76,7 @@ fn ended_payload(team: &Team, wake: &str) -> serde_json::Value {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_2_a_handed_over_pid_shows_waiting_and_wakes_with_its_exit_code() {
     let team = team_with("row868-handover", None, false).await;
@@ -124,7 +127,7 @@ async fn path_2_a_handed_over_pid_shows_waiting_and_wakes_with_its_exit_code() {
     let _ = command.wait();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_2_a_pid_outside_the_agents_tree_is_refused_with_what_to_do() {
     let team = team_with("row868-handover-refused", None, false).await;
@@ -152,7 +155,7 @@ async fn path_2_a_pid_outside_the_agents_tree_is_refused_with_what_to_do() {
     let _ = stranger.wait();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_persons_cancel_stops_a_handed_over_command_and_tells_the_agent() {
     let team = team_with("row868-cancel", None, false).await;
@@ -192,7 +195,7 @@ async fn the_persons_cancel_stops_a_handed_over_command_and_tells_the_agent() {
 
 /// The person's cancel keeps its hold on the command's tree through the TERM grace: a command that
 /// ends on TERM leaves a child that ignores it re-parented, and the KILL still reaches that child.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_persons_cancel_kills_a_child_the_command_left_behind_on_term() {
     use crate::runtime::state::adopted_process_wake::identity;
@@ -306,7 +309,7 @@ async fn path_3_a_declared_wait_ends_when_the_next_turn_starts_and_holds_no_mess
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_are_not() {
     let team = team_with("row868-net", None, false).await;
@@ -378,7 +381,7 @@ async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_a
 /// `sleep` behind, and the net made each a wait; the person's cancel stopped both, and the
 /// child's own "end" then started a turn. A left-behind tree is one wait, and nothing below a
 /// command a wake covers is a wait of its own.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_4_a_left_behind_tree_is_one_wait_and_a_covered_commands_children_are_none() {
     let team = team_with("row868-net-tree", None, false).await;
@@ -433,4 +436,135 @@ async fn path_4_a_left_behind_tree_is_one_wait_and_a_covered_commands_children_a
         .unwrap()
         .start_ticks;
     crate::runtime::state::adopted_process_wake::identity::signal_tree(top, start, libc::SIGKILL);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row868_detached_shell_pid_adopts_on_handover_and_net_even_when_owner_marker_is_absent() {
+    use crate::runtime::state::adopted_process_wake::identity;
+    let run_id = "row868-detached-no-owner-run";
+    let spawn_detached = |owner: Option<&str>| -> u32 {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("nohup sh -c 'sleep 60; :' >/dev/null 2>&1 & echo $!")
+            .env("CHARIOX_PROVIDER_RUN_ID", run_id);
+        match owner {
+            Some(marker) => {
+                cmd.env(crate::provider::process_owner::OWNER_ENV, marker);
+            }
+            None => {
+                cmd.env_remove(crate::provider::process_owner::OWNER_ENV);
+            }
+        }
+        let output = cmd.output().expect("sh starts");
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("detached shell prints pid")
+    };
+    let own_pid = spawn_detached(None);
+    let foreign_pid = spawn_detached(Some("4242:1:other-boot:host:other-home"));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let own_start = identity::stat(own_pid).map(|s| s.start_ticks);
+    let foreign_start = identity::stat(foreign_pid).map(|s| s.start_ticks);
+
+    let handover = adopted::handed_over(own_pid, run_id, None, "claude", &Default::default());
+    let foreign_handover =
+        adopted::handed_over(foreign_pid, run_id, None, "claude", &Default::default());
+    let net = adopted::left_running(
+        run_id,
+        None,
+        "claude",
+        &Default::default(),
+        &Default::default(),
+    );
+
+    if let Some(start) = own_start {
+        identity::signal_tree(own_pid, start, libc::SIGKILL);
+    }
+    if let Some(start) = foreign_start {
+        identity::signal_tree(foreign_pid, start, libc::SIGKILL);
+    }
+
+    let adopted_bg = handover.expect("detached shell PID of this run must be adopted");
+    assert_eq!(adopted_bg.pid, own_pid);
+    assert_eq!(adopted_bg.adoption, Adoption::HandedOver);
+    assert!(
+        foreign_handover.is_err(),
+        "foreign kernel marker must still be refused: {foreign_handover:?}"
+    );
+    assert!(
+        net.iter()
+            .any(|bg| bg.pid == own_pid && bg.adoption == Adoption::LeftRunning),
+        "turn-end automatic net must adopt our detached shell PID: {net:?}"
+    );
+    assert!(
+        !net.iter().any(|bg| bg.pid == foreign_pid),
+        "turn-end automatic net must not adopt a foreign kernel's detached PID: {net:?}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_2_a_detached_shell_pid_is_adopted_and_stopped_through_runtime() {
+    use crate::runtime::state::adopted_process_wake::identity;
+    let team = team_with("row868-detached-handover", None, false).await;
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg("nohup sh -c 'sleep 60; :' >/dev/null 2>&1 & echo $!")
+        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run);
+    match crate::provider::process_owner::current_marker() {
+        Some(owner) => {
+            cmd.env(crate::provider::process_owner::OWNER_ENV, owner);
+        }
+        None => {
+            cmd.env_remove(crate::provider::process_owner::OWNER_ENV);
+        }
+    }
+    let output = cmd.output().expect("sh starts");
+    let pid: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("detached shell prints pid");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let start = identity::stat(pid)
+        .expect("detached process is running")
+        .start_ticks;
+
+    let answer = team
+        .runtime
+        .adopt_handed_over_process(&team.task, &run(&team), pid, "detached build".into())
+        .expect("detached shell PID of this run must be accepted");
+    assert_eq!(answer["pid"], pid);
+    assert!(
+        answer["command"]
+            .as_str()
+            .is_some_and(|text| text.contains("sleep 60")),
+        "adopted detached process reports its command line: {answer}"
+    );
+    let wake = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_wake(answer["wake_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        team.runtime
+            .adopted_process_wake_driver
+            .as_ref()
+            .unwrap()
+            .stop_command(&wake),
+        "stopping the adopted detached wake stops the detached command"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while identity::running(pid, start) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let survived = identity::running(pid, start);
+    if survived {
+        identity::signal_tree(pid, start, libc::SIGKILL);
+    }
+    assert!(!survived, "detached command ended after stop_command");
 }

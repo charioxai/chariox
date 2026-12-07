@@ -143,6 +143,18 @@ fn unit_command(provider: &str, unit: &u32, parents: &HashMap<u32, u32>) -> Stri
     command_line(*unit)
 }
 
+/// Matches `pid`'s kernel-instance owner marker against `owner`.
+/// When the current kernel has a marker (`Some`), `pid` must carry that exact marker.
+/// When no kernel home marker exists (`None`), `pid` must not carry another kernel's marker.
+fn owner_matches(pid: u32, owner: Option<&str>) -> bool {
+    match owner {
+        Some(owner) => {
+            identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, Some(owner))
+        }
+        None => !identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, None),
+    }
+}
+
 /// The processes of provider run `run` that its turn left running and nothing watches.
 ///
 /// Every process the provider starts carries the run's marker and its kernel's. One that lost
@@ -172,7 +184,7 @@ pub(super) fn left_running(
         }
         // Provider run ids repeat from kernel to kernel: the run's marker counts with its kernel's.
         if !identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
-            || !identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, owner)
+            || !owner_matches(pid, owner)
             || identity::environment_has(pid, super::agent_process_group::WAKE_MARKER_ENV, None)
         {
             continue;
@@ -249,9 +261,9 @@ pub(super) fn left_running(
 }
 
 /// Checks a PID the agent handed over: it must be a running process of the agent's own run
-/// (Linux: it carries the run's and the kernel's marker; macOS: it is below the provider), born
-/// after the provider started, and neither the provider nor its own infrastructure. The error
-/// says what the agent can do instead.
+/// (Linux and macOS: it carries the run's and the kernel's markers; other OSes: it is below the
+/// provider), born after the provider started, and neither the provider nor its own
+/// infrastructure. The error says what the agent can do instead.
 pub(super) fn handed_over(
     pid: u32,
     run: &str,
@@ -271,9 +283,9 @@ pub(super) fn handed_over(
     };
     let parents = identity::parents();
     let below = identity::chain_below(pid, provider_pids, &parents);
-    let ours = if cfg!(target_os = "linux") {
+    let ours = if cfg!(any(target_os = "linux", target_os = "macos")) {
         identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
-            && identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, owner)
+            && owner_matches(pid, owner)
     } else {
         below.is_some()
     };
@@ -297,7 +309,9 @@ pub(super) fn handed_over(
             .iter()
             .filter_map(|pid| Some((*pid, identity::stat(*pid)?)))
             .collect();
-        if cfg!(target_os = "linux") && tool_unit(provider, chain, &stats).is_none() {
+        if cfg!(any(target_os = "linux", target_os = "macos"))
+            && tool_unit(provider, chain, &stats).is_none()
+        {
             return Err(format!(
                 "PID {pid} is your provider's own process (a server it keeps), not a command; {yours}"
             ));
@@ -317,11 +331,17 @@ pub(super) fn handed_over(
 async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>> {
     #[cfg(target_os = "linux")]
     let notice = exit_notice(detail.pid);
+    #[cfg(target_os = "macos")]
+    let notice = macos_exit_notice(detail.pid);
     loop {
         if stop.load(Ordering::Acquire) {
             return None;
         }
         if !identity::running(detail.pid, detail.start_ticks) {
+            #[cfg(target_os = "macos")]
+            if let Some(code) = notice.as_ref().and_then(read_macos_exit_code) {
+                return Some(Some(code));
+            }
             return Some(identity::exit_code(detail.pid, detail.start_ticks));
         }
         #[cfg(target_os = "linux")]
@@ -336,7 +356,95 @@ async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>>
             }
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(notice) = notice.as_ref() {
+            // Readable the moment the process exits, carrying NOTE_EXITSTATUS even if reaped.
+            if let Ok(Ok(mut ready)) = tokio::time::timeout(POLL, notice.readable()).await {
+                ready.retain_ready();
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(code) = read_macos_exit_code(notice) {
+                    return Some(Some(code));
+                }
+                return Some(identity::exit_code(detail.pid, detail.start_ticks));
+            }
+            continue;
+        }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A kqueue descriptor armed for `EVFILT_PROC` (`NOTE_EXIT | NOTE_EXITSTATUS`) on `pid`.
+#[cfg(target_os = "macos")]
+fn macos_exit_notice(pid: u32) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    if pid <= 1 {
+        return None;
+    }
+    // SAFETY: kqueue takes no arguments and returns a new fd or -1.
+    let raw = unsafe { libc::kqueue() };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a valid newly opened descriptor owned from here on.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    // SAFETY: setting FD_CLOEXEC on an owned descriptor prevents child inheritance.
+    let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    let change = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `fd` is an open kqueue, `change` and `timeout` are valid pointers for 1 event.
+    let registered = unsafe {
+        libc::kevent(
+            fd.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &timeout,
+        )
+    };
+    if registered < 0 {
+        return None;
+    }
+    tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
+}
+
+/// Drains one ready `NOTE_EXIT` event from `notice` and decodes its `NOTE_EXITSTATUS`, if any.
+#[cfg(target_os = "macos")]
+fn read_macos_exit_code(notice: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: kevent is plain data zero-initialized before the kernel fills it.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `notice` owns an open kqueue fd, `event` and `timeout` are valid for 1 slot.
+    let count = unsafe {
+        libc::kevent(
+            notice.as_raw_fd(),
+            std::ptr::null(),
+            0,
+            &mut event,
+            1,
+            &timeout,
+        )
+    };
+    if count > 0 && (event.fflags & libc::NOTE_EXITSTATUS) != 0 {
+        Some(identity::decode_status(event.data as i32))
+    } else {
+        None
     }
 }
 
