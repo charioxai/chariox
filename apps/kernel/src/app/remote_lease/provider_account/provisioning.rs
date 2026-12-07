@@ -50,6 +50,7 @@ impl RemoteProviderAccountProvisioning {
         // (`local`, or the configured Cloud user). A lease of any other Cloud user is refused
         // here, with or without a native login in the materialization.
         let foreign_lease = account_authority != crate::session::DEFAULT_LOCAL_USER_ID;
+        let is_managed_slice = self.config.managed_slice_relay_owner_public_key.is_some();
         if crate::provider::canonical_provider_family(&materialization.profile.provider)
             == Some("claude")
             && (foreign_lease
@@ -61,6 +62,23 @@ impl RemoteProviderAccountProvisioning {
             return Err(DaemonError::LocalTransport {
                 operation: crate::transport::relay_peer::ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION,
                 message: "Claude provider credentials cannot be materialized on a remote worker; a native Claude login has no copyable credential. On your own computer sign in to Claude once to create the setup-token login for it (Provider Accounts: Create setup token, or /provider setup-token claude <account-profile> --run), then start the agent again. Nothing needs doing on the other machine".to_string(),
+            });
+        }
+        // Row 713: apply the same worker-lease credential hardening to Codex. A Codex login
+        // reaches a worker only through the tracked account copy under the account authority,
+        // never as raw auth.json inside EnsureRemoteProviderAccount (nor for a foreign Cloud user).
+        if !is_managed_slice
+            && crate::provider::canonical_provider_family(&materialization.profile.provider)
+                == Some("codex")
+            && (foreign_lease
+                || materialization
+                    .files
+                    .iter()
+                    .any(|file| file.relative_path == "auth.json"))
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: crate::transport::relay_peer::ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION,
+                message: "Codex provider credentials cannot be materialized on a remote worker; copy the account to this worker through Provider Accounts (Copy to another kernel) or sign in on the worker, then start the agent again".to_string(),
             });
         }
 
@@ -266,9 +284,11 @@ pub(super) fn remote_provider_account_requires_auth_validation(
     provider: &str,
     auth_state: ProviderAccountAuthState,
 ) -> bool {
-    // Claude refresh credentials never cross this boundary. Its official CLI
-    // is authenticated at launch through the existing vaulted setup-token
-    // path, so preserve that separate handoff contract.
-    crate::provider::canonical_provider_family(provider) != Some("claude")
-        && auth_state != ProviderAccountAuthState::Authenticated
+    // Claude and Codex credentials never cross EnsureRemoteProviderAccount on workers
+    // (row 274 / row 577 / row 713); their verified copies arrive through the tracked
+    // CopyProviderAccountToKernel path, so preserve that separate handoff contract.
+    !matches!(
+        crate::provider::canonical_provider_family(provider),
+        Some("claude" | "codex")
+    ) && auth_state != ProviderAccountAuthState::Authenticated
 }

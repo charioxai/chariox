@@ -3249,7 +3249,7 @@ impl ProviderAccountProfileRegistry {
         if !stored.pending_native_validation {
             return Ok(());
         }
-        if provider != "claude"
+        if !matches!(provider, "claude" | "codex")
             && stored.public.auth_state != ProviderAccountAuthState::Authenticated
             && !(stored.public.auth_state == ProviderAccountAuthState::NotConfigured
                 && opencode_locator_has_no_credentials(&stored.locator)?)

@@ -49,12 +49,15 @@ impl RemoteLeaseRuntime<'_> {
         let profile = registry
             .get(&account_owner, provider, account_profile)
             .map_err(|_| missing())?;
-        // Row 577: a leased Claude agent runs from the worker's copy. Without it, the replica the
-        // home registered here under its own id holds no login and is not the account: answering
-        // "missing" lets the home copy the account again. The worker's own accounts keep their
-        // existing answers.
-        if crate::provider::canonical_provider_family(provider) == Some("claude")
-            && profile.auth_state != crate::account_profile::ProviderAccountAuthState::Authenticated
+        // Row 577 + Row 713: leased Claude and Codex worker agents run from the worker's copy.
+        // Without it, the metadata replica the home registered here under its own id holds no
+        // login and is not the account: answering "missing" lets the home copy the account again.
+        // The worker's own accounts keep their existing answers.
+        if matches!(
+            crate::provider::canonical_provider_family(provider),
+            Some("claude" | "codex")
+        ) && profile.auth_state
+            != crate::account_profile::ProviderAccountAuthState::Authenticated
             && registry.is_materialized_replica(&account_owner, provider, &profile.profile_id)?
         {
             return Err(missing());
@@ -364,6 +367,52 @@ exit 2
         assert!(!refusal.contains("on that machine run"));
         assert!(!error.to_string().contains("bmV2ZXItbG9nLXRoaXM"));
 
+        // Row 713: Codex follows the same worker-lease credential hardening as Claude.
+        let codex_metadata = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "codex-work".to_string(),
+                label: "Codex Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
+        let codex_profile = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context.clone(), codex_metadata)
+            .unwrap();
+        assert_eq!(codex_profile.profile_id, "codex-work");
+
+        let codex_with_auth_credential = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "codex-work".to_string(),
+                label: "Codex Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: "bmV2ZXItbG9nLWNvZGV4".to_string(),
+            }],
+            generated_at_ms: 1,
+        };
+        let codex_err = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context.clone(), codex_with_auth_credential)
+            .expect_err("remote Codex auth.json credentials must be rejected on a worker");
+        let codex_refusal = codex_err.to_string();
+        assert!(
+            codex_refusal
+                .contains("Codex provider credentials cannot be materialized on a remote worker"),
+            "{codex_refusal}"
+        );
+        assert!(!codex_refusal.contains("bmV2ZXItbG9nLWNvZGV4"));
+
         let mut wrong_owner = materialization;
         wrong_owner.profile.owner_user_id = "owner-b".to_string();
         let mismatch = RemoteLeaseRuntime::new(&mut app)
@@ -483,6 +532,44 @@ exit 2
             assert!(app
                 .provider_account_profile_registry()
                 .list("owner-b", Some("claude"))
+                .unwrap()
+                .is_empty());
+        }
+        // Row 713: another Cloud user's lease is refused a Codex account with or without auth.json.
+        for files in [
+            Vec::new(),
+            vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: "bmV2ZXItbG9nLWNvZGV4".to_string(),
+            }],
+        ] {
+            let materialization = ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: "owner-b".to_string(),
+                    provider: "codex".to_string(),
+                    profile_id: "work".to_string(),
+                    label: "Work".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files,
+                generated_at_ms: 1,
+            };
+            let error = RemoteLeaseRuntime::new(&mut app)
+                .ensure_remote_provider_account(context.clone(), materialization)
+                .expect_err("another Cloud user's lease must not get a Codex account");
+            let refusal = error.to_string();
+            assert!(
+                refusal.contains(
+                    "Codex provider credentials cannot be materialized on a remote worker"
+                ),
+                "{refusal}"
+            );
+            assert!(!refusal.contains("bmV2ZXItbG9nLWNvZGV4"));
+            assert!(app
+                .provider_account_profile_registry()
+                .list("owner-b", Some("codex"))
                 .unwrap()
                 .is_empty());
         }
@@ -858,7 +945,7 @@ exit 2
 
     #[test]
     fn remote_auth_validation_policy_preserves_codex_and_claude_handoffs() {
-        assert!(remote_provider_account_requires_auth_validation(
+        assert!(!remote_provider_account_requires_auth_validation(
             "codex",
             ProviderAccountAuthState::Unknown,
         ));
@@ -868,6 +955,10 @@ exit 2
         ));
         assert!(!remote_provider_account_requires_auth_validation(
             "claude",
+            ProviderAccountAuthState::Unknown,
+        ));
+        assert!(remote_provider_account_requires_auth_validation(
+            "opencode",
             ProviderAccountAuthState::Unknown,
         ));
     }

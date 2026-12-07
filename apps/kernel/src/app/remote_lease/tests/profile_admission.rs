@@ -916,6 +916,81 @@ fn a_leased_claude_agent_without_its_copy_reads_as_a_missing_account() {
     }
 }
 
+// Row 713: a leased Codex worker agent without its tracked copy reads as missing so the home
+// installs or repairs it through CopyProviderAccountToKernel, while a worker's own signed-in
+// Codex account keeps its existing resolution.
+#[test]
+fn a_leased_codex_agent_without_its_copy_reads_as_a_missing_account() {
+    crate::test_support::isolated_env_test!();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = app.provider_account_profile_registry();
+    let mirrored = registry
+        .materialize_replica(
+            owner,
+            &crate::account_profile::ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: owner.to_string(),
+                    provider: "codex".to_string(),
+                    profile_id: "codex-home-record".to_string(),
+                    label: "Home Codex record".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files: Vec::new(),
+                generated_at_ms: 1,
+            },
+        )
+        .unwrap()
+        .profile_id;
+    let own = registry
+        .create_managed(owner, "codex", "Own Codex login")
+        .unwrap()
+        .profile_id;
+    crate::test_support::authenticate_provider_account(&registry, owner, "codex", &own).unwrap();
+    for (home_agent, profile, missing) in
+        [("lost-copy", &mirrored, true), ("own-login", &own, false)]
+    {
+        let execution_lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home-kernel", "home-session", home_agent, false, owner)
+            .unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &execution_lease.id,
+                "codex",
+                profile,
+                Some("gpt-6-luna".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let leased = app.leased_agents.get(&lease.id).cloned().unwrap();
+        let resolved = RemoteLeaseRuntime::new(&mut app)
+            .resolve_leased_profile_account(&leased, "codex", profile);
+        if missing {
+            match resolved {
+                Err(DaemonError::LocalTransport { operation, .. }) => assert_eq!(
+                    operation,
+                    crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION,
+                    "a lost Codex copy must read as a missing account"
+                ),
+                other => {
+                    panic!("a lost Codex copy resolved as {other:?}, so the home never copies it")
+                }
+            }
+        } else {
+            assert_eq!(resolved.unwrap(), *own);
+        }
+    }
+}
+
 #[test]
 fn tracked_worker_copy_adoption_drops_the_previous_codex_profile_session() {
     assert_tracked_worker_copy_session(Some(false));
