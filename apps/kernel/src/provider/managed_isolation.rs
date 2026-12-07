@@ -317,7 +317,21 @@ pub(crate) fn fresh_provider_child_args(
     provider_args: Vec<String>,
     folder: FreshChildFolder,
 ) -> Vec<String> {
-    if let Some(prefix) = super::state_confinement::confinement_prefix_len(current) {
+    if let Some(mut prefix) = super::state_confinement::confinement_prefix_len(current) {
+        if current.get(prefix.saturating_sub(1)).map(String::as_str)
+            == Some("/usr/bin/sandbox-exec")
+        {
+            if let Some(fence_len) =
+                super::workspace_write_fence::workspace_write_fence_prefix_len(&current[prefix..])
+            {
+                prefix += fence_len;
+            }
+        }
+        let mut args = current[..prefix].to_vec();
+        args.extend(provider_args);
+        return args;
+    }
+    if let Some(prefix) = super::workspace_write_fence::workspace_write_fence_prefix_len(current) {
         let mut args = current[..prefix].to_vec();
         args.extend(provider_args);
         return args;

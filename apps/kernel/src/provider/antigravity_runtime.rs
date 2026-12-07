@@ -1179,6 +1179,51 @@ for line in sys.stdin:
             Some("1")
         );
 
+        // 1b. Verify set_metadata_only_discovery preserves macOS sandbox-exec workspace write
+        //     fence prefix (`-f <profile.sb> <agy_bin>`) while stripping steer hook and yolo args.
+        let mut seatbelt_launch = launch.clone();
+        seatbelt_launch.pty_program = Some("/usr/bin/sandbox-exec".to_string());
+        let seatbelt_profile = "/tmp/chariox-workspace-write-fences/workspace-deadbeef.sb";
+        let mut seatbelt_args = vec![
+            "-f".to_string(),
+            seatbelt_profile.to_string(),
+            script.display().to_string(),
+        ];
+        seatbelt_args.extend(launch.pty_args.clone());
+        seatbelt_launch.pty_args = seatbelt_args;
+        let mut seatbelt_utility =
+            RuntimeProviderRun::new("run-seatbelt", &request, seatbelt_launch);
+        seatbelt_utility.set_metadata_only_discovery(std::env::temp_dir());
+        assert_eq!(
+            seatbelt_utility.pty_program(),
+            Some("/usr/bin/sandbox-exec")
+        );
+        assert_eq!(
+            &seatbelt_utility.pty_args()[..3],
+            &[
+                "-f".to_string(),
+                seatbelt_profile.to_string(),
+                script.display().to_string(),
+            ],
+            "metadata-only discovery must preserve macOS sandbox-exec fence prefix: {:?}",
+            seatbelt_utility.pty_args()
+        );
+        assert!(
+            !seatbelt_utility
+                .pty_args()
+                .iter()
+                .any(|arg| arg == &hook_text || arg == "--dangerously-skip-permissions"),
+            "seatbelt metadata-only utility must still strip steer hook and yolo flags: {:?}",
+            seatbelt_utility.pty_args()
+        );
+        assert!(
+            seatbelt_utility
+                .pty_args()
+                .windows(2)
+                .any(|pair| pair == ["--gemini-dir", "/tmp/agy-profile-a"]),
+            "seatbelt metadata-only utility must keep isolated Antigravity profile args"
+        );
+
         // 2. Live run owns the steer hook dir and has a pending steer enqueued.
         let live_run = RuntimeProviderRun::new("run-live", &request, launch);
         let mut live_binding = initialize_antigravity_runtime(&live_run).expect("live init");

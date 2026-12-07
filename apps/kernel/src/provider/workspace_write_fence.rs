@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 #[cfg(target_os = "macos")]
 use std::hash::{DefaultHasher, Hash, Hasher};
-#[cfg(any(test, target_os = "macos"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun};
 
@@ -72,6 +70,21 @@ pub(crate) fn workspace_write_fence_active(run: &RuntimeProviderRun) -> bool {
 pub(crate) fn workspace_write_fence_active_env(env: &BTreeMap<String, String>) -> bool {
     env.get(WORKSPACE_WRITE_FENCE_ENV)
         .is_some_and(|value| value == MACOS_SEATBELT_BACKEND)
+}
+
+pub(crate) fn workspace_write_fence_prefix_len(args: &[String]) -> Option<usize> {
+    (args.len() >= 3
+        && args[0] == "-f"
+        && Path::new(&args[1])
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("workspace-") && name.ends_with(".sb"))
+        && Path::new(&args[1])
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("chariox-workspace-write-fences"))
+    .then_some(3)
 }
 
 #[cfg(target_os = "macos")]
