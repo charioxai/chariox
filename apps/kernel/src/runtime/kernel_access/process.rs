@@ -15,6 +15,18 @@ pub(crate) struct ProcessIdentity {
 
 pub(crate) type ProcessIdentitySlot = std::sync::Arc<std::sync::Mutex<Option<ProcessIdentity>>>;
 
+/// Why the OS could not identify a local Unix peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerIdentityError {
+    /// Same OS user, but Linux `SO_PEERCRED` reported pid 0 because the peer
+    /// runs in a separate PID namespace invisible to the kernel.
+    SeparatePidNamespace,
+    /// Peer belongs to a different OS user than the kernel.
+    DifferentUser,
+    /// Credentials or `/proc` identity could not be verified.
+    Unavailable,
+}
+
 fn invalid() -> io::Error {
     io::Error::other("process identity unavailable or changed")
 }
@@ -262,7 +274,24 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn peer(stream: &tokio::net::UnixStream) -> io::Result<ProcessIdentity> {
+fn classify_linux_peer_credentials(
+    credentials: libc::ucred,
+    kernel_uid: u32,
+) -> Result<u32, PeerIdentityError> {
+    if credentials.uid != kernel_uid {
+        return Err(PeerIdentityError::DifferentUser);
+    }
+    if credentials.pid == 0 {
+        return Err(PeerIdentityError::SeparatePidNamespace);
+    }
+    if credentials.pid < 0 {
+        return Err(PeerIdentityError::Unavailable);
+    }
+    Ok(credentials.pid as u32)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn peer(stream: &tokio::net::UnixStream) -> Result<ProcessIdentity, PeerIdentityError> {
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
     let result = unsafe {
@@ -274,14 +303,13 @@ pub(crate) fn peer(stream: &tokio::net::UnixStream) -> io::Result<ProcessIdentit
             &mut len,
         )
     };
-    if result != 0 || len as usize != std::mem::size_of_val(&credentials) || credentials.pid <= 0 {
-        return Err(invalid());
+    if result != 0 || len as usize != std::mem::size_of_val(&credentials) {
+        return Err(PeerIdentityError::Unavailable);
     }
-    let identity = inspect(credentials.pid as u32)?.0;
-    if credentials.uid != unsafe { libc::geteuid() } || identity.uid != credentials.uid {
-        return Err(io::Error::other(
-            "Unix peer UID differs from the kernel user",
-        ));
+    let pid = classify_linux_peer_credentials(credentials, unsafe { libc::geteuid() })?;
+    let identity = inspect(pid).map_err(|_| PeerIdentityError::Unavailable)?.0;
+    if identity.uid != credentials.uid {
+        return Err(PeerIdentityError::DifferentUser);
     }
     Ok(identity)
 }
@@ -363,29 +391,38 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn peer(stream: &tokio::net::UnixStream) -> io::Result<ProcessIdentity> {
+pub(crate) fn peer(stream: &tokio::net::UnixStream) -> Result<ProcessIdentity, PeerIdentityError> {
     let mut uid = 0;
     let mut gid = 0;
     let mut token = [0u32; 8];
     let mut len = std::mem::size_of_val(&token) as libc::socklen_t;
     unsafe {
-        if libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) != 0
-            || uid != libc::geteuid()
-            || libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERTOKEN,
-                token.as_mut_ptr() as *mut _,
-                &mut len,
-            ) != 0
+        if libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) != 0 {
+            return Err(PeerIdentityError::Unavailable);
+        }
+        if uid != libc::geteuid() {
+            return Err(PeerIdentityError::DifferentUser);
+        }
+        if libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERTOKEN,
+            token.as_mut_ptr() as *mut _,
+            &mut len,
+        ) != 0
             || len as usize != std::mem::size_of_val(&token)
         {
-            return Err(invalid());
+            return Err(PeerIdentityError::Unavailable);
         }
     }
-    let identity = inspect(token[5])?.0;
-    if identity.uid != uid || identity.version != token[7] || token[1] != uid {
-        return Err(invalid());
+    let identity = inspect(token[5])
+        .map_err(|_| PeerIdentityError::Unavailable)?
+        .0;
+    if identity.uid != uid || token[1] != uid {
+        return Err(PeerIdentityError::DifferentUser);
+    }
+    if identity.version != token[7] {
+        return Err(PeerIdentityError::Unavailable);
     }
     Ok(identity)
 }
@@ -395,8 +432,8 @@ pub(crate) fn inspect(_: u32) -> io::Result<(ProcessIdentity, u32)> {
     Err(invalid())
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn peer(_: &tokio::net::UnixStream) -> io::Result<ProcessIdentity> {
-    Err(invalid())
+pub(crate) fn peer(_: &tokio::net::UnixStream) -> Result<ProcessIdentity, PeerIdentityError> {
+    Err(PeerIdentityError::Unavailable)
 }
 
 /// Whether the process lives in a PID namespace below the kernel's, such as the one a
@@ -621,5 +658,59 @@ mod tests {
         let me = inspect(std::process::id()).unwrap().0;
         let chain = ancestry(&me).unwrap();
         assert_eq!(chain[0], me);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_peer_credentials_classify_separate_pid_namespace_only_for_same_uid() {
+        let same_uid_pid_zero = libc::ucred {
+            pid: 0,
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(
+            classify_linux_peer_credentials(same_uid_pid_zero, 1000),
+            Err(PeerIdentityError::SeparatePidNamespace)
+        );
+
+        let other_uid_pid_zero = libc::ucred {
+            pid: 0,
+            uid: 1001,
+            gid: 1001,
+        };
+        assert_eq!(
+            classify_linux_peer_credentials(other_uid_pid_zero, 1000),
+            Err(PeerIdentityError::DifferentUser)
+        );
+
+        let other_uid_valid_pid = libc::ucred {
+            pid: 4242,
+            uid: 1001,
+            gid: 1001,
+        };
+        assert_eq!(
+            classify_linux_peer_credentials(other_uid_valid_pid, 1000),
+            Err(PeerIdentityError::DifferentUser)
+        );
+
+        let same_uid_negative_pid = libc::ucred {
+            pid: -1,
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(
+            classify_linux_peer_credentials(same_uid_negative_pid, 1000),
+            Err(PeerIdentityError::Unavailable)
+        );
+
+        let same_uid_valid_pid = libc::ucred {
+            pid: 4242,
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(
+            classify_linux_peer_credentials(same_uid_valid_pid, 1000),
+            Ok(4242)
+        );
     }
 }

@@ -591,16 +591,30 @@ pub(super) fn delivery_live(
     })
 }
 
-pub(super) async fn serve_connection(
-    runtime: Arc<KernelTransportRuntime>,
-    router: Arc<CommandRouter>,
-    admission: InboundRequestAdmission,
+const SEPARATE_PID_NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const SEPARATE_PID_NAMESPACE_MAX_LIFETIME: Duration = Duration::from_secs(30);
+const SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SEPARATE_PID_NAMESPACE_MESSAGE: &str =
+    "Local kernel access cannot verify a client running in a separate Linux PID namespace \
+     (SO_PEERCRED returned pid 0). Run the kernel and client in the same PID namespace \
+     (for example as a host service or systemd unit), or connect via the authenticated kernel endpoint.";
+
+fn separate_pid_namespace_error() -> KernelTransportError {
+    KernelTransportError {
+        code: Refusal::LocalOnly.code().into(),
+        message: SEPARATE_PID_NAMESPACE_MESSAGE.into(),
+        retryable: false,
+    }
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "tokio-tungstenite accept_hdr_async callback requires ErrorResponse"
+)]
+async fn accept_unix_websocket(
     stream: tokio::net::UnixStream,
-) {
-    let Ok(peer) = crate::runtime::kernel_access::process::peer(&stream) else {
-        return;
-    };
-    let socket = tokio::time::timeout(
+) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>> {
+    tokio::time::timeout(
         Duration::from_secs(10),
         accept_hdr_async(
             stream,
@@ -617,19 +631,131 @@ pub(super) async fn serve_connection(
             },
         ),
     )
-    .await;
-    if let Ok(Ok(socket)) = socket {
-        let _ = serve_kernel_socket(
-            runtime,
-            router,
-            admission,
-            socket,
-            KernelConnectionClass::Unauthenticated,
-            Some(peer),
-            None,
-            true,
+    .await
+    .ok()
+    .and_then(Result::ok)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SeparateNamespaceIncomingFrame {
+    Request { request_id: String },
+    Subscribe { request_id: String },
+    Unsubscribe { request_id: String },
+}
+
+/// Fail-closed refusal loop for a same-UID Linux peer in a separate PID namespace.
+/// Never receives `router`, `runtime`, or admission state, so no command, grant,
+/// subscription, or sudo path can ever be entered.
+async fn serve_separate_pid_namespace_socket(
+    mut socket: tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+) {
+    let deadline = tokio::time::Instant::now() + SEPARATE_PID_NAMESPACE_MAX_LIFETIME;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = remaining.min(SEPARATE_PID_NAMESPACE_IDLE_TIMEOUT);
+        let message = match tokio::time::timeout(wait, socket.next()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        };
+        let payload = match message {
+            Message::Text(text) => text.as_bytes().to_vec(),
+            Message::Binary(bytes) => bytes.to_vec(),
+            Message::Ping(payload) => {
+                let pong_result = tokio::time::timeout(
+                    SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT,
+                    socket.send(Message::Pong(payload)),
+                )
+                .await;
+                if !matches!(pong_result, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            Message::Pong(_) | Message::Frame(_) => continue,
+            Message::Close(_) => break,
+        };
+        let Ok(frame) = serde_json::from_slice::<SeparateNamespaceIncomingFrame>(&payload) else {
+            break;
+        };
+        let request_id = match frame {
+            SeparateNamespaceIncomingFrame::Request { request_id }
+            | SeparateNamespaceIncomingFrame::Subscribe { request_id }
+            | SeparateNamespaceIncomingFrame::Unsubscribe { request_id } => request_id,
+        };
+        let reply = KernelOutgoingFrame::Response {
+            kernel: None,
+            request_id,
+            response: Box::new(None),
+            error: Some(separate_pid_namespace_error()),
+        };
+        let Ok(serialized) = serialize_frame(&reply) else {
+            break;
+        };
+        let send_result = tokio::time::timeout(
+            SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT,
+            socket.send(Message::Text(serialized.into())),
         )
         .await;
+        if !matches!(send_result, Ok(Ok(()))) {
+            break;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+}
+
+pub(super) async fn serve_connection(
+    runtime: Arc<KernelTransportRuntime>,
+    router: Arc<CommandRouter>,
+    admission: InboundRequestAdmission,
+    stream: tokio::net::UnixStream,
+) {
+    let peer = crate::runtime::kernel_access::process::peer(&stream);
+    serve_connection_with_peer(runtime, router, admission, stream, peer).await;
+}
+
+async fn serve_connection_with_peer(
+    runtime: Arc<KernelTransportRuntime>,
+    router: Arc<CommandRouter>,
+    admission: InboundRequestAdmission,
+    stream: tokio::net::UnixStream,
+    peer: Result<ProcessIdentity, crate::runtime::kernel_access::process::PeerIdentityError>,
+) {
+    match peer {
+        Ok(peer) => {
+            if let Some(socket) = accept_unix_websocket(stream).await {
+                let _ = serve_kernel_socket(
+                    runtime,
+                    router,
+                    admission,
+                    socket,
+                    KernelConnectionClass::Unauthenticated,
+                    Some(peer),
+                    None,
+                    true,
+                )
+                .await;
+            }
+        }
+        Err(crate::runtime::kernel_access::process::PeerIdentityError::SeparatePidNamespace) => {
+            crate::logging::warn_with_fields(
+                "daemon.unix_access",
+                "refusing local Unix client from a separate Linux PID namespace",
+                serde_json::json!({
+                    "reason": "separate_pid_namespace",
+                }),
+            );
+            if let Some(socket) = accept_unix_websocket(stream).await {
+                serve_separate_pid_namespace_socket(socket).await;
+            }
+        }
+        Err(
+            crate::runtime::kernel_access::process::PeerIdentityError::DifferentUser
+            | crate::runtime::kernel_access::process::PeerIdentityError::Unavailable,
+        ) => {}
     }
 }
 
@@ -900,4 +1026,319 @@ pub(super) fn serve_gateway(
             None,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::kernel_access::process::PeerIdentityError;
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{
+            client::IntoClientRequest,
+            http::{
+                header::{AUTHORIZATION, ORIGIN},
+                HeaderValue,
+            },
+            Error as WebSocketError,
+        },
+    };
+
+    fn test_transport_parts() -> (
+        Arc<KernelTransportRuntime>,
+        Arc<CommandRouter>,
+        InboundRequestAdmission,
+    ) {
+        let app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+        let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+        (runtime, router, admission)
+    }
+
+    async fn read_json_response(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket
+                    .next()
+                    .await
+                    .expect("stream open")
+                    .expect("valid websocket frame")
+                {
+                    Message::Text(text) => {
+                        break serde_json::from_str(&text).expect("valid JSON frame");
+                    }
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    other => panic!("expected text response frame, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("response before timeout")
+    }
+
+    #[tokio::test]
+    async fn separate_pid_namespace_refuses_requests_and_subscriptions_with_clear_error() {
+        let (runtime, router, admission) = test_transport_parts();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            server,
+            Err(PeerIdentityError::SeparatePidNamespace),
+        ));
+
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect(
+            "separate PID namespace peer should complete websocket handshake to receive refusal",
+        );
+
+        let frames = [
+            (
+                "req-status",
+                serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-status",
+                    "request": { "GetKernelAccessStatus": {} }
+                }),
+            ),
+            (
+                "req-gateway",
+                serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-gateway",
+                    "request": { "ListGatewayKernels": {} }
+                }),
+            ),
+            (
+                "req-access",
+                serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-access",
+                    "request": { "RequestKernelAccess": { "no_wait": true } }
+                }),
+            ),
+            (
+                "req-sub",
+                serde_json::json!({
+                    "type": "subscribe",
+                    "request_id": "req-sub",
+                    "session_id": "any-session",
+                    "attachment_id": "any-attachment"
+                }),
+            ),
+        ];
+
+        for (expected_id, frame) in frames {
+            assert!(
+                serde_json::from_value::<KernelIncomingFrame>(frame.clone()).is_ok(),
+                "test fixture must be a valid KernelIncomingFrame: {frame}"
+            );
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+            let reply = read_json_response(&mut socket).await;
+            assert_eq!(reply["type"], "response", "{reply}");
+            assert_eq!(reply["request_id"], expected_id, "{reply}");
+            assert!(reply["response"].is_null(), "{reply}");
+            assert_eq!(
+                reply["error"]["code"], "kernel_access_local_only",
+                "{reply}"
+            );
+            assert_eq!(reply["error"]["retryable"], false, "{reply}");
+            let message = reply["error"]["message"]
+                .as_str()
+                .expect("refusal message string");
+            assert!(
+                message.contains("PID namespace") && message.contains("pid 0"),
+                "expected clear PID namespace explanation, got: {message}"
+            );
+            assert!(
+                message.contains("same PID namespace")
+                    && message.contains("authenticated kernel endpoint"),
+                "expected actionable next step, got: {message}"
+            );
+        }
+
+        // Verify nothing was admitted to the router or transport health.
+        assert_eq!(
+            router
+                .transport_health_store()
+                .snapshot(
+                    RECENT_EVENT_LIMIT,
+                    COMMAND_RESULT_CACHE_LIMIT,
+                    CONNECTION_INBOUND_REQUEST_LIMIT,
+                )
+                .active_subscriptions,
+            0
+        );
+
+        let _ = socket.close(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task should exit promptly after close")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn separate_pid_namespace_still_rejects_origin_and_authorization_headers() {
+        for (header, value) in [
+            (ORIGIN, "http://evil.example"),
+            (AUTHORIZATION, "Bearer fake-token"),
+        ] {
+            let (runtime, router, admission) = test_transport_parts();
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(serve_connection_with_peer(
+                runtime,
+                router,
+                admission,
+                server,
+                Err(PeerIdentityError::SeparatePidNamespace),
+            ));
+
+            let mut request = "ws://localhost/".into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(header.clone(), HeaderValue::from_static(value));
+            let err = tokio::time::timeout(Duration::from_secs(5), client_async(request, client))
+                .await
+                .expect("handshake should not hang")
+                .expect_err("Origin/Authorization headers must be rejected with 403");
+            match err {
+                WebSocketError::Http(response) => {
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                }
+                other => panic!("expected HTTP 403 rejection for {header}, got {other:?}"),
+            }
+
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("server task should exit after 403")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn different_user_and_unavailable_drop_without_websocket_handshake() {
+        for peer_error in [
+            PeerIdentityError::DifferentUser,
+            PeerIdentityError::Unavailable,
+        ] {
+            let (runtime, router, admission) = test_transport_parts();
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(serve_connection_with_peer(
+                runtime,
+                router,
+                admission,
+                server,
+                Err(peer_error),
+            ));
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                client_async("ws://localhost/", client),
+            )
+            .await
+            .expect("dropped socket should fail promptly")
+            .expect_err("different-user or unavailable peer must not complete WS handshake");
+            assert!(
+                !matches!(err, WebSocketError::Http(_)),
+                "different-user or unavailable peer must drop silently without HTTP response, got {err:?}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("server task should finish immediately")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_pid_namespace_closes_cleanly_on_bad_frame() {
+        let (runtime, router, admission) = test_transport_parts();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            runtime,
+            router,
+            admission,
+            server,
+            Err(PeerIdentityError::SeparatePidNamespace),
+        ));
+
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect("handshake should succeed");
+
+        socket
+            .send(Message::Text("not valid json".into()))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task should close cleanly on bad frame")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_namespace_unix_peer_completes_handshake_and_answers_status() {
+        let (runtime, router, admission) = test_transport_parts();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection(runtime, router, admission, server));
+
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect("same-namespace same-UID peer should complete websocket handshake");
+
+        let request = serde_json::json!({
+            "type": "request",
+            "request_id": "req-same-ns",
+            "request": { "ListSessions": null }
+        });
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        let reply = read_json_response(&mut socket).await;
+        assert_eq!(reply["type"], "response", "{reply}");
+        assert_eq!(reply["request_id"], "req-same-ns", "{reply}");
+        assert_eq!(
+            reply["error"]["code"], "kernel_access_not_covered",
+            "same-namespace peer should reach normal admission, got: {reply}"
+        );
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!(
+                "chariox access cover --pid {}",
+                std::process::id()
+            )),
+            "normal admission should identify this process's real PID, got: {message}"
+        );
+
+        let _ = socket.close(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task should exit promptly after close")
+            .unwrap();
+    }
 }
