@@ -1238,14 +1238,15 @@ impl KernelRuntimeState {
             .flatten()
             .filter(|run| {
                 claude_headless_dispatch_failure_requires_provider_retirement(run, &error)
+                    || crate::provider::is_opencode_server_stall_error(run.adapter_key(), &error)
             });
         let retire_failed_provider = failed_provider_run.is_some();
         let mut _delivery_settlement_claim = None;
         if retire_failed_provider {
-            if let Some(provider_run) = failed_provider_run
-                .as_ref()
-                .filter(|_| claude_headless_dispatch_failure_invalidates_resume(&error))
-            {
+            if let Some(provider_run) = failed_provider_run.as_ref().filter(|run| {
+                crate::provider::provider_run_is_claude_headless(run)
+                    && claude_headless_dispatch_failure_invalidates_resume(&error)
+            }) {
                 let session = self.owned.session_store.get_session(&dispatch.session_id)?;
                 let Some(settlement_claim) = self
                     .owned
@@ -1338,6 +1339,10 @@ impl KernelRuntimeState {
                 .unwrap_or((false, None));
             self.owned
                 .remove_provider_process_tracking_for_run(&dispatch.provider_run_id, process_key);
+            self.owned
+                .connector_adapter_processes
+                .shutdown_run(&dispatch.provider_run_id)
+                .await;
         }
         let advance_queued_prompt_after_failure;
         {
@@ -1613,11 +1618,22 @@ impl KernelRuntimeState {
                 );
             }
         }
+        for dispatch in dispatches.local {
+            let retired_provider_run_ids = provider_run_retirements
+                .remove(&dispatch.provider_run_id)
+                .unwrap_or_default();
+            if retired_provider_run_ids.is_empty() {
+                self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+            } else {
+                self.spawn_prompt_dispatch_after_retiring(
+                    dispatch,
+                    retired_provider_run_ids,
+                    self.provider_runtime_lanes.clone(),
+                );
+            }
+        }
         for retired_provider_run_ids in provider_run_retirements.into_values() {
             self.spawn_retired_workflow_provider_cleanup(retired_provider_run_ids);
-        }
-        for dispatch in dispatches.local {
-            self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
         }
         for (dispatch, error) in dispatches.failed_local {
             let state = self.clone();
@@ -1695,6 +1711,22 @@ impl KernelRuntimeState {
         self.spawn_detached_workflow_provider_launch_after_retiring(provider_run_id, Vec::new());
     }
 
+    async fn retire_workflow_provider_process(
+        &self,
+        retired_provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let (_, process_key) = self
+            .finish_provider_process_retirement(retired_provider_run_id)
+            .await?;
+        self.owned
+            .remove_provider_process_tracking_for_run(retired_provider_run_id, process_key);
+        self.owned
+            .connector_adapter_processes
+            .shutdown_run(retired_provider_run_id)
+            .await;
+        Ok(())
+    }
+
     fn spawn_retired_workflow_provider_cleanup(&self, retired_provider_run_ids: Vec<String>) {
         if retired_provider_run_ids.is_empty() {
             return;
@@ -1703,7 +1735,7 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .finish_provider_process_retirement(&retired_provider_run_id)
+                    .retire_workflow_provider_process(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -1796,7 +1828,7 @@ impl KernelRuntimeState {
             );
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .finish_provider_process_retirement(&retired_provider_run_id)
+                    .retire_workflow_provider_process(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -2033,6 +2065,41 @@ impl KernelRuntimeState {
             let _permit = provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
+            if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
+                let _ = state.fail_prompt_dispatch(dispatch, error).await;
+            }
+        });
+    }
+
+    fn spawn_prompt_dispatch_after_retiring(
+        &self,
+        dispatch: crate::app::KernelPromptDispatch,
+        retired_provider_run_ids: Vec<String>,
+        provider_runtime_lanes: ProviderRunOperationLanes,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _permit = provider_runtime_lanes
+                .acquire(&dispatch.provider_run_id)
+                .await;
+            for retired_provider_run_id in retired_provider_run_ids {
+                if let Err(error) = state
+                    .retire_workflow_provider_process(&retired_provider_run_id)
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider",
+                        "failed to retire provider process before prompt redispatch",
+                        serde_json::json!({
+                            "provider_run_id": retired_provider_run_id,
+                            "prompt_id": dispatch.prompt_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    let _ = state.fail_prompt_dispatch(dispatch, error).await;
+                    return;
+                }
+            }
             if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
                 let _ = state.fail_prompt_dispatch(dispatch, error).await;
             }
