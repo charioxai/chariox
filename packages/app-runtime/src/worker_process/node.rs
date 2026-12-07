@@ -30,18 +30,41 @@ fn parse_supported_node_major(version: &str) -> Option<u32> {
     (major >= MIN_SUPPORTED_NODE_MAJOR).then_some(major)
 }
 
-fn trusted_owner_and_dir_mode(uid: u32, mode: u32, euid: u32, allow_root_sticky: bool) -> bool {
+fn trusted_group_write(uid: u32, gid: u32, euid: u32, egid: u32) -> bool {
+    if gid == 0 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if gid == 80 {
+        // macOS `admin` group owns standard Homebrew prefixes (`/opt/homebrew`, `/usr/local`) with 0775.
+        return true;
+    }
+    // User-owned paths writable only by the user's own primary group (Linux UPG umask 0002
+    // for nvm/fnm/volta/~/.local, and single-user macOS tool directories).
+    uid == euid && gid == egid
+}
+
+fn trusted_owner_and_dir_mode(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+    allow_root_sticky: bool,
+) -> bool {
     let trusted_owner = uid == 0 || uid == euid;
     if !trusted_owner {
         return false;
     }
-    if mode & 0o022 == 0 {
+    let world_writable = mode & 0o002 != 0;
+    let group_writable = mode & 0o020 != 0;
+    if !world_writable && (!group_writable || trusted_group_write(uid, gid, euid, egid)) {
         return true;
     }
     allow_root_sticky && uid == 0 && (mode & 0o1000 != 0)
 }
 
-fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
+fn verify_trusted_directory_chain(dir: &Path, euid: u32, egid: u32) -> bool {
     if !dir.is_absolute() {
         return false;
     }
@@ -52,11 +75,18 @@ fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
         if !meta.is_dir() {
             return false;
         }
-        // Immediate parent directory must never be group/world-writable (even sticky);
+        // Immediate parent directory must never be world-writable (even sticky);
         // higher root-owned sticky directories (e.g. /tmp) prevent other users from
         // replacing owner-private subdirectories beneath them.
         let allow_root_sticky = depth > 0;
-        if !trusted_owner_and_dir_mode(meta.uid(), meta.mode(), euid, allow_root_sticky) {
+        if !trusted_owner_and_dir_mode(
+            meta.uid(),
+            meta.gid(),
+            meta.mode(),
+            euid,
+            egid,
+            allow_root_sticky,
+        ) {
             return false;
         }
     }
@@ -64,27 +94,29 @@ fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
 }
 
 /// Verifies that `path` is an absolute path to a trusted executable regular file
-/// whose symlink parent and canonical ancestor chain are not writable by other users,
+/// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
 /// before any process is ever spawned for identity probing.
 fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
     let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
     let link_parent = path.parent()?;
-    if !verify_trusted_directory_chain(link_parent, euid) {
+    if !verify_trusted_directory_chain(link_parent, euid, egid) {
         return None;
     }
     let canonical = std::fs::canonicalize(path).ok()?;
     let canonical_parent = canonical.parent()?;
-    if !verify_trusted_directory_chain(canonical_parent, euid) {
+    if !verify_trusted_directory_chain(canonical_parent, euid, egid) {
         return None;
     }
     let meta = std::fs::metadata(&canonical).ok()?;
     let trusted_file = meta.is_file()
         && (meta.mode() & 0o111 != 0)
         && (meta.uid() == 0 || meta.uid() == euid)
-        && (meta.mode() & 0o022 == 0);
+        && (meta.mode() & 0o002 == 0)
+        && (meta.mode() & 0o020 == 0 || trusted_group_write(meta.uid(), meta.gid(), euid, egid));
     trusted_file.then_some(canonical)
 }
 
@@ -525,4 +557,61 @@ fn sha256_file(path: &Path) -> Result<String, AotError> {
 #[cfg(target_os = "linux")]
 fn executable_path(descriptor: i32) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{descriptor}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_supported_node_major, trusted_owner_and_dir_mode};
+
+    #[test]
+    fn supported_node_major_accepts_lts_22_and_24_and_rejects_older() {
+        assert_eq!(parse_supported_node_major("v22.22.1\n"), Some(22));
+        assert_eq!(parse_supported_node_major("v24.20.0\n"), Some(24));
+        assert_eq!(parse_supported_node_major("v20.19.0\n"), None);
+        assert_eq!(parse_supported_node_major("v18.20.0\n"), None);
+    }
+
+    #[test]
+    fn dir_trust_accepts_trusted_group_write_and_rejects_world_or_foreign_group_write() {
+        let euid = 1001;
+        let egid = 1001;
+        // Standard 0755 root and user dirs.
+        assert!(trusted_owner_and_dir_mode(0, 0, 0o755, euid, egid, false));
+        assert!(trusted_owner_and_dir_mode(
+            euid, egid, 0o755, euid, egid, false
+        ));
+        // User-owned primary-group 0775 (Linux UPG umask 0002 / nvm / fnm / setup-node).
+        assert!(trusted_owner_and_dir_mode(
+            euid, egid, 0o775, euid, egid, false
+        ));
+        // Root-owned wheel/root group 0775.
+        assert!(trusted_owner_and_dir_mode(0, 0, 0o775, euid, egid, false));
+        // macOS Homebrew admin group (gid 80) 0775.
+        #[cfg(target_os = "macos")]
+        assert!(trusted_owner_and_dir_mode(
+            euid, 80, 0o775, euid, egid, false
+        ));
+        // Foreign group 0775 must remain rejected for both user and root owners.
+        assert!(!trusted_owner_and_dir_mode(
+            euid, 9999, 0o775, euid, egid, false
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            0, 9999, 0o775, euid, egid, false
+        ));
+        // Foreign owner must always be rejected even at 0755.
+        assert!(!trusted_owner_and_dir_mode(
+            2000, egid, 0o755, euid, egid, false
+        ));
+        // World-writable (0777) must ALWAYS be rejected without sticky root higher ancestor.
+        assert!(!trusted_owner_and_dir_mode(
+            euid, egid, 0o777, euid, egid, false
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            euid, egid, 0o777, euid, egid, true
+        ));
+        assert!(!trusted_owner_and_dir_mode(0, 0, 0o777, euid, egid, true));
+        // Root sticky (/tmp 1777) allowed only as higher ancestor (depth > 0), never immediate parent.
+        assert!(!trusted_owner_and_dir_mode(0, 0, 0o1777, euid, egid, false));
+        assert!(trusted_owner_and_dir_mode(0, 0, 0o1777, euid, egid, true));
+    }
 }

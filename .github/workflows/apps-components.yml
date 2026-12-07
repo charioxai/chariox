@@ -110,7 +110,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Test package, persistence, Node worker containment and Rust/Node wire contract
         if: matrix.check == 'components'
-        run: cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub-hosted runners initialize /opt/hostedtoolcache as world-writable (0777).
+          # Keep NodeRuntime's world-writable rejection intact by staging the runner's
+          # setup-node binary into an owner-private (0755) directory for the test run.
+          RUNNER_NODE="$(command -v node)"
+          TRUSTED_NODE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/chariox-trusted-node.XXXXXX")"
+          trap 'rm -rf "$TRUSTED_NODE_ROOT"' EXIT
+          TRUSTED_NODE_DIR="${TRUSTED_NODE_ROOT}/bin"
+          mkdir -p "$TRUSTED_NODE_DIR"
+          chmod 0755 "$TRUSTED_NODE_ROOT" "$TRUSTED_NODE_DIR"
+          cp -L "$RUNNER_NODE" "$TRUSTED_NODE_DIR/node"
+          chmod 0755 "$TRUSTED_NODE_DIR/node"
+          export CHARIOX_NODE_BIN="$TRUSTED_NODE_DIR/node"
+          cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
       - name: Test actual native SDK fixture through the worker peer
         if: matrix.check == 'components'
         run: cargo test --locked -p chariox-app-runtime --features test-fixtures --test worker_sdk_fixture -- --test-threads=1

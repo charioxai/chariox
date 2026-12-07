@@ -21,7 +21,10 @@ use chariox_app_runtime::{
     release_store::{ReleaseStore, StageBudget},
     wire::{Message, Outcome, RemoteError},
     worker_peer::{Broker, BrokerFuture, BrokerRequest, PeerLimits, WorkerPeer},
-    worker_process::{node::NodeRuntime, PreparedWorker, WorkerLimits, WorkerProcess},
+    worker_process::{
+        node::{NodeCandidateSource, NodeRuntime},
+        PreparedWorker, WorkerLimits, WorkerProcess,
+    },
 };
 use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
@@ -62,28 +65,28 @@ fn worker_binary() -> PathBuf {
 }
 
 fn find_node() -> PathBuf {
-    if let Some(p) = std::env::var_os("CHARIOX_NODE_BIN") {
-        return PathBuf::from(p);
-    }
-    for candidate in [
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/usr/bin/node",
-    ] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return p.to_path_buf();
+    let candidates = match NodeRuntime::trusted_node_candidates_for_kernel()
+        .expect("trusted Node candidate discovery failed")
+    {
+        NodeCandidateSource::Explicit(path) => return path,
+        NodeCandidateSource::Discovered(paths) => paths,
+    };
+    for candidate in &candidates {
+        if let Ok(out) = std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+        {
+            if out.status.success()
+                && NodeRuntime::is_supported_node_version(&String::from_utf8_lossy(&out.stdout))
+            {
+                return candidate.clone();
+            }
         }
     }
-    let out = std::process::Command::new("which")
-        .arg("node")
-        .output()
-        .expect("which node");
-    assert!(
-        out.status.success(),
-        "node binary must be installed for tests"
+    panic!(
+        "trusted supported Node.js (>= v22) binary must be installed for tests; checked {:?}",
+        candidates
     );
-    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 struct InstalledNodeApp {
@@ -1412,4 +1415,15 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
     assert!(!sentinel.exists(), "trap binary must remain unexecuted");
     assert_eq!(runtime.node_binary(), real_node.as_path());
     assert!(runtime.identity().worker_build.starts_with("sha256:"));
+
+    // Primary-group writable (0o775, e.g. Linux UPG umask 0002 / nvm / fnm) symlink parent
+    // is trusted, while world-writable (0o777) remains rejected before exec.
+    let upg_dir = root.join("upg-node-bin");
+    fs::create_dir(&upg_dir).unwrap();
+    fs::set_permissions(&upg_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(&real_node, upg_dir.join("node")).unwrap();
+    let upg_path = std::env::join_paths([&upg_dir]).unwrap();
+    let upg_runtime = NodeRuntime::open_beside_dir(&bin_dir, None, Some(upg_path.as_os_str()))
+        .expect("0o775 user-owned primary-group directory must be accepted for Node discovery");
+    assert_eq!(upg_runtime.node_binary(), real_node.as_path());
 }
