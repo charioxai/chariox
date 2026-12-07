@@ -712,7 +712,7 @@ impl RuntimeProviderRun {
                     | "OPENCODE_CONFIG_DIR"
                     | "CHARIOX_ANTIGRAVITY_GEMINI_DIR"
                     | "GEMINI_HOME"
-                    | "AGY_ACP_FORCE_FILE_STORAGE"
+                    | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
                     | "AGY_CLI_DISABLE_AUTO_UPDATE"
                     | "TERM"
                     | "COLORTERM"

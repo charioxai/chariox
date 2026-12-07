@@ -1107,6 +1107,10 @@ for line in sys.stdin:
                     "CHARIOX_ANTIGRAVITY_GEMINI_DIR".to_string(),
                     "/tmp/agy-profile-a".to_string(),
                 ),
+                (
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                    "1".to_string(),
+                ),
                 ("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string()),
                 (
                     "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
@@ -1174,9 +1178,15 @@ for line in sys.stdin:
         assert_eq!(
             bwrap_utility
                 .pty_env()
-                .get("AGY_ACP_FORCE_FILE_STORAGE")
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 .map(String::as_str),
             Some("1")
+        );
+        assert!(
+            !bwrap_utility
+                .pty_env()
+                .contains_key("AGY_ACP_FORCE_FILE_STORAGE"),
+            "retired AGY_ACP_FORCE_FILE_STORAGE must not be kept"
         );
 
         // 1b. Verify set_metadata_only_discovery preserves macOS sandbox-exec workspace write
