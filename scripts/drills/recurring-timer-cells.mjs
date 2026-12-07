@@ -1,7 +1,7 @@
 // Row 554 cells d/e/f (orch15's evidence): a RECURRING timer (interval 2 min) armed by a real Claude agent before a hot reload (or a
 // cold restart) fires on time after it and is never stuck: scheduled with next_due_ms ahead of the clock, or ended.
-//   d1  the agent arms the timer and ends its turn: the kernel's one-fire contract (#1731) applies: it fires once after the restart,
-//       is delivered, and ends (`fired`).
+//   d1  the agent arms the timer and ends its turn: it is a schedule the agent made on itself (row 619): it keeps firing after the
+//       restart, each fire delivered, and stays scheduled until cancelled.
 //   d2  the agent arms the timer, then waits (yields) on another timer: the timer fires on time after the restart; it stays scheduled
 //       while the wait lasts, and ends only with the task (the wake's own turn is a successor and retires the wait).
 // Run: node scripts/drills/recurring-timer-cells.mjs --kernel-binary <path> --token-file <file> --state-root <dir> --evidence-dir <dir> [--cold 1]
@@ -81,7 +81,7 @@ try {
   const fires1 = last1 ? last1.fire_count - before.d1.fire_count : 0
   const fires2 = last2 ? last2.fire_count - before.d2.fire_count : 0
   const mode = cold ? "cold-restart" : "hot-reload"
-  cell(`d1-a-timer-left-by-an-ended-turn-fires-once-after-the-${mode}-and-ends`, !!last1 && fires1 === 1 && last1.state === "fired" && last1.last_delivery === "handled", { fires_after: fires1, last: last1 })
+  cell(`d1-a-recurring-timer-left-by-an-ended-turn-keeps-firing-after-the-${mode}`, !!last1 && fires1 >= 2 && last1.state === "scheduled" && neverStuck(mine1), { fires_after: fires1, last: last1 })
   cell(`d2-a-recurring-timer-of-a-waiting-task-fires-on-time-after-the-${mode}-and-is-never-stuck`, !!last2 && fires2 >= 1 && neverStuck(mine2), { fires_after: fires2, last: last2 })
 } catch (error) {
   k.note("error", { message: String(error.message ?? error).slice(0, 400) })

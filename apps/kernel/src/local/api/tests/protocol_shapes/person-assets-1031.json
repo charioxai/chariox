@@ -1,0 +1,167 @@
+{
+  "local": 1024,
+  "limits": {
+    "file_max_bytes": 67108864,
+    "total_max_bytes": 2147483648,
+    "chunk_bytes": 524288
+  },
+  "errors": [
+    "not_owner",
+    "person_asset_invalid",
+    "person_asset_not_found",
+    "person_asset_too_large",
+    "person_assets_full",
+    "person_asset_chunk_too_large",
+    "person_asset_offset_mismatch",
+    "person_asset_hash_mismatch",
+    "person_asset_store_failed"
+  ],
+  "requests": [
+    {
+      "SyncPersonDoc": {
+        "after": 0,
+        "entries": [
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.harbour.tokens.global.background-image",
+            "stamp": {
+              "ms": 1764806400000,
+              "n": 0,
+              "r": "0123456789abcdef"
+            },
+            "value": {
+              "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+              "size": 23456789,
+              "type": "image/avif"
+            }
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.harbour.tokens.services.terminal.background-image",
+            "stamp": {
+              "ms": 1764806400000,
+              "n": 1,
+              "r": "0123456789abcdef"
+            },
+            "value": "none"
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.harbour.assets.tiles.files",
+            "stamp": {
+              "ms": 1764806400000,
+              "n": 2,
+              "r": "0123456789abcdef"
+            },
+            "value": {
+              "sha256": "a87cba1d08bc5397e7f459b9339b2427c42d824e223839840731f0a2cdd42f69",
+              "size": 41,
+              "type": "image/svg+xml"
+            }
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.harbour.assets.cursors.action",
+            "stamp": {
+              "ms": 1764806400000,
+              "n": 3,
+              "r": "0123456789abcdef"
+            },
+            "value": {
+              "file": {
+                "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+                "size": 1543,
+                "type": "image/png"
+              },
+              "hotspot": [
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.harbour.assets.fonts.inter",
+            "stamp": {
+              "ms": 1764806400000,
+              "n": 4,
+              "r": "0123456789abcdef"
+            },
+            "value": {
+              "family": "Inter",
+              "file": {
+                "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+                "size": 345678,
+                "type": "font/woff2"
+              },
+              "weight": "400 700"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "ReadPersonAsset": {
+        "sha256": "a87cba1d08bc5397e7f459b9339b2427c42d824e223839840731f0a2cdd42f69",
+        "offset": 0
+      }
+    },
+    {
+      "WritePersonAsset": {
+        "sha256": "a87cba1d08bc5397e7f459b9339b2427c42d824e223839840731f0a2cdd42f69",
+        "size": 41,
+        "offset": 0,
+        "data_base64": "PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnLz4="
+      }
+    },
+    {
+      "WritePersonAsset": {
+        "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+        "size": 23456789,
+        "offset": 524288,
+        "data_base64": "AAECAw=="
+      }
+    }
+  ],
+  "responses": [
+    {
+      "PersonDocSynced": {
+        "entries": [],
+        "sequence": 5,
+        "missing": [
+          "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+          "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+          "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729"
+        ]
+      }
+    },
+    {
+      "PersonAssetChunk": {
+        "sha256": "a87cba1d08bc5397e7f459b9339b2427c42d824e223839840731f0a2cdd42f69",
+        "offset": 0,
+        "data_base64": "PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnLz4=",
+        "size": 41,
+        "eof": true
+      }
+    },
+    {
+      "PersonAssetWritten": {
+        "sha256": "a87cba1d08bc5397e7f459b9339b2427c42d824e223839840731f0a2cdd42f69",
+        "received": 41,
+        "complete": true
+      }
+    },
+    {
+      "PersonAssetWritten": {
+        "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+        "received": 1048576,
+        "complete": false
+      }
+    }
+  ]
+}

@@ -33,7 +33,6 @@ use super::browser_controller_snapshot::BrowserControllerStructuredSnapshot;
 use super::browser_controller_tab::BrowserControllerTabResult;
 use crate::session::CanonicalViewport;
 
-mod app_view_bridge;
 mod cancellation;
 mod retire_lane;
 pub(crate) use retire_lane::RetireLane;
@@ -43,12 +42,40 @@ mod configuration_cancellation;
 mod controller_log;
 mod display_frames;
 mod display_packets;
+pub(crate) use chariox_kernel_display::RASTER_SLOT_NAMES;
 pub(crate) use display_frames::{DirectFrames, Next as DirectFrame};
-/// MP-08/MP-10/MP-11: native capture slot files (`<pool>/<index>`). Defined
-/// here, outside the optional native worker, because crash cleanup runs in
-/// every Unix build; the worker allocates exactly these.
-pub(crate) const RASTER_SLOT_NAMES: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
+/// MD-2: the environment a browser host and its workers get from the kernel: OS display settings, never provider or
+/// control secrets (and no library path).
+const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMPDIR",
+    "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
+    "CHARIOX_KERNEL_BROWSER_HEADLESS",
+    "CHARIOX_KERNEL_BROWSER_HOME_URL",
+    "CHARIOX_BROWSER_DISPLAY_PYTHON",
+    "CHARIOX_BROWSER_DISPLAY_TIMING",
+    "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
+    "LIBVA_DRIVER_NAME",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264",
+    "CHARIOX_BROWSER_DISPLAY_CODEC_DIR",
+    "CHARIOX_BROWSER_DISPLAY_LIBYUV",
+    "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
+];
 mod lifecycle_cancellation;
+pub(crate) mod native_codec;
 mod owned_process_group;
 mod pending_action;
 mod pending_mutation;
@@ -209,12 +236,6 @@ pub(crate) trait BrowserControllerProcessBackend {
     ) -> Result<super::browser_artifact::BrowserArtifactCapture, String> {
         Err("browser controller backend does not support Browser artifacts".into())
     }
-    fn app_view(
-        &mut self,
-        _request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        Err("browser controller backend does not support App views".to_string())
-    }
     fn poll_browser_events(
         &mut self,
         _browser_generation: u64,
@@ -315,33 +336,7 @@ impl BrowserControllerProcessStdioBackend {
         if self.host {
             // MD-2: browser descendants receive OS display settings, never provider/control secrets.
             command.env_clear();
-            for key in [
-                "PATH",
-                "HOME",
-                "USER",
-                "LOGNAME",
-                "LANG",
-                "LC_ALL",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XAUTHORITY",
-                "XDG_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "TMPDIR",
-                "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
-                "CHARIOX_KERNEL_BROWSER_HEADLESS",
-                "CHARIOX_KERNEL_BROWSER_HOME_URL",
-                "CHARIOX_BROWSER_DISPLAY_PYTHON",
-                "CHARIOX_BROWSER_DISPLAY_TIMING",
-                "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
-                "LIBVA_DRIVER_NAME",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264",
-                "CHARIOX_BROWSER_DISPLAY_LIBYUV",
-                "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
-            ] {
+            for key in BROWSER_HOST_ENVIRONMENT {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
@@ -776,8 +771,9 @@ impl BrowserControllerProcessStdioBackend {
             .ok_or_else(|| "browser controller is not running".to_string())?;
         let response = self.request("health", serde_json::json!({}))?;
         let health = response.into_result::<BrowserControllerCommandHealth>("health")?;
-        let health = with_frame_channel_diagnostic(
+        let health = with_native_display_diagnostic(
             health.into_health("health")?,
+            native_codec::native_codec_unavailable(),
             self.process
                 .as_ref()
                 .is_some_and(|process| process.frame_channel_unavailable.is_some()),
@@ -1142,15 +1138,6 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
         result.validate(request)?;
         Ok(result)
     }
-    fn app_view(
-        &mut self,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        let method = request.method();
-        let timeout = self.timeout;
-        self.request_serializable(method, &request.params(), timeout)?
-            .into_result(method)
-    }
 
     fn poll_browser_events(
         &mut self,
@@ -1308,6 +1295,14 @@ struct BrowserControllerChild {
 
 /// Health diagnostic while the controller runs without the native frame channel.
 pub(crate) const FRAME_CHANNEL_UNAVAILABLE: &str = "native_frame_channel_unavailable";
+/// Row 497: health diagnostic while the controller's native video codec cannot load on this host: every region and
+/// page video is refused, so the Room Browser shows once-a-second stills.
+pub(crate) const NATIVE_CODEC_UNAVAILABLE: &str = "native_codec_unavailable";
+
+/// The controller diagnostics a Room's BrowserController component carries while the controller is Ready.
+pub(crate) fn is_native_display_diagnostic(code: &str) -> bool {
+    code == FRAME_CHANNEL_UNAVAILABLE || code == NATIVE_CODEC_UNAVAILABLE
+}
 
 /// L3: native workers hand whole frames straight to the pump through this channel. Without it
 /// (no Linux peer credentials, no usable socket directory, bind error) Node publishes every
@@ -1370,16 +1365,38 @@ impl Drop for FrameChannelUnavailable {
     }
 }
 
-/// A ready controller that runs without the native frame channel reports why it is slower;
-/// a diagnostic the controller itself raised is never replaced.
-fn with_frame_channel_diagnostic(
+/// A ready controller without its native codec (no video at all) or without the native frame channel (slower video)
+/// reports why, the codec first; a diagnostic the controller itself raised is never replaced.
+fn with_native_display_diagnostic(
     mut health: BrowserControllerProcessHealth,
+    codec_unavailable: bool,
     channel_unavailable: bool,
 ) -> BrowserControllerProcessHealth {
-    if channel_unavailable && health.diagnostic_code.is_none() {
-        health.diagnostic_code = Some(FRAME_CHANNEL_UNAVAILABLE.to_string());
+    if health.diagnostic_code.is_none() {
+        if codec_unavailable {
+            health.diagnostic_code = Some(NATIVE_CODEC_UNAVAILABLE.to_string());
+        } else if channel_unavailable {
+            health.diagnostic_code = Some(FRAME_CHANNEL_UNAVAILABLE.to_string());
+        }
     }
     health
+}
+
+/// A Ready controller's cached state with the kernel's current codec verdict: the unchanged-viewport reconcile sends no
+/// health request, and the background probe may have found the codec missing since the last one. The codec still comes
+/// before the frame channel, and a diagnostic the controller itself raised is never replaced.
+fn with_current_native_codec_verdict(
+    mut process: BrowserControllerProcessSnapshot,
+) -> BrowserControllerProcessSnapshot {
+    if native_codec::native_codec_unavailable()
+        && matches!(
+            process.diagnostic_code.as_deref(),
+            None | Some(FRAME_CHANNEL_UNAVAILABLE)
+        )
+    {
+        process.diagnostic_code = Some(NATIVE_CODEC_UNAVAILABLE.to_string());
+    }
+    process
 }
 
 #[derive(Deserialize)]
@@ -1717,17 +1734,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
             .set_browser_permission(target_id, document_id, permission, setting)
     }
 
-    fn require_app_view_lease(&self, session_id: &str) -> Result<(), String> {
-        self.require_lease(session_id).map_err(|_| {
-            match self.owner_session_id.as_deref() {
-                Some(owner) if owner != session_id => format!(
-                    "This browser Environment belongs to Room {owner}, not Room {session_id}. Attach to that Room and use /app open <installation-id>, then /room view; or bind a separate Environment to this Room with /room bind <slice>."
-                ),
-                _ => "This Room's browser Environment is not started. Use /room start, then retry /app open <installation-id>.".to_owned(),
-            }
-        })
-    }
-
     pub(crate) fn browser_artifact(
         &mut self,
         session_id: &str,
@@ -1735,14 +1741,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
     ) -> Result<super::browser_artifact::BrowserArtifactCapture, String> {
         self.require_lease(session_id)?;
         self.supervisor.browser_artifact(request)
-    }
-    pub(crate) fn app_view(
-        &mut self,
-        session_id: &str,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        self.require_app_view_lease(session_id)?;
-        self.supervisor.app_view(request)
     }
 
     pub(crate) fn poll_browser_events(
@@ -1824,7 +1822,6 @@ pub(crate) struct BrowserControllerProcessStore {
     authorizer: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     #[cfg(test)]
     lock_wait_probe: Option<Arc<tokio::sync::Notify>>,
-    app_view_replies: Arc<Mutex<()>>,
 }
 
 impl BrowserControllerProcessStore {
@@ -2067,6 +2064,38 @@ impl BrowserControllerProcessStore {
         pending.wait(timeout)?.into_result("browser.page_display")
     }
 
+    /// MD-N2 / MP-08: observations use the existing unlocked CDP response path.
+    pub(crate) fn note_observation(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        document_id: &str,
+    ) -> Result<Option<crate::runtime::notes::observation::BrowserNoteObservation>, String> {
+        let Some(ownership) = &self.ownership else {
+            return Ok(None);
+        };
+        let (pending, timeout) = {
+            let mut ownership = ownership
+                .lock()
+                .map_err(|_| "MD-N2: controller lock unavailable")?;
+            ownership.require_lease(session_id)?;
+            let supervisor = &mut ownership.supervisor;
+            supervisor.prepare_unlocked_request()?;
+            (
+                supervisor.backend.begin_observation_request(
+                    "browser.notes.observe",
+                    serde_json::json!({"target_id":target_id,"document_id":document_id}),
+                )?,
+                supervisor.backend.timeout,
+            )
+        };
+        let observation: crate::runtime::notes::observation::BrowserNoteObservation = pending
+            .wait(timeout)?
+            .into_result("browser.notes.observe")?;
+        observation.validate(Some(target_id), Some(document_id))?;
+        Ok(Some(observation))
+    }
+
     pub(crate) fn capture_browser_snapshot(
         &self,
         session_id: &str,
@@ -2203,32 +2232,6 @@ impl BrowserControllerProcessStore {
             .lock()
             .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
         ownership.browser_artifact(session_id, request).map(Some)
-    }
-    pub(crate) fn app_view(
-        &self,
-        session_id: &str,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<Option<serde_json::Value>, String> {
-        let Some(ownership) = &self.ownership else {
-            return Ok(None);
-        };
-        #[cfg(test)]
-        if let Some(probe) = &self.lock_wait_probe {
-            probe.notify_one();
-        }
-        if matches!(
-            request,
-            super::browser_controller_app_view::BrowserAppViewRequest::Calls
-                | super::browser_controller_app_view::BrowserAppViewRequest::Respond { .. }
-                | super::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
-        ) {
-            return self.app_view_bridge(session_id, request);
-        }
-        let mut ownership = ownership
-            .lock()
-            .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
-        self.authorize()?;
-        ownership.app_view(session_id, request).map(Some)
     }
 
     pub(crate) fn poll_browser_events(
@@ -2453,13 +2456,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
         self.ensure_started_without_transparent_restart()?;
         self.backend.browser_artifact(request)
     }
-    fn app_view(
-        &mut self,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        self.ensure_started_without_transparent_restart()?;
-        self.backend.app_view(request)
-    }
 
     fn poll_browser_events(
         &mut self,
@@ -2574,7 +2570,7 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
 mod tests {
     use super::{
         display_packets, frame_channels_unavailable, open_frame_channel,
-        with_frame_channel_diagnostic,
+        with_native_display_diagnostic,
     };
     use std::sync::Arc;
 
@@ -2606,20 +2602,41 @@ mod tests {
             diagnostic_code: code.map(str::to_owned),
         };
         assert_eq!(
-            with_frame_channel_diagnostic(ready(None), true)
+            with_native_display_diagnostic(ready(None), false, true)
                 .diagnostic_code
                 .as_deref(),
             Some("native_frame_channel_unavailable")
         );
         assert_eq!(
-            with_frame_channel_diagnostic(ready(None), false).diagnostic_code,
+            with_native_display_diagnostic(ready(None), false, false).diagnostic_code,
             None
         );
         assert_eq!(
-            with_frame_channel_diagnostic(ready(Some("own")), true)
+            with_native_display_diagnostic(ready(Some("own")), true, true)
                 .diagnostic_code
                 .as_deref(),
             Some("own")
+        );
+    }
+
+    #[test]
+    fn a_controller_without_its_native_codec_reports_it_before_the_frame_channel() {
+        let ready = || BrowserControllerProcessHealth {
+            state: BrowserControllerProcessState::Ready,
+            process_id: Some(7),
+            diagnostic_code: None,
+        };
+        assert_eq!(
+            with_native_display_diagnostic(ready(), true, true)
+                .diagnostic_code
+                .as_deref(),
+            Some("native_codec_unavailable")
+        );
+        assert_eq!(
+            with_native_display_diagnostic(ready(), true, false)
+                .diagnostic_code
+                .as_deref(),
+            Some("native_codec_unavailable")
         );
     }
 
@@ -2682,10 +2699,9 @@ mod tests {
 
     use super::{
         BrowserControllerBrowserSnapshot, BrowserControllerProcessBackend,
-        BrowserControllerProcessHealth, BrowserControllerProcessOwnership,
-        BrowserControllerProcessState, BrowserControllerProcessStdioBackend,
-        BrowserControllerProcessStore, BrowserControllerProcessSupervisor,
-        CONTROLLER_RESTARTED_BEFORE_OPERATION,
+        BrowserControllerProcessHealth, BrowserControllerProcessState,
+        BrowserControllerProcessStdioBackend, BrowserControllerProcessStore,
+        BrowserControllerProcessSupervisor, CONTROLLER_RESTARTED_BEFORE_OPERATION,
     };
     use crate::runtime::browser_controller_action::{BrowserDialogAction, BrowserLocatorAction};
     use crate::session::CanonicalViewport;
@@ -2909,40 +2925,6 @@ mod tests {
         );
         assert_eq!(supervisor.snapshot().runtime_generation, 1);
         assert_eq!(supervisor.backend().stop_count, 1);
-    }
-
-    #[test]
-    fn app_open_reports_the_environment_owner_and_how_to_view_it() {
-        let mut ownership = BrowserControllerProcessOwnership::new(FakeBackend::default());
-        ownership.owner_session_id = Some("room-1".to_owned());
-        ownership.leased = true;
-        let error = ownership
-            .app_view(
-                "room-2",
-                &crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls,
-            )
-            .unwrap_err();
-        assert!(error.contains("belongs to Room room-1, not Room room-2"));
-        assert!(error.contains("/app open <installation-id>"));
-        assert!(error.contains("/room view"));
-        assert_eq!(ownership.owner_session_id.as_deref(), Some("room-1"));
-        assert!(
-            ownership.leased,
-            "failed open must leave the owner's browser alone"
-        );
-    }
-
-    #[test]
-    fn app_open_in_an_unstarted_environment_explains_how_to_start_it() {
-        let mut ownership = BrowserControllerProcessOwnership::new(FakeBackend::default());
-        let error = ownership
-            .app_view(
-                "room-1",
-                &crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls,
-            )
-            .unwrap_err();
-        assert!(error.contains("not started"));
-        assert!(error.contains("/room start"));
     }
 
     #[test]

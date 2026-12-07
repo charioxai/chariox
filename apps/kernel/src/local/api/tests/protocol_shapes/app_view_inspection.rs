@@ -48,17 +48,7 @@ fn app_view_inspection_snapshot() {
         })
         .unwrap(),
     };
-    let peer_command =
-        crate::transport::room_browser_controller::RoomBrowserControllerCommand::AppView {
-            request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Inspect {
-                target_id: "controller-target".into(),
-            },
-        };
-    assert_eq!(
-        peer_command,
-        serde_json::from_value(serde_json::to_value(&peer_command).unwrap()).unwrap()
-    );
-    let snapshot = json!({"local_protocol":LOCAL_DAEMON_PROTOCOL_VERSION,"peer_protocol":crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,"requests":[request,explicit], "peer_command":peer_command,"response":response});
+    let snapshot = json!({"local_protocol":LOCAL_DAEMON_PROTOCOL_VERSION,"peer_protocol":crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,"requests":[request,explicit],"response":response});
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("app-view-inspection-933.json")).unwrap();
     assert_eq!(snapshot, expected);
@@ -67,15 +57,6 @@ fn app_view_inspection_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "1deac54af218b25135bc1d3bc658455c20ecdde8567b2540fe66e2452fbdac02"
+        "539efa08ae9f8ccb92cae30ff82f4506eb6e3ae24b5fc12c531fdb96bda09d0d"
     );
-    let command = crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Inspect {
-        target_id: "controller-target".into(),
-    };
-    assert_eq!(
-        serde_json::to_value(&command).unwrap(),
-        json!({"op":"inspect","target_id":"controller-target"})
-    );
-    assert_eq!(command.method(), "browser.app.inspect");
-    assert_eq!(command.params(), json!({"target_id":"controller-target"}));
 }

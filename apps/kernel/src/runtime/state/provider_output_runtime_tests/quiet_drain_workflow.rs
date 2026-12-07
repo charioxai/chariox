@@ -1873,3 +1873,71 @@ async fn workflow_reasoning_records_thinking_from_prompt_owner_context() {
         "real provider reasoning"
     );
 }
+
+#[tokio::test]
+async fn pty_quiet_settlement_reschedules_short_deadline_when_checked_early() {
+    let worktree = crate::test_support::TestWorktree::new("pty-quiet-early-recheck");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-pty-early-recheck",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "native-tui-idle",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("dev-stub PTY run should launch");
+    app.update_provider_run_projection(run.clone());
+    let prompt = crate::session::PromptQueueItem::new(
+        "prompt-pty-early-recheck",
+        attachment.id(),
+        agent.id(),
+        "hello",
+        crate::session::PromptStatus::Running,
+    );
+    submit_delivered_prompt_fixture(&mut app, session.id(), agent.id(), &run, prompt);
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Simulate a response chunk having just arrived (< 50ms ago) and its quiet
+    // deadline being popped slightly early (e.g. due to wall-clock ms truncation
+    // or an unrelated wake).
+    runtime.owned.note_prompt_response_content(run.id());
+    runtime.owned.provider_output_deadlines.clear(run.id());
+
+    let before_ms = crate::session::unix_epoch_ms();
+    runtime
+        .pump_owned_provider_output(
+            session.id(),
+            run.id(),
+            vec![attachment.id().to_string()],
+            false,
+        )
+        .await
+        .expect("early empty PTY poll should succeed");
+
+    let next_due = runtime
+        .owned
+        .provider_output_deadlines
+        .next_due_at_ms()
+        .expect("early quiet check must keep a follow-up deadline scheduled");
+    assert!(
+        next_due <= before_ms.saturating_add(500),
+        "early quiet check must reschedule within the short quiet window, not the 10-minute idle recheck (delta={}ms)",
+        next_due.saturating_sub(before_ms),
+    );
+}

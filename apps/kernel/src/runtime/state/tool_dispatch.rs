@@ -27,6 +27,7 @@ mod home_connector_executor;
 mod home_extension_authorizer;
 mod notification;
 mod popup;
+mod ui_agent;
 pub(in crate::runtime::state) use popup::{
     blocking_popup_timeout_seconds, popup_status, CANCEL_CHOICE_ID,
 };
@@ -229,7 +230,11 @@ impl KernelRuntimeState {
                 input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
             });
             specs.push(super::vault_generate::vault_generate_spec());
+            specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
+            if matches!(provider_runs.as_slice(), [run] if self.appearance_tools_listed(run)) {
+                specs.extend(super::appearance_tools::appearance_tool_specs());
+            }
             specs.extend(self.environment_tool_specs_for(auth_token));
             specs.push(super::vault_command::capture_command_spec());
             specs.push(super::vault_command::copy_for_use_spec());
@@ -498,6 +503,9 @@ impl KernelRuntimeState {
         {
             return result;
         }
+        if ui_agent::is_ui_tool(tool_name) {
+            return Box::pin(self.ui_tool(auth_token, tool_name, arguments)).await;
+        }
         if matches!(
             tool_name,
             super::resource_register::RECORD
@@ -524,6 +532,9 @@ impl KernelRuntimeState {
         }
         if super::visual::is_visual_tool(tool_name) {
             return Box::pin(self.visual_tool(auth_token, tool_name, arguments)).await;
+        }
+        if super::appearance_tools::is_appearance_tool(tool_name) {
+            return Box::pin(self.appearance_tool(auth_token, tool_name, arguments)).await;
         }
         if tool_name == super::vault_generate::VAULT_GENERATE {
             return Box::pin(self.vault_generate(auth_token, arguments)).await;
@@ -1266,3 +1277,7 @@ mod history_search_tests;
 #[cfg(test)]
 #[path = "tool_dispatch/recall_scope_tests.rs"]
 mod recall_scope_tests;
+
+#[cfg(test)]
+#[path = "tool_dispatch/ui_agent_tests.rs"]
+mod ui_agent_tests;

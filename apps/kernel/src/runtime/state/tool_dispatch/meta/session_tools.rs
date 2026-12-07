@@ -27,7 +27,7 @@ impl KernelRuntimeState {
             .active_interactions()
             .iter()
             .filter(|interaction| {
-                if interaction.provider_login_is_human_only() {
+                if !interaction.is_card() || interaction.provider_login_is_human_only() {
                     return false;
                 }
                 let Some(agent_id) = interaction.agent_id() else {

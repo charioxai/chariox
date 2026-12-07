@@ -260,3 +260,43 @@ fn a_malformed_obligation_entry_is_still_quarantined_not_retired() {
         assert!(task.reason.contains("quarantined"), "{id}: {}", task.reason);
     }
 }
+
+/// Row 816 review: a finished task whose obligation entry is not an object (`json_each` hands a
+/// string back as bare text) is not due for publication, and it does not stop the read: an
+/// unrelated finished task of another agent is still due.
+#[test]
+fn a_malformed_obligation_entry_leaves_other_finished_tasks_publishable() {
+    let f = Fixture::new();
+    f.begin("current");
+    let base = f.task();
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let well_formed = serde_json::to_value(&base).unwrap();
+    for (id, agent, obligations) in [
+        (
+            "malformed",
+            base.agent_id.clone(),
+            serde_json::json!(["satisfied"]),
+        ),
+        ("valid", "another-agent".to_string(), serde_json::json!([])),
+    ] {
+        let mut payload = well_formed.clone();
+        payload["task_id"] = id.into();
+        payload["agent_id"] = agent.clone().into();
+        payload["prompt_id"] = format!("prompt-{id}").into();
+        payload["state"] = "done".into();
+        payload["obligations"] = obligations;
+        db.execute(
+            "INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload,terminal_outcome_recorded) VALUES(?1,?2,?3,?4,?5,0)",
+            params![id, base.room_id, agent, format!("prompt-{id}"), payload.to_string()],
+        )
+        .unwrap();
+    }
+    let due: Vec<String> = f
+        .store
+        .agent_finished_tasks_due()
+        .expect("one unreadable obligation must not stop the read")
+        .into_iter()
+        .map(|task| task.task_id)
+        .collect();
+    assert_eq!(due, vec!["valid".to_string()]);
+}

@@ -115,10 +115,15 @@ impl ProviderProcessService {
         Ok(ProviderRunStartedOutcome { run })
     }
 
+    pub(super) fn refuse_launch_while_stopping(&self) -> Result<(), DaemonError> {
+        self.spawn_gate.refuse_if_closed()
+    }
+
     pub(super) fn commit_prepared_run(
         &mut self,
         mut outcome: ProviderRunStartedOutcome,
     ) -> Result<ProviderRunStartedOutcome, DaemonError> {
+        self.refuse_launch_while_stopping()?;
         if self.runs.contains_key(outcome.run().id()) {
             return Err(DaemonError::LocalTransport {
                 operation: "commit_provider_launch",
@@ -147,7 +152,17 @@ impl ProviderProcessService {
                 run.adapter_key(),
             ) {
                 let endpoint = crate::hot_reload::adopting_codex_endpoint(&id);
+                let hook_files = crate::hot_reload::adopting_claude_hook_files_root(&id);
                 outcome.run.adopt_handed_over_identity(id, token, endpoint);
+                if let Some(root) = hook_files {
+                    outcome.run.adopt_handed_over_hook_files(&root);
+                }
+            } else if let Some(id) = crate::hot_reload::claim_leased_run(
+                run.session_id(),
+                run.agent_instance_id(),
+                run.adapter_key(),
+            ) {
+                outcome.run.adopt_handed_over_identity(id, None, None);
             }
         }
         self.runs
@@ -663,6 +678,15 @@ impl ProviderProcessService {
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.get_run_mut(run_id)?;
         run.enable_workflow_tools();
+        Ok(run.clone())
+    }
+
+    pub(super) fn clear_pty_target(
+        &mut self,
+        run_id: &str,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let run = self.get_run_mut(run_id)?;
+        run.clear_pty_target();
         Ok(run.clone())
     }
 

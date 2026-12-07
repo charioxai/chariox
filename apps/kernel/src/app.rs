@@ -15,6 +15,10 @@ mod restored_agent_names_tests;
 mod room_environment_durability_tests;
 pub(crate) use external_provider_session_discovery::find_external_provider_prompt_recovery_match;
 mod agent_move_backing;
+#[cfg(unix)]
+mod lease_handover;
+#[cfg(unix)]
+pub(crate) use lease_handover::LeaseHandover;
 mod external_provider_sessions;
 mod history_access;
 mod history_event_context;
@@ -166,7 +170,7 @@ pub(crate) use provider_processes::{
 };
 pub(crate) use provider_run_read::ProviderRunReadService;
 pub(crate) use remote_lease::{
-    DrainedLeasedProjection, LeaseCallerBinding, PreparedLeasedProviderRun,
+    DrainedLeasedProjection, HeldTurnRecovery, LeaseCallerBinding, PreparedLeasedProviderRun,
     RemoteCompletionHarvest, RemoteLeaseRuntime,
 };
 #[cfg(test)]
@@ -225,6 +229,7 @@ pub struct DaemonApp {
     agent_runtime_projection: AgentRuntimeProjectionStore,
     provider_catalog_projection: ProviderCatalogProjectionStore,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
+    ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
     provider_run_projection: ProviderRunProjectionStore,
     pending_agent_context_handoffs: crate::runtime::state::PendingAgentContextHandoffStore,
     provider_process_projection: ProviderProcessProjectionStore,
@@ -391,10 +396,24 @@ impl DaemonApp {
             }),
         );
 
+        let history_for_usage_samples = operational_history.clone();
         let provider_account_profiles =
             crate::account_profile::ProviderAccountProfileRegistry::open(
                 config.account_profile_registry_path(),
-            )?;
+            )?
+            .with_usage_sample_observer(move |owner_user_id, usage| {
+                if let Err(error) =
+                    history_for_usage_samples.record_account_usage_snapshot(owner_user_id, usage)
+                {
+                    tracing::warn!(
+                        owner_user_id,
+                        provider = usage.provider.as_str(),
+                        profile_id = usage.profile_id.as_str(),
+                        %error,
+                        "could not record account usage sample"
+                    );
+                }
+            });
         crate::publication_provider_accounts::materialize_publication_provider_accounts(
             &provider_account_profiles,
             crate::session::DEFAULT_LOCAL_USER_ID,
@@ -476,6 +495,7 @@ impl DaemonApp {
             agent_runtime_projection: AgentRuntimeProjectionStore::default(),
             provider_catalog_projection: ProviderCatalogProjectionStore::default(),
             kernel_resource_changes: Default::default(),
+            ui_surfaces: Default::default(),
             provider_run_projection: ProviderRunProjectionStore::default(),
             pending_agent_context_handoffs: Default::default(),
             provider_process_projection: ProviderProcessProjectionStore::default(),
@@ -544,6 +564,8 @@ impl DaemonApp {
         app.restore_durable_state()?;
         app.enroll_existing_local_state()?;
         app.restore_agent_move_backings()?;
+        #[cfg(unix)]
+        app.restore_handed_over_leases();
         if app.config.kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker
             && app
                 .sessions
@@ -713,6 +735,9 @@ impl DaemonApp {
     }
 
     pub(crate) fn update_session_projection(&self, mut session: RuntimeSession) {
+        // The stored Room does not keep its agent list current; readers resolve a prompt's agent
+        // from the published Room.
+        session.set_agents(self.agents.get_session_agents(session.id()));
         session.project_room_interactions();
         session.set_sudo_windows(
             self.sudo_window_projection
@@ -752,6 +777,10 @@ impl DaemonApp {
         &self,
     ) -> crate::transport::kernel_resource_feed::KernelResourceChanges {
         self.kernel_resource_changes.clone()
+    }
+
+    pub(crate) fn ui_surfaces(&self) -> crate::runtime::ui_surface::UiSurfaces {
+        self.ui_surfaces.clone()
     }
 
     pub(crate) fn remote_relay_inventory_projection_store(

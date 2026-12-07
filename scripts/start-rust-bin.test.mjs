@@ -7,7 +7,15 @@ import { join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 
+import { delegatedCommand } from "./start-rust-bin.mjs"
+
 const startCli = fileURLToPath(new URL("./start-cli.mjs", import.meta.url))
+
+test("a hand-started Linux kernel gets a delegated cgroup of its own", () => {
+  assert.deepEqual(delegatedCommand("/k", ["--x"], { platform: "linux", uid: 1000 }), ["systemd-run", ["--user", "--scope", "--quiet", "-p", "Delegate=yes", "/k", "--x"]])
+  assert.deepEqual(delegatedCommand("/k", [], { platform: "linux", uid: 0 }), ["systemd-run", ["--scope", "--quiet", "-p", "Delegate=yes", "/k"]])
+  assert.deepEqual(delegatedCommand("/k", ["--x"], { platform: "darwin", uid: 501 }), ["/k", ["--x"]])
+})
 
 test("the first run names the build before cargo starts", () => {
   const dir = mkdtempSync(join(tmpdir(), "chx-start-cli-"))

@@ -140,7 +140,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     if let Some(address) = stun_address_from_env()? {
-        serve_stun(address).await?;
+        serve_stun(address, server.turn_service()).await?;
     }
     let served = server.run().await;
     if let Some((shutdown_tx, task)) = usage_report {
@@ -170,10 +170,37 @@ fn parse_stun_address(value: Option<&str>) -> Result<Option<std::net::SocketAddr
     }
 }
 
-/// Starts the STUN responder. A port already held is served by another relay
-/// (or STUN server) on this host, whose answers are the same, so it is
-/// reported and skipped; any other bind failure stops the relay.
-async fn serve_stun(address: std::net::SocketAddr) -> Result<(), String> {
+fn parse_turn_port_range(value: Option<&str>) -> Result<(u16, u16), String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok((
+            chariox_relay::turn::DEFAULT_PORT_RANGE_START,
+            chariox_relay::turn::DEFAULT_PORT_RANGE_END,
+        )),
+        Some(raw) => {
+            let (a, b) = raw.split_once('-').ok_or_else(|| {
+                format!("CHARIOX_RELAY_TURN_PORT_RANGE must be start-end, got `{raw}`")
+            })?;
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid TURN port range start `{a}`"))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid TURN port range end `{b}`"))?;
+            if start == 0 || start > end {
+                return Err(format!("invalid TURN port range `{raw}`"));
+            }
+            Ok((start, end))
+        }
+    }
+}
+
+/// Starts the multiplexed STUN Binding + RFC 8656 TURN UDP responder on port 3478.
+async fn serve_stun(
+    address: std::net::SocketAddr,
+    turn: std::sync::Arc<chariox_relay::turn::TurnService>,
+) -> Result<(), String> {
     let socket = match tokio::net::UdpSocket::bind(address).await {
         Ok(socket) => socket,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -190,20 +217,47 @@ async fn serve_stun(address: std::net::SocketAddr) -> Result<(), String> {
         }
         Err(error) => {
             return Err(format!(
-                "STUN responder cannot bind {address}: {error}; set CHARIOX_RELAY_STUN_ADDRESS to another ip:port or off"
+                "STUN/TURN responder cannot bind {address}: {error}; set CHARIOX_RELAY_STUN_ADDRESS to another ip:port or off"
             ))
         }
     };
+    let port_range = parse_turn_port_range(
+        std::env::var("CHARIOX_RELAY_TURN_PORT_RANGE")
+            .ok()
+            .as_deref(),
+    )?;
+    let external_ip = std::env::var("CHARIOX_RELAY_TURN_EXTERNAL_IP")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<std::net::IpAddr>()
+                .map_err(|_| format!("CHARIOX_RELAY_TURN_EXTERNAL_IP is not an IP: `{v}`"))
+        })
+        .transpose()?;
+    let public_host = std::env::var("CHARIOX_RELAY_TURN_PUBLIC_HOST")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local_addr = socket.local_addr().unwrap_or(address);
+    turn.update_network(local_addr, external_ip, port_range);
+    if public_host.is_some() {
+        turn.set_public_host(public_host);
+    }
     eprintln!(
         "{}",
         json!({
             "component": "chariox-relay",
             "level": "info",
             "event": "relay_stun_listening",
-            "fields": { "address": address.to_string() },
+            "fields": {
+                "address": local_addr.to_string(),
+                "turn_enabled": true,
+                "turn_port_range": format!("{}-{}", port_range.0, port_range.1),
+            },
         })
     );
-    tokio::spawn(chariox_relay::stun::serve(socket));
+    tokio::spawn(chariox_relay::turn::serve(socket, turn));
     Ok(())
 }
 

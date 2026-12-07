@@ -182,7 +182,7 @@ mod unix {
             package: &impl VerifiedApp,
             archive: &[u8],
         ) -> Result<super::VerifiedReleaseLease> {
-            super::lease::verified(&self.root, package, archive)
+            super::lease::verified(&self.root, &self.path, package, archive)
         }
 
         /// Anchored, leased bytes for restart-time signature verification. The

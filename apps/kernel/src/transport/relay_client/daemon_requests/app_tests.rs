@@ -194,6 +194,8 @@ async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations(
                     view_digest: format!("sha256:{:064x}", 4),
                     display_name: None,
                     icon: None,
+                    window_mode: None,
+                    links: Vec::new(),
                 },
                 now_ms: 1,
             },
@@ -647,6 +649,8 @@ async fn uninstall_replay() {
                     view_digest: format!("sha256:{:064x}", 4),
                     display_name: None,
                     icon: None,
+                    window_mode: None,
+                    links: Vec::new(),
                 },
                 now_ms: 1,
             },
@@ -1049,6 +1053,7 @@ async fn md3_browser_relay_replay_binds_user_and_rechecks_admission() {
     let request = LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
         command: crate::local::KernelBrowserCommand::Open {
             url: "about:blank".into(),
+            mirror_subscribe: None,
         },
     });
     let command = KernelCommand::from_local_request_with_caller(

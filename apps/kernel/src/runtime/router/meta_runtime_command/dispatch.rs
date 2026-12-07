@@ -26,7 +26,7 @@ impl CommandRouter {
         auth_token: &str,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let (provider_run, session, metaagent) = self
+        let (provider_run, mut session, metaagent) = self
             .runtime_state
             .metaagent_context_for_auth_token(auth_token)?;
         let args = serde_json::from_value::<MetaRunCommandArgs>(arguments).map_err(|error| {
@@ -246,9 +246,13 @@ impl CommandRouter {
                 return Ok(result);
             }
         };
+        if matches!(response, LocalDaemonResponse::AgentsListed { .. }) {
+            self.runtime_state.project_prompt_state(&mut session);
+        }
         let result = meta_command_success_result(
             &args.command,
             &response,
+            &session,
             &metaagent,
             self.runtime_state.room_agent_tools_enabled(),
         );
@@ -269,7 +273,7 @@ impl CommandRouter {
         context: crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let (session, metaagent) = self
+        let (mut session, metaagent) = self
             .runtime_state
             .session_agent_snapshot(&context.home_session_id, &context.home_agent_id)?;
         let Some(remote) = metaagent.remote_execution() else {
@@ -458,9 +462,13 @@ impl CommandRouter {
                 return Ok(result);
             }
         };
+        if matches!(response, LocalDaemonResponse::AgentsListed { .. }) {
+            self.runtime_state.project_prompt_state(&mut session);
+        }
         let result = meta_command_success_result(
             &args.command,
             &response,
+            &session,
             &metaagent,
             self.runtime_state.room_agent_tools_enabled(),
         );
@@ -859,6 +867,7 @@ impl CommandRouter {
         let mut result = meta_command_success_result(
             command,
             &response,
+            session,
             metaagent,
             self.runtime_state.room_agent_tools_enabled(),
         );

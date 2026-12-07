@@ -20,10 +20,12 @@ export class BrowserPagePermissions {
     for (const name of [...allowed, ...blocked]) await connection.send('Browser.setPermission', {permission:{name}, setting:'denied'});
   }
   async install(connection, sessionId) {
-    await connection.send('Runtime.addBinding', {name:permissionBinding}, sessionId);
-    await connection.send('Page.addScriptToEvaluateOnNewDocument', {
-      source:`(${installPagePermissionShim})(${JSON.stringify(permissionBinding)},${JSON.stringify(responseSlot)})`, runImmediately:true,
-    }, sessionId);
+    await Promise.all([
+      connection.send('Runtime.addBinding', {name:permissionBinding}, sessionId),
+      connection.send('Page.addScriptToEvaluateOnNewDocument', {
+        source:`(${installPagePermissionShim})(${JSON.stringify(permissionBinding)},${JSON.stringify(responseSlot)})`, runImmediately:true,
+      }, sessionId),
+    ]);
   }
   observe(message) {
     const {method, params = {}, sessionId} = message ?? {};

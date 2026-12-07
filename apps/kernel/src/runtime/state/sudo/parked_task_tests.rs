@@ -89,6 +89,7 @@ async fn targetless_owner_stop_cancels_waiting_task_and_timer_without_active_pro
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-waiting",
@@ -140,6 +141,7 @@ async fn stop_of_an_idle_agent_with_several_parked_tasks_cancels_them_all() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-several-waiting",
@@ -187,6 +189,7 @@ async fn stop_cancels_parked_task_through_prompt_route() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-parked",
@@ -272,6 +275,7 @@ async fn prompt_specific_stop_does_not_cancel_parked_task() {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: target_agent_id.clone(),
             expected_prompt_id: Some("stale-prompt".into()),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-stale",
@@ -312,6 +316,7 @@ async fn owner_stop_keeps_existing_attachment_membership_authority() {
         attachment_id: attachment.id().into(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let session = f
         .state
@@ -873,7 +878,7 @@ async fn owner_cancellation_rejects_foreign_room_and_attachment() {
 }
 
 #[tokio::test]
-async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
+async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once_as_a_notice() {
     let f = fixture_with_options(None, true);
     let room = &f.request.session_id;
     let agent = f.request.target_agent_id.as_deref().unwrap();
@@ -1020,21 +1025,60 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             .await
             .unwrap()
             .payload;
+        // Row 868: the person's cancel of a wait whose turn ended starts no turn of its own; the
+        // agent's next turn reads it once, as the kernel's notice, not as a pending receipt.
         let receipts = inbox["events"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|event| event["source"]["id"] == wake_id && event["kind"] == "source_lost")
-            .collect::<Vec<_>>();
+            .count();
+        assert_eq!(receipts, 0, "no cancellation receipt waits to start a turn");
+        let told = f
+            .state
+            .owned
+            .operational_history_store
+            .load_session_history_entries(room, Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                    && entry
+                        .text
+                        .contains("The person cancelled your wait on `Unsubscribed review timer`")
+            })
+            .count();
         assert_eq!(
-            receipts.len(),
-            1,
-            "next turn must receive exactly one cancellation receipt"
+            told, 1,
+            "next turn must read exactly one cancellation notice"
         );
-        // The agent reads the work its wait belonged to as `work_id` (row 816).
-        assert_eq!(receipts[0]["payload"]["work_id"], original_prompt);
-        assert!(receipts[0]["payload"].get("task_id").is_none());
-        assert_eq!(receipts[0]["payload"]["public_answer"]["cancelled"], true);
+        let notices = inbox["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["source"]["id"] == wake_id)
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "{inbox}");
+        assert_eq!(notices[0]["kind"], "work_cancelled");
+        assert_eq!(
+            notices[0]["payload"]["wait_work_id"], original_prompt,
+            "the notice belongs to the cancelled wait's task"
+        );
+        // The agent reads work as `work_id`, never as `task_id` (row 816).
+        assert!(notices[0]["payload"].get("task_id").is_none(), "{inbox}");
+        let next_turn = f
+            .state
+            .owned
+            .agent_task_context_hint(room, agent, next_prompt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next_turn
+                .matches("The person cancelled your wait on `Unsubscribed review timer`")
+                .count(),
+            1,
+            "the agent's next turn carries the cancel once: {next_turn}"
+        );
         cancel_request(&f, request.clone()).await.unwrap();
     }
 }
@@ -1099,13 +1143,17 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
             .state,
         "cancelled"
     );
-    assert!(
-        store
-            .agent_inbox(&original.room_id, &original.agent_id, 0)
-            .unwrap()
-            .is_empty(),
-        "nothing wakes the agent"
-    );
+    let inbox = store
+        .agent_inbox(&original.room_id, &original.agent_id, 0)
+        .unwrap();
+    // Nothing wakes the agent: the one row is the notice its next turn carries.
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert_eq!(inbox[0].kind, "work_cancelled");
+    assert_eq!(inbox[0].payload["wait_work_id"], original.task_id.as_str());
+    assert!(store
+        .agent_work_delivery_front(&original.room_id, &original.agent_id, None)
+        .unwrap()
+        .is_none());
     assert!(!waiting(&f), "the agent no longer has armed waits");
     assert!(
         !f.state
@@ -1173,6 +1221,7 @@ async fn unconditional_stop_of_an_idle_agent_succeeds_with_or_without_room_tools
                     attachment_id: f.request.attachment_id.clone(),
                     target_agent_id: target.clone(),
                     expected_prompt_id: None,
+                    expected_stop_ends: None,
                 });
                 let command = crate::runtime::command::KernelCommand::from_local_request(
                     "stop-idle",
@@ -1201,6 +1250,7 @@ async fn unconditional_stop_of_an_idle_agent_succeeds_with_or_without_room_tools
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: f.request.target_agent_id.clone(),
             expected_prompt_id: Some("already-finished-prompt".into()),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-exact-idle",
@@ -1223,6 +1273,7 @@ async fn idle_stop_still_rejects_an_invalid_attachment() {
         attachment_id: "missing-terminal".into(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-idle-invalid-attachment",
@@ -1246,6 +1297,7 @@ async fn idle_stop_rejects_an_agent_from_another_room() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: Some(other_agent.id().into()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-idle-wrong-room",
@@ -1388,6 +1440,7 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-independent-waiting",
@@ -1417,5 +1470,1083 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
             .unwrap()
             .state,
         "cancelled"
+    );
+}
+
+/// An orchestrator that delegated work to a lane and ended its turn, retaining that work; with
+/// `waiting`, it waits on the lane instead. The lane's task runs, and a successor stands ready.
+/// With `other_room`, the lane was spawned into another Room (`agent spawn --room`) and keeps
+/// the orchestrator as its parent there; it moves to that Room's root instead.
+struct DelegatedLane {
+    f: Fixture,
+    _other_worktree: Option<crate::test_support::TestWorktree>,
+    orchestrator: String,
+    lane: String,
+    lane_room: String,
+    successor: Option<String>,
+    orchestrator_task: AgentTaskExecution,
+    lane_task: AgentTaskExecution,
+}
+
+async fn delegated_lane(waiting: bool, other_room: bool) -> DelegatedLane {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let orchestrator = f.request.target_agent_id.clone().unwrap();
+    let owner = f
+        .state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let other_worktree =
+        other_room.then(|| crate::test_support::TestWorktree::new("delegated-lane-room"));
+    let (lane, lane_room, successor, turn) = {
+        let mut app = f.app.lock().await;
+        let successor = (!other_room).then(|| {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+                .unwrap()
+                .id()
+                .to_owned()
+        });
+        let lane_room = match &other_worktree {
+            Some(worktree) => crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .unwrap()
+                .0
+                .id()
+                .to_owned(),
+            None => room.clone(),
+        };
+        crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
+        let turn = app
+            .sessions()
+            .get_session(&room)
+            .unwrap()
+            .active_prompt_for_agent(&orchestrator)
+            .unwrap()
+            .id()
+            .to_owned();
+        let request = crate::agent::CreateAgentRequest::new(&lane_room, "dev-stub")
+            .with_parent_agent_id(&orchestrator);
+        let lane = if other_room {
+            drop(app);
+            f.state.owned.spawn_agent(request).unwrap()
+        } else {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(request)
+                .unwrap()
+        };
+        (lane.id().to_owned(), lane_room, successor, turn)
+    };
+    let store = &f.state.owned.durable_state_store;
+    let delegated = store
+        .agent_tasks(Some(&room), Some(&orchestrator))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.prompt_id == turn)
+        .expect("spawning registered the delegate on the orchestrator's turn");
+    let Outcome::Task(lane_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner,
+            room: lane_room.clone(),
+            agent: lane.clone(),
+            prompt: "lane-work".into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("lane task missing")
+    };
+    let (parent_task, child_task) = (delegated.task_id.clone(), lane_task.task_id.clone());
+    store
+        .agent_lifecycle(if other_room {
+            Operation::BindCrossRoomDelegate {
+                parent_task,
+                child_task,
+            }
+        } else {
+            Operation::BindDelegate {
+                parent_task,
+                child_task,
+            }
+        })
+        .unwrap();
+    if waiting {
+        let now = crate::session::unix_epoch_ms();
+        let obligation = delegated
+            .obligations
+            .iter()
+            .find(|o| o.kind == "delegate" && o.resource_id.as_deref() == Some(lane.as_str()))
+            .unwrap()
+            .id
+            .clone();
+        store
+            .agent_lifecycle(Operation::Subscribe {
+                task: delegated.task_id.clone(),
+                prompt: turn.clone(),
+                registration: crate::durable_state::agent_lifecycle::Registration {
+                    id: "reg-lane".into(),
+                    task_id: delegated.task_id.clone(),
+                    source_id: lane_task.task_id.clone(),
+                    obligation_id: Some(obligation),
+                    source_cursor: 0,
+                    live: true,
+                    peer: false,
+                },
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: delegated.task_id.clone(),
+                prompt: turn.clone(),
+                registrations: vec!["reg-lane".into()],
+                cursor: 0,
+                deadline: Some(now + 3_600_000),
+                reason: "Waiting for the lane".into(),
+                now,
+            })
+            .unwrap();
+    }
+    f.state
+        .owned
+        .complete_local_prompt_without_advance(&room, &orchestrator, Some(f.run.id()))
+        .unwrap();
+    let Outcome::Settled {
+        task: orchestrator_task,
+        ..
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: orchestrator.clone(),
+            prompt: turn,
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("orchestrator settle missing")
+    };
+    assert_eq!(
+        orchestrator_task.state,
+        if waiting {
+            ExecutionState::Waiting
+        } else {
+            ExecutionState::Done
+        }
+    );
+    assert!(
+        orchestrator_task
+            .obligations
+            .iter()
+            .any(|o| o.kind == "delegate" && o.status == "open"),
+        "the orchestrator holds its lane's work: {:?}",
+        orchestrator_task.obligations
+    );
+    DelegatedLane {
+        f,
+        _other_worktree: other_worktree,
+        orchestrator,
+        lane,
+        lane_room,
+        successor,
+        orchestrator_task,
+        lane_task,
+    }
+}
+
+impl DelegatedLane {
+    /// The owner moves the lane under the successor, as when an orchestrator retires, or to the
+    /// root of the lane's Room when it was spawned into another Room.
+    async fn move_lane(&self) {
+        self.f
+            .state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: self.lane_room.clone(),
+                    agent_id: self.lane.clone(),
+                    parent_agent_id: self.successor.clone(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    fn assert_lane_untouched(&self) {
+        let store = &self.f.state.owned.durable_state_store;
+        let lane_after = store.agent_task(&self.lane_task.task_id).unwrap().unwrap();
+        assert_eq!(
+            lane_after.state, self.lane_task.state,
+            "the moved lane's work belongs to its new parent and keeps running"
+        );
+        assert_eq!(
+            self.f
+                .state
+                .owned
+                .agent_store
+                .get_agent(&self.lane)
+                .unwrap()
+                .parent_agent_id(),
+            self.successor.as_deref()
+        );
+    }
+}
+
+/// Row 816: the owner moves an orchestrator's lane under its successor. The old orchestrator's
+/// claim on the lane ends with the move, so it keeps nothing open for an agent it no longer
+/// controls, and a wait on the lane ends then too.
+#[tokio::test]
+async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
+    for (waiting, other_room) in [(false, false), (true, false), (false, true)] {
+        let t = delegated_lane(waiting, other_room).await;
+        t.move_lane().await;
+        let store = &t.f.state.owned.durable_state_store;
+        let after = store
+            .agent_task(&t.orchestrator_task.task_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.obligations.iter().all(|o| o.status != "open"),
+            "waiting={waiting} other_room={other_room}: the old parent keeps no claim on the moved lane: {:?}",
+            after.obligations
+        );
+        assert!(
+            !t.f.state
+                .owned
+                .agent_task_resources_unsettled(&after)
+                .unwrap(),
+            "waiting={waiting} other_room={other_room}: nothing keeps the old parent from being idle"
+        );
+        if waiting {
+            assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
+            assert!(
+                store
+                    .agent_inbox(&after.room_id, &t.orchestrator, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == "source_lost"),
+                "the wait on the moved lane ends with the move"
+            );
+        }
+        t.assert_lane_untouched();
+    }
+}
+
+/// Row 816: the owner moved an orchestrator's lane under its successor and then stopped the
+/// retired orchestrator. Stop ends the orchestrator's task, and the lane keeps its work under its
+/// new parent.
+#[tokio::test]
+async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent() {
+    let t = delegated_lane(false, false).await;
+    t.move_lane().await;
+    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+        session_id: t.f.request.session_id.clone(),
+        attachment_id: t.f.request.attachment_id.clone(),
+        target_agent_id: Some(t.orchestrator.clone()),
+        expected_prompt_id: None,
+        expected_stop_ends: None,
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "stop-retired-orchestrator",
+        None,
+        None,
+        &request,
+    );
+    let response = t.f.router.dispatch(command, request).await;
+    assert!(
+        matches!(
+            response,
+            Ok(LocalDaemonResponse::AgentTaskUpdated { .. })
+                | Ok(LocalDaemonResponse::NothingToStop { .. })
+        ),
+        "the owner's Stop of the retired orchestrator must succeed: {response:?}"
+    );
+    let stopped =
+        t.f.state
+            .owned
+            .durable_state_store
+            .agent_task(&t.orchestrator_task.task_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        stopped.obligations.iter().all(|o| o.status != "open"),
+        "no claim on the moved lane remains: {:?}",
+        stopped.obligations
+    );
+    t.assert_lane_untouched();
+}
+
+/// Row 816: the owner moves a lane after the kernel published it and before the spawn receipt
+/// named it, in the order a spawn and a concurrent move can interleave. The move found no claim
+/// to end yet; the receipt finds the move's record and ends the old parent's claim itself. With
+/// `back`, the owner moves the lane away and back to its parent first: that ended the spawn's
+/// delegation too. With `failed_write`, the receipt's write fails: Stop on the old parent then
+/// finds no accepted claim on the moved lane and succeeds.
+async fn spawn_receipt_after_moves(back: bool, failed_write: bool) {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let orchestrator = f.request.target_agent_id.clone().unwrap();
+    let successor = {
+        let mut app = f.app.lock().await;
+        let successor = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+            .unwrap();
+        crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
+        successor.id().to_owned()
+    };
+    // The spawn's steps up to publication: its intent names no agent yet.
+    let obligation = f
+        .state
+        .owned
+        .register_room_dispatch_obligation(&orchestrator, "delegate", None)
+        .unwrap();
+    assert!(obligation.is_some());
+    let lane = {
+        let mut sessions = f.state.owned.session_store.write();
+        f.state
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&room, "dev-stub")
+                    .with_parent_agent_id(&orchestrator),
+                &mut sessions,
+            )
+            .unwrap()
+    };
+    // The owner moves the published lane before its receipt.
+    let mut parents = vec![successor.clone()];
+    if back {
+        parents.push(orchestrator.clone());
+    }
+    for parent in parents {
+        f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: room.clone(),
+                    agent_id: lane.id().to_owned(),
+                    parent_agent_id: Some(parent),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // The spawn's receipt.
+    let store = &f.state.owned.durable_state_store;
+    if failed_write {
+        store.agent_ledger_sql_for_test(
+            "CREATE TRIGGER fail_spawn_release BEFORE UPDATE ON agent_registrations
+             BEGIN SELECT RAISE(FAIL, 'injected receipt failure'); END;",
+        );
+    }
+    let received = crate::runtime::room_dispatch_registration::spawn_receipt(
+        store,
+        obligation.as_deref(),
+        &lane,
+    );
+    if failed_write {
+        assert!(received.is_err(), "the injected failure reaches the spawn");
+        store.agent_ledger_sql_for_test("DROP TRIGGER fail_spawn_release;");
+        let task = store
+            .agent_tasks(Some(&room), Some(&orchestrator))
+            .unwrap()
+            .into_iter()
+            .find(|t| {
+                t.obligations
+                    .iter()
+                    .any(|o| Some(&o.id) == obligation.as_ref())
+            })
+            .unwrap();
+        let accepted: Vec<_> = task
+            .obligations
+            .iter()
+            .filter(|o| o.status == "open" && o.dispatch_state == "accepted")
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "back={back}: no accepted claim on the moved lane outlives the failed receipt: {accepted:?}"
+        );
+        // Stop on the old parent: its task ends with the resources it claims.
+        let Outcome::Task(cancelled) = store
+            .agent_lifecycle(Operation::CancelTask {
+                task: task.task_id.clone(),
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                revision: task.revision,
+            })
+            .unwrap()
+        else {
+            panic!("cancelled")
+        };
+        let stopped = f.state.cancel_agent_task_resources(&cancelled).await;
+        assert!(
+            stopped.is_ok(),
+            "back={back}: Stop on the old parent succeeds after the failed receipt: {stopped:?}"
+        );
+    } else {
+        received.unwrap();
+    }
+    let open: Vec<_> = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room), Some(&orchestrator))
+        .unwrap()
+        .into_iter()
+        .flat_map(|t| t.obligations)
+        .filter(|o| {
+            o.kind == "delegate"
+                && o.status == "open"
+                && o.resource_id.as_deref() == Some(lane.id())
+        })
+        .collect();
+    assert!(
+        open.is_empty(),
+        "back={back}: the old parent keeps no claim on the lane moved before its receipt: {open:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
+    spawn_receipt_after_moves(false, false).await;
+}
+
+// Review P2 on #1870: a lane moved away and back before its spawn receipt.
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim() {
+    spawn_receipt_after_moves(true, false).await;
+}
+
+// Review P1 on #1870: the receipt accepts and ends the moved lane's claim in one write, so a
+// failed write leaves no accepted claim behind for Stop on the old parent to trip over.
+#[tokio::test]
+async fn a_failed_spawn_receipt_after_the_lane_moved_leaves_stop_no_accepted_claim() {
+    spawn_receipt_after_moves(false, true).await;
+}
+
+// Review P1 on #1870: the old parent's claim survives a move whose release write failed; the
+// owner's retry of the same move ends it and the wait on the lane.
+#[tokio::test]
+async fn a_move_retried_after_its_release_failed_ends_the_old_parents_claim() {
+    let t = delegated_lane(true, false).await;
+    let store = &t.f.state.owned.durable_state_store;
+    store.agent_ledger_sql_for_test(
+        "CREATE TRIGGER fail_move_release BEFORE UPDATE ON agent_registrations
+         BEGIN SELECT RAISE(FAIL, 'injected release failure'); END;",
+    );
+    let failed =
+        t.f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: t.lane_room.clone(),
+                    agent_id: t.lane.clone(),
+                    parent_agent_id: t.successor.clone(),
+                },
+            )
+            .await;
+    assert!(failed.is_err(), "the release write fails once");
+    store.agent_ledger_sql_for_test("DROP TRIGGER fail_move_release;");
+    t.move_lane().await;
+    let after = store
+        .agent_task(&t.orchestrator_task.task_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        after.obligations.iter().all(|o| o.status != "open"),
+        "the retried move ends the old parent's claim: {:?}",
+        after.obligations
+    );
+    assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
+    assert!(
+        store
+            .agent_inbox(&after.room_id, &t.orchestrator, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "source_lost"),
+        "the wait on the moved lane ends with the retried move"
+    );
+    t.assert_lane_untouched();
+}
+
+/// Row 868: a Stop carries what the person approved it to end. A list that changed since, or a
+/// turn that started when the person stopped only waits, cancels nothing and answers with the
+/// current list; the list as it is now stops the agent.
+#[tokio::test]
+async fn a_stop_past_its_approved_scope_cancels_nothing_and_names_the_current_list() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let original = waiting_task(&f, "scoped-wait");
+    let stop = |expected_stop_ends: Vec<AgentStopTarget>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: f.request.session_id.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(original.agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected_stop_ends),
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-scoped",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let wake_state = || {
+        f.state
+            .owned
+            .durable_state_store
+            .agent_wake("timer-scoped-wait")
+            .unwrap()
+            .unwrap()
+            .state
+    };
+
+    let stale = vec![AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: "an earlier wait".into(),
+    }];
+    let LocalDaemonResponse::StopScopeChanged {
+        stop_ends,
+        active_prompt_id,
+        ..
+    } = stop(stale).await.unwrap()
+    else {
+        panic!("a changed list is refused")
+    };
+    assert!(
+        stop_ends.contains(&AgentStopTarget {
+            kind: AgentStopTargetKind::Timer,
+            label: "wait for review".into(),
+        }),
+        "{stop_ends:?}"
+    );
+    assert_eq!(active_prompt_id, None);
+    assert_eq!(
+        wake_state(),
+        "scheduled",
+        "the refused Stop cancelled nothing"
+    );
+
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&f.request.session_id)
+        .unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &original.agent_id,
+            Some(PromptQueueItem::new(
+                "a-new-turn",
+                &f.request.attachment_id,
+                &original.agent_id,
+                "Keep working",
+                PromptStatus::Running,
+            )),
+        );
+    let LocalDaemonResponse::StopScopeChanged {
+        active_prompt_id, ..
+    } = stop(stop_ends.clone()).await.unwrap()
+    else {
+        panic!("a turn that started after a waits-only approval is refused")
+    };
+    assert_eq!(active_prompt_id.as_deref(), Some("a-new-turn"));
+    assert_eq!(
+        wake_state(),
+        "scheduled",
+        "the refused Stop cancelled nothing"
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_if_matches(&session, &original.agent_id, Some("a-new-turn"))
+        .expect("the new turn ends");
+
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = stop(stop_ends).await.unwrap() else {
+        panic!("the approved list as it is now stops the agent")
+    };
+    assert_eq!(task.state, ExecutionState::Cancelled);
+    assert_eq!(wake_state(), "cancelled");
+}
+
+/// Row 868: a Stop is checked against the list its requester is shown. A requester who may not see
+/// one of the agent's sub-agents approves the items it sees; a refusal lists those alone. The
+/// owner's own Stop still compares against everything the owner sees.
+#[tokio::test]
+async fn a_stop_is_checked_against_and_refused_with_the_list_its_requester_sees() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let prompt = "delegate-and-timer";
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            now,
+        })
+        .unwrap();
+    // A sub-agent the store no longer holds: only its owner reads it as the agent's work.
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            id: "delegate-hidden".into(),
+            kind: "delegate".into(),
+            resource: Some("hidden-child".into()),
+            now,
+        })
+        .unwrap();
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "timer-review", "task_id": prompt, "room_id": room, "agent_id": agent,
+        "registration_id": "completion-timer-review", "kind": "timer", "label": "review",
+        "state": "scheduled", "created_at_ms": now, "verified_at_ms": null,
+        "next_due_ms": now + 3_600_000, "interval_ms": null, "command": [],
+        "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+        "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+        "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null, "alerted_sequence": null
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            wake,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            registrations: vec!["completion-timer-review".into()],
+            cursor: 0,
+            deadline: Some(now + 3_600_000),
+            reason: "Waiting for the review".into(),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+    let timer = AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: "review".into(),
+    };
+    let hidden = AgentStopTarget {
+        kind: AgentStopTargetKind::SubAgent,
+        label: "task hidden-child".into(),
+    };
+    let check = |requester: &str, expected: Vec<AgentStopTarget>| {
+        let request = CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.into()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected),
+        };
+        f.state
+            .changed_stop_scope(&request, agent, requester)
+            .unwrap()
+    };
+
+    assert!(
+        check("collaborator", vec![timer.clone()]).is_none(),
+        "the items the requester sees are what its Stop approved"
+    );
+    let Some(LocalDaemonResponse::StopScopeChanged { stop_ends, .. }) =
+        check("collaborator", Vec::new())
+    else {
+        panic!("a list missing an item the requester sees is refused")
+    };
+    assert_eq!(
+        stop_ends,
+        vec![timer.clone()],
+        "the refusal names nothing the requester may not see"
+    );
+    let Some(LocalDaemonResponse::StopScopeChanged { stop_ends, .. }) =
+        check("local", vec![timer.clone()])
+    else {
+        panic!("the owner's Stop still counts the sub-agent the owner sees")
+    };
+    assert_eq!(stop_ends.len(), 2);
+    assert!(stop_ends.contains(&hidden) && stop_ends.contains(&timer));
+}
+
+/// Row 868: the Stop list's order moves as the agent's tasks progress, so a Stop carrying the same
+/// items in another order stops the agent; one missing an item that is now there cancels nothing.
+#[tokio::test]
+async fn a_stop_with_the_approved_items_in_another_order_stops_the_agent() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let prompt = "two-waits";
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            now,
+        })
+        .unwrap();
+    let mut registrations = Vec::new();
+    for (at, label) in [(now, "first wait"), (now + 1, "second wait")] {
+        let id = format!("timer-{}", label.replace(' ', "-"));
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": id, "task_id": prompt, "room_id": room, "agent_id": agent,
+            "registration_id": format!("completion-{id}"), "kind": "timer", "label": label,
+            "state": "scheduled", "created_at_ms": at, "verified_at_ms": null,
+            "next_due_ms": now + 3_600_000, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::CreateWake {
+                task: prompt.into(),
+                prompt: prompt.into(),
+                wake,
+            })
+            .unwrap();
+        registrations.push(format!("completion-{id}"));
+    }
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            registrations,
+            cursor: 0,
+            deadline: Some(now + 3_600_000),
+            reason: "Waiting for both".into(),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+    let stop = |expected_stop_ends: Vec<AgentStopTarget>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.into()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected_stop_ends),
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-reordered",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let timer = |label: &str| AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: label.into(),
+    };
+    let live = |id: &str| store.agent_wake(id).unwrap().unwrap().state == "scheduled";
+
+    let LocalDaemonResponse::StopScopeChanged { stop_ends, .. } =
+        stop(vec![timer("second wait")]).await.unwrap()
+    else {
+        panic!("a list missing an item the Stop now ends is refused")
+    };
+    assert_eq!(stop_ends, vec![timer("first wait"), timer("second wait")]);
+    assert!(live("timer-first-wait") && live("timer-second-wait"));
+    let LocalDaemonResponse::StopScopeChanged { .. } = stop(vec![
+        timer("second wait"),
+        timer("first wait"),
+        timer("first wait"),
+    ])
+    .await
+    .unwrap() else {
+        panic!("a list with an item the Stop no longer ends is refused")
+    };
+    assert!(live("timer-first-wait") && live("timer-second-wait"));
+
+    let response = stop(vec![timer("second wait"), timer("first wait")])
+        .await
+        .unwrap();
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = response else {
+        panic!("the approved items in another order stop the agent: {response:?}")
+    };
+    assert_eq!(task.state, ExecutionState::Cancelled);
+    assert!(!live("timer-first-wait") && !live("timer-second-wait"));
+}
+
+/// Row 868 (LC6): an earlier turn parked a watched command and ended; a later turn is working.
+/// The person stops that turn and confirms the list "These will stop too" naming the command:
+/// the turn and the command's parked task both end. A Stop of the turn alone ends only the turn.
+#[tokio::test]
+async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.clone().unwrap();
+    begin_task(&f, "turn-1");
+    let parked = park_task_on_process(&f, "turn-1");
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    let start_turn = |prompt: &str| {
+        begin_task(&f, prompt);
+        f.state
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt_with_queue_policy(
+                &session,
+                PromptQueueItem::new(
+                    prompt,
+                    &f.request.attachment_id,
+                    &agent,
+                    "Keep working",
+                    PromptStatus::Queued,
+                ),
+                false,
+                false,
+            )
+            .unwrap();
+    };
+    let stop = |prompt: &str, expected_stop_ends: Option<Vec<AgentStopTarget>>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.clone()),
+            expected_prompt_id: Some(prompt.into()),
+            expected_stop_ends,
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-turn",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let command_live = || {
+        matches!(
+            store
+                .agent_wake("process-turn-1")
+                .unwrap()
+                .unwrap()
+                .state
+                .as_str(),
+            "scheduled" | "starting" | "running"
+        )
+    };
+    let stop_ends = || {
+        crate::runtime::projection::stop_ends(
+            &agent,
+            &crate::runtime::projection::YieldedSources::of_room(
+                store,
+                room,
+                &f.state.owned.agent_store.get_session_sub_agents(room),
+            ),
+            &crate::runtime::projection::SourceLabels::of_session(&session),
+            |_| true,
+        )
+    };
+    let build = AgentStopTarget {
+        kind: AgentStopTargetKind::Command,
+        label: "cargo build".into(),
+    };
+    assert!(command_live());
+    assert_eq!(stop_ends(), vec![build.clone()]);
+
+    start_turn("turn-2");
+    let response = stop("turn-2", None).await.unwrap();
+    assert!(
+        matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
+        "{response:?}"
+    );
+    assert!(
+        command_live(),
+        "a Stop of the turn alone ends only the turn"
+    );
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .cancel_active_prompt_only(&session, &agent);
+
+    start_turn("turn-3");
+    let response = stop("turn-3", Some(vec![build])).await.unwrap();
+    assert!(
+        matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
+        "{response:?}"
+    );
+    assert!(!command_live(), "the approved command ends with the turn");
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
+    );
+    // The turn's own task is the turn's abort to settle, never cancelled beside it.
+    assert_eq!(
+        store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Working
+    );
+    assert!(stop_ends().is_empty(), "{:?}", stop_ends());
+}
+
+/// Row 868 (LC6): the person stops a turn with the list "These will stop too", and one listed
+/// task's work cannot be ended (its watched process is gone). The provider still gets the turn's
+/// abort, the other listed work still ends, and the Stop's answer says what is still running.
+#[tokio::test]
+async fn a_turn_stop_whose_listed_work_fails_to_end_still_aborts_the_turn() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let run = f.run.id().to_string();
+    begin_task(&f, "turn-0");
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "turn-0".into(),
+            run: Some(run.clone()),
+            id: "process-gone".into(),
+            kind: "process".into(),
+            resource: Some("process-gone".into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    begin_task(&f, "turn-1");
+    let parked = park_task_on_process(&f, "turn-1");
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    begin_task(&f, "turn-2");
+    f.state
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            PromptQueueItem::new(
+                "turn-2",
+                &f.request.attachment_id,
+                &agent,
+                "Keep working",
+                PromptStatus::Queued,
+            ),
+            false,
+            false,
+        )
+        .unwrap();
+    let listed = crate::runtime::projection::stop_ends(
+        &agent,
+        &crate::runtime::projection::YieldedSources::of_room(
+            store,
+            room,
+            &f.state.owned.agent_store.get_session_sub_agents(room),
+        ),
+        &crate::runtime::projection::SourceLabels::of_session(&session),
+        |_| true,
+    );
+    assert!(!listed.is_empty());
+    let aborts = || {
+        f.state
+            .owned
+            .terminal_stream
+            .input_records()
+            .iter()
+            .filter(|record| record.provider_run_id == run)
+            .count()
+    };
+    let before = aborts();
+
+    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+        session_id: room.clone(),
+        attachment_id: f.request.attachment_id.clone(),
+        target_agent_id: Some(agent.clone()),
+        expected_prompt_id: Some("turn-2".into()),
+        expected_stop_ends: Some(listed),
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "stop-turn",
+        None,
+        None,
+        &request,
+    );
+    let answer = f.router.dispatch(command, request).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while aborts() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the provider gets the turn's abort");
+    let answer = answer
+        .expect_err("the Stop says what it could not end")
+        .to_string();
+    assert!(
+        answer.contains("The turn stopped, but some of the work listed with it is still running"),
+        "{answer}"
+    );
+    assert!(
+        !matches!(
+            store
+                .agent_wake("process-turn-1")
+                .unwrap()
+                .unwrap()
+                .state
+                .as_str(),
+            "scheduled" | "starting" | "running"
+        ),
+        "the other listed work still ends"
+    );
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
     );
 }

@@ -1652,6 +1652,7 @@ fn a02_review_wake_wait_is_consumed_at_provider_io() {
         target: None,
         run: "run".into(),
         submit_epoch: 1,
+        before_send: true,
         now: 6,
     };
     f.apply(bind());
@@ -2165,6 +2166,7 @@ fn late_steer_rejection_retries_idle(timed_out: bool) {
         target: Some("ending-turn".into()),
         run: "run".into(),
         submit_epoch: 7,
+        before_send: true,
         now: attempted_at,
     });
     if timed_out {
@@ -2195,6 +2197,7 @@ fn late_steer_rejection_retries_idle(timed_out: bool) {
             source: Box::new(error("target turn ended")),
         }),
         settlement_retry_attempt: 0,
+        failure_reported: false,
     };
     let receipt = finish_provider_event_submit(&f.store, 7, &finished)
         .unwrap()
@@ -3225,6 +3228,7 @@ fn a02_g02_provider_start_failure_after_the_fence_is_a_refusal() {
             target: None,
             run: "run".into(),
             submit_epoch: 7,
+            before_send: true,
             now,
         });
         let finished = crate::provider::FinishedProviderPromptSubmitJob {
@@ -3237,6 +3241,7 @@ fn a02_g02_provider_start_failure_after_the_fence_is_a_refusal() {
                 message: "failed to start Claude Code: No such file or directory".into(),
             }),
             settlement_retry_attempt: 0,
+            failure_reported: false,
         };
         finish_provider_event_submit(&f.store, 7, &finished).unwrap();
         assert_eq!(
@@ -4262,6 +4267,61 @@ fn terminal_outcome_and_cancellation_projection_commit_together() {
     assert!(
         f.store.agent_tasks_to_sweep().unwrap().is_empty(),
         "recorded outcomes must be backfilled on schema initialization"
+    );
+}
+
+// Review 1869: an agent's follows of one peer pile up across its turns. How it hears the peer's
+// end is settled once per recipient, so one end reads each follow a bounded number of times.
+#[test]
+fn a_peer_end_reads_each_of_its_followers_registrations_a_bounded_number_of_times() {
+    let loads = |follows: usize, answer: Option<serde_json::Value>| {
+        let f = Fixture::new();
+        for i in 0..follows {
+            let task = format!("turn-{i}");
+            f.begin(&task);
+            f.apply(Operation::Subscribe {
+                task: task.clone(),
+                prompt: task.clone(),
+                registration: Registration {
+                    id: format!("follow-{i}"),
+                    task_id: task,
+                    source_id: "peer".into(),
+                    obligation_id: None,
+                    source_cursor: 0,
+                    live: true,
+                    peer: true,
+                },
+            });
+        }
+        let mut db = Connection::open(f.root.join("state.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        REGISTRATION_LOADS.with(|n| n.set(0));
+        apply(
+            &tx,
+            Operation::SourceOutcome {
+                public_answer: answer,
+                room: "room".into(),
+                source: "peer".into(),
+                occurrence: "peer-turn-1".into(),
+                success: true,
+                now: 4,
+            },
+        )
+        .unwrap();
+        let loads = REGISTRATION_LOADS.with(|n| n.get());
+        tx.commit().unwrap();
+        let events = f.store.agent_inbox("room", "parent", 0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        loads
+    };
+    let (answered, plain) = (
+        loads(20, Some(serde_json::json!({"excerpt": "done"}))),
+        loads(20, None),
+    );
+    assert!(answered <= 3 * 20, "20 follows were read {answered} times");
+    assert!(
+        plain < answered,
+        "without an answer no follow is read to tell a creator: {plain} reads, {answered} with one"
     );
 }
 

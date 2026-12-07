@@ -26,7 +26,7 @@ fn waiting_events_wait_without_long_notice_and_question_task_are_bound_to_protoc
     let bytes = include_bytes!("agent-waiting-events-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2ac298c3026e06c2a7042bb937ac34037fdf82d46e820a43507d8172a4bec68d"
+        "c1608b74ea6b0f31cfdbb7dec513ab1772e083644f1e4e158e1198c534d110ba"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -55,4 +55,33 @@ fn waiting_events_wait_without_long_notice_and_question_task_are_bound_to_protoc
         serde_json::to_value(task).unwrap(),
         fixture["question_task"]
     );
+}
+
+// Row 868: a declared wait (what the agent waits for that the kernel cannot see, and when it
+// expects it) and a command the kernel adopted are waits a client shows as "Waiting on"; what a
+// Stop of the agent ends is the kernel's one list every client confirms with.
+#[test]
+fn declared_wait_and_adopted_command_are_bound_to_protocol1024() {
+    use crate::runtime::projection::{AgentLiveness, AgentWaitKind};
+    let bytes = include_bytes!("agent-declared-wait-1024.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "1f89254a4ab9afd1c4d55550ddf12610b3d123cad2803d89a06bb1fbb4a63f33"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(
+        fixture["local"],
+        crate::local::LOCAL_DAEMON_PROTOCOL_VERSION
+    );
+    assert_eq!(
+        fixture["peer"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    let liveness: AgentLiveness = serde_json::from_value(fixture["liveness"].clone()).unwrap();
+    assert_eq!(
+        liveness.waiting_on.as_ref().map(|on| on.kind),
+        Some(AgentWaitKind::Declared)
+    );
+    assert_eq!(liveness.stop_ends.len(), 3);
+    assert_eq!(serde_json::to_value(liveness).unwrap(), fixture["liveness"]);
 }

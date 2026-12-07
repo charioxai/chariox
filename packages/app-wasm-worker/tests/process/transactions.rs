@@ -116,6 +116,8 @@ async fn kernel_peer_real_worker_transactions_preserve_all_eighty_updates() {
                 view_digest: format!("sha256:{:064x}", 4),
                 display_name: None,
                 icon: None,
+                window_mode: None,
+                links: Vec::new(),
             },
             1,
         )

@@ -97,6 +97,7 @@ fn redact_parameters(node: &mut AgentTreeNode) {
     node.worktree_id = None;
     node.worker_kernel_id = None;
     node.usage_limit_stop = None;
+    node.reason = None;
 }
 
 /// Whether the viewer of a tree in `session` sees an agent of `owner` that lives in `room_id`: its
@@ -1154,6 +1155,41 @@ mod tests {
         );
         redact_parameters(node);
         assert!(node.usage_limit_stop.is_none());
+    }
+
+    #[test]
+    fn redact_parameters_clears_error_reason_while_keeping_state_and_outcome() {
+        let mut failed = agent("failed", Some("root"), 2);
+        failed.set_state(crate::agent::AgentState::Error);
+        let session = session(vec![agent("root", None, 1), failed]);
+        let outcome = TurnOutcome::new(
+            TurnOutcomeKind::UsageLimit,
+            false,
+            "codex account `Owner Secret Name`: usage allowance and credits are exhausted",
+        );
+        let mut tree = project_agent_tree(
+            &session,
+            session.agents(),
+            "root",
+            &|_| false,
+            &|_| None,
+            &|_| {
+                Some(NodeTurn {
+                    outcome: Some(outcome.clone()),
+                    ..NodeTurn::default()
+                })
+            },
+        )
+        .unwrap();
+        let node = &mut tree.nodes[0];
+        assert!(node.reason.is_some());
+        redact_parameters(node);
+        assert_eq!(node.state, AgentTreeState::Error);
+        assert_eq!(node.outcome, Some(TurnOutcomeKind::UsageLimit));
+        assert!(
+            node.reason.is_none(),
+            "redacted node must not expose owner account/provider details in reason"
+        );
     }
 
     #[test]

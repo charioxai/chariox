@@ -1,4 +1,5 @@
 use super::{
+    deadline_ms_from_now,
     transport::{self, FrameState, Outgoing},
     validation, wall_ms, Broker, BrokerCancellation, BrokerRequest, Call, CancellationCause,
     Channel, ControlEvent, Message, PeerError, PeerLimits, RemoteError, Result,
@@ -28,11 +29,28 @@ struct Pending {
     method: String,
     reply: oneshot::Sender<Result<Message>>,
     deadline: Instant,
+    execution_timeout: Option<Duration>,
+    dispatch_deadline: Option<Instant>,
     live: Arc<FrameState>,
     /// The caller the kernel named in this call's context, with the call's
     /// operation id.
     actor: Option<serde_json::Value>,
     _permit: OwnedSemaphorePermit,
+}
+impl Pending {
+    /// Post-dispatch response deadline. Calls with a `dispatch_deadline` start
+    /// their full execution timeout at the instant the transport writer begins
+    /// sending the frame, rather than when the slot was reserved.
+    fn execution_deadline(&self) -> Instant {
+        match self.execution_timeout {
+            Some(timeout) => self
+                .live
+                .sent_at()
+                .map(|sent_at| sent_at + timeout)
+                .unwrap_or(self.deadline),
+            None => self.deadline,
+        }
+    }
 }
 struct Cancelled {
     deadline: Instant,
@@ -84,6 +102,7 @@ where
     let (incoming_tx, mut incoming) = mpsc::channel(limits.queued_frames);
     let (outgoing, outgoing_rx) = mpsc::channel(limits.queued_frames);
     let (published_tx, mut published) = mpsc::channel(limits.broker_handlers);
+    let (dispatch_expired_tx, mut dispatch_expired) = mpsc::channel(limits.pending_calls);
     let read_task = tokio::spawn(transport::read(
         reader,
         incoming_tx.clone(),
@@ -94,6 +113,7 @@ where
         writer,
         outgoing_rx,
         published_tx,
+        dispatch_expired_tx,
         incoming_tx,
         stop_receiver.clone(),
         limits.frame_timeout,
@@ -122,6 +142,7 @@ where
             _=transport::stop(&mut stop_receiver)=>break Ok(()),
             result=async {tokio::select! {
             ack=published.recv()=>match ack {Some(ack)=>actor.published(ack),None=>Err(PeerError::Io)},
+            expired_id=dispatch_expired.recv()=>match expired_id {Some(id)=>{actor.settle_dispatch_expired(&id);Ok(())},None=>Err(PeerError::Io)},
             command=commands.recv()=> match command {Some(command)=>{actor.waiting.push_back(command);Ok(())},None=>Err(PeerError::Closed)},
             message=incoming.recv()=>match message {Some(Ok(message))=>actor.receive(message),Some(Err(error))=>Err(error),None=>Err(PeerError::Io)},
             completed=actor.handlers.join_next(), if !actor.handlers.is_empty()=>match completed {
@@ -129,7 +150,12 @@ where
                 _=>Err(PeerError::Broker),
             },
             permit=outgoing.reserve(), if !actor.queued.is_empty()=>match permit {
-                Ok(permit)=>{permit.send(actor.queued.pop_front().expect("queued frame"));Ok(())},
+                Ok(permit)=>{
+                    if let Some(item) = actor.pop_live_outgoing() {
+                        permit.send(item);
+                    }
+                    Ok(())
+                },
                 Err(_)=>Err(PeerError::Io),
             },
             _=tick.tick()=>actor.expire(),
@@ -178,18 +204,76 @@ where
 
 impl Actor {
     fn send(&mut self, message: Message, live: Option<Arc<FrameState>>) -> Result<()> {
-        validation::message(&message)?;
+        self.push_outgoing(Outgoing {
+            message,
+            live,
+            publication: None,
+            request_id: None,
+            dispatch_deadline: None,
+            execution_timeout: None,
+        })
+    }
+    fn send_call(
+        &mut self,
+        request_id: String,
+        message: Message,
+        live: Arc<FrameState>,
+        dispatch_deadline: Option<Instant>,
+        execution_timeout: Option<Duration>,
+    ) -> Result<()> {
+        self.push_outgoing(Outgoing {
+            message,
+            live: Some(live),
+            publication: None,
+            request_id: Some(request_id),
+            dispatch_deadline,
+            execution_timeout,
+        })
+    }
+    fn push_outgoing(&mut self, outgoing: Outgoing) -> Result<()> {
+        validation::message(&outgoing.message)?;
         let bound =
             self.limits.pending_calls + 2 * self.limits.broker_handlers + self.limits.queued_frames;
         if self.queued.len() >= bound {
             return Err(PeerError::Busy);
         }
-        self.queued.push_back(Outgoing {
-            message,
-            live,
-            publication: None,
-        });
+        self.queued.push_back(outgoing);
         Ok(())
+    }
+    fn pop_live_outgoing(&mut self) -> Option<Outgoing> {
+        while let Some(item) = self.queued.pop_front() {
+            if let Some(live) = &item.live {
+                if live.is_stopped() {
+                    if let Some(id) = &item.request_id {
+                        self.settle_dispatch_expired(id);
+                    }
+                    continue;
+                }
+                if item
+                    .dispatch_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                    && live.expire_before_send()
+                {
+                    if let Some(id) = &item.request_id {
+                        self.settle_dispatch_expired(id);
+                    }
+                    continue;
+                }
+            }
+            return Some(item);
+        }
+        None
+    }
+    fn settle_dispatch_expired(&mut self, id: &str) {
+        if self
+            .pending
+            .get(id)
+            .is_some_and(|pending| pending.live.is_dispatch_expired())
+        {
+            if let Some(pending) = self.pending.remove(id) {
+                let _ = pending.reply.send(Err(PeerError::DispatchExpired));
+            }
+        }
     }
     fn response(&mut self, id: String, outcome: Outcome) -> Result<()> {
         self.send(
@@ -223,8 +307,9 @@ impl Actor {
                 // Match SDK behavior: never revive a retired or unknown call,
                 // and never grow an unbounded collection of response tombstones.
                 if let Some(pending) = self.pending.remove(id) {
+                    let execution_deadline = pending.execution_deadline();
                     pending.live.retire();
-                    let result = if Instant::now() >= pending.deadline {
+                    let result = if Instant::now() >= execution_deadline {
                         Err(PeerError::Deadline)
                     } else {
                         Ok(message)
@@ -382,12 +467,32 @@ impl Actor {
         for id in expired {
             self.cancel_waiting_broker(&id, "DEADLINE_EXCEEDED")?;
         }
-        let expired: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, entry)| entry.reply.is_closed() || now >= entry.deadline)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut dispatch_expired = Vec::new();
+        let mut expired = Vec::new();
+        for (id, entry) in &self.pending {
+            if entry.reply.is_closed() {
+                expired.push(id.clone());
+            } else if entry.dispatch_deadline.is_some() && !entry.live.sent() {
+                if entry.live.is_dispatch_expired()
+                    || entry
+                        .dispatch_deadline
+                        .is_some_and(|deadline| now >= deadline)
+                {
+                    if entry.live.expire_before_send() {
+                        dispatch_expired.push(id.clone());
+                    } else if now >= entry.execution_deadline() {
+                        expired.push(id.clone());
+                    }
+                }
+            } else if now >= entry.execution_deadline() {
+                expired.push(id.clone());
+            }
+        }
+        for id in dispatch_expired {
+            if let Some(pending) = self.pending.remove(&id) {
+                let _ = pending.reply.send(Err(PeerError::DispatchExpired));
+            }
+        }
         for id in expired {
             let pending = self
                 .pending

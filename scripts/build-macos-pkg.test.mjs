@@ -49,7 +49,7 @@ async function bundle(t) {
   const root = await scratch(t);
   const dir = join(root, 'bundle');
   await mkdir(join(dir, 'bin'), { recursive: true });
-  for (const name of ['chariox-kernel', 'chariox', 'chariox-app-package', 'chariox-app-wasm-worker'])
+  for (const name of ['chariox-kernel', 'chariox', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await writeFile(join(dir, 'bin', name), Buffer.concat([ARM64, Buffer.from(name === 'chariox-kernel' ? LOOKUP_KERNEL : name)]), { mode: 0o755 });
   for (const [path, text] of Object.entries(CONTEXT_FILES)) {
     await mkdir(dirname(join(dir, CONTEXT, path)), { recursive: true });
@@ -94,10 +94,10 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
   await rm(join(fixture.dir, 'SHA256SUMS'));
   for (const name of ['LICENSE', 'manifest.json', 'manifest.sig']) await writeFile(join(fixture.dir, name), 'not packaged\n');
   const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}));
-  assert.deepEqual(plan.release.binaries.map(binary => binary.name), ['chariox', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-kernel', 'chariox-relay']);
+  assert.deepEqual(plan.release.binaries.map(binary => binary.name), ['chariox', 'chariox-app-node-worker', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-kernel', 'chariox-relay']);
   assert.deepEqual(plan.release.ignored, ['LICENSE', 'manifest.json', 'manifest.sig']);
   assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(Boolean)
-    .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
+    .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-node-worker,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
   // An older bundle's chariox-cli still installs beside it.
   await writeFile(join(fixture.dir, 'bin/chariox-cli'), Buffer.concat([ARM64, Buffer.from('cli')]), { mode: 0o755 });
   const older = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}));
@@ -197,10 +197,12 @@ test('a WASM-only package validates architectures and signs the worker with its 
   const plan = await packagePlan(signed(fixture))
   const paths = plan.payload.map(entry => entry.path)
   assert.ok(paths.includes('usr/local/bin/chariox-app-wasm-worker'))
+  assert.ok(paths.includes('usr/local/bin/chariox-app-node-worker'))
   assert.ok(!paths.some(path => /AppRuntimes|runtime-inventory|app-runtime-install/.test(path)))
   assert.match(plan.postinstall, /Docker admission locks/)
   assert.doesNotMatch(plan.postinstall, /runtime-enrollment|runtime-inventory|app-runtime-install/)
   assert.ok(plan.checks.some(check => check.file.path.endsWith('/chariox-app-wasm-worker')))
+  assert.ok(plan.checks.some(check => check.file.path.endsWith('/chariox-app-node-worker')))
   assert.ok(plan.checks.every(check => check.command[0] === '/usr/bin/codesign'))
   const unsigned = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}))
   assert.deepEqual(unsigned.checks, [])

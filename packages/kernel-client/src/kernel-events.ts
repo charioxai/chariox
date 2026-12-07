@@ -139,6 +139,23 @@ export type KernelEvent =
     body: { unchanged: Record<string, never> } | { snapshot: { data: unknown } }
   }
   | {
+    // Protocol 1025: one agent call for this tab's UI surface, on its `ui_surface` subscription only.
+    event: "ui_action_requested"
+    surface_id: string
+    call_id: string
+    agent: { id: string; name: string; colour: "blue" | "cyan" | "green" | "amber" | "orange" | "rose" | "violet" | "slate" }
+    action: string
+    input: unknown
+    deadline_ms: number
+  }
+  | {
+    // Protocol 1025: the kernel gave up this call (`CANCELLED` on the agent's Stop, `deadline`); do not run it.
+    event: "ui_action_cancelled"
+    surface_id: string
+    call_id: string
+    code: string
+  }
+  | {
     event: "room_list_rows_changed"
     sessions_total?: number
     sessions_next_cursor?: string | null

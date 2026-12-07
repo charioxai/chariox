@@ -177,7 +177,10 @@
   },
   {
     "type": "app_view_confirmation",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "inspect_full_input": "Inspect full input"
+    }
   },
   {
     "type": "owner_handoff_click",

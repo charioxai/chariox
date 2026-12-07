@@ -8,13 +8,28 @@ const matrixEntry = platform => workflow.match(new RegExp(`- platform: ${platfor
 
 // MP-08/MP-10: the shipped Linux kernel resizes the Room browser through the native display worker,
 // which is this same kernel ELF built with native-display; a featureless Linux kernel refuses every resize.
-test('the Linux release kernel is built with native-display and its build libraries', () => {
+test('the Linux release kernel is built with native-display and pinned LGPL FFmpeg libraries', () => {
   assert.match(matrixEntry('linux-x64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(workflow, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel /);
   const install = workflow.match(/- name: Install native display build dependencies\n\s+if: matrix\.platform == 'linux-x64'\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
   assert.ok(install, 'the Linux build job installs the native display build libraries');
   const ciPackages = ci.match(/run: sudo apt-get install -y xvfb (libx11-dev .+)\n/)?.[1];
   assert.equal(install[1], ciPackages, 'release and CI compile native-display against the same libraries');
+  assert.doesNotMatch(install[1], /libavcodec-dev|libavutil-dev/, 'release and CI must not build against host distro FFmpeg headers');
+  assert.match(workflow, /build-ffmpeg\.sh --output/);
+  assert.match(ci, /build-ffmpeg\.sh --output/);
+  assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
+  assert.match(workflow, /COPYING\.LGPLv2\.1/);
+  assert.match(workflow, /FFMPEG-NOTICE\.txt/);
+  const buildFfmpeg = readFileSync(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh', import.meta.url), 'utf8');
+  assert.match(buildFfmpeg, /COPYING\.LGPLv2\.1/);
+  assert.match(buildFfmpeg, /FFMPEG-NOTICE\.txt/);
+  const dockerfile = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt/);
+  const checkRuntime = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/check-runtime.sh', import.meta.url), 'utf8');
+  assert.match(checkRuntime, /display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(checkRuntime, /display-codecs\/FFMPEG-NOTICE\.txt/);
 });
 
 test('macOS release kernels stay featureless', () => {
@@ -23,36 +38,46 @@ test('macOS release kernels stay featureless', () => {
 
 // MP-08/MP-10: exercise the actual ELF on a base image with no display stack.
 test('the Linux release job executes the bundled kernel on minimal Ubuntu', () => {
-  assert.match(workflow, /docker run --rm "\$\{labels\[@\]\}" -v "\$PWD\/unsigned\/bin:\/bundle:ro" ubuntu:22\.04 \/bundle\/chariox-kernel --help/);
+  assert.match(workflow, /docker run --rm "\$\{labels\[@\]\}" -v "\$PWD\/unsigned:\/bundle:ro" ubuntu:22\.04 \/bundle\/bin\/chariox-kernel --help/);
 });
 
-// MP-08/MP-09: a release kernel opens the WASM App worker only beside itself, so each platform's kernel build also
-// builds the worker, in the same cargo invocation so both get one profile, one feature set and one tokio.
-test('the release build compiles the WASM App worker with the kernel and ships it in bin/', () => {
+// MP-08/MP-09: a release kernel opens its App workers only beside itself, so each platform's kernel build also
+// builds both workers, in the same cargo invocation so they get one profile, one feature set and one tokio.
+test('the release build compiles the WASM and Node App workers with the kernel and ships them in bin/', () => {
   // The step may carry an env: block (the release version, #1611) before its run script; the script is what is checked.
   const build = workflow.match(/- name: Build the kernel, relay and helpers\n(?:\s{8}env:\n(?:\s{10}.*\n)+)?\s+run: \|\n((?:\s{10}.*\n)+)/)?.[1] ?? '';
-  assert.match(build, /bins=\(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker\)/);
-  assert.match(build, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel .*-p chariox-app-wasm-worker /);
-  assert.match(build, /cp target\/release\/\{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker\} unsigned\/bin\//);
+  assert.match(build, /bins=\(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker\)/);
+  assert.match(build, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel .*-p chariox-app-wasm-worker -p chariox-app-node-worker /);
+  assert.match(build, /cp target\/release\/\{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker\} unsigned\/bin\//);
 });
 
 test('the release build refuses a worker that does not report its identity', () => {
   assert.match(workflow, /unsigned\/bin\/chariox-app-wasm-worker identity/);
+  assert.match(workflow, /unsigned\/bin\/chariox-app-node-worker identity --node "\$\(which node\)"/);
 });
 
-// The worker prints its identity as camelCase JSON (AotRuntimeIdentity, serde camelCase), which the kernel parses;
-// both worker checks must grep that field name, not a snake_case spelling the worker never prints.
+// Both workers print their identity as camelCase JSON (serde camelCase), which the kernel parses;
+// every worker check must grep that field name, not a snake_case spelling the worker never prints.
 test('both worker identity checks look for the field the worker prints', () => {
-  const checks = workflow.split('\n').filter((line) => line.includes('chariox-app-wasm-worker') && line.includes(' identity | grep'));
-  assert.equal(checks.length, 2, 'one check after the build and one after macOS signing');
-  for (const line of checks) assert.match(line, /grep -q "\\"workerBuild\\""/, line);
+  for (const worker of ['chariox-app-wasm-worker', 'chariox-app-node-worker']) {
+    const checks = workflow.split('\n').filter((line) => line.includes(worker) && line.includes(' identity') && line.includes('| grep'));
+    assert.equal(checks.length, 2, `${worker}: one check after the build and one after macOS signing`);
+    for (const line of checks) assert.match(line, /grep -q "\\"workerBuild\\""/, line);
+  }
   assert.doesNotMatch(workflow, /worker_build/);
 });
 
-test('the macOS release job starts the signed worker under the hardened runtime', () => {
-  const signed = workflow.indexOf('"$RUNNER_TEMP/signed/bin/chariox-app-wasm-worker" identity');
-  assert.ok(signed > workflow.indexOf('node scripts/sign-macos-release.mjs --input "$RUNNER_TEMP/executables"'));
-  assert.ok(signed < workflow.indexOf('- name: Assemble, sign and verify the bundle', workflow.indexOf('  macos:')));
+test('the macOS release job starts the signed workers under the hardened runtime', () => {
+  const signIndex = workflow.indexOf('node scripts/sign-macos-release.mjs --input "$RUNNER_TEMP/executables"');
+  const assembleIndex = workflow.indexOf('- name: Assemble, sign and verify the bundle', workflow.indexOf('  macos:'));
+  for (const needle of [
+    '"$RUNNER_TEMP/signed/bin/chariox-app-wasm-worker" identity',
+    '"$RUNNER_TEMP/signed/bin/chariox-app-node-worker" identity --node "$(which node)"',
+  ]) {
+    const signed = workflow.indexOf(needle);
+    assert.ok(signed > signIndex, `${needle} runs after signing`);
+    assert.ok(signed < assembleIndex, `${needle} runs before assembly`);
+  }
 });
 
 // bun writes the executable's linked source maps beside it, and assemble refuses any file in bin/ that a bundle does not ship.

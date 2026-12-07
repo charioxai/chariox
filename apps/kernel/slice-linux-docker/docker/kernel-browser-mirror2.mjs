@@ -33,6 +33,10 @@ const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
 const HISTORY_BYTES = 8 * 1024 * 1024;
 // GATE-bytes: sheets from this size (normalized text) are pruned to their used rules for a first paint.
 const FIRST_PAINT_SHEET = 32 * 1024;
+// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, deferred sheets, or
+// resource batch) stays unacknowledged in flight so background page backfill never queues ahead of
+// user input echoes or navigations on bandwidth-limited links.
+const BULK_PACKET_BYTES = 32 * 1024;
 // The observer's own patterns: a sheet's image-set() options (loadViewerOptions) and selectors on a link's or element's value (sheetCss).
 const IMAGE_SET = /image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi;
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
@@ -62,9 +66,9 @@ const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES =
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
-// of 4) of at most a packet budget, smaller while the viewer is typing or
-// clicking so an echo never waits behind more than one slice on the socket.
-const INPUT_PACKET_BYTES = 64 * 1024, MIN_SLICE = 16 * 1024;
+// of 4) of at most a packet budget; during recent input keep resource slices under
+// BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -76,6 +80,7 @@ const DEFLATE_MIN_BYTES = 512;
 // first snapshot waits for its first contentful paint (bounded), so viewers keep the
 // previous page instead of a white, half-parsed one.
 const PAINT_HOLD_MS = 2500;
+const PREVIEW_PAINT_HOLD_MS = 450;
 // A page parsing a huge document answers renderer calls only between its tasks. The first snapshot's calls wait for it
 // (the native preview covers the viewer meanwhile) instead of timing out, re-queueing and restarting.
 // The kernel gives the controller 20 s per request (kernel_browser_host.rs, queue wait included): a credit that outlasts it
@@ -88,7 +93,7 @@ const CREDIT_PATIENCE_MS = 6_500;
 const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
-export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; const check = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end ? done(true) : setTimeout(check, 25); check(); })`;
+export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 const NEAR_PX = 800, SETTLE_MS = 300, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 8 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
@@ -290,6 +295,9 @@ export class ParsedSheets {
 // Row 426 F3: what the kernel had issued when a credit arrived (the credit's after_sequence can only account for those).
 const ARRIVAL_ISSUED = Symbol('mirror credit arrival');
 const MIRROR_YIELD = Object.freeze(Object.assign(new Error('mirror credit yields to a region operation'), { code: 'mirror_yield' }));
+const MAX_MIRROR2_URL_LENGTH = 8192;
+const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
+
 export class Mirror2 {
   constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
@@ -322,15 +330,25 @@ export class Mirror2 {
     const installAt = timestamp();
     const world = await this.host.browser.ensureFocusWorld(connection, sessionId, tab.target_id, frameTree.frame, { timeoutMs: patience?.() });
     if (!Number.isSafeInteger(world.contextId) || world.contextId <= 0) throw new Error('MP-11: mirror isolated world unavailable');
+    let precheckedLarge;
     if (!world.mirror2Installed) {
-      const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
-      if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
-      world.mirror2Installed = true;
+      // focusWorldSource pre-installs __charioxMirror2 on new documents; probe with a tiny expression and combine
+      // watchCss's size check to avoid re-sending and re-parsing the observer source on every navigation.
+      const probed = await connection.send('Runtime.evaluate', { expression: `({ ok: typeof globalThis.__charioxMirror2?.get === "function", large: document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000 })`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+      const value = !probed.exceptionDetails && probed.result?.value && typeof probed.result.value === 'object' ? probed.result.value : null;
+      if (value?.ok === true) {
+        world.mirror2Installed = true;
+        precheckedLarge = Boolean(value.large);
+      } else {
+        const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+        if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
+        world.mirror2Installed = true;
+      }
     }
     this.host.timing?.('mirror2_world_install', installAt);
     const out = { connection, sessionId, contextId: world.contextId, uniqueContextId: world.uniqueContextId, navigatedAt: cached?.navigatedAt, frame: frameTree.frame, ref: observerRef(stream) };
     const cssAt = timestamp();
-    await this.watchCss(out, frameTree.frame.id, stream.id, patience);
+    await this.watchCss(out, frameTree.frame.id, stream.id, patience, precheckedLarge);
     this.host.timing?.('mirror2_world_css', cssAt);
     return out;
   }
@@ -342,8 +360,8 @@ export class Mirror2 {
     await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)})`);
     world.scriptFontsSerial = fonts.serial;
   }
-  async watchCss(world, frameId, streamId, patience) {
-    const large = await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
+  async watchCss(world, frameId, streamId, patience, precheckedLarge) {
+    const large = typeof precheckedLarge === 'boolean' ? precheckedLarge : await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
     world.holdInitialPaint = large;
     const cssAt = timestamp();
     // Activation re-reads sheet owners; ordinary pages need not await resource
@@ -353,13 +371,17 @@ export class Mirror2 {
   // One snapshot per world in flight. A snapshot the page has not answered keeps running in the renderer; the credit
   // that gave up on it leaves it pending and the next credit takes its answer instead of queueing a second one.
   // `known`: digests of sheets the viewer retains; the page sends those whole (by reference) instead of pruning them.
-  async snapshotOnce(world, policy, patience, known = [], options = null) {
+  startSnapshot(world, policy, known = [], options = null) {
     if (world.snapshotPending?.policy !== policy) world.snapshotPending = null;
     const args = options ? `${JSON.stringify(known)},${JSON.stringify(options)}` : known.length ? JSON.stringify(known) : '';
     // The sheets this snapshot tells the page the viewer retains (its usedCss answers null for them): the kernel skips asking.
     if (!world.snapshotPending) world.retainedSheets = new Set(known);
     const pending = world.snapshotPending ??= { policy, promise: this.evaluate(world, `${world.ref}.snapshot(${args})`, false, SNAPSHOT_MS, true) };
     pending.promise.catch(() => { if (world.snapshotPending === pending) world.snapshotPending = null; }); // a failed snapshot is not kept
+    return pending;
+  }
+  async snapshotOnce(world, policy, patience, known = [], options = null) {
+    const pending = this.startSnapshot(world, policy, known, options);
     let timer;
     const late = new Promise((_, reject) => { const ms = patience(); timer = setTimeout(() => reject(Object.assign(new Error(`browser CDP method Runtime.evaluate timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })), ms); });
     try { const snap = await Promise.race([pending.promise, late]); if (world.snapshotPending === pending) world.snapshotPending = null; return snap; }
@@ -408,17 +430,21 @@ export class Mirror2 {
   // Fields the kernel filled from the Vault, by node identity: top-level refs
   // are `backend:N`, child-frame refs `frame:<id>:<loader>:backend:N` (prefix).
   async protectTargets(world, tab, policy, prefix = '', patience) {
+    const matching = policy.display_masked === false ? [] : policy.targets.filter(target =>
+      target.kind === 'browser' && target.target_id === tab.target_id && typeof target.node_ref === 'string' &&
+      !(prefix ? !target.node_ref.startsWith(prefix) : target.node_ref.startsWith('frame:') || target.document_id && target.document_id !== tab.document_id) &&
+      /^backend:([1-9][0-9]*)$/.test(target.node_ref.slice(prefix.length))
+    );
+    if (!world.hasProtectedTargets && !matching.length) return;
     await this.evaluate(world, `${world.ref}.resetTargets()`, false, patience?.());
-    if (policy.display_masked === false) return;
-    for (const target of policy.targets) {
-      if (target.kind !== 'browser' || target.target_id !== tab.target_id || typeof target.node_ref !== 'string') continue;
-      if (prefix ? !target.node_ref.startsWith(prefix) : target.node_ref.startsWith('frame:') || target.document_id && target.document_id !== tab.document_id) continue;
+    world.hasProtectedTargets = false;
+    for (const target of matching) {
       const match = /^backend:([1-9][0-9]*)$/.exec(target.node_ref.slice(prefix.length));
-      if (!match) continue;
       try {
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId: Number(match[1]), executionContextId: world.contextId }, world.sessionId);
         const marked = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.protect.call(this,${JSON.stringify(target.value_hash ?? null)},${JSON.stringify(target.fill_revision ?? null)})}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
         if (marked.exceptionDetails || marked.result?.value !== true) throw new Error('MP-11: protected target unavailable');
+        world.hasProtectedTargets = true;
         await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
       } catch (error) {
         if (/No node with given id|Could not find node/.test(error?.message ?? '')) continue; // departed node: no pixels
@@ -428,8 +454,27 @@ export class Mirror2 {
   }
   /** BROWSER-UX-05: the first (reset) packet is built at registration, overlapping the viewer's round trip
    * for its first credit; that credit takes the packet in flight instead of starting one. */
-  begin(stream, scope, generation) {
-    const early = this.next(stream, { subscription_id: stream.id, generation, after_sequence: 0, wait_ms: 0 }, scope);
+  begin(stream, scope, generation, { known_sheets, known_fonts, await_navigation = false } = {}) {
+    const firstCredit = () => this.next(stream, { subscription_id: stream.id, generation, after_sequence: 0, wait_ms: 0, _early: true, ...(known_sheets !== undefined ? { known_sheets } : {}), ...(known_fonts !== undefined ? { known_fonts } : {}) }, scope);
+    let early;
+    if (await_navigation && stream.initialDocument) {
+      early = (async () => {
+        const tab = this.host.tabs?.get(stream.tab_id);
+        const frameEntry = tab ? (this.host.browser?.pageFramesByTarget?.get(tab.target_id) ?? this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)) : null;
+        if (tab && (!frameEntry?.frame?.url || frameEntry.frame.url === 'about:blank') && typeof this.host.browser?.whenDocumentMoves === 'function') {
+          const watch = this.host.browser.whenDocumentMoves(tab.target_id, stream.initialDocument);
+          let timer;
+          try { await Promise.race([watch.promise, new Promise(resolve => { timer = setTimeout(resolve, 250); })]); }
+          finally { clearTimeout(timer); watch.cancel(); }
+          const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id);
+          if (typeof liveDoc === 'string' && liveDoc) stream.initialDocument = liveDoc;
+        }
+        if (!this.service.streams.has(stream.id) || this.host.generation !== generation) return null;
+        return firstCredit();
+      })();
+    } else {
+      early = firstCredit();
+    }
     stream.early = early; stream.earlyPolicy = this.host.protection; stream.earlyLayout = this.layoutKey(stream.tab_id);
     early.catch(() => { if (stream.early === early) stream.early = null; });
   }
@@ -462,13 +507,20 @@ export class Mirror2 {
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
     if (stream.early && (stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
-    if (stream.early && command.after_sequence === 0 && command.resend === undefined) {
+    if (!command._early && stream.early && command.after_sequence === 0 && command.resend === undefined) {
       const run = stream.early; stream.early = null;
       if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); }
       return run;
     }
     const arrival = Date.now(), wait = command.wait_ms ?? 0;
     command[ARRIVAL_ISSUED] = stream.issued ?? 0;
+    // Track viewer acks at arrival so a parked credit wakes immediately once an in-flight
+    // bulk packet is acknowledged, preventing multi-packet bufferbloat ahead of navigations/echoes.
+    if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
+      const prevAcked = stream.acked ?? 0;
+      stream.acked = Math.max(prevAcked, command.after_sequence);
+      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq) this.wake(stream);
+    }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
     const hurry = stream.hurry;
@@ -505,13 +557,50 @@ export class Mirror2 {
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
   wake(stream) { if (stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
 
+  // Overlap lightweight isolated-world setup and stylesheet prefetch with the navigation_preview round trip.
+  // Do not run the heavy synchronous DOM snapshot before Chrome's first paint, or it blocks the renderer main
+  // thread and delays the Tab display's first painted preview frame.
+  prewarmNavigation(stream, tab, patience) {
+    if (stream.prewarm?.documentId === tab.document_id) return;
+    const docId = tab.document_id;
+    const promise = (async () => {
+      const world = await this.world(tab, stream, patience);
+      if (world.cssFailed || stream.previewDocument !== docId) return null;
+      await this.syncScriptFonts(world, tab);
+      if (stream.previewDocument !== docId) return null;
+      const policy = this.host.protection;
+      await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
+      if (stream.previewDocument !== docId) return null;
+      this.prefetchSheets(world);
+      return { world, documentId: docId };
+    })().catch(() => null);
+    stream.prewarm = { documentId: docId, promise };
+  }
+  // Overlap isolated-world creation and observer installation with the WAN RTT between
+  // open() replying and mirror_subscribe arriving for a newly opened foreground Tab.
+  prewarmOpen(tab) {
+    if (!tab?.target_id || !tab?.document_id) return;
+    const browser = this.host.browser;
+    if (!browser) return;
+    void (async () => {
+      const cached = browser.currentPageFrame?.(tab.target_id);
+      const { connection, sessionId } = cached ?? await browser.resolvePageTarget(tab.target_id);
+      const frame = cached?.frame ?? (await connection.send('Page.getFrameTree', {}, sessionId))?.frameTree?.frame;
+      if (!frame || frame.loaderId !== tab.document_id) return;
+      const world = await browser.ensureFocusWorld(connection, sessionId, tab.target_id, frame);
+      if (!world?.contextId || world.mirror2Installed) return;
+      const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId);
+      if (!installed.exceptionDetails && installed.result?.value === true) world.mirror2Installed = true;
+    })().catch(() => {});
+  }
   // The viewer keeps its native preview of a document until the DOM mirror can be built. This reset only says "still preparing".
-  previewPacket(stream, command, scope, tabId, documentId, started) {
+  previewPacket(stream, command, scope, tabId, documentId, started, url = undefined) {
     if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale mirror subscription');
     const sequence = ++stream.issued;
     stream.resetAt = sequence + 1; // old page epochs can no longer dispatch
+    const packetUrl = mirrorPacketUrl(url);
     const packet = { wire: 2, subscription_id: command.subscription_id, tab_id: tabId, generation: command.generation,
-      document_id: documentId, sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
+      document_id: documentId, ...(packetUrl ? { url: packetUrl } : {}), sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
       snapshot_complete: false, css_width: this.host.pageSize(tabId).width, css_height: this.host.pageSize(tabId).height, device_scale_factor: this.host.scales.get(tabId) ?? 1,
       scroll: [0, 0], focused: null, focus_visible: false, selection: null, page_wheel: false, media_playing: false, resources: [], tiles: [] };
     this.remember(stream, sequence, packet, true);
@@ -524,7 +613,16 @@ export class Mirror2 {
     try { return await this.withinDeadline(stream, signal, hard ?? (deadline ?? Date.now()) + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), async limit => { await stream.abandoned; return this.build(stream, command, scope, limit, deadline, hurry); }); }
     catch (error) {
       if (error?.code !== 'browser_cdp_timeout' || !stream.navigationPreview || !stream.previewDocument || stream.previewDocument === stream.document_id) throw error;
-      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp());
+      // Prefer a newer committed URL only for the same preview loader; never substitute an older
+      // unreconciled Tab URL or an unrelated later navigation's URL.
+      const storedTab = this.host.tabs?.get(stream.tab_id);
+      const committedFrame = storedTab?.target_id ? this.host.browser?.pageFramesByTarget?.get(storedTab.target_id) : null;
+      const matchedUrl = (committedFrame?.loaderId === stream.previewDocument && committedFrame.url)
+        || (storedTab?.document_id === stream.previewDocument && storedTab.url)
+        || stream.previewUrl;
+      const boundUrl = mirrorPacketUrl(matchedUrl);
+      if (boundUrl) stream.previewUrl = boundUrl;
+      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp(), boundUrl);
     } finally { if (stream.world) stream.world.patience = null; }
   }
   // A credit that outlasts its deadline ends as a busy renderer; the abandoned build stops at its next checkpoint
@@ -564,13 +662,24 @@ export class Mirror2 {
     const previousDocument = stream.document_id ?? stream.initialDocument;
     if (stream.navigationPreview && previousDocument && stream.previewDocument !== tab.document_id && previousDocument !== tab.document_id) {
       stream.previewDocument = tab.document_id;
+      stream.previewUrl = mirrorPacketUrl(tab.url);
       this.regions.retireStream(stream);
-      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started);
+      this.prewarmNavigation(stream, tab, patience);
+      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started, stream.previewUrl);
     }
     // MP-08/MP-10: native preview and mirror preparation run concurrently.
     // An optional producer that never starts must not delay the usable mirror.
     const browser = this.host.browser;
-    const world = kept?.world ?? await this.world(tab, stream, patience), policy = this.host.protection;
+    let prewarmed = null;
+    if (!kept && stream.prewarm?.documentId === tab.document_id) {
+      const pending = stream.prewarm;
+      const got = await pending.promise;
+      if (stream.prewarm === pending) stream.prewarm = null;
+      if (got && got.documentId === tab.document_id && got.world.connection === browser.connection && got.world.connection.isOpen?.() !== false && got.world.frame?.loaderId === tab.document_id && (!browser.sessionsByTarget || browser.sessionsByTarget.get(tab.target_id) === got.world.sessionId)) prewarmed = got.world;
+    } else if (stream.prewarm && stream.prewarm.documentId !== tab.document_id) {
+      stream.prewarm = null;
+    }
+    const world = kept?.world ?? prewarmed ?? await this.world(tab, stream, patience), policy = this.host.protection;
     stream.world = world;
     if (world.cssFailed) throw new Error('MP-11: mirror CSS observation unavailable');
     mark('world');
@@ -596,10 +705,18 @@ export class Mirror2 {
     if (reset) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
     // The hold follows the document transition itself: a credit that also resets (a resynchronizing viewer)
     // still keeps the previous page. A new subscription has no previous page to keep.
-    // A document the native preview already covers needs no hold: the viewer keeps the preview until its own handover gate.
-    if (stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) { await this.evaluate(world, paintHoldExpression(Math.max(0, PAINT_HOLD_MS - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {}); mark('paint_hold'); assertNotCancelled(signal); }
+    // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
+    // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
+    const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
+    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
+    if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
+      const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
+      await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
+      mark('paint_hold');
+      assertNotCancelled(signal);
+    }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -641,9 +758,9 @@ export class Mirror2 {
           await this.markClosedHosts(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
-          const attached = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
+          const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
           this.host.timing?.('mirror2_frames', framesAt);
-          return attached;
+          return frames;
         })();
         const [sheetOps, frames] = await Promise.all([sheetsDone, framesDone]);
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
@@ -655,9 +772,10 @@ export class Mirror2 {
         if (typeof snap.title === 'string' && stream.title !== undefined && snap.title !== stream.title) this.host.stateSignal?.notify();
         stream.title = snap.title;
         this.opaque(snap.nodes, frames.opaque);
-        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
+        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      return processDelta(await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
     };
     const processDelta = async delta => {
       assertDocument();
@@ -666,21 +784,25 @@ export class Mirror2 {
       if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
-        delta = this.merge(delta, await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+        delta = this.merge(delta, await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
-      const ops = [], resources = [...delta.resources];
-      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); }
+      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
+      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream); }
       for (const op of delta.ops) {
         if (op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
         if (op.op === 'children') {
-          const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
+          const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab, 0, 1, holdBulk);
           this.opaque(op.nodes, frames.opaque);
-          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops); resources.push(...(frames.resources ?? []));
+          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops);
+          if (frames.sheetOps?.length) childSheets.push(...frames.sheetOps);
+          resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
-      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab);
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [];
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
@@ -691,22 +813,32 @@ export class Mirror2 {
       this.register(stream, source);
       // A pointer press's focus/selection alone waits for the rest of its click (the page's next frame).
       if (!reset && source.pressed > 0 && !source.ops?.length) {
-        const more = await processDelta(await this.evaluate(world, `${world.ref}.waitDrain(${source.pressed})`, true));
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+        const more = await processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${source.pressed},true)` : `${world.ref}.waitDrain(${source.pressed})`, true));
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); } else { this.register(stream, more); source = this.merge(source, more); }
       }
       // An opted-in viewer can prepare DOM/CSS before the font bytes arrive;
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
         await this.syncScriptFonts(world, tab);
-        const polled = this.evaluate(world, `${world.ref}.waitDrain(${Math.max(1, Math.min(500, refine, deadline - Date.now()))})`, true);
+        // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
+        // arrived during the await delivers pending sheets or resources immediately instead of parking.
+        if (this.sheetsDue(stream)) break;
+        if (this.bulkReady(stream) && !this.inputBurst(stream)) {
+          resources = await this.materialize(world, stream, null, source.loaded);
+          if (resources.length) break;
+        }
+        const waitMs = Math.max(1, Math.min(500, refine, deadline - Date.now()));
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+        const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
@@ -714,7 +846,10 @@ export class Mirror2 {
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
-        if (this.empty(stream, source)) { await this.refreshFonts(stream, world); resources = await this.materialize(world, stream, null, more.loaded); }
+        if (this.empty(stream, source)) {
+          await this.refreshFonts(stream, world);
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
+        }
         if (this.empty(stream, source)) await this.askWheel(stream, world, false);
       }
       yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
@@ -735,19 +870,24 @@ export class Mirror2 {
     mark('observe_resources');
     assertDocument();
     if (source?.ops?.length) stream.wheelDirty = true;
-    if (!fallback && await this.askWheel(stream, world, reset)) { mark('wheel'); assertDocument(); }
-    let sheets = [];
-    try { sheets = await this.sheetOps(world, source?.sheets); } catch (error) {
-      if (error?.mirrorReason !== 'css_incomplete') throw error;
-      fallback = error.mirrorReason; source = null; reset = true; resources = [];
-      this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
+    if (!fallback) {
+      if (reset) { if (await this.askWheel(stream, world, true)) { mark('wheel'); assertDocument(); } }
+      else this.askWheelBackground(stream, world);
     }
-    // A pruned first-paint sheet's full text follows without viewer input, once the page is quiet (or after 1 s).
-    if (!reset && !fallback) {
-      const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
-      stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-      if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
-      sheets = this.sheetsWithinBudget(stream, sheets);
+    let sheets = [];
+    try {
+      sheets = [...await this.sheetOps(world, source?.sheets), ...(source?.childSheets ?? [])];
+      // A pruned first-paint sheet's full text (and any bulk-held child stylesheets) follows without viewer input, once the page is quiet (or after 1 s).
+      if (!reset && !fallback) {
+        const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
+        stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
+        if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
+        sheets = this.sheetsWithinBudget(stream, sheets);
+      }
+    } catch (error) {
+      if (error?.mirrorReason !== 'css_incomplete') throw error;
+      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = [];
+      this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
     let tiles = [];
     // Protocol 1015: a page size the viewer has not been told yet travels in this delta; region stills were taken at the
@@ -779,7 +919,9 @@ export class Mirror2 {
     // Protocol 489 compact delta: the binding, base (sequence - 1) and every
     // header field equal to the base packet's are implied; empty lists omitted.
     const header = { snapshot_complete: source?.snapshot_complete === true, ...(stream.viewportFirst ? { snapshot_viewport_complete: source?.snapshot_viewport_complete === true } : {}), font_failures: source?.font_failures ?? [], scroll: source?.scroll ?? [0, 0], focused: source?.focused ?? null, focus_visible: source?.focus_visible === true, selection: source?.selection ?? null, fragment: source?.fragment ?? null, page_wheel: stream.pageWheel === true, media_playing: this.mediaPlaying(stream, source), ...(stream.layoutDelta ? { css_width: size.width, css_height: size.height } : {}) }, sent = Object.fromEntries(Object.entries(header).map(([name, value]) => [name, JSON.stringify(value)]));
+    const packetUrl = mirrorPacketUrl((typeof world?.frame?.url === 'string' && world.frame.url) || tab.url);
     const packet = reset ? { wire: 2, subscription_id: command.subscription_id, tab_id: tab.tab_id, generation: command.generation, document_id: tab.document_id,
+      ...(packetUrl ? { url: packetUrl } : {}),
       sequence, base_sequence: null, reset, css_width: size.width, css_height: size.height, device_scale_factor: this.host.scales.get(tab.tab_id) ?? 1, ...header }
       : { wire: 2, sequence, ...Object.fromEntries(Object.entries(header).filter(([name]) => sent[name] !== stream.header?.[name])) };
     if (resources.length) packet.resources = resources;
@@ -801,7 +943,7 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset) { stream.resetAt = sequence; stream.attrSequence.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);
@@ -812,7 +954,8 @@ export class Mirror2 {
       stream.policy = null; throw new Error('MP-11: stale mirror protection policy or subscription');
     }
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
-    this.remember(stream, sequence, wire, reset);
+    const wireBytes = this.remember(stream, sequence, wire, reset);
+    if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
   }
@@ -822,6 +965,7 @@ export class Mirror2 {
     const bytes = Buffer.byteLength(JSON.stringify(wire)); stream.history.set(sequence, { wire, bytes }); stream.historyBytes += bytes;
     this.host.timing?.event?.('mirror2_packet', { sequence, reset: Number(reset), bytes, raw_bytes: wire.packet_bytes ?? bytes });
     for (const [old, entry] of stream.history) { if (stream.history.size <= 16 && stream.historyBytes <= HISTORY_BYTES || old === sequence) break; stream.history.delete(old); stream.historyBytes -= entry.bytes; }
+    return bytes;
   }
   // A resend (protocol 501) names the packet it lacks: the one after its base, without the in-flight window.
   lost(stream, command, scope, resend = false) {
@@ -864,6 +1008,20 @@ export class Mirror2 {
     stream.pageWheel = await pageTakesWheel(world).catch(() => !reset && stream.pageWheel === true);
     return true;
   }
+  // On delta packets, refresh pageTakesWheel off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
+  askWheelBackground(stream, world) {
+    if (stream.wheelPending) return;
+    const since = Date.now() - (stream.wheelAt ?? 0);
+    if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    stream.wheelAt = Date.now(); stream.wheelDirty = false;
+    stream.wheelPending = true;
+    const prev = stream.pageWheel === true;
+    void pageTakesWheel(world).then(next => {
+      if (stream.world !== world) return;
+      stream.pageWheel = next;
+      if (next !== prev) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+    }, () => {}).finally(() => { stream.wheelPending = false; });
+  }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
   // keep the old layout's geometry) follows page size changes by delta. A packet's size and layout key are read together.
@@ -884,14 +1042,25 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
-  resourcesRide(stream, source) { return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream); }
+  resourcesRide(stream, source) {
+    return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
+  }
   // P9: every due full sheet rides one packet up to the packet budget; each used to cost a credit round trip.
   async dueSheets(world, stream, replaced) {
     const sheets = []; let budget = this.packetBytes(stream);
     do {
-      let full = stream.deferredSheets.shift();
-      if (!full) { stream.fullPending--; full = await this.evaluate(world, `${world.ref}.fullSheet()`); }
-      if (full && !replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= full.css.length; }
+      let full = stream.deferredSheets?.shift();
+      if (!full && stream.fullPending > 0) { stream.fullPending--; full = await this.evaluate(world, `${world.ref}.fullSheet()`); }
+      if (full) {
+        if (!replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= full.css.length; }
+        continue;
+      }
+      if (this.frames.hasPendingSheets?.(stream)) {
+        const childOps = await this.frames.dueSheets(stream, budget);
+        for (const op of childOps) if (!replaced.has(op.id)) { sheets.push(op); budget -= op.css.length; }
+        continue;
+      }
+      break;
     } while (budget > 0 && this.sheetsDue(stream));
     return sheets;
   }
@@ -906,10 +1075,13 @@ export class Mirror2 {
     return now;
   }
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
-  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0) && !this.recentInput(stream); }
+  bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
+  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
+  // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
+  inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
+  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
@@ -1020,8 +1192,14 @@ export class Mirror2 {
       return tree;
     };
     const out = []; let bytes = 0;
+    const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
+    const expectedDoc = world?.frame?.loaderId ?? stream?.document_id;
     for (const entry of due) {
       if (bytes >= budget) break;
+      if (targetId && expectedDoc) {
+        const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
+        if (live && live !== expectedDoc) break;
+      }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {
         let body = null;
@@ -1257,6 +1435,9 @@ export class Mirror2 {
     const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
+    // Skip redundant 1 Hz lossless PNG stills for regions already painted by an active live region video display.
+    if (!reset && this.regions?.hasActiveDisplay) boxes = boxes.filter(b => !this.regions.hasActiveDisplay(stream, b.id));
+    if (!boxes.length) return [];
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
     const covers = main.length > 1 ? await this.evaluate(world, `${world.ref}.coveredBy(${JSON.stringify(main)})`, true).catch(() => ({})) ?? {} : {};
     const order = [...boxes.filter(b => !covers[b.id]), ...boxes.filter(b => covers[b.id])], uncovered = order.length - Object.keys(covers).length;
@@ -1264,6 +1445,8 @@ export class Mirror2 {
       // The cover's still that the viewer shows (now or before) must itself be proven opaque: a moving cover proven on one frame
       // and captured on the next can be transparent there.
       if (covers[b.id] && stream.opaqueStills.has(covers[b.id])) continue;
+      // An unloaded <video poster> without native controls paints only its poster, which the viewer already renders from record.res.
+      if (b.posterOnly && !stream.realStills.has(b.id)) continue;
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, share = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
       const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing
@@ -1277,6 +1460,9 @@ export class Mirror2 {
       else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
     }
     if (!shots.length) return out;
+    // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
+    // capture the crop on the immediately following credit once the page copy is already painted.
+    if (reset && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
@@ -1329,11 +1515,17 @@ export class Mirror2 {
     const world = cached && cached.connection === this.host.browser.connection && cached.connection.isOpen() && cached.frame?.loaderId === tab.document_id
       ? cached : await this.world(tab, stream);
     const assertEpoch = () => { if (this.service.require(input.subscription_id, scope, generation) !== stream || stream.policy !== this.host.protection || stream.document_id !== tab.document_id || stream.fallback) throw new Error('MP-11: stale mirror protection policy or admitted input'); };
-    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id); assertEpoch(); const value = await this.evaluate(world, expression); assertEpoch(); return value; };
+    const assertDoc = async () => {
+      const live = this.host.browser.documentIdsByTarget?.get(tab.target_id);
+      if (live === tab.document_id) return;
+      if (live) throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
+      await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
+    };
+    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression); assertEpoch(); return value; };
     const m = world.ref;
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
-    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id); const value = await this.evaluate(entry.child, expression); assertEpoch(); return value; };
+    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression); assertEpoch(); return value; };
     // A nested frame's owner lives in its host frame's world: the chain runs from the page's own child to the entry.
     const hosts = entry => { const chain = []; for (let at = entry; at;) { chain.unshift(at); if (!at.hostSlot) break; at = stream.frameSlots.get(at.hostSlot); if (!at) throw new Error('MP-11: changed mirror input target'); } return chain; };
     const onHost = (entry, expression) => entry.hostSlot ? inFrame(stream.frameSlots.get(entry.hostSlot), expression) : call(expression);
@@ -1404,28 +1596,30 @@ export class Mirror2 {
           at = await pointAt();
         }
       }
+      const pt = { x: at.x, y: at.y };
+      const visible = !entry && at.visible === true;
       let checked = false;
       // MP-11: re-validated after focus emulation, immediately before the first
       // physical event; release stays paired even if the page reacts.
       const guard = async () => {
         assertEpoch(); assertNotCancelled(signal); if (checked) return;
-        if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : at)},${JSON.stringify(ownerOf(level))})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))})`); }
-        else await call(`${m}.hitCheck(${JSON.stringify(at)},${JSON.stringify(action.node_id)})`);
+        if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : pt)},${JSON.stringify(ownerOf(level))})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))})`); }
+        else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`);
         checked = true;
       };
       // B4: Chrome's own menu would open in the kernel's window, where no viewer shows it: a one-shot listener in the
       // target document's window (its frame's world for a mirrored frame) cancels the contextmenu the right click fires,
       // after the page's own listeners saw it.
-      if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...at, button: 'right' }, guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
-      if (action.kind === 'click') return { input: { kind: 'click', ...at }, guard };
+      if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...pt, button: 'right' }, fenced: true, ...(visible ? { visible: true } : {}), guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
+      if (action.kind === 'click') return { input: { kind: 'click', ...pt }, fenced: true, ...(visible ? { visible: true } : {}), guard };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...at, delta_x: action.delta_x, delta_y: action.delta_y }, guard };
+      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
       const entry = frameOf(action.node_id);
       return { perform: async () => {
-        stream.movedAt = Date.now();
+        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
         if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
         else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
       } };

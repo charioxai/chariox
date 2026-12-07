@@ -83,10 +83,12 @@ impl KernelRuntimeState {
         let credentials = self
             .resolve_provider_account_credentials_for_run_with_vault(&provider_run, OPERATION)
             .await?;
+        let spawn_gate = self.owned.provider_store.spawn_gate();
         tokio::task::spawn_blocking(move || {
             crate::provider::run_room_commands_on_fresh_claude(
                 &provider_run,
                 &credentials,
+                &spawn_gate,
                 &visible_user_prompt,
                 &hidden_system_context,
                 timeout,

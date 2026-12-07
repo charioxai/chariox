@@ -1182,14 +1182,8 @@ fn linux_docker_slice_support_refresh_includes_runtime_dependencies() {
         "start-providers.sh",
         "slice-screen.sh",
         "tint2rc",
-        "browser-app-restore.mjs",
-        "browser-app-drafts.mjs",
-        "browser-app-input-callers.mjs",
-        "browser-app-view-actions.mjs",
-        "browser-app-confirmation-views.mjs",
         "browser-cdp.mjs",
         "browser-controller-actions.mjs",
-        "browser-controller-apps.mjs",
         "browser-controller-capture.mjs",
         "browser-controller-bar.mjs",
         "browser-focus-world.mjs",
@@ -1600,8 +1594,13 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-wasm-worker /chariox-app-wasm-worker",
+            "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-node-worker /chariox-app-node-worker",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt",
         ],
-        "the release artifact stage must export only the five signed runtime binaries and the CLI (#1611)"
+        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg libraries with their license and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
     assert!(script.contains("because its worker image is stale"));
@@ -1828,6 +1827,9 @@ elif args and args[0] == 'inspect' and not any(flag in args for flag in ['-f','-
                  'FinishedAt':'2026-09-30T00:02:00Z'}}]))
 elif args and args[0] == 'exec' and any('profileProcessCount' in arg for arg in args):
     print(json.dumps({'disposition':'clear','profileProcessCount':0}))
+elif args and args[0] == 'exec' and args[-2:] == ['id','-u']:
+    # The slice user's id, read before its cgroup is handed to it.
+    print('1001')
 elif args == ['system','dial-stdio']:
     # Docker keeps its HTTP input open while waiting for the reply.
     while True:

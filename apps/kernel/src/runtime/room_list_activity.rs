@@ -125,7 +125,11 @@ pub(crate) fn room_list_session_activity_summary(
         .filter(|agent| agent.remote_execution().is_some())
         .filter_map(home_proxy_extension_activity);
     RoomListSessionActivitySummary {
-        pending_interaction_count: session.active_interactions().len(),
+        pending_interaction_count: session
+            .active_interactions()
+            .iter()
+            .filter(|interaction| interaction.is_card())
+            .count(),
         agent_count: session
             .agents()
             .iter()
@@ -365,6 +369,36 @@ mod tests {
         assert_eq!(summary.pending_interaction_count, 1);
         assert_eq!(summary.active_prompt_count, 0);
         assert_eq!(summary.working_agent_count, 0);
+    }
+
+    #[test]
+    fn room_list_activity_excludes_pane_status_and_hidden_interactions() {
+        let mut session = session_with_agents(vec![agent("agent-1", AgentState::Idle, false)]);
+        session.add_interaction_fixture(
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "agent-deadline-ended-agent-1-1",
+                "agent-deadline-ended-agent-1-1",
+                "Agent time limit ended",
+                "agent-1's time limit ended.",
+                vec![],
+            )
+            .with_pane_status()
+            .with_related_agent_id("agent-1".to_string()),
+        );
+        session.add_interaction_fixture(
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "usage-limit-agent-1-1",
+                "usage-limit-agent-1-1",
+                "Usage limit reached",
+                "Paused until reset.",
+                vec![],
+            )
+            .hidden()
+            .with_related_agent_id("agent-1".to_string()),
+        );
+        let summary =
+            room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
+        assert_eq!(summary.pending_interaction_count, 0);
     }
     #[test]
     fn agent_activity_ignores_legacy_working_processing_state() {

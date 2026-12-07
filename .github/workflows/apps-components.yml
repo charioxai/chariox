@@ -6,9 +6,11 @@ on:
       - main
     paths:
       - 'packages/aegs-sdk/**'
+      - 'packages/app-node-worker/**'
       - 'packages/app-package/**'
       - 'packages/app-runtime/**'
       - 'packages/app-sdk/**'
+      - 'packages/app-sdk-js/**'
       - 'packages/app-wasm-worker/**'
       - 'packages/app-wit/**'
       - 'packages/event-protocol/**'
@@ -38,9 +40,11 @@ on:
   pull_request:
     paths:
       - 'packages/aegs-sdk/**'
+      - 'packages/app-node-worker/**'
       - 'packages/app-package/**'
       - 'packages/app-runtime/**'
       - 'packages/app-sdk/**'
+      - 'packages/app-sdk-js/**'
       - 'packages/app-wasm-worker/**'
       - 'packages/app-wit/**'
       - 'packages/event-protocol/**'
@@ -104,15 +108,17 @@ jobs:
         with:
           node-version: '24.20.0'
       - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Test package, persistence and Rust/Node wire contract
+      - name: Test package, persistence, Node worker containment and Rust/Node wire contract
         if: matrix.check == 'components'
-        run: cargo test --locked -p chariox-app-package -p chariox-app-runtime -- --test-threads=1
+        run: cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
       - name: Test actual native SDK fixture through the worker peer
         if: matrix.check == 'components'
         run: cargo test --locked -p chariox-app-runtime --features test-fixtures --test worker_sdk_fixture -- --test-threads=1
-      - name: Test Node SDK
+      - name: Test Node SDK and v2 JS SDK
         if: matrix.check == 'components'
-        run: node --test --test-concurrency=1 packages/app-sdk/test/*.test.js
+        run: |
+          node --test --test-concurrency=1 packages/app-sdk/test/*.test.js
+          node --test --test-concurrency=1 packages/app-sdk-js/test/*.test.mjs
       - name: Test pinned Fetch clients through the broker adapter
         if: matrix.check == 'components'
         run: node scripts/test-app-fetch-clients.mjs

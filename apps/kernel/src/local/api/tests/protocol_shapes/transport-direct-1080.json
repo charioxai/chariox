@@ -1,0 +1,77 @@
+{
+  "protocol_version": 1024,
+  "relay_peer_protocol_version": 461,
+  "local_terminal_connect": [
+    {
+      "local_terminal_connect": {}
+    },
+    {
+      "local_terminal_connect": {
+        "offer": "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      }
+    }
+  ],
+  "peer_requests": [
+    {
+      "kind": "peer_direct_connect",
+      "offer": "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+    },
+    {
+      "kind": "peer_direct_renew",
+      "grant": "grant-token-1",
+      "sequence": 1
+    }
+  ],
+  "peer_responses": [
+    {
+      "kind": "peer_direct_connect_issued",
+      "answer": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+      "grant": "grant-token-1",
+      "kernel_id": "kernel-worker-1",
+      "endpoint_epoch": "epoch-1",
+      "expires_at_ms": 1700000030000,
+      "expires_in_ms": 30000
+    },
+    {
+      "kind": "peer_direct_lease_renewed",
+      "next_sequence": 2,
+      "expires_at_ms": 1700000060000,
+      "expires_in_ms": 30000
+    }
+  ],
+  "relay_envelopes": [
+    {
+      "kind": "daemon_ice_servers",
+      "ice_servers": [
+        {
+          "urls": [
+            "stun::3478",
+            "turn::3478?transport=udp"
+          ],
+          "username": "1700000300:realm-1:daemon-1:nonce",
+          "credential": "cred-1",
+          "expires_at_ms": 1700000300000
+        }
+      ]
+    },
+    {
+      "kind": "client_connected",
+      "target": {
+        "daemon_id": "daemon-1",
+        "daemon_alias": null
+      },
+      "daemon_public_key": "pk-1",
+      "ice_servers": [
+        {
+          "urls": [
+            "stun::3478",
+            "turn::3478?transport=udp"
+          ],
+          "username": "1700000300:realm-1:client-1:nonce",
+          "credential": "cred-2",
+          "expires_at_ms": 1700000300000
+        }
+      ]
+    }
+  ]
+}

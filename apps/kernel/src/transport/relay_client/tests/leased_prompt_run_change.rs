@@ -141,7 +141,7 @@ async fn home_does_not_settle_a_completion_the_worker_refuses_for_a_run_change_a
                                 },
                             })
                         }
-                        RelayPeerRequest::GetLeasedPromptReceipt {
+                        RelayPeerRequest::ReconcileLeasedPromptReceipt {
                             home_prompt_id: asked,
                             ..
                         } => {

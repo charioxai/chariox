@@ -71,7 +71,11 @@ fn event(
         None,
     );
     session.mirror_agent_prompt_state(&intent.agent_id, Some(prompt), Default::default());
-    DurablePromptStateEventPayload::capture(&session, &intent.agent_id)
+    DurablePromptStateEventPayload::capture(
+        &session,
+        &intent.agent_id,
+        &crate::runtime::prompt_state::PromptStateOwner::default(),
+    )
 }
 fn append(
     store: &DurableKernelStateStore,

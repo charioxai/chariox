@@ -50,5 +50,10 @@ pub(crate) fn resolve_spawn_account(
         reason: crate::error::ProviderProfileRefusal::Unavailable,
         provider: family.to_string(),
         account_name: reference.to_string(),
+        requester: Some(crate::error::provider_profile_refusal::spawn_requester(
+            request.alias.as_deref(),
+            family,
+            Some(reference),
+        )),
     })
 }

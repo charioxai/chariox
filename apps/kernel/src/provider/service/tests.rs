@@ -943,14 +943,25 @@ fn abort_interrupts_fresh_metadata_utility_before_its_deadline() {
 
 #[test]
 fn a_stop_after_submission_ends_that_fresh_utility_child_and_leaves_the_run_usable() {
+    use std::io::Read as _;
     use std::time::{Duration, Instant};
-    let root = std::env::temp_dir().join(format!("utility-stop-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&root).unwrap();
-    let marker = root.join("utility-pid");
+    // Report the utility child's PID over a loopback socket instead of polling a
+    // non-atomically written file, so Stop never races an empty marker read.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ready_port = listener.local_addr().unwrap().port();
+    let (pid_tx, pid_rx) = std::sync::mpsc::sync_channel::<u32>(1);
+    let ready_reader = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            if let Ok(pid) = buf.trim().parse::<u32>() {
+                let _ = pid_tx.send(pid);
+            }
+        }
+    });
     let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
     let program = format!(
-        "import sys,time,pathlib,json,os\nfor line in sys.stdin:\n pathlib.Path({:?}).write_text(str(os.getpid()))\n time.sleep(1 if 'again' in line else 30)\n print(json.dumps({{'type':'assistant','message':{{'content':[{{'type':'text','text':'brief'}}]}}}}),flush=True)\n print(json.dumps({{'type':'result','subtype':'success','user_message_uuids':[json.loads(line)['uuid']]}}),flush=True)",
-        marker.to_string_lossy(),
+        "import sys,time,socket,json,os\nfor line in sys.stdin:\n if 'again' not in line:\n  with socket.create_connection(('127.0.0.1', {ready_port})) as s:\n   s.sendall((str(os.getpid()) + '\\n').encode())\n  time.sleep(30)\n print(json.dumps({{'type':'assistant','message':{{'content':[{{'type':'text','text':'brief'}}]}}}}),flush=True)\n print(json.dumps({{'type':'result','subtype':'success','user_message_uuids':[json.loads(line)['uuid']]}}),flush=True)",
     );
     let mut run = RuntimeProviderRun::new(
         "utility-stop",
@@ -991,12 +1002,10 @@ fn a_stop_after_submission_ends_that_fresh_utility_child_and_leaves_the_run_usab
         })
     };
     let worker = utility("brief", Some(stop.clone()));
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let pid: u32 = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
-    std::fs::remove_file(&marker).unwrap();
+    let pid = pid_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("utility child never reported its pid");
+    ready_reader.join().unwrap();
     let stopped = Instant::now();
     stop.stop();
     let result = worker.join().unwrap();
@@ -1009,7 +1018,6 @@ fn a_stop_after_submission_ends_that_fresh_utility_child_and_leaves_the_run_usab
     // The borrowed run was not aborted: its next utility runs to an answer.
     let next = utility("again", None).join().unwrap();
     drop(store);
-    std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(next.unwrap(), "brief");
 }
 
@@ -1177,5 +1185,113 @@ for line in sys.stdin:
     assert_eq!(
         result.unwrap().lines().last(),
         Some("PUBLISHED https://github.com/me/project")
+    );
+}
+
+/// A launch accepted before the stop initializes its binding later, on its own
+/// task: the stop's run retirement never owns that child.
+#[test]
+fn an_accepted_structured_launch_starts_no_child_once_the_kernel_stops() {
+    let root = crate::test_support::TestWorktree::new("structured-launch-after-stop");
+    let marker = root.path().join("child-started");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let run = RuntimeProviderRun::new(
+        "accepted-before-stop",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "accepted-before-stop".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                "touch \"$0\"; exec cat".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+
+    store.stop_launches_for_shutdown();
+    let binding = store.initialize_runtime_binding_with_credentials(
+        &run,
+        &crate::provider::ProviderCredentialEnvironment::default(),
+    );
+
+    let started = marker.exists();
+    // Dropping a binding that got through retires (ends) the child it started.
+    let refused = match binding {
+        Ok(binding) => {
+            drop(binding);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    assert!(
+        !started,
+        "a structured child started after the kernel began to stop"
+    );
+    let refused = refused.expect("the binding must be refused once the kernel stops");
+    assert!(refused.contains("the kernel is stopping"), "{refused}");
+}
+
+/// The stop begins while an admitted launch is still on its way to the spawn
+/// (resource and pipe setup): the spawn itself is refused, not only the binding.
+#[test]
+fn a_structured_spawn_paused_past_its_admission_starts_no_child_once_the_stop_begins() {
+    let root = crate::test_support::TestWorktree::new("structured-spawn-paused-past-admission");
+    let marker = root.path().join("child-started");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let run = RuntimeProviderRun::new(
+        "paused-past-admission",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "paused-past-admission".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                "touch \"$0\"; exec cat".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+    let (entered, release) = store.spawn_gate().pause_next_start_for_test();
+    let launching = store.clone();
+    let launch = std::thread::spawn(move || {
+        launching
+            .initialize_runtime_binding_with_credentials(
+                &run,
+                &crate::provider::ProviderCredentialEnvironment::default(),
+            )
+            // A binding that got through retires (ends) its child when dropped here.
+            .map(|binding| binding.is_some())
+            .map_err(|error| error.to_string())
+    });
+    entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the admitted launch reaches its spawn");
+
+    store.stop_launches_for_shutdown();
+    release.send(()).unwrap();
+    let result = launch.join().unwrap();
+
+    let refused = result.expect_err("the spawn must be refused once the stop began");
+    assert!(refused.contains("the kernel is stopping"), "{refused}");
+    assert!(
+        !marker.exists(),
+        "a structured child started after the stop began"
     );
 }

@@ -67,6 +67,159 @@ impl KernelRuntimeOwnedState {
                     && self.blocked_task_is_open(task).unwrap_or(false)
             }))
     }
+
+    /// The task of `agent_id` that waits on the agent's own question card: the person, or the
+    /// agent the card is passed to, answers it.
+    fn open_question_task(
+        &self,
+        room: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        for task in self
+            .durable_state_store
+            .agent_unfinished_tasks(room, Some(agent_id))?
+            .into_iter()
+            .rev()
+        {
+            if task.owner_action == Some(TaskOwnerAction::Question)
+                && self.blocked_task_is_open(&task)?
+            {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// The answer route `caller` may run for `agent`'s open question, decided by the same checks
+    /// the answer itself meets: the card's holder, then the owner-card authorization.
+    fn question_answerer(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        question: &AgentTaskExecution,
+        caller_agent_id: Option<&str>,
+    ) -> Result<QuestionAnswerer, DaemonError> {
+        let card = super::agent_task_owner_interactions::question_card_id(question);
+        let target = self.session_store.get_session(agent.session_id())?;
+        let Some(interaction) = target
+            .active_interactions()
+            .iter()
+            .find(|interaction| interaction.id() == card)
+            .cloned()
+        else {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        };
+        // A card restored without its reply channel is not answerable until it is raised again.
+        let answerable = self
+            .pending_interactions
+            .write()
+            .get(&card)
+            .is_some_and(|pending| {
+                pending.belongs_to(&self.session_store)
+                    && pending
+                        .responder
+                        .lock()
+                        .expect("interaction responder")
+                        .as_ref()
+                        .is_some_and(|sender| !sender.is_closed())
+            });
+        if !answerable {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        }
+        let Some(caller_id) = caller_agent_id else {
+            return Ok(QuestionAnswerer::Person);
+        };
+        let caller = self.agent_store.get_agent(caller_id)?;
+        let source = self.session_store.get_session(caller.session_id())?;
+        let rooms = self.session_store.read();
+        let pending = self.pending_interactions.write();
+        let Some(pending) = pending.get(&card) else {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        };
+        // The answer rechecks the holder's current authority, so the short route needs both.
+        if pending.holder == super::DecisionHolder::Agent(caller_id.to_owned())
+            && self.holder_may_answer(&rooms, pending, &interaction, caller_id)
+        {
+            return Ok(QuestionAnswerer::Holder);
+        }
+        Ok(
+            match self.authorize_owner_card(
+                &rooms,
+                &source,
+                &caller,
+                &target,
+                pending,
+                &interaction,
+            ) {
+                Ok(()) => QuestionAnswerer::RoomAgent,
+                Err(_) => QuestionAnswerer::PersonOnly,
+            },
+        )
+    }
+}
+
+/// Who asks `agent resume` of an agent waiting on its question, and so which route answers it.
+#[derive(Clone, Copy)]
+enum QuestionAnswerer {
+    Person,
+    /// The agent that holds the card answers it in its own Room.
+    Holder,
+    /// Another agent the card-answer authorization admits answers through owner room reach.
+    RoomAgent,
+    /// An agent the card-answer authorization refuses: only the person answers this card.
+    PersonOnly,
+    /// The card is not open yet (its projection is deferred, e.g. while the person controls the
+    /// computer): there is nothing to answer until it opens.
+    NotOpenYet,
+}
+
+/// A question is answered, not resumed: the refusal names the card and the commands that answer
+/// or stop it, the ones the caller may run.
+fn question_refusal(
+    agent: &crate::agent::AgentInstance,
+    task: &AgentTaskExecution,
+    answerer: QuestionAnswerer,
+) -> String {
+    let name = agent.alias().unwrap_or(agent.agent_ref());
+    let question = crate::terminal::public_task_failure_reason(&task.reason);
+    let card = super::agent_task_owner_interactions::question_card_id(task);
+    let room = agent.session_id();
+    let routes = match answerer {
+        QuestionAnswerer::Person => format!(
+            "Answer the card in the Room or run \
+             `chariox interaction answer {card} reply --reply \"<text>\"`. To end its task \
+             instead, answer `stop`: `chariox interaction answer {card} stop`."
+        ),
+        QuestionAnswerer::Holder => format!(
+            "You hold the card: answer it with `agent answer {card} <text>`. To end its task \
+             instead: `agent answer {card} stop`."
+        ),
+        QuestionAnswerer::RoomAgent => format!(
+            "You do not hold the card: read it with `room cards {room}` and answer it with \
+             `agent answer {card} <text> --room {room}`. To end its task instead: \
+             `agent answer {card} stop --room {room}`."
+        ),
+        QuestionAnswerer::PersonOnly => {
+            "You may not answer this card: the person, or the agent that holds it, answers it in \
+             the Room."
+                .to_string()
+        }
+        QuestionAnswerer::NotOpenYet => format!(
+            "Its card is not open yet (for example while the person controls the computer); it \
+             opens in Room {room} and is answered there. Run this command again then for how to \
+             answer it."
+        ),
+    };
+    // A card that is not answerable yet is not named: no command can reach it.
+    let card = match answerer {
+        QuestionAnswerer::NotOpenYet => String::new(),
+        _ => format!(" (card {card})"),
+    };
+    format!(
+        "{name} is not blocked: it waits for the answer to its question \"{question}\"{card}. \
+         {routes}"
+    )
 }
 
 impl KernelRuntimeState {
@@ -137,6 +290,10 @@ impl KernelRuntimeState {
             }
         };
         let Some(task) = owned.blocked_task_for_command(agent.session_id(), agent.id())? else {
+            if let Some(question) = owned.open_question_task(agent.session_id(), agent.id())? {
+                let answerer = owned.question_answerer(agent, &question, caller_agent_id)?;
+                return Err(refused(question_refusal(agent, &question, answerer)));
+            }
             return Err(refused(
                 "this agent is not waiting for a resume and is not stopped by a usage limit",
             ));

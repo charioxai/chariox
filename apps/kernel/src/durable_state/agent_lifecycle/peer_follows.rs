@@ -57,11 +57,34 @@ pub(super) fn held_by(
 
 pub(super) fn initialize(db: &Connection) -> Result<(), DaemonError> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL);
+        "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL,creator INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS peer_agent_followers_target ON peer_agent_followers(target_room,target_agent);
-        CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL);",
+        CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);",
     )
-    .map_err(sql)
+    .map_err(sql)?;
+    // Tables made before outcomes carried the followed agent's answer to its creator.
+    add_column(db, "peer_agent_outbox", "public_answer", "TEXT")?;
+    add_column(
+        db,
+        "peer_agent_followers",
+        "creator",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
+
+fn add_column(db: &Connection, table: &str, column: &str, kind: &str) -> Result<(), DaemonError> {
+    let has: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if !has {
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+            .map_err(sql)?;
+    }
+    Ok(())
 }
 
 /// One outcome owed to a follower on another kernel.
@@ -75,6 +98,7 @@ pub(crate) struct PeerOutboxRow {
     pub target_agent: String,
     pub occurrence_id: String,
     pub event: crate::transport::relay_peer_agents::PeerEventKind,
+    pub public_answer: Option<serde_json::Value>,
     pub attempts: u32,
 }
 
@@ -93,6 +117,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             room,
             agent,
             generation,
+            creator,
         } => {
             let stored: Option<(String, u64)> = tx
                 .query_row(
@@ -112,9 +137,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 _ => {}
             }
+            // A spawn's follow stays its creator's when the follower subscribes the same peer
+            // again; moved to another agent, it is the follow the new request asks for.
             tx.execute(
-                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1",
-                params![subscription, kernel, owner, room, agent, sql_integer(generation)?],
+                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1,?7) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1,creator=CASE WHEN target_room=excluded.target_room AND target_agent=excluded.target_agent THEN MAX(creator,excluded.creator) ELSE excluded.creator END",
+                params![subscription, kernel, owner, room, agent, sql_integer(generation)?, creator],
             )
             .map_err(sql)?;
             Ok(Outcome::PeerFollowed(PeerFollowed { generation }))
@@ -140,6 +167,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     &follower,
                     &occurrence,
                     crate::transport::relay_peer_agents::PeerEventKind::SourceLost,
+                    None,
                     now,
                 )?;
                 tx.execute(
@@ -176,13 +204,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
 }
 
 /// A followed agent's turn ended: one outcome per live follower. The follow goes on; only the
-/// loss of the agent or the follower's unfollow ends it.
+/// loss of the agent or the follower's unfollow ends it. The answer goes only to the kernels
+/// whose agent created this one: every outcome owed to such a kernel carries it, so the first of
+/// them to arrive there records the same end as the creator's own.
 pub(super) fn turn_ended(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     occurrence: &str,
     success: bool,
+    public_answer: Option<&serde_json::Value>,
     now: u64,
 ) -> Result<(), DaemonError> {
     if !occurrence.starts_with("task-terminal-") {
@@ -193,10 +224,29 @@ pub(super) fn turn_ended(
     } else {
         crate::transport::relay_peer_agents::PeerEventKind::TurnFailed
     };
+    let creators = creator_kernels(tx, room, agent)?;
     for follower in live_followers(tx, room, agent)? {
-        owe(tx, &follower, occurrence, event, now)?;
+        let answer = public_answer.filter(|_| creators.contains(&follower.kernel));
+        owe(tx, &follower, occurrence, event, answer, now)?;
     }
     Ok(())
+}
+
+/// The kernels that follow `agent` of `room` through the spawn that created it there.
+fn creator_kernels(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+) -> Result<std::collections::BTreeSet<String>, DaemonError> {
+    let mut q = tx
+        .prepare("SELECT DISTINCT subscriber_kernel_id FROM peer_agent_followers WHERE target_room=?1 AND target_agent=?2 AND live=1 AND creator=1")
+        .map_err(sql)?;
+    let kernels = q
+        .query_map(params![room, agent], |r| r.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    Ok(kernels)
 }
 
 struct Follower {
@@ -236,6 +286,7 @@ fn owe(
     follower: &Follower,
     occurrence: &str,
     event: crate::transport::relay_peer_agents::PeerEventKind,
+    public_answer: Option<&serde_json::Value>,
     now: u64,
 ) -> Result<(), DaemonError> {
     let event = serde_json::to_value(event)
@@ -243,7 +294,7 @@ fn owe(
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| error("peer event kind"))?;
     tx.execute(
-        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10) ON CONFLICT(delivery_id) DO NOTHING",
+        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11) ON CONFLICT(delivery_id) DO NOTHING",
         params![
             format!("{}:{occurrence}", follower.subscription),
             follower.subscription,
@@ -255,6 +306,7 @@ fn owe(
             event,
             sql_integer(now)?,
             sql_integer(now.saturating_add(OUTBOX_TTL_MS))?,
+            public_answer.map(encode).transpose()?,
         ],
     )
     .map_err(sql)?;
@@ -275,7 +327,7 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<PeerOutboxRow>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.peer_outbox")?;
         let mut q = db
-            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 AND expires_at_ms>?2 ORDER BY sequence LIMIT 256")
+            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 AND expires_at_ms>?2 ORDER BY sequence LIMIT 256")
             .map_err(sql)?;
         let rows = q
             .query_map(params![sql_integer(due_by)?, sql_integer(now)?], |r| {
@@ -289,18 +341,21 @@ impl DurableKernelStateStore {
                         target_agent: r.get(5)?,
                         occurrence_id: r.get(6)?,
                         event: crate::transport::relay_peer_agents::PeerEventKind::TurnEnded,
+                        public_answer: None,
                         attempts: r.get::<_, i64>(8)?.try_into().unwrap_or(u32::MAX),
                     },
                     r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(sql)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql)?;
         rows.into_iter()
-            .map(|(mut row, event)| {
+            .map(|(mut row, event, public_answer)| {
                 row.event = serde_json::from_value(serde_json::Value::String(event))
                     .map_err(|_| error("corrupt peer outcome event"))?;
+                row.public_answer = public_answer.map(|v| decode(&v)).transpose()?;
                 Ok(row)
             })
             .collect()
@@ -373,6 +428,26 @@ impl DurableKernelStateStore {
         .optional()
         .map(|found| found.is_some())
         .map_err(sql)
+    }
+
+    /// The public answer recorded with `occurrence` of `source` in `room`.
+    #[cfg(test)]
+    pub(crate) fn agent_source_occurrence_answer(
+        &self,
+        room: &str,
+        source: &str,
+        occurrence: &str,
+    ) -> Result<Option<serde_json::Value>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.source_occurrences")?;
+        let answer: Option<Option<String>> = db
+            .query_row(
+                "SELECT public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                params![room, source, occurrence],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        answer.flatten().map(|v| decode(&v)).transpose()
     }
 
     /// The newest source occurrence so far: a follow that starts now hears only of later ones.

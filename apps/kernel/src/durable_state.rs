@@ -63,7 +63,9 @@ pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
 mod owner_view;
+pub(crate) mod person_doc;
 mod person_inbox;
+pub(crate) mod remote_prompt_settlements;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS,
@@ -77,6 +79,7 @@ mod event_reader;
 mod owner;
 pub(crate) mod owner_handoff;
 mod retired_sessions;
+pub(crate) use retired_sessions::PROJECT_ARCHIVE_END_REASON;
 pub(crate) mod room_environment;
 pub(crate) mod room_setup;
 pub(crate) mod skill_reset;
@@ -111,6 +114,7 @@ pub struct DurableKernelStateStore {
     writer: Arc<DurableStateWriter>,
     workflow_runtime_transition_lock: Arc<Mutex<()>>,
     app_wake_changed: Arc<tokio::sync::Notify>,
+    agent_lifecycle_committed: Arc<tokio::sync::Notify>,
     appended_events: tokio::sync::broadcast::Sender<DurableStateEvent>,
     _owner: Option<Arc<owner::OwnerLease>>,
     workflow_history_authority: workflow_invocation_provenance::WorkflowHistoryAuthority,
@@ -256,6 +260,7 @@ enum DurableWriterRequest {
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
+    PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
     AppFileGrant(Box<app_file_grants::FileGrantRequest>),
     AppFileExport(Box<app_file_exports::FileExportRequest>),
@@ -593,6 +598,10 @@ impl DurableKernelStateStore {
             operation: "durable_state.person_inbox",
             message: error.to_string(),
         })?;
+        person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.person_doc",
+            message: error.to_string(),
+        })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
             DaemonError::LocalTransport {
                 operation: "durable_state.event_connection_imports",
@@ -639,6 +648,12 @@ impl DurableKernelStateStore {
             operation: "durable_state.steered_prompts",
             message: error.to_string(),
         })?;
+        remote_prompt_settlements::initialize(&connection).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.remote_prompt_settlements",
+                message: error.to_string(),
+            }
+        })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
             message: error.to_string(),
@@ -667,6 +682,7 @@ impl DurableKernelStateStore {
             writer: Arc::new(writer),
             workflow_runtime_transition_lock: Arc::new(Mutex::new(())),
             app_wake_changed: Arc::new(tokio::sync::Notify::new()),
+            agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),
             appended_events: tokio::sync::broadcast::channel(APPENDED_EVENT_BACKLOG).0,
             _owner: None,
             workflow_history_authority: Default::default(),
@@ -1912,6 +1928,10 @@ fn run_durable_writer_with(
                 app_owner_enrollment::execute(&mut connection, *request);
                 continue;
             }
+            DurableWriterRequest::PersonDoc(request) => {
+                person_doc::execute(&mut connection, *request);
+                continue;
+            }
             DurableWriterRequest::AppValidation(request) => {
                 app_validations::execute(&mut connection, *request);
                 continue;
@@ -2178,9 +2198,20 @@ fn commit_durable_write_batch(
                             &prompt_state,
                         )?;
                         trigger_resends::record_prompt_state_in(&transaction, &prompt_state)?;
+                        remote_prompt_settlements::record_prompt_state_in(
+                            &transaction,
+                            &prompt_state,
+                        )?;
                         app_event_maintenance::agent::record_prompt_state_in(
                             &transaction,
                             &prompt_state,
+                        )?;
+                    }
+                    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
+                        remote_prompt_settlements::finish_in(
+                            &transaction,
+                            subject_id.as_deref(),
+                            payload_json,
                         )?;
                     }
                     if kind == steered_prompts::EVENT_KIND {

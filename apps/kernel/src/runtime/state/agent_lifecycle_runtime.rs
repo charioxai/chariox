@@ -195,7 +195,7 @@ impl KernelRuntimeOwnedState {
             if !cancellations.is_empty() {
                 let notices = serde_json::to_string(&cancellations)
                     .map_err(|_| ledger::error("task cancellation context encoding failed"))?;
-                context.push_str(&format!("\n<chariox-owner-cancellations>The work below was cancelled. Keep it cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
+                context.push_str(&format!("\n<chariox-owner-cancellations>The work and waits below were cancelled. Keep that work cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
             }
             if let Some(queued) = self.queued_messages_notice(room, agent)? {
                 context.push('\n');
@@ -429,6 +429,29 @@ impl KernelRuntimeOwnedState {
             )),
         }
     }
+    /// The agent ended this loader turn because the kernel promised to refresh its tools and
+    /// continue the request: the turn's task names that continuation from here on. `None` when
+    /// the turn was promised none.
+    pub(super) fn bind_owed_catalog_continuation(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        let owed = self
+            .pending_mcp_continuations
+            .write()
+            .get(agent)
+            .is_some_and(|pending| {
+                pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
+            });
+        if !owed {
+            return Ok(None);
+        }
+        self.prepare_catalog_continuation(room, agent, prompt, run)
+            .map(Some)
+    }
     pub(super) fn settle_agent_task_answered_by(
         &self,
         room: &str,
@@ -455,17 +478,10 @@ impl KernelRuntimeOwnedState {
             }
         }
         if !cancelled {
-            let catalog_handoff = self
-                .pending_mcp_continuations
-                .write()
-                .get(agent)
-                .is_some_and(|pending| {
-                    pending.session_id == room
-                        && pending.source_prompt_id.as_deref() == Some(prompt.id())
-                });
-            if catalog_handoff {
+            if let Some(task) =
+                self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+            {
                 let next_prompt = format!("task-catalog:{}", prompt.id());
-                let task = self.prepare_catalog_continuation(room, agent, prompt.id(), run)?;
                 if task.state == ExecutionState::Blocked
                     || (task.state == ExecutionState::Working
                         && task.pending_prompt_id.as_ref() == Some(&next_prompt))
@@ -744,6 +760,12 @@ impl KernelRuntimeState {
                 target.id(),
                 &error.to_string(),
             )?;
+            self.record_sub_agent_prompt_admission_failure(
+                target_room,
+                target.id(),
+                &format!("message-{occurrence}"),
+                &error,
+            );
             return Err(error);
         }
         let mut event = ledger::occurrence(
@@ -1239,6 +1261,10 @@ impl KernelRuntimeState {
                 .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
+        let publishes_own = !correction
+            && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
+            && !resources_unsettled;
+        let mut turn_ended = !correction && task.state != ExecutionState::Working;
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
             if let Some(goal) = self.owned.goal_continuation_context(&task)? {
@@ -1259,43 +1285,37 @@ impl KernelRuntimeState {
                     .agent_task(&task.task_id)?
                     .map_or_else(|| task.prompt_id.clone(), |t| t.prompt_id);
                 self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {e}; reconcile before owner resume")})?;
+                // No continuation follows: the agent's turn ended here.
+                turn_ended = true;
             }
-        } else if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-            && !resources_unsettled
-        {
-            // A receipt turn can finish an older wait. Publish that exact task
-            // before this turn's child_finished lets its parent delete the agent.
-            let handled = self
-                .owned
-                .durable_state_store
-                .agent_handled_source_events_for_turn(
-                    &task.room_id,
-                    &task.agent_id,
-                    &task.prompt_id,
-                )?;
+        }
+        if turn_ended {
+            // The turn ended: every other finished task of its agent that waits on nothing
+            // publishes now, not on a later sweep (row 816). A receipt turn can finish an older
+            // wait: that exact task publishes with this turn's answer when this turn handled the
+            // wait's newest outcome, and all of them before this turn's child_finished lets its
+            // parent delete the agent.
+            // A Room deleted while this turn ended leaves nothing of its agents to publish to.
+            let session = self.owned.session_store.get_session(&task.room_id).ok();
             for retained in self
                 .owned
                 .durable_state_store
                 .agent_unpublished_done_tasks(&task.room_id, &task.agent_id)?
                 .into_iter()
-                .filter(|retained| {
-                    retained.task_id != task.task_id
-                        && retained.goal.is_none()
-                        && retained.reason == ledger::RESOLVED_WAIT_REASON
-                })
+                .filter(|retained| retained.task_id != task.task_id)
             {
-                if self.owned.agent_task_resources_unsettled(&retained)? {
-                    continue;
-                }
-                let registrations = self
-                    .owned
-                    .durable_state_store
-                    .agent_registrations(&retained.task_id)?;
-                if !registrations.iter().any(|registration| {
-                    handled
-                        .iter()
-                        .any(|event| event.reports_source(&registration.source_id))
-                }) {
+                let answered_here = publishes_own
+                    && super::agent_task_completion::resolved_by_receipts(&retained)
+                    && !self.owned.agent_task_resources_unsettled(&retained)?
+                    && self
+                        .owned
+                        .durable_state_store
+                        .agent_task_outcome_turn(&retained)?
+                        .is_some_and(|prompt| prompt == task.prompt_id);
+                if !answered_here {
+                    if let Some(session) = &session {
+                        self.publish_finished_task(&retained, session).await?;
+                    }
                     continue;
                 }
                 let answer = if task.state == ExecutionState::Done {
@@ -1306,6 +1326,8 @@ impl KernelRuntimeState {
                 self.publish_agent_task_completion(&retained, None, answer)
                     .await?;
             }
+        }
+        if publishes_own {
             self.publish_agent_task_completion(&task, failure, public_answer)
                 .await?;
             if let Some(run) = task.provider_run_id.as_deref() {
@@ -1429,6 +1451,25 @@ impl KernelRuntimeState {
             .dispatch_kernel_task_continuation(task, attachment, text, hidden_system_context)
             .await
     }
+    /// Submits again a continuation the task was admitted to (its `prompt_id`) whose prompt the
+    /// Room never recorded: the kernel stopped between the two writes.
+    pub(super) async fn dispatch_admitted_task_continuation(
+        &self,
+        task: &AgentTaskExecution,
+        attachment: &str,
+        text: String,
+        hidden_system_context: Option<String>,
+    ) -> Result<(), DaemonError> {
+        self.as_kernel()
+            .submit_kernel_task_prompt(
+                task,
+                task.prompt_id.clone(),
+                attachment,
+                text,
+                hidden_system_context,
+            )
+            .await
+    }
     /// A continuation that never starts leaves no other trace: this records what
     /// it queues behind (the agent's prompt queue, a turn still running, a
     /// deferred provider reload or MCP continuation) for diagnosing a stall.
@@ -1473,13 +1514,24 @@ impl KernelRuntimeState {
         text: String,
         hidden_system_context: Option<String>,
     ) -> Result<(), DaemonError> {
-        if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
-            return Ok(());
-        }
         let id = task
             .pending_prompt_id
             .clone()
             .ok_or_else(|| ledger::error("missing durable continuation intent"))?;
+        self.submit_kernel_task_prompt(task, id, attachment, text, hidden_system_context)
+            .await
+    }
+    async fn submit_kernel_task_prompt(
+        &self,
+        task: &AgentTaskExecution,
+        id: String,
+        attachment: &str,
+        text: String,
+        hidden_system_context: Option<String>,
+    ) -> Result<(), DaemonError> {
+        if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
+            return Ok(());
+        }
         let workflow = self.owned.agent_workflow_task_context(task)?;
         let workflow_attachment = workflow
             .as_ref()
@@ -1895,22 +1947,7 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         self.reconcile_failed_workflow_tasks(&task)?;
-        if task.state == ExecutionState::Done
-            && !self
-                .owned
-                .durable_state_store
-                .agent_task_terminal_recorded(&task)?
-            && self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &task.agent_id)
-                .is_none()
-            && !self.owned.agent_task_resources_unsettled(&task)?
-        {
-            let answer = self.owned.public_agent_task_answer(&task)?;
-            self.publish_agent_task_completion(&task, None, answer)
-                .await?;
-        }
+        self.publish_finished_task(&task, &session).await?;
         if let Some(check) = ledger::completion::evaluation(&task).filter(|e| {
             task.state == ExecutionState::Working
                 && e.result.is_none()
@@ -2054,10 +2091,38 @@ impl KernelRuntimeState {
                         .flatten(),
                 };
                 let workflow_source = if obligation.tracks_workflow_run() {
-                    self.owned.agent_workflow_source(&session, source)?
+                    self.owned.agent_workflow_run_of(&session, source)?
                 } else {
                     None
                 };
+                // Row 599: an agent that also follows this run is told its end once, by the
+                // run's notification. This receipt waits while a trigger that is on can still
+                // admit it, then arrives handled; with none, the receipt itself is the wake.
+                // Which of the two wakes the agent is one durable claim, taken by the first.
+                if let Some(run) = workflow_source.as_ref() {
+                    let in_transit = self
+                        .owned
+                        .durable_state_store
+                        .agent_run_end_notifications_in_transit(
+                            &task.room_id,
+                            &task.agent_id,
+                            run.id(),
+                        )?;
+                    if session.agent_triggers().iter().any(|trigger| {
+                        trigger.enabled()
+                            && trigger.agent_id() == task.agent_id
+                            && super::agent_trigger_notification::notification_subscription_id(
+                                trigger,
+                            )
+                            .is_some_and(|id| in_transit.iter().any(|s| s == id))
+                    }) || !self
+                        .owned
+                        .durable_state_store
+                        .claim_run_end_wake_for_receipt(&task.room_id, &task.agent_id, run.id())?
+                    {
+                        continue;
+                    }
+                }
                 let public_answer = public_answer.or_else(|| {
                     workflow_source
                         .as_ref()
@@ -2081,7 +2146,9 @@ impl KernelRuntimeState {
                     .unwrap_or_else(|| {
                         if let Some(run) = workflow_source.as_ref() {
                             format!(
-                                "source-terminal-{source}-{}",
+                                "{}{}-{}",
+                                ledger::RUN_END_OCCURRENCE,
+                                run.id(),
                                 run.completed_at_ms().unwrap_or(0)
                             )
                         } else {

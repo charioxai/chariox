@@ -248,6 +248,7 @@ impl RoomEnvironment {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_app_tab(&mut self, saved: &super::EnvironmentTab, target: &str) {
         if self.tabs.restore_app_tab(saved, target) {
             let input_ownership_changed = self.action_ledger.retain_input_targets(&self.tabs);
@@ -284,6 +285,7 @@ impl RoomEnvironment {
         self.tabs.cancel_app_recovery_focus();
     }
 
+    #[cfg(test)]
     pub(crate) fn set_app_tabs(
         &mut self,
         apps: BTreeMap<String, (String, super::model::AppPanelLayout)>,
@@ -329,6 +331,7 @@ impl RoomEnvironment {
     }
 
     /// Each App page's CSS size: the canonical viewport less its panel.
+    #[cfg(test)]
     pub(crate) fn app_page_sizes(&self) -> BTreeMap<String, (u32, u32)> {
         self.app_installations
             .iter()

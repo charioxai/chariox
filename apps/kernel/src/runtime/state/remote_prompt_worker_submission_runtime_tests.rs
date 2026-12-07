@@ -36,6 +36,30 @@ fn an_aborted_relay_socket_is_a_transient_transport_error() {
     assert!(remote_prompt_error_should_retry_transport(&aborted));
 }
 
+// Row 787 (20A7 11-29 07:11Z): the home's projection drain stopped for good on
+// Cloud's 500 and 429 while it looked up the worker's relay, so the turn stayed
+// Running after its worker finished.
+#[test]
+fn a_cloud_outage_or_rate_limit_finding_the_relay_is_transient() {
+    let cloud = |message: &str| DaemonError::LocalTransport {
+        operation: "cloud relay request",
+        message: message.into(),
+    };
+    let outage = cloud("cloud relay request failed with 500: cloud_api_code=internal_error");
+    let limited = cloud(
+        "cloud relay request failed with 429: cloud_api_code=rate_limited: Rate limit exceeded, retry in 16 seconds",
+    );
+    assert!(remote_prompt_error_should_retry_transport(&outage));
+    assert!(remote_prompt_error_should_retry_transport(&limited));
+    assert_eq!(
+        crate::transport::relay_client::cloud_retry_hint(&limited.to_string()),
+        Some(std::time::Duration::from_secs(16))
+    );
+    assert!(!remote_prompt_error_should_retry_transport(&cloud(
+        "cloud relay request failed with 403: cloud_api_code=authorization_denied: not your kernel"
+    )));
+}
+
 use std::sync::Arc;
 
 use crate::app::{DaemonApp, KernelPreparedPromptSubmission};
@@ -474,7 +498,8 @@ async fn connected_held_prompt_response_does_not_block_remote_manifest_sync() {
         submit_task
             .await
             .expect("prompt submission task should not panic")
-            .expect("prompt submission should succeed"),
+            .expect("prompt submission should succeed")
+            .expect("the prompt was relayed"),
         "provider-run-manifest-lane"
     );
 }
@@ -663,7 +688,8 @@ async fn trigger_origin_peer_submission(
         submit_task
             .await
             .expect("prompt submission task should not panic")
-            .expect("prompt submission should succeed"),
+            .expect("prompt submission should succeed")
+            .expect("the prompt was relayed"),
         "provider-run-manifest-lane"
     );
 }
@@ -848,7 +874,7 @@ impl WorkflowSubmissionFixture {
         }
     }
 
-    async fn submit(&mut self) -> Result<String, DaemonError> {
+    async fn submit(&mut self) -> Result<Option<String>, DaemonError> {
         let prompt = self.dispatch.prompt.clone();
         submit_remote_prompt_to_worker_with_binding_refresh(
             &self.runtime,
@@ -859,7 +885,7 @@ impl WorkflowSubmissionFixture {
         .await
     }
 
-    async fn submit_after_rejecting_vault_unlock(&self) -> Result<String, DaemonError> {
+    async fn submit_after_rejecting_vault_unlock(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -922,7 +948,7 @@ impl WorkflowSubmissionFixture {
         submission.await
     }
 
-    async fn submit_after_unlocking_vault(&self) -> Result<String, DaemonError> {
+    async fn submit_after_unlocking_vault(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -985,7 +1011,7 @@ impl WorkflowSubmissionFixture {
         submission.await
     }
 
-    async fn submit_after_cancelling_sign_in_card(&self) -> Result<String, DaemonError> {
+    async fn submit_after_cancelling_sign_in_card(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -1068,7 +1094,11 @@ fn classify_error(
     error: DaemonError,
     request_transport_started: bool,
 ) -> RemotePromptSubmissionOutcome {
-    classify_remote_prompt_submission_outcome(Err(error), request_transport_started)
+    classify_remote_prompt_submission_outcome(
+        Err(error),
+        super::super::agent_inbox_delivery::RelaySendBoundary::Send,
+        request_transport_started,
+    )
 }
 
 #[test]
@@ -1622,13 +1652,9 @@ async fn trigger_resend_idle_remote_admission_failure_retries_one_peer_submissio
         .prompt_state_owner
         .complete_active_prompt_only(&session, &agent_id)
         .unwrap();
-    let (active, queued) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&session, &agent_id);
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(&session_id, &agent_id, active, queued)
+        .mirror_prompt_owner_agent_state(&session_id, &agent_id)
         .unwrap();
     runtime
         .owned

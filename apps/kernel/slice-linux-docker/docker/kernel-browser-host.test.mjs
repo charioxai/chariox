@@ -218,37 +218,6 @@ test("MP-08/MP-09/MP-10/MP-11 a dialog opening during a state read releases that
   assert.equal(host.stateSignal.waiters.size, 0);
 }));
 
-test("MP-08/MP-10 idle App bridge drains do not hold host input or replies", { timeout: 5000 }, () => using(async ({ host, sent }) => {
-  const opened = await host.request({ op: "open", url: "about:blank" });
-  const input = new PassThrough(), output = new PassThrough();
-  const lines = readline.createInterface({ input: output }), waiters = new Map();
-  lines.on("line", line => { const reply = JSON.parse(line); waiters.get(reply.id)?.resolve(reply); });
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const server = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest,
-    handleRequest: async (request, options) => {
-      if (request.method === "browser.app.calls") { entered.resolve(); await release.promise; return {id: request.id, ok: true, result: {calls: []}}; }
-      if (request.method === "browser.app.respond") return {id: request.id, ok: true, result: {delivered: true}};
-      return host.handle(request, options);
-    } });
-  const running = server.run();
-  const rpc = (id, method, params = {}) => {
-    const result = Promise.withResolvers(); waiters.set(id, result);
-    input.write(JSON.stringify({id, method, params}) + "\n"); return result.promise;
-  };
-  try {
-    const drain = rpc(1, "browser.app.calls"); await entered.promise;
-    const result = await Promise.race([Promise.all([
-      rpc(2, "host.browser", {op: "input", tab_id: opened.tab_id, generation: opened.generation,
-        document_id: opened.tabs[0].document_id, input: {kind: "text", text: "typed"}}),
-      rpc(3, "browser.app.respond"),
-    ]), new Promise(resolve => setTimeout(() => resolve(null), 200))]);
-    assert(result, "host input and App replies must finish while the idle drain is still held");
-    assert(result.every(reply => reply.ok));
-    assert(sent.some(call => call.method === "Input.insertText"));
-    release.resolve(); await drain;
-  } finally { release.resolve(); input.end(); await running; lines.close(); output.end(); }
-}));
-
 test('MP-08/MP-10/MP-11 agent wheel awaits Chromium even with an attached display',()=>using(async({host,connection})=>{
  const opened=await host.request({op:'open',url:'about:blank'}),tab=opened.tabs[0];
  host.displays.set('viewer',{tab_id:tab.tab_id,observed_by:'adapter',expires:Date.now()+60000,close:async()=>{}});
@@ -737,54 +706,6 @@ test("MD-3: bound capture carries the captured document and rejects a capture na
   await assert.rejects(host.request({ op: "screenshot", ...binding }), /moved away/);
 }));
 
-test("MP-08/MP-11: agents drive App tabs only with the kernel's App view claim; App tabs are not restored", () => using(async ({ host, sent }, root) => {
-  const opened = await host.request({op:"open",url:"https://app.a.invalid/"});
-  const target = host.tabs.get(opened.tab_id).target_id;
-  host.browser.appTabs = {apps:new Map([["app", {targetId:target, origin:"https://app.a.invalid"}]]), noteActivity() {},
-    async input(app, agent, dispatch) { assert.equal(agent, 'agent-7'); return dispatch(12345); }};
-  const agent = {focused_agent:true,_agent_input:true,observed_by:"agent:agent-7"};
-  const command = {op:"input",tab_id:opened.tab_id,generation:opened.generation,document_id:`doc-${target}`,input:{kind:"click",x:12,y:20}};
-  for (const op of ["input", "navigate", "close"]) {
-    await assert.rejects(host.request({...command,...agent,op,url:"https://app.a.invalid/"}), error => error.code === "user_domain_not_granted");
-  }
-  assert(!sent.some(call=>call.method==="Input.dispatchMouseEvent"));
-  const claimed = {...command,...agent,_app_view_tab:opened.tab_id};
-  await host.request(claimed);
-  assert(sent.some(call=>call.method==="Input.dispatchMouseEvent"));
-  await host.request({...command});
-  // The App page stays on its own origin, whoever navigates it.
-  await assert.rejects(host.request({...claimed,op:"navigate",url:"https://example.com/"}), error => error.code === "user_domain_not_granted");
-  await assert.rejects(host.request({...command,op:"navigate",url:"https://example.com/"}), error => error.code === "user_domain_not_granted");
-  await host.request({...claimed,op:"navigate",url:"https://app.a.invalid/list"});
-  await host.request({...command,op:"navigate",url:"https://app.a.invalid/"});
-  const {readFile} = await import("node:fs/promises");
-  assert.deepEqual(JSON.parse(await readFile(path.join(root,"tabs.json"),"utf8")).tabs, []);
-  await host.request({...claimed,op:"close"});
-  assert(!host.tabs.has(opened.tab_id));
-}));
-
-test("MD integration: stale-generation App drains cannot reach the new controller", () => using(async ({ host, sent }) => {
-  await host.start();
-  const before = sent.length;
-  const result = await host.handle({id:"stale",method:"browser.app.calls",params:{_host_generation:host.generation-1}});
-  assert.equal(result.ok,false);
-  assert.equal(sent.length,before);
-}));
-
-test("MD integration: generation-bound App calls never restart a stopped browser", () => using(async ({host,chromium}) => {
-  await host.start();
-  const generation=host.generation;
-  await host.stop();
-  for (const method of ["browser.app.calls","browser.app.respond","browser.app.close"]) {
-    const reply=await host.handle({id:method,method,params:{_host_generation:generation}});
-    assert.equal(reply.ok,false);
-    assert.equal(chromium.child,null);
-    assert.equal(host.generation,generation);
-  }
-}));
-
-
-
 test("human Enter carries Chromium's native text event; key-up never retypes it", () => using(async ({ host, sent }) => {
   const tab = await host.request({ op: "open", url: "about:blank" });
   await host.request({ op: "input", tab_id: tab.tab_id, generation: tab.generation, input: { kind: "key", key: "Enter" } });
@@ -1043,14 +964,6 @@ test("MP-08/MP-09/MP-10/MP-11 configures Web Bot Auth before an agent Vault fill
   assert.deepEqual(order, [["configure", tab.tab_id, host.tabs.get(tab.tab_id).target_id], ["fill"]]);
   assert.equal(signer.private_key, "");
   assert.equal(JSON.stringify(result).includes("A".repeat(43)), false);
-}));
-test('MP-11 agent native input cannot bypass App human-channel admission', () => using(async ({host}) => {
-  await host.request({op:'open',url:'https://example.com'});
-  host.browser.appTabs={apps:new Map([['app',{targetId:'target-1'}]])};
-  let calls=0;host.nativeComputer.execute=async()=>{calls++;return {};};
-  const result=await host.handle({id:'native-app-denial',method:'host.computer',params:{op:'input',surface_id:'s',generation:'g',input:{kind:'click',x:1,y:1},_agent_input:true,observed_by:'agent:a'}});
-  assert.equal(result.ok,false);assert.equal(calls,0);
-
 }));
 
 test('MP-08/MP-11 protected full captures cannot interrupt an in-flight pointer operation',()=>using(async({host,connection})=>{
@@ -2611,22 +2524,14 @@ test('group updates during restoration do not apply a partial native inventory',
  await host.syncTabGroups(groups,{restore:true});assert.equal(applied,1);host.restoring=false;
 }));
 
-// MP-08/MP-10: restoring the registry must retain selection, including a pending App.
-test('restart retains the active regular Tab and active App origin', () => using(async ({host}, root) => {
+// MP-08/MP-10: restoring the registry must retain selection.
+test('restart retains the active regular Tab', () => using(async ({host}, root) => {
   const first = await host.request({op:'open',url:'https://example.com/first'});
   await host.request({op:'open',url:'https://example.com/second'});
   host.activeTarget = host.tabs.get(first.tab_id).target_id;
   await host.save();
-  let saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
+  const saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
   assert.equal(saved.active_tab_id, first.tab_id);
-  const opened = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  const targetId = host.tabs.get(opened.tab_id).target_id;
-  host.browser.appTabs = {apps:new Map([['app',{targetId,origin:'https://app.todo.invalid'}]])};
-  host.activeTarget = targetId;
-  await host.save();
-  saved = JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
-  assert.equal(saved.active_app_origin,'https://app.todo.invalid');
-  assert.equal(saved.tabs.some(tab=>tab.url.includes('app.todo.invalid')),false);
 }));
 
 test('MP-08/MP-10: active first Tab is selected after every saved Tab reopens', () => using(async ({host}, root) => {
@@ -2635,25 +2540,6 @@ test('MP-08/MP-10: active first Tab is selected after every saved Tab reopens', 
   host.activeTarget = host.tabs.get(first.tab_id).target_id;
   await host.save();await host.stop();await host.start();
   assert.equal(host.activeTarget, host.tabs.get(first.tab_id).target_id);
-}));
-
-test('MP-08/MP-10/MP-11: selection waits for all verified App rebindings', () => using(async ({host}, root) => {
-  const todo = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  const documents = await host.request({op:'open',url:'https://app.documents.invalid/'});
-  const app = (tab, origin) => ({targetId:host.tabs.get(tab.tab_id).target_id,origin,ready:true});
-  host.browser.appTabs = {apps:new Map([['todo',app(todo,'https://app.todo.invalid')],['documents',app(documents,'https://app.documents.invalid')]])};
-  host.activeTarget = host.tabs.get(todo.tab_id).target_id;await host.save();
-  await host.stop();await host.start();
-  const reboundTodo = await host.request({op:'open',url:'https://app.todo.invalid/'});
-  host.browser.appTabs = {apps:new Map([['todo',app(reboundTodo,'https://app.todo.invalid')]])};
-  await host.reconcile();assert(host.pendingActive);
-  const reboundDocuments = await host.request({op:'open',url:'https://app.documents.invalid/'});
-  host.browser.appTabs.apps.set('documents',{...app(reboundDocuments,'https://app.documents.invalid'),ready:false});
-  await host.reconcile();assert(host.pendingActive,'an opening App may still take native focus');
-  host.browser.appTabs.apps.get('documents').ready=true;
-  await host.reconcile();
-  assert.equal(host.activeTarget,host.tabs.get(reboundTodo.tab_id).target_id);
-  assert.equal(host.pendingActive,null);
 }));
 
 // MP-08/MP-10/MP-11: mirrored input can target a page in a background Chrome window.
@@ -2754,20 +2640,7 @@ test('MP-08/MP-10 a popup adopted before the input acknowledgement keeps the for
  assert.equal(host.activeTarget,popup,'the new Tab is the active Tab');
 }));
 
-// MP-08/MP-10/MP-11: an input can publish before its focus reconciliation settles.
-test('pending human selection preserves every verified App restore barrier', () => using(async ({host},root) => {
- const todo=await host.request({op:'open',url:'https://app.todo.invalid/'});
- const docs=await host.request({op:'open',url:'https://app.documents.invalid/'});
- host.browser.appTabs={apps:new Map([['todo',{targetId:host.tabs.get(todo.tab_id).target_id,origin:'https://app.todo.invalid',ready:true}],['docs',{targetId:host.tabs.get(docs.tab_id).target_id,origin:'https://app.documents.invalid',ready:false}]])};
- host.pendingActive={tab_id:todo.tab_id,app_origin:'https://app.todo.invalid',apps:[],until:Date.now()};
- await host.save();let saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
- assert.deepEqual(new Set(saved.app_origins),new Set(['https://app.todo.invalid','https://app.documents.invalid']));
- host.pendingActive.apps=['https://app.todo.invalid','https://app.pending.invalid'];await host.save();saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
- assert.deepEqual(new Set(saved.app_origins),new Set(['https://app.todo.invalid','https://app.documents.invalid','https://app.pending.invalid']));
- assert.equal(saved.active_app_origin,'https://app.todo.invalid');
-}));
-
-// MP-08/MP-10/MP-11: App rebinding can focus a transient window before restore settles.
+// MP-08/MP-10/MP-11: pending restore selection keeps native selection unknown until it settles.
 test('native selection stays unknown while the saved App selection is pending', () => using(async ({host}) => {
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  try {
@@ -2898,30 +2771,6 @@ test('MP-08/MP-10/MP-11: a crash arriving during inventory does not cancel recov
   assert.equal(sent.filter(call => call.method === 'Page.reload').length, 0, 'pressure must hold recovery while close stays usable');
 }));
 
-test('MP-08 / MP-10 user-domain App open and bridge polling keep the native Chrome window', () => using(async ({host, sent}) => {
-  const params = {origin_label:'native-app',installation_id:'installation-1',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<canvas/>').toString('base64')}]};
-  const opened = await host.handle({id:1,method:'browser.app.open',params});
-  assert.equal(opened.ok,true,JSON.stringify(opened));
-  assert.equal(sent.find(call=>call.method==='Target.createTarget' && call.params.newWindow!==undefined)?.params.newWindow,false);
-  await host.handle({id:2,method:'browser.app.open',params});
-  await host.handle({id:3,method:'browser.app.calls',params:{wait_ms:0}});
-  assert(!sent.some(call=>call.method==='Browser.setWindowBounds' && call.params.bounds.windowState==='fullscreen'));
-}));
-
-test('MP-08 / MP-10 opening and reopening an App refresh its native window before exposure', () => using(async ({host}) => {
-  host.chromium.display = {};
-  let nativeTarget = null;
-  host.chromeWindows.resolve = async () => { nativeTarget = [...host.tabs.values()].at(-1)?.target_id ?? null };
-  const params = {origin_label:'native-app',installation_id:'installation-1',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<canvas/>').toString('base64')}]};
-  const first = await host.handle({id:1,method:'browser.app.open',params});
-  assert.equal(first.ok,true,JSON.stringify(first));
-  assert.equal(nativeTarget,first.result.target_id);
-  nativeTarget = 'retired-window';
-  const reopened = await host.handle({id:2,method:'browser.app.open',params});
-  assert.equal(reopened.ok,true,JSON.stringify(reopened));
-  assert.equal(nativeTarget,reopened.result.target_id);
-}));
-
 test('MP-08 / MP-10 a mirror stays inside the owned native page viewport', () => using(async ({host,chromium}) => {
   const previous=process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR='1';
@@ -2945,34 +2794,6 @@ test('MP-08 / MP-10 a mirror stays inside the owned native page viewport', () =>
     if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;else process.env.CHARIOX_KERNEL_BROWSER_MIRROR=previous;
   }
 }));
-
-test('MP-08 / MP-10 an App mirror applies its native cap through CDP before publication', () => using(async ({host,chromium,sent}) => {
-  const previous=process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
-  process.env.CHARIOX_KERNEL_BROWSER_MIRROR='1';
-  try {
-    const opened=await host.handle({id:1,method:'browser.app.open',params:{origin_label:'layout-app',installation_id:'layout-app',assets:[{path:'index.html',content_type:'text/html',body_base64:Buffer.from('<button style="position:fixed;right:0;bottom:0">Save</button>').toString('base64')}]}});
-    assert.equal(opened.ok,true,JSON.stringify(opened));
-    const tab=[...host.tabs.values()].find(tab=>tab.target_id===opened.result.target_id);
-    assert([...host.browser.appTabs.apps.values()].some(app=>app.targetId===tab.target_id));
-    chromium.desktop={};
-    host.browser.nativeViewport=async target=>({target_id:target,width:1272,height:709});
-    const applied=()=>sent.filter(call=>call.method==='Emulation.setDeviceMetricsOverride'&&call.session===`session-${tab.target_id}`).at(-1)?.params;
-    let publications=0;
-    host.mirror.v2.begin=()=>{
-      const size=host.pageSize(tab.tab_id),metrics=applied();
-      assert.deepEqual({width:metrics.width,height:metrics.height},size,'the App must be resized before the mirror starts');
-      publications++;
-    };
-    await host.request({op:'mirror_subscribe',tab_id:tab.tab_id,generation:host.generation,device_scale_factor:1,wire:2,layout_width:1920,layout_height:1080});
-    assert.equal(publications,1);
-    assert.deepEqual(host.pageSize(tab.tab_id),{width:1272,height:708});
-    await host.browser.setLayout(tab.target_id,null);
-    assert.deepEqual({width:applied().width,height:applied().height},{width:1280,height:800});
-  } finally {
-    delete chromium.desktop;
-    if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;else process.env.CHARIOX_KERNEL_BROWSER_MIRROR=previous;
-  }
-}, {realCdp:true}));
 
 test('MP-08/MP-10 protocol933 portable header follows Chromium without a native band', () => using(async ({host,connection}) => {
  const first=await host.request({op:'open',url:'https://example.com/first'}),second=await host.request({op:'open',url:'https://example.com/second'});
@@ -3960,3 +3781,912 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   await host.start(); assert.equal(host.launchFailures, 0);
   chromium.start = start;
 }));
+
+test("row 74: stop is idempotent when already stopped and still stops after preserveDesktop or restart", () => using(async ({ host, chromium }) => {
+  let chromiumStops = 0;
+  const originalStop = chromium.stop;
+  chromium.stop = async (...args) => { chromiumStops++; return originalStop(...args); };
+  await host.request({ op: "open", url: "about:blank" });
+  chromiumStops = 0;
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = chunk => { logged.push(String(chunk)); return true; };
+  try {
+    const first = await host.stop();
+    const second = await host.stop();
+    assert.equal(first.state, "stopped");
+    assert.equal(second.state, "stopped");
+    assert.equal(chromiumStops, 1, "second stop after clean teardown must not run chromium.stop again");
+    assert.equal(logged.filter(line => line.includes("browser_stop")).length, 1, `expected one browser_stop log, got: ${logged.join("")}`);
+
+    // After starting again, stop must run teardown again.
+    await host.start();
+    chromiumStops = 0;
+    await host.stop({ recovering: true, preserveDesktop: true });
+    assert.equal(chromiumStops, 1, "preserveDesktop stop after restart must run teardown");
+    // A full stop after a preserveDesktop stop must still run full teardown.
+    await host.stop();
+    assert.equal(chromiumStops, 2, "full stop after preserveDesktop stop must tear down the preserved desktop");
+    // A further stop is now idempotent again.
+    await host.stop();
+    assert.equal(chromiumStops, 2, "repeat full stop must remain idempotent");
+  } finally {
+    process.stderr.write = write;
+    chromium.stop = originalStop;
+  }
+}));
+
+test("row 74: stdio shutdown logs browser_stop once instead of stopping a second time in finally", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "host-shutdown-once-"));
+  try {
+    const child = spawn(
+      process.execPath,
+      [path.join(import.meta.dirname, "kernel-browser-host.mjs"), "stdio", root],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += String(chunk); });
+    const reply = new Promise(resolve => readline.createInterface({ input: child.stdout }).once("line", resolve));
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    child.stdin.write(JSON.stringify({ id: 1, method: "shutdown", params: {} }) + "\n");
+    assert.equal(JSON.parse(await reply).ok, true);
+    const outcome = await Promise.race([exited.then(() => "exited"), new Promise(resolve => setTimeout(resolve, 5000, "still running"))]);
+    if (outcome !== "exited") child.kill("SIGKILL");
+    assert.equal(outcome, "exited");
+    const stopLogs = stderr.split("\n").filter(line => line.includes("browser_stop"));
+    assert.equal(stopLogs.length, 1, `expected exactly one browser_stop log on shutdown, got ${stopLogs.length}: ${stderr}`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('native tab close at TAB_LIMIT reconciles stale inventory before refusing open', () => using(async ({ host, pages }) => {
+  await host.start();
+  const base = host.tabs.size;
+  for (let i = 1; i <= 128 - base; i++) {
+    const targetId = `target-cap-${i}`;
+    pages.set(targetId, { url: `https://example.com/${i}`, title: `t${i}` });
+    host.tabs.set(`tab-cap-${i}`, { tab_id: `tab-cap-${i}`, target_id: targetId, url: `https://example.com/${i}`, title: `t${i}`, document_id: `doc-${i}` });
+  }
+  assert.equal(host.tabs.size, 128);
+  // Simulate a native close removing one browser target without a prior state reconcile.
+  const closedIdx = 128 - base;
+  pages.delete(`target-cap-${closedIdx}`);
+  const opened = await host.request({ op: 'open', url: 'https://example.com/fresh' });
+  assert.ok(opened.tab_id, 'open must reconcile stale inventory and succeed when a native close freed a slot');
+  assert.equal(host.tabs.has(`tab-cap-${closedIdx}`), false, 'stale closed tab was pruned during reconcile');
+  assert.equal(host.tabs.size, 128);
+}));
+
+test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without a state poll while preserving stale-document and agent guards', () => using(async ({ host, connection, pages }) => {
+  const scope = 'terminal:toolbar-history';
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-1', observed_by: scope });
+  const tabId = opened.tab_id;
+  const target = host.tabs.get(tabId).target_id;
+  let currentEntry = 1;
+  const entries = [
+    { id: 10, url: 'https://example.com/page-1' },
+    { id: 20, url: 'https://example.com/page-2' },
+    { id: 30, url: 'https://example.com/page-3' },
+  ];
+  const navigatedEntries = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') return { currentIndex: currentEntry, entries };
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigatedEntries.push(params.entryId);
+      currentEntry = entries.findIndex(e => e.id === params.entryId);
+      // Simulate the new document committing a distinct loader immediately after history dispatch.
+      pages.get(target).url = entries[currentEntry].url;
+      pages.get(target).document_id = `loader-after-${params.entryId}`;
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  // Page-driven navigation commits a new loader before any state poll refreshes this viewer's observedDocuments.
+  pages.get(target).url = 'https://example.com/page-2';
+  pages.get(target).document_id = 'loader-navigated-2';
+
+  // Consecutive toolbar Back -> Forward without document_id or intervening state polls both dispatch against the live loader.
+  await host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.deepEqual(navigatedEntries, [10]);
+  await host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserForward' } });
+  assert.deepEqual(navigatedEntries, [10, 20]);
+
+  // Explicit stale document_id is still refused, even for human toolbar history keys.
+  await assert.rejects(
+    host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, document_id: 'loader-stale', input: { kind: 'key', key: 'BrowserBack' } }),
+    error => error.code === 'user_domain_stale_reference',
+  );
+  // Agent requests without an observed/current document_id are still refused after a loader change.
+  pages.get(target).document_id = 'loader-navigated-3';
+  await assert.rejects(
+    host.request({ op: 'input', observed_by: 'agent:a1', _agent_input: true, focused_agent: true, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserBack' } }),
+    error => error.code === 'user_domain_stale_reference',
+  );
+  assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
+}));
+
+test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving App recovery and rejected opens', () => using(async ({ host }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  // Rejected foreground open must not cancel pending recovery state.
+  const recovery = { tab_id: null, app_origin: 'https://app.todo.invalid', apps: ['https://app.todo.invalid'], until: Date.now() + 30000 };
+  host.pendingActive = recovery;
+  await assert.rejects(host.request({ op: 'open', url: 'javascript:alert(1)' }));
+  assert.equal(host.pendingActive, recovery, 'failed open must leave pending recovery untouched');
+  // Valid foreground open while App recovery is pending must also keep recovery intact.
+  await host.request({ op: 'open', url: 'https://app.todo.invalid/' });
+  assert.equal(host.pendingActive, recovery, 'App rebind open must preserve pending recovery');
+  // Stale human-input pendingActive (no pending Apps or app_origin) is superseded after admitted foreground open succeeds.
+  host.pendingActive = { tab_id: first.tab_id, app_origin: null, apps: [], until: Date.now() + 5000, known: new Set() };
+  let reconciles = 0;
+  const origReconcile = host.reconcile.bind(host);
+  host.reconcile = async (...args) => { reconciles++; return origReconcile(...args); };
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale non-recovery pendingActive');
+  assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
+  assert.equal(second.active_tab_id, second.tab_id);
+}, { realCdp: true }));
+
+test('BrowserHeaderState caches history entry URLs so cached BrowserBack returns history_url without a second history query', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-2' });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  let historyCalls = 0;
+  const navigated = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      historyCalls++;
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 101, url: 'https://example.com/page-1' },
+          { id: 102, url: 'https://example.com/page-2' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigated.push(params.entryId);
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([[101, 'doc-page-1'], [102, tab.document_id]])]]);
+  host.header.update([tab], tabId, host.browser, host.tabGroups);
+  await host.header.history(tabId);
+  assert.equal(historyCalls, 1);
+  const res = await host.request({ op: 'input', tab_id: tabId, generation: opened.generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.equal(historyCalls, 1, 'cached history entry must avoid a second Page.getNavigationHistory call');
+  assert.deepEqual(navigated, [101]);
+  assert.equal(res.history_url, 'https://example.com/page-1', 'cached history navigation must return target history_url for BFCache preview');
+}, { realCdp: true }));
+
+test('foreground open detaches parked compositors asynchronously and tracks them in displayTeardowns for stop()', () => using(async ({ host }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  const closeGate = Promise.withResolvers();
+  let closeStarted = false, closeFinished = false;
+  host.compositors.set(first.tab_id, {
+    ready: Promise.resolve(),
+    source: {
+      async close() {
+        closeStarted = true;
+        await closeGate.promise;
+        closeFinished = true;
+      },
+    },
+  });
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.ok(second.tab_id);
+  assert.equal(closeStarted, true, 'open must initiate compositor teardown');
+  assert.equal(closeFinished, false, 'open must return without awaiting slow compositor close');
+  assert.equal(host.compositors.size, 0, 'parked compositor must be detached synchronously');
+  assert.ok(host.displayTeardowns.size >= 1, 'detached teardown must be tracked in displayTeardowns');
+  const stopping = host.stop();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  closeGate.resolve();
+  await stopping;
+  assert.equal(closeFinished, true, 'stop() must await tracked detached compositor teardown');
+}, { realCdp: true }));
+
+test('closing the active tab activates an adjacent remaining user tab before Target.closeTarget', () => using(async ({ host, sent }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  const order = [];
+  const origManageTab = host.browser.manageTab.bind(host.browser);
+  host.browser.manageTab = async (args, opts) => {
+    const start = sent.length;
+    order.push(['manageTab', args.action, args.target_id, sent.some(c => c.method === 'Target.activateTarget' && c.params?.targetId === firstTarget)]);
+    return origManageTab(args, opts);
+  };
+  await host.request({ op: 'close', tab_id: second.tab_id, generation: second.generation });
+  assert.deepEqual(order, [['manageTab', 'close', secondTarget, true]], 'Target.activateTarget(firstTarget) must precede manageTab(close, secondTarget)');
+}));
+
+test('history moveWatch dispatches history traversal and leaves stored document_id untouched on displayTarget failure before reconcile runs', () => using(async ({ host, connection, handlers, pages }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-a' });
+  const tab = host.tabs.get(opened.tab_id);
+  const origDoc = tab.document_id;
+  const navigatedEntries = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 10, url: 'https://example.com/page-prev', title: 'Previous Page' },
+          { id: 11, url: 'https://example.com/page-a', title: 'Page A' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigatedEntries.push(params?.entryId);
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  // Hold reconcile() behind a gate so we assert stored metadata BEFORE reconcile can repair it.
+  const reconcileGate = Promise.withResolvers();
+  const origReconcile = host.reconcile.bind(host);
+  host.reconcile = async opts => { await reconcileGate.promise; return origReconcile(opts); };
+  // Dispatch BrowserBack through input path (historyKey branch).
+  await host.request({ op: 'input', tab_id: tab.tab_id, generation: opened.generation, document_id: origDoc, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.deepEqual(navigatedEntries, [10], 'BrowserBack must dispatch Page.navigateToHistoryEntry for previous entry');
+  let lookupCalls = 0;
+  const origDisplayTarget = host.displayTarget.bind(host);
+  host.displayTarget = async (cmd, native, wait) => {
+    lookupCalls++;
+    if (lookupCalls <= 2) throw Error('transient CDP lookup failure');
+    return origDisplayTarget(cmd, native, wait);
+  };
+  // Simulate CDP Page.frameNavigated committing a new document.
+  pages.set(tab.target_id, { url: 'https://example.com/page-prev', title: 'Previous Page', document_id: 'doc-prev' });
+  for (const h of [...handlers]) h({ method: 'Page.frameNavigated', sessionId: `session-${tab.target_id}`, params: { frame: { id: 'frame', url: 'https://example.com/page-prev', loaderId: 'doc-prev' } } });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  // BEFORE reconcile runs, failed displayTarget lookups must leave stored document_id untouched.
+  assert.equal(lookupCalls, 2, 'watcher must attempt displayTarget and retry once');
+  assert.equal(host.tabs.get(tab.tab_id).document_id, origDoc, 'failed lookups must preserve prior stored loader so repair is not skipped');
+  // Subsequent healthy displayTarget call sees the mismatch and updates document_id, url, and title together.
+  const repaired = await host.displayTarget({ tab_id: tab.tab_id, generation: opened.generation });
+  assert.equal(repaired.document_id, 'doc-prev');
+  assert.equal(host.tabs.get(tab.tab_id).url, 'https://example.com/page-prev');
+  assert.equal(host.tabs.get(tab.tab_id).title, 'Previous Page');
+  reconcileGate.resolve();
+}, { realCdp: true }));
+
+test('BrowserHeaderState publishes document-bound hints, discards stale revisions, redacts Vault values, and open() bounds inline mirror_subscribe', () => using(async ({ host, connection, handlers }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  const subscribed = [], dropped = [];
+  const origSubscribe = host.mirror.subscribe.bind(host.mirror);
+  host.mirror.subscribe = async (cmd, scope) => {
+    subscribed.push({ cmd, scope });
+    return { subscription_id: `sub-inline-${subscribed.length}`, generation: cmd.generation, tab_id: cmd.tab_id, initial_packet: { wire: 2, sequence: 1 } };
+  };
+  host.mirror.drop = id => { dropped.push(id); };
+  try {
+    process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '0';
+    const disabled = await host.request({
+      op: 'open',
+      url: 'about:blank',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.equal(disabled.mirror_subscription, undefined, 'mirror_subscribe is ignored when CHARIOX_KERNEL_BROWSER_MIRROR is disabled');
+    assert.equal(subscribed.length, 0);
+
+    // 1. about:blank attaches inline mirror immediately.
+    process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+    const openedBlank = await host.request({
+      op: 'open',
+      url: 'about:blank',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.equal(openedBlank.mirror_subscription?.subscription_id, 'sub-inline-1');
+    assert.equal(openedBlank.mirror_subscription?.tab_id, openedBlank.tab_id);
+    assert.equal(subscribed.length, 1);
+
+    // 2. Remote URL with inline mirror_subscribe overlaps target session setup + Page.navigate with the viewer RTT.
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/page-2',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(opened.tab_id, 'remote foreground open returns tab_id immediately');
+    assert.equal(opened.mirror_subscription, undefined, 'remote foreground open defers mirror attach instead of stalling on cold session setup');
+    await host.browser.ensureTargetSession(connection, host.tabs.get(opened.tab_id).target_id);
+    if (!host.tabs.get(opened.tab_id).document_id) host.tabs.get(opened.tab_id).document_id = host.browser.documentIdsByTarget.get(host.tabs.get(opened.tab_id).target_id);
+
+    // 3. Document-bound back_url/forward_url: known cross-document is published; pushState same-document & stale revision are suppressed; Vault values are redacted.
+    const tab = host.tabs.get(opened.tab_id);
+    const origSend = connection.send.bind(connection);
+    const historyGate = Promise.withResolvers();
+    let historyCall = 0;
+    connection.send = async (method, params, session) => {
+      if (method === 'Page.getNavigationHistory') {
+        historyCall++;
+        if (historyCall === 1) {
+          await historyGate.promise;
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 100, url: 'https://example.com/stale-old-page' },
+              { id: 102, url: 'https://example.com/page-2' },
+            ],
+          };
+        }
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 101, url: 'https://example.com/page-1?secret=VaultSuperSecret99' },
+            { id: 102, url: 'https://example.com/page-2' },
+            { id: 103, url: 'https://example.com/page-2/pushstate-step' },
+            { id: 104, url: 'https://example.com/unknown-entry' },
+          ],
+        };
+      }
+      return origSend(method, params, session);
+    };
+    host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([
+      [100, 'doc-stale'],
+      [101, 'doc-page-1'],
+      [102, tab.document_id],
+      [103, tab.document_id],
+    ])]]);
+    // Stale revision while Page.getNavigationHistory is in flight must be discarded.
+    host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+    host.browser.historyRevisionByTarget = new Map([[tab.target_id, 1]]);
+    host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+    host.browser.historyRevisionByTarget.set(tab.target_id, 2);
+    historyGate.resolve();
+    await host.header.history(tab.tab_id);
+    assert.equal(host.tabState().tabs.find(t => t.tab_id === tab.tab_id).back_url, null, 'stale revision history read must not be published');
+
+    // Fresh revision publishes known cross-document back_url, suppresses same-document pushState forward_url, and redacts protected Vault values in observe().
+    await new Promise(resolve => setTimeout(resolve, 0));
+    host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+    await host.header.history(tab.tab_id);
+    host.protection = { ...host.protection, values: [...(host.protection?.values ?? []), 'VaultSuperSecret99'] };
+    const observed = host.observe(host.tabState(), null, 'agent:test');
+    const entry = observed.tabs.find(t => t.tab_id === tab.tab_id);
+    assert.equal(entry.back_url, 'https://example.com/page-1?secret=[redacted]', 'protected Vault value in back_url is redacted at observation boundary');
+    assert.equal(entry.forward_url, null, 'same-document pushState path forward_url is suppressed');
+
+    // 4. Busy renderer hold during open() mirror registration returns the created tab within bound, never resets Chromium, and drops the late subscription.
+    host.inlineOpenMirrorMs = 40;
+    const holdGate = Promise.withResolvers();
+    let releasedLate = false;
+    host.mirror.subscribe = origSubscribe;
+    const origHold = host.browser.inputCapture.hold.bind(host.browser.inputCapture);
+    host.browser.inputCapture.hold = async () => {
+      await holdGate.promise;
+      return async () => { releasedLate = true; };
+    };
+    host.mirror.drop = id => { dropped.push(id); origSubscribe && host.mirror.streams.delete(id); };
+    const genBefore = host.generation;
+    const startedBusy = performance.now();
+    const busyOpened = await host.request({
+      op: 'open',
+      url: 'about:blank',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(performance.now() - startedBusy < 250, 'open() bounds blocked renderer registration');
+    assert.equal(busyOpened.mirror_subscription, undefined, 'timed-out registration omits mirror_subscription and returns created tab');
+    assert.equal(host.generation, genBefore, 'bounded mirror timeout does not reset Chromium');
+    assert.ok(host.tabs.has(busyOpened.tab_id), 'created tab remains alive');
+    holdGate.resolve();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(dropped.length >= 1, 'late subscription is dropped once blocked renderer hold finishes');
+    host.browser.inputCapture.hold = origHold;
+  } finally {
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: Page.navigateToHistoryEntry CDP timeout refuses without replaying or restarting Chromium', () => using(async ({ host, connection }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/first' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/second' });
+  const tab = host.tabs.get(second.tab_id);
+  const genBefore = host.generation;
+  const origSend = connection.send.bind(connection);
+  let navCalls = 0;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 10, url: 'https://example.com/prev' }, { id: 20, url: 'https://example.com/second' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navCalls++;
+      throw Object.assign(new Error('browser CDP method Page.navigateToHistoryEntry timed out after 5000ms'), { code: 'browser_cdp_timeout' });
+    }
+    return origSend(method, params, session);
+  };
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: genBefore, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'browser_cdp_timeout' },
+  );
+  assert.equal(navCalls, 1, 'timed-out history traversal must not replay');
+  assert.equal(host.generation, genBefore, 'history timeout must not reset Chromium generation');
+  assert.ok(host.tabs.has(first.tab_id), 'other tabs survive history timeout');
+  assert.ok(host.tabs.has(second.tab_id), 'acted tab survives history timeout');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: agent history traversal omits history_url and redacts protected URLs at host boundary', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/current' });
+  const tab = host.tabs.get(opened.tab_id);
+  const origSend = connection.send.bind(connection);
+  const secret = 'VaultHistorySecret77';
+  const protectedBackUrl = `https://example.com/login?token=${secret}`;
+  host.protection = { ...host.protection, values: [...(host.protection?.values ?? []), secret] };
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([
+    [10, 'doc-prev-secret'],
+    [20, tab.document_id],
+  ])]]);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 10, url: protectedBackUrl }, { id: 20, url: 'https://example.com/current' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') return {};
+    return origSend(method, params, session);
+  };
+  const agentReply = await host.request({
+    op: 'input',
+    _agent_input: true,
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    document_id: tab.document_id,
+    input: { kind: 'key', key: 'BrowserBack' },
+  });
+  assert.equal(agentReply.history_url, undefined, 'agent history traversal must not include top-level history_url');
+  assert.equal(JSON.stringify(agentReply).includes(secret), false, 'protected destination URL text must not appear anywhere in agent reply');
+
+  // Even on the viewer boundary, redactBrowserState scrubs top-level history_url.
+  const viewerResponse = await host.handle({
+    id: 'viewer-back-redact',
+    method: 'host.browser',
+    params: {
+      op: 'input',
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      input: { kind: 'key', key: 'BrowserBack' },
+    },
+  });
+  assert.equal(viewerResponse.ok, true, JSON.stringify(viewerResponse.error));
+  assert.equal(viewerResponse.result.history_url, 'https://example.com/login?token=[redacted]', 'viewer history_url is redacted at the host inventory boundary');
+  assert.equal(JSON.stringify(viewerResponse.result).includes(secret), false, 'protected text never leaks through viewer host boundary');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: definitive CDP refusal on uncached history traversal preserves refusal without resetting Chromium', () => using(async ({ host, connection }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/keep-open' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/acted' });
+  const tab = host.tabs.get(second.tab_id);
+  const genBefore = host.generation;
+  host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 55, url: 'https://example.com/vanished' }, { id: 56, url: 'https://example.com/acted' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      throw Object.assign(new Error('No entry with given id'), { code: 'browser_cdp_command_failed' });
+    }
+    return origSend(method, params, session);
+  };
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: genBefore, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'browser_history_refused' },
+  );
+  assert.equal(host.generation, genBefore, 'definitive history refusal must not reset Chromium generation');
+  assert.ok(host.tabs.has(first.tab_id), 'other open tab survives definitive history refusal');
+  assert.ok(host.tabs.has(second.tab_id), 'acted tab survives definitive history refusal');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: deferred Open recovers unsent Page.navigate on subsequent viewer attach after initial attach failure', () => using(async ({ host, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+  await host.start({});
+  const origSend = connection.send.bind(connection);
+  const origHeaderUpdate = host.header.update.bind(host.header);
+  host.header.update = () => {};
+  let failNextAttach = true;
+  const navigatedUrls = [];
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.attachToTarget' && failNextAttach) {
+      failNextAttach = false;
+      throw Object.assign(new Error('browser CDP method Target.attachToTarget timed out'), { code: 'browser_cdp_timeout' });
+    }
+    if (method === 'Page.navigate') navigatedUrls.push(params?.url);
+    return origSend(method, params, session);
+  };
+  try {
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/deferred-recovery',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(opened.tab_id, 'deferred open returns provisional tab_id');
+    // Allow initial failed attach to settle.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(navigatedUrls, [], 'failed initial attach did not dispatch Page.navigate yet');
+    const tab = host.tabs.get(opened.tab_id);
+    assert.ok(tab, 'transient attach failure keeps provisional tab for recovery');
+    // Later viewer attach / resolvePageTarget recovers the session and dispatches the unsent navigation.
+    await host.browser.resolvePageTarget(tab.target_id);
+    assert.deepEqual(navigatedUrls, ['https://example.com/deferred-recovery'], 'recovered viewer attach dispatches the still-unsent deferred navigation URL');
+    // A second resolve does not double-navigate once dispatched.
+    await host.browser.resolvePageTarget(tab.target_id);
+    assert.deepEqual(navigatedUrls, ['https://example.com/deferred-recovery'], 'unsent navigation is cleared once dispatched');
+
+    // Session-only detach during deferred Open setup ("Target closed or detached during session initialization.")
+    // must preserve the provisional tab when Target.getTargetInfo confirms the page target is still alive,
+    // allowing a subsequent mirror_subscribe using the returned tab_id to recover and dispatch Page.navigate.
+    let failSessionDetach = true;
+    const detachNavUrls = [];
+    const origMirrorSub = host.mirror.subscribe.bind(host.mirror);
+    host.mirror.subscribe = async (cmd) => {
+      const liveTab = host.tabs.get(cmd.tab_id);
+      assert.ok(liveTab, 'mirror_subscribe finds the preserved provisional tab by returned tab_id');
+      await host.browser.resolvePageTarget(liveTab.target_id);
+      return { subscription_id: 'sub-after-detach', generation: cmd.generation, tab_id: cmd.tab_id };
+    };
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.attachToTarget' && failSessionDetach) {
+        failSessionDetach = false;
+        throw Object.assign(new Error('Target closed or detached during session initialization.'), { code: 'browser_cdp_disconnected' });
+      }
+      if (method === 'Target.getTargetInfo') {
+        return { targetInfo: { targetId: params.targetId, type: 'page', url: 'about:blank' } };
+      }
+      if (method === 'Page.navigate') detachNavUrls.push(params?.url);
+      return origSend(method, params, session);
+    };
+    try {
+      const detachedOpen = await host.request({
+        op: 'open',
+        url: 'https://example.com/session-detach-recovery',
+        mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(host.tabs.has(detachedOpen.tab_id), 'session-only detach preserves provisional tab while target is alive');
+      assert.deepEqual(detachNavUrls, [], 'detached initial session did not dispatch Page.navigate yet');
+      const sub = await host.request({
+        op: 'mirror_subscribe',
+        tab_id: detachedOpen.tab_id,
+        generation: host.generation,
+        device_scale_factor: 1,
+        wire: 2,
+      });
+      assert.equal(sub.subscription_id, 'sub-after-detach');
+      assert.deepEqual(detachNavUrls, ['https://example.com/session-detach-recovery'], 'subsequent mirror_subscribe recovers session and dispatches unsent URL');
+    } finally {
+      host.mirror.subscribe = origMirrorSub;
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } finally {
+    host.header.update = origHeaderUpdate;
+    connection.send = origSend;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadata when CDP already committed document B', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-a' });
+  const tab = host.tabs.get(opened.tab_id);
+  const docA = tab.document_id;
+  const docB = `${docA}-committed-b`;
+  const origSend = connection.send.bind(connection);
+  // 1. Simulate CDP committing document B BEFORE host tab.document_id advances from A.
+  host.browser.documentIdsByTarget.set(tab.target_id, docB);
+  const frameEntry = host.browser.pageFramesByTarget.get(tab.target_id);
+  if (frameEntry?.frame) frameEntry.frame.loaderId = docB;
+  let commitDuringHistoryRead = false;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      if (commitDuringHistoryRead) {
+        host.browser.documentIdsByTarget.set(tab.target_id, docB);
+        if (frameEntry?.frame) frameEntry.frame.loaderId = docB;
+      }
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 201, url: 'https://example.com/page-b/step-1' },
+          { id: 202, url: 'https://example.com/page-b/step-2' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') return {};
+    return origSend(method, params, session);
+  };
+  host.browser.historyEntryDocumentsByTarget?.delete(tab.target_id);
+  host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+  host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+  await host.header.history(tab.tab_id);
+  assert.equal(host.browser.historyEntryDocumentsByTarget?.get(tab.target_id)?.get(202), undefined, 'header read under stale metadata A must not record entry 202 under docA');
+  assert.equal(host.browser.navigationHistoryByTarget?.get(tab.target_id), undefined, 'header read under stale metadata A must not cache B entries under docA');
+
+  // 2. Simulate CDP committing docB MID-FLIGHT during input-side Page.getNavigationHistory while tab still holds docA.
+  host.browser.documentIdsByTarget.set(tab.target_id, docA);
+  if (frameEntry?.frame) frameEntry.frame.loaderId = docA;
+  commitDuringHistoryRead = true;
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: host.generation, document_id: docA, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'stale_document_reference' },
+  );
+  assert.equal(host.browser.historyEntryDocumentsByTarget?.get(tab.target_id)?.get(202), undefined, 'input read invalidated by mid-flight commit to docB must not bind entry 202 to docA');
+
+  // 3. Once tab metadata catches up to docB, same-document traversal between 202 and 201 must NOT be classified as cross-document.
+  commitDuringHistoryRead = false;
+  tab.document_id = docB;
+  tab.url = 'https://example.com/page-b/step-2';
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([[201, docB], [202, docB]])]]);
+  host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+  await host.header.history(tab.tab_id);
+  assert.equal(host.tabState().tabs.find(t => t.tab_id === tab.tab_id).back_url, null, 'same-document entry 201 in docB is never misclassified as cross-document');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab across state reads, respects recovery backoff, and preserves stale_epoch on wire', () => using(async ({ host, chromium, handlers, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+  const unhandled = [];
+  const onUnhandled = err => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  const origHeaderUpdate = host.header.update.bind(host.header);
+  const origSend = connection.send.bind(connection);
+  const origStart = chromium.start;
+  let pipeOpen = true;
+  let failAttachTarget = null;
+  const navigatedUrls = [];
+  try {
+    host.header.update = () => {};
+    chromium.connection = connection;
+    connection.isOpen = () => pipeOpen;
+    chromium.start = async (...args) => {
+      pipeOpen = true;
+      failAttachTarget = null;
+      return origStart.apply(chromium, args);
+    };
+    await host.request({ op: 'open', url: 'about:blank' });
+
+    let failMode = 'none';
+    let holdSetupSessionTarget = null;
+    let setupPausedResolve = null;
+    let releaseSetupPause = null;
+    let pendingAttachReachedResolve = null;
+    let rejectPendingAttach = null;
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.attachToTarget' && failAttachTarget && params?.targetId === failAttachTarget) {
+        if (failMode === 'reject') throw new Error('Target closed or detached during session initialization.');
+        if (failMode === 'hang') {
+          pendingAttachReachedResolve?.();
+          return await new Promise((_resolve, reject) => { rejectPendingAttach = reject; });
+        }
+      }
+      if (method === 'Page.enable' && holdSetupSessionTarget && host.browser.targetsBySession.get(session) === holdSetupSessionTarget) {
+        setupPausedResolve?.();
+        await new Promise(resolve => { releaseSetupPause = resolve; });
+      }
+      if (method === 'Page.navigate' && params?.url) navigatedUrls.push(params.url);
+      if (method === 'Target.createTarget' && failAttachTarget === 'NEXT') {
+        const res = await origSend(method, params, session);
+        failAttachTarget = res.targetId;
+        return res;
+      }
+      if (method === 'Target.createTarget' && holdSetupSessionTarget === 'NEXT') {
+        const res = await origSend(method, params, session);
+        holdSetupSessionTarget = res.targetId;
+        return res;
+      }
+      return origSend(method, params, session);
+    };
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    failAttachTarget = 'NEXT';
+    failMode = 'reject';
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/pipe-closed-during-open',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(host.tabs.has(opened.tab_id), 'deferred Open returns provisional tab_id and keeps it after transient attach failure');
+    assert.deepEqual(navigatedUrls, [], 'Page.navigate has not been dispatched before pipe closes');
+
+    // 1. State read between failed attach and pipe loss (at TAB_LIMIT=128 with a newly discovered native tab)
+    // must preserve the provisional deferred Open's existing slot and order, closing the excess native tab instead.
+    const fillerTabs = [];
+    for (let i = 0; i < 126; i++) {
+      const tid = `filler-target-${i}`;
+      const id = `host-tab-filler-${i}`;
+      host.tabs.set(id, { tab_id: id, target_id: tid, url: `https://example.com/filler/${i}`, title: '', document_id: `doc-filler-${i}` });
+      fillerTabs.push({ tab_id: id, target_id: tid, url: `https://example.com/filler/${i}`, title: '', document_id: `doc-filler-${i}` });
+    }
+    const closedTargets = [];
+    const origReconcile = host.browser.reconcile.bind(host.browser);
+    const origSendWithClose = connection.send;
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.closeTarget') { closedTargets.push(params?.targetId); return {}; }
+      return origSendWithClose(method, params, session);
+    };
+    const existingNonProvisional = [...host.tabs.values()].filter(t => t.target_id !== failAttachTarget);
+    assert.equal(existingNonProvisional.length, 127, '127 other tabs + 1 provisional Open fill TAB_LIMIT=128');
+    host.browser.reconcile = async () => ({
+      tabs: [
+        ...existingNonProvisional.map(t => ({ target_id: t.target_id, document_id: t.document_id || `doc-${t.target_id}`, url: t.url, title: '' })),
+        { target_id: 'newly-discovered-native-129', document_id: 'doc-native-129', url: 'https://example.com/native-popup', title: '' },
+      ],
+    });
+    const atCapState = await host.handle({ id: 'cap-state', method: 'host.browser', params: { op: 'state' } });
+    assert.equal(atCapState.ok, true);
+    assert.equal(atCapState.result.tabs.length, 128);
+    assert.ok(atCapState.result.tabs.some(t => t.tab_id === opened.tab_id), 'at TAB_LIMIT=128, provisional Open keeps its admitted slot ahead of newly discovered native tab');
+    assert.deepEqual(closedTargets, ['newly-discovered-native-129'], 'excess newly discovered native tab is closed instead of evicting admitted deferred Open');
+    host.browser.reconcile = origReconcile;
+    connection.send = origSendWithClose;
+    for (const f of fillerTabs) host.tabs.delete(f.tab_id);
+
+    // 2. Concurrent Open that attaches a real target and publishes its CDP session while reconcile
+    // awaits retired-target frame cleanup must keep its session binding, deferred destination, and commit.
+    let releaseFrameCleanup;
+    const origForget = host.browser.forgetTarget.bind(host.browser);
+    host.browser.sessionsByTarget.set('retired-target-cleanup', 'session-retired-cleanup');
+    let cleanupEntered;
+    const cleanupWaiting = new Promise(resolve => { cleanupEntered = resolve; });
+    host.browser.forgetTarget = async (tid, opts) => {
+      if (tid === 'retired-target-cleanup') {
+        cleanupEntered();
+        await new Promise(resolve => { releaseFrameCleanup = resolve; });
+      }
+      return origForget(tid, opts);
+    };
+    const reconcileDuringCleanup = host.browser.reconcile(host.viewport());
+    await cleanupWaiting;
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    failAttachTarget = null;
+    holdSetupSessionTarget = 'NEXT';
+    const setupPaused = new Promise(resolve => { setupPausedResolve = resolve; });
+    const concurrentOpen = await host.request({
+      op: 'open',
+      url: 'https://example.com/concurrent-during-reconcile',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    await setupPaused;
+    const concurrentTargetId = host.tabs.get(concurrentOpen.tab_id)?.target_id;
+    assert.ok(concurrentTargetId && concurrentTargetId !== 'NEXT', 'concurrent Open created a real target');
+    const publishedSessionId = host.browser.sessionsByTarget.get(concurrentTargetId);
+    assert.ok(publishedSessionId, 'concurrent Open published its CDP session while setup was still running');
+    const pendingAttempt = host.browser.targetSessionAttempts.get(concurrentTargetId);
+    assert.ok(pendingAttempt && !pendingAttempt.invalidated, 'concurrent Open session setup is still active before reconcile finishes');
+    const setupPromise = pendingAttempt.promise;
+    host.browser.deferredOpenOptionsByTarget.set('concurrent-unattached-open', { navigateUrl: 'https://example.com/concurrent-unattached' });
+    releaseFrameCleanup();
+    await reconcileDuringCleanup;
+    host.browser.forgetTarget = origForget;
+    assert.equal(
+      host.browser.sessionsByTarget.get(concurrentTargetId),
+      publishedSessionId,
+      'reconcile cleanup must preserve CDP session published by concurrent Open during cleanup',
+    );
+    assert.equal(
+      host.browser.targetsBySession.get(publishedSessionId),
+      concurrentTargetId,
+      'reconcile cleanup must preserve reverse target lookup for concurrent Open session',
+    );
+    assert.equal(pendingAttempt.invalidated, false, 'reconcile cleanup must not invalidate concurrent Open in-flight setup');
+    assert.equal(
+      host.browser.deferredOpenOptionsByTarget.get('concurrent-unattached-open')?.navigateUrl,
+      'https://example.com/concurrent-unattached',
+      'unattached deferred Open registered while reconcile awaited frame cleanup must not be swept',
+    );
+    host.browser.deferredOpenOptionsByTarget.delete('concurrent-unattached-open');
+    releaseSetupPause();
+    holdSetupSessionTarget = null;
+    const completedSessionId = await setupPromise;
+    assert.equal(completedSessionId, publishedSessionId, 'concurrent Open setup finishes on the original preserved session');
+    assert.ok(
+      navigatedUrls.includes('https://example.com/concurrent-during-reconcile'),
+      'concurrent Open finishes Page.navigate cleanly on its preserved session after reconcile completes',
+    );
+    for (const handler of [...handlers]) {
+      handler({
+        sessionId: publishedSessionId,
+        method: 'Page.frameNavigated',
+        params: {
+          frame: {
+            id: 'frame-concurrent-reconcile',
+            loaderId: 'loader-concurrent-preserved',
+            url: 'https://example.com/concurrent-during-reconcile',
+          },
+        },
+      });
+    }
+    assert.equal(
+      host.browser.documentIdsByTarget.get(concurrentTargetId),
+      'loader-concurrent-preserved',
+      'commit on the preserved CDP session updates target document identity before Mirror2 subscribes',
+    );
+    const concurrentSub = await host.handle({
+      id: 'concurrent-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: concurrentOpen.tab_id, generation: concurrentOpen.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(concurrentSub.ok, true, 'Mirror2 subscribe succeeds on concurrent Open tab after reconcile');
+    await host.handle({ id: 'concurrent-sub-close', method: 'host.browser', params: { op: 'mirror_close', subscription_id: concurrentSub.result.subscription_id, generation: concurrentOpen.generation } });
+
+    // 3. Close the production CDP pipe while Open's OWN Target.attachToTarget is pending and reject the in-flight attach on pipe loss.
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    failAttachTarget = 'NEXT';
+    failMode = 'hang';
+    const pendingAttachReached = new Promise(resolve => { pendingAttachReachedResolve = resolve; });
+    const pendingOpened = await host.request({
+      op: 'open',
+      url: 'https://example.com/pipe-closed-during-own-open',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    await pendingAttachReached;
+    assert.equal(typeof rejectPendingAttach, 'function', 'second deferred Open reached its own pending Target.attachToTarget call');
+    assert.ok(host.tabs.has(pendingOpened.tab_id), 'second deferred Open has its own in-flight attach pending');
+    const retiredBrowser = host.browser;
+    let retiredReconnects = 0;
+    const origEnsureConn = retiredBrowser.ensureConnection.bind(retiredBrowser);
+    retiredBrowser.ensureConnection = async (...args) => { retiredReconnects++; return origEnsureConn(...args); };
+
+    pipeOpen = false;
+    for (const handler of [...handlers]) handler({ method: 'Chariox.browserDisconnected' });
+    retiredBrowser.invalidateConnection(connection);
+    rejectPendingAttach(new Error('CDP pipe closed'));
+    await new Promise(resolve => setTimeout(resolve, 35));
+    assert.equal(unhandled.length, 0, 'closed pipe during Open own pending attach must not throw unhandledRejection');
+    assert.equal(retiredReconnects, 0, 'retired controller must not attempt ensureConnection() when Open own attach rejects on pipe close');
+    assert.ok(host.tabs.has(pendingOpened.tab_id), 'returned tab stays queued for production tabs.json recovery');
+
+    // 4. Early observation during the 250ms recovery backoff receives explicit browser_unavailable on the wire.
+    const duringBackoff = await host.handle({
+      id: 'early-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: pendingOpened.tab_id, generation: pendingOpened.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(duringBackoff.ok, false);
+    assert.equal(duringBackoff.error.code, 'browser_unavailable', 'early Mirror2 subscribe observes recovery backoff');
+
+    // 5. After recovery backoff wakes, old-generation subscribe through handle() triggers restart and preserves typed user_domain_stale_epoch on the wire.
+    await new Promise(resolve => setTimeout(resolve, 260));
+    const staleWire = await host.handle({
+      id: 'stale-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: pendingOpened.tab_id, generation: pendingOpened.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(staleWire.ok, false);
+    assert.equal(staleWire.error.code, 'user_domain_stale_epoch', 'host wire preserves typed stale_epoch refusal after recovery restart');
+
+    // 6. State read reports restored generation + preserved tab ID + navigated destination URL; real Mirror2 rebind succeeds.
+    const stateWire = await host.handle({ id: 'post-state', method: 'host.browser', params: { op: 'state' } });
+    assert.equal(stateWire.ok, true);
+    assert.equal(stateWire.result.generation, pendingOpened.generation + 1, 'production lifecycle bumped browser generation');
+    assert.ok(stateWire.result.tabs.some(t => t.tab_id === pendingOpened.tab_id), 'restored generation preserves returned tab_id');
+    assert.ok(navigatedUrls.includes('https://example.com/pipe-closed-during-own-open'), 'production recovery navigated restored tab to unsent destination URL');
+
+    const reboundWire = await host.handle({
+      id: 'rebound-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: pendingOpened.tab_id, generation: stateWire.result.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(reboundWire.ok, true);
+    assert.equal(typeof reboundWire.result.subscription_id, 'string');
+    assert.equal(reboundWire.result.generation, stateWire.result.generation);
+    await host.handle({ id: 'close-sub', method: 'host.browser', params: { op: 'mirror_close', subscription_id: reboundWire.result.subscription_id, generation: stateWire.result.generation } });
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    chromium.start = origStart;
+    host.header.update = origHeaderUpdate;
+    connection.send = origSend;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));

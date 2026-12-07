@@ -1,6 +1,9 @@
 //! Slow work retains only the existing stores/services and bounded admission.
 use super::*;
-use crate::runtime::{app_lifecycle::LifecycleError, app_package_preparation::PreparationError};
+use crate::runtime::{
+    app_lifecycle::LifecycleError, app_package_preparation::PreparationError,
+    client_app_view_handoff::ClientAppViewHandoffCoordinator,
+};
 pub(super) type Result = std::result::Result<Outcome, Error>;
 #[allow(
     clippy::large_enum_variant,
@@ -72,6 +75,9 @@ fn preparation(error: PreparationError) -> Error {
         PreparationError::PackageRejected(code) => Error::Failed(package_failure(code)),
         PreparationError::LegacyNodePackage => {
             Error::Failed("app_install_node_package_requires_rebuild")
+        }
+        PreparationError::NodeRuntimeUnavailable => {
+            Error::Failed("app_install_node_runtime_unavailable")
         }
         PreparationError::InvalidRequest => Error::Failed("app_install_invalid_request"),
         PreparationError::UploadConflict => Error::Failed("app_install_upload_aborted"),
@@ -261,8 +267,127 @@ pub(super) async fn run(
         Job::Start | Job::Stop => {
             let lifecycle = shared.lifecycle.clone();
             let store = shared.store.clone();
+            let handoff_slot = shared.handoff.clone();
             let runtime = tokio::runtime::Handle::current();
             let stopping = matches!(job, Job::Stop);
+            let mut active_handoff: Option<(
+                ClientAppViewHandoffCoordinator,
+                String,
+                String,
+                String,
+                bool,
+            )> = None;
+            if !stopping {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Outcome::Done);
+                }
+                let op_store = store.clone();
+                let op_owner = key.0.clone();
+                let op_req = key.1.clone();
+                let op = tokio::task::spawn_blocking(move || {
+                    op_store
+                        .first_app_install_status(&op_owner, &op_req)
+                        .map_err(|_| LifecycleError::Storage)
+                })
+                .await
+                .map_err(|_| Error::Unknown)?
+                .map_err(|_| Error::Storage)?;
+                if op.token.base_generation > 0
+                    && matches!(
+                        op.phase,
+                        InstallPhase::AwaitingApproval | InstallPhase::Starting
+                    )
+                {
+                    let handoff = handoff_slot
+                        .get_or_reopen()
+                        .map_err(|_| Error::Failed("app_view_handoff_storage_unavailable"))?;
+                    let owner = key.0.clone();
+                    let installation = op.token.installation_id.clone();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    handoff
+                        .register_installation(&owner, &installation, op.token.base_generation)
+                        .map_err(|_| Error::Failed("app_view_handoff_storage_unavailable"))?;
+                    let (notice, joined_existing) = handoff
+                        .begin_prepare_update_for_request(
+                            &owner,
+                            &installation,
+                            op.token.generation,
+                            Some(&key.1),
+                            now_ms,
+                            None,
+                        )
+                        .map_err(|_| Error::Failed("app_view_handoff_conflict"))?;
+                    let deadline_at = tokio::time::Instant::now()
+                        + Duration::from_millis(notice.deadline_ms.saturating_sub(now_ms).max(1));
+                    if !handoff
+                        .check_quiescence_ready(&owner, &installation, &notice.handoff_id)
+                        .unwrap_or(false)
+                    {
+                        let mut rx = handoff
+                            .subscribe_prepare_progress(&owner, &installation, &notice.handoff_id)
+                            .map_err(|_| Error::Failed("app_view_handoff_conflict"))?;
+                        loop {
+                            if cancelled.load(Ordering::Acquire) {
+                                let _ = handoff.abort_handoff_for_request(
+                                    &owner,
+                                    &installation,
+                                    &key.1,
+                                    "cancelled",
+                                );
+                                return Ok(Outcome::Done);
+                            }
+                            if handoff
+                                .check_quiescence_ready(&owner, &installation, &notice.handoff_id)
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                            if tokio::time::timeout_at(deadline_at, rx.changed())
+                                .await
+                                .is_err()
+                            {
+                                let expired_now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(notice.deadline_ms, |d| d.as_millis() as u64)
+                                    .max(notice.deadline_ms);
+                                let _ = handoff.handle_prepare_timeout(
+                                    &owner,
+                                    &installation,
+                                    expired_now,
+                                );
+                                let _ = handoff.abort_handoff_for_request(
+                                    &owner,
+                                    &installation,
+                                    &key.1,
+                                    "prepare_timeout",
+                                );
+                                return Err(Error::Failed("app_view_handoff_timeout"));
+                            }
+                        }
+                    }
+                    active_handoff = Some((
+                        handoff,
+                        owner,
+                        installation,
+                        notice.handoff_id,
+                        joined_existing,
+                    ));
+                    #[cfg(test)]
+                    {
+                        let checkpoint = shared
+                            .after_handoff_checkpoint
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(checkpoint) = checkpoint {
+                            let _ = tokio::task::spawn_blocking(move || checkpoint()).await;
+                        }
+                    }
+                }
+            }
+            let stop_handoff = handoff_slot.get_existing();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let operation = store
@@ -273,7 +398,7 @@ pub(super) async fn run(
                     // owns its durable cancellation; a later pass cannot merely
                     // stop an absent worker and leave Preparing recoverable.
                     if operation.phase == InstallPhase::Committed {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let operation = store
                         .cancel_first_app_install(
@@ -282,28 +407,75 @@ pub(super) async fn run(
                             AppOperationBudget::from_supervisor(|| false),
                         )
                         .map_err(|_| LifecycleError::Storage)?;
-                    if operation.review.is_none() {
-                        return Ok(());
+                    if let Some(handoff) = stop_handoff {
+                        let _ = handoff.abort_handoff_for_request(
+                            &key.0,
+                            &operation.token.installation_id,
+                            &key.1,
+                            "install_cancelled",
+                        );
                     }
-                    lifecycle.cancel_install_blocking(
-                        &key.0,
-                        &operation.token.installation_id,
-                        &key.1,
-                        operation.token.base_generation > 0,
-                    )
-                } else {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Ok(());
+                    if operation.review.is_none() {
+                        return Ok(false);
                     }
                     lifecycle
+                        .cancel_install_blocking(
+                            &key.0,
+                            &operation.token.installation_id,
+                            &key.1,
+                            operation.token.base_generation > 0,
+                        )
+                        .map(|()| false)
+                } else {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    // Returns `true` when a lifecycle owner thread is active for this request
+                    // (newly spawned or already running) and owns finalizing/aborting the handoff.
+                    lifecycle
                         .start_first_blocking(&key.0, &key.1, runtime)
-                        .map(|_| ())
+                        .map(|disposition| {
+                            matches!(
+                                disposition,
+                                crate::runtime::app_lifecycle::StartDisposition::Starting { .. }
+                                    | crate::runtime::app_lifecycle::StartDisposition::Existing { .. }
+                            )
+                        })
                 }
             })
             .await
             .map_err(|_| Error::Unknown)?;
+            if let Some((handoff, owner, installation, handoff_id, joined_existing)) =
+                active_handoff
+            {
+                match &result {
+                    Ok(true) => {
+                        // Lifecycle owner thread owns committing/aborting this handoff at the
+                        // writer-confirmed commit_first_app_install or pre-commit failure boundary.
+                    }
+                    Ok(false) if !joined_existing => {
+                        let _ = handoff.abort_handoff_if_unclaimed(
+                            &owner,
+                            &installation,
+                            &handoff_id,
+                            "install_cancelled_before_start",
+                        );
+                    }
+                    Err(_) if !joined_existing => {
+                        // Never abort a barrier whose ownership has already been transferred to
+                        // a lifecycle start operation (e.g. recovery paused inside prepare_update).
+                        let _ = handoff.abort_handoff_if_unclaimed(
+                            &owner,
+                            &installation,
+                            &handoff_id,
+                            "install_start_failed",
+                        );
+                    }
+                    _ => {}
+                }
+            }
             match result {
-                Ok(()) => Ok(if stopping {
+                Ok(_) => Ok(if stopping {
                     Outcome::Stopped
                 } else {
                     Outcome::Done

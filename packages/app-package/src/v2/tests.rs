@@ -675,7 +675,7 @@ fn a_mismatch_names_the_action_and_the_part_that_differs() {
 fn signed_unknown_component_import_is_refused_before_install() {
     let mut fixture = base();
     fixture.files.insert(
-        fixture.manifest.runtime.component.clone(),
+        fixture.manifest.runtime.entry_path().to_owned(),
         components::build(APP_WORLD, true),
     );
     let bytes = packed(&fixture, &[]);
@@ -695,9 +695,9 @@ fn signed_unknown_component_import_is_refused_before_install() {
 #[test]
 fn signed_migration_world_cannot_be_used_as_the_app_backend() {
     let mut fixture = base();
-    fixture.manifest.world = MIGRATION_WORLD.into();
+    fixture.manifest.world = Some(MIGRATION_WORLD.into());
     fixture.files.insert(
-        fixture.manifest.runtime.component.clone(),
+        fixture.manifest.runtime.entry_path().to_owned(),
         components::build(MIGRATION_WORLD, false),
     );
     let bytes = packed(&fixture, &[]);
@@ -735,7 +735,7 @@ fn signed_migrations_cannot_import_the_app_http_surface() {
 fn signed_malformed_components_are_refused() {
     let mut fixture = base();
     fixture.files.insert(
-        fixture.manifest.runtime.component.clone(),
+        fixture.manifest.runtime.entry_path().to_owned(),
         b"malformed component".to_vec(),
     );
     let bytes = packed(&fixture, &[]);
@@ -749,7 +749,7 @@ fn signed_malformed_components_are_refused() {
 #[test]
 fn package_policy_cannot_admit_unregistered_worlds_or_migrations() {
     let mut fixture = base();
-    fixture.manifest.world = "chariox:app/app@1.0.1".into();
+    fixture.manifest.world = Some("chariox:app/app@1.0.1".into());
     let bytes = packed(&fixture, &[]);
     let policy = policy();
     let error = verify(&bytes, &policy).unwrap_err();
@@ -785,14 +785,14 @@ fn routing_fixture() -> Fixture {
     if let Some(actions) = fixture.manifest.ui_actions.take() {
         fixture.files.remove(&actions);
     }
-    fixture.manifest.world = APP_WORLD_1_1.into();
+    fixture.manifest.world = Some(APP_WORLD_1_1.into());
     fixture.manifest.capabilities.event_routing = Some(crate::EventRouting {
         generator: "dev.chariox.github".into(),
         incoming: vec!["pull_request".into()],
         max_routes: 50,
     });
     fixture.manifest.required_features = fixture.manifest.derive_features();
-    let component = fixture.manifest.runtime.component.clone();
+    let component = fixture.manifest.runtime.entry_path().to_owned();
     fixture
         .files
         .insert(component, components::build(APP_WORLD_1_1, false));
@@ -814,7 +814,7 @@ fn an_app_with_event_routing_needs_the_minor_world_its_feature_and_its_import() 
 
     // The capability without the minor world cannot be used: refused when signed.
     let mut old_world = routing_fixture();
-    old_world.manifest.world = APP_WORLD.into();
+    old_world.manifest.world = Some(APP_WORLD.into());
     assert!(old_world.manifest.validate(&Limits::default()).is_err());
 
     // The feature list must match what the package uses.
@@ -826,7 +826,7 @@ fn an_app_with_event_routing_needs_the_minor_world_its_feature_and_its_import() 
     // import-bearing component is refused under 1.0.0 by the admission world.
     let mut mismatched = routing_fixture();
     mismatched.manifest.capabilities.event_routing = None;
-    mismatched.manifest.world = APP_WORLD.into();
+    mismatched.manifest.world = Some(APP_WORLD.into());
     mismatched.manifest.required_features = mismatched.manifest.derive_features();
     let error = verify(&packed(&mismatched, &[]), &policy()).unwrap_err();
     assert_eq!(error.code, ErrorCode::ImportNotAllowed);
@@ -867,7 +867,7 @@ fn an_app_with_workspace_access_needs_the_minor_world_and_its_feature() {
     shipped.manifest.validate(&Limits::default()).unwrap();
 
     let mut old_world = workspace_fixture();
-    old_world.manifest.world = APP_WORLD.into();
+    old_world.manifest.world = Some(APP_WORLD.into());
     assert!(old_world.manifest.validate(&Limits::default()).is_err());
 
     let mut understated = workspace_fixture();
@@ -1066,7 +1066,7 @@ fn a_standing_declaration_cannot_be_added_in_the_runtime_registration() {
     let mut registered = signed.clone();
     registered.standing = Some(StandingDeclaration {
         class: StandingClass::Merge,
-        repo: "repo".into(),
+        repo: Some("repo".into()),
         account: "account".into(),
     });
     assert!(matches!(
@@ -1076,4 +1076,248 @@ fn a_standing_declaration_cannot_be_added_in_the_runtime_registration() {
             ..
         })
     ));
+}
+
+fn node_fixture() -> Fixture {
+    let mut fixture = base();
+    fixture.files.remove("runtime/app.wasm");
+    fixture.files.remove("migrations/001.wasm");
+    fixture.files.insert(
+        "runtime/index.mjs".into(),
+        b"export default { tools: { create_todo: async (input) => ({ created: input }) } };\n"
+            .to_vec(),
+    );
+    fixture.manifest.world = None;
+    fixture.manifest.broker_contract = Some(BROKER_CONTRACT_1_0.into());
+    fixture.manifest.runtime = RuntimeV2::Node {
+        entry: "runtime/index.mjs".into(),
+    };
+    fixture.manifest.migrations = None;
+    fixture.manifest.build = Build {
+        language: "typescript".into(),
+        toolchain: "node-22-lts".into(),
+        sdk_version: "0.2.0".into(),
+    };
+    fixture.manifest.required_features = fixture.manifest.derive_features();
+    fixture
+}
+
+fn node_policy() -> PolicyV2 {
+    let mut policy = policy();
+    policy.kernel_features.insert(RequiredFeature::NodeV8);
+    policy.kernel_features.insert(RequiredFeature::EventRouting);
+    policy.kernel_features.insert(RequiredFeature::Workspace);
+    policy
+        .kernel_features
+        .insert(RequiredFeature::CredentialedHttp);
+    policy
+}
+
+#[test]
+fn node_v2_package_shares_signing_subject_reviews_display_ui_actions_and_idempotent_tools() {
+    let mut fixture = node_fixture();
+    fixture.manifest.display_name = Some("Todo Node".into());
+    fixture.manifest.idempotent_tools = vec!["create_todo".into()];
+    let manifest_json = serde_json::to_value(&fixture.manifest).unwrap();
+    assert_eq!(
+        manifest_json["runtime"],
+        json!({"engine": "node", "entry": "runtime/index.mjs"})
+    );
+    assert_eq!(manifest_json["brokerContract"], json!("1.0.0"));
+    assert!(manifest_json.get("world").is_none());
+    assert!(fixture
+        .manifest
+        .required_features
+        .contains(&RequiredFeature::NodeV8));
+    assert!(!fixture
+        .manifest
+        .required_features
+        .contains(&RequiredFeature::WasmComponent));
+
+    let without_review = packed(&fixture, &[]);
+    let with_review = packed(&fixture, &["reviewer-a"]);
+    let verified_plain = verify(&without_review, &node_policy()).unwrap();
+    let verified_reviewed = verify(&with_review, &node_policy()).unwrap();
+
+    assert_eq!(
+        verified_plain.digests().content,
+        verified_reviewed.digests().content
+    );
+    assert_eq!(
+        verified_plain.digests().publisher_archive,
+        verified_reviewed.digests().publisher_archive
+    );
+    assert_ne!(
+        verified_plain.digests().delivered,
+        verified_reviewed.digests().delivered
+    );
+    assert_eq!(verified_reviewed.reviews().len(), 1);
+    assert_eq!(
+        verified_plain.manifest().display_name.as_deref(),
+        Some("Todo Node")
+    );
+    assert_eq!(verified_plain.manifest().idempotent_tools, ["create_todo"]);
+    assert!(!verified_plain.ui_actions().is_empty());
+
+    // Kernel's verify_app accepts Node v2 packages with the same publisher policy.
+    let kernel = crate::VerificationPolicy::new(1009, policy().trusted_publishers);
+    let verified_app = crate::verify_app(&without_review, &kernel).unwrap();
+    assert!(matches!(verified_app, crate::VerifiedAppPackage::Wasm(_)));
+}
+
+#[test]
+fn node_v2_manifest_validates_entry_broker_contract_world_exclusivity_and_features() {
+    // Missing brokerContract on Node runtime.
+    let mut missing_contract = node_fixture();
+    missing_contract.manifest.broker_contract = None;
+    assert_eq!(
+        missing_contract
+            .manifest
+            .validate(&Limits::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManifest
+    );
+
+    // Specifying world on Node runtime is rejected.
+    let mut with_world = node_fixture();
+    with_world.manifest.world = Some(APP_WORLD.into());
+    assert_eq!(
+        with_world
+            .manifest
+            .validate(&Limits::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManifest
+    );
+
+    // Specifying brokerContract on WASM runtime is rejected.
+    let mut wasm_with_contract = base();
+    wasm_with_contract.manifest.broker_contract = Some(BROKER_CONTRACT_1_0.into());
+    assert_eq!(
+        wasm_with_contract
+            .manifest
+            .validate(&Limits::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManifest
+    );
+
+    // Unsupported brokerContract version is rejected.
+    let mut bad_contract = node_fixture();
+    bad_contract.manifest.broker_contract = Some("2.0.0".into());
+    assert_eq!(
+        bad_contract
+            .manifest
+            .validate(&Limits::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManifest
+    );
+
+    // Entry outside runtime/ or wrong extension (.wasm, .node, .ts) is rejected.
+    for (bad_entry, expected_code) in [
+        ("index.mjs", ErrorCode::InvalidManifest),
+        ("ui/index.mjs", ErrorCode::InvalidManifest),
+        ("runtime/app.wasm", ErrorCode::InvalidManifest),
+        ("runtime/native.node", ErrorCode::InvalidManifest),
+        ("runtime/index.ts", ErrorCode::InvalidManifest),
+        ("runtime/../escape.mjs", ErrorCode::InvalidPath),
+    ] {
+        let mut bad = node_fixture();
+        bad.manifest.runtime = RuntimeV2::Node {
+            entry: bad_entry.into(),
+        };
+        assert_eq!(
+            bad.manifest.validate(&Limits::default()).unwrap_err().code,
+            expected_code,
+            "entry `{bad_entry}` should be rejected"
+        );
+    }
+
+    // `.js` inside runtime/ is accepted as well as `.mjs`.
+    let mut js_entry = node_fixture();
+    js_entry.files.remove("runtime/index.mjs");
+    js_entry
+        .files
+        .insert("runtime/index.js".into(), b"export default {};\n".to_vec());
+    js_entry.manifest.runtime = RuntimeV2::Node {
+        entry: "runtime/index.js".into(),
+    };
+    let bytes = packed(&js_entry, &[]);
+    assert!(verify(&bytes, &node_policy()).is_ok());
+
+    // Tagged union rejects mismatched fields in JSON (`engine: "node"` with `component`, or `engine: "wasm"` with `entry`).
+    let mut json_node = serde_json::to_value(&node_fixture().manifest).unwrap();
+    json_node["runtime"] = json!({"engine": "node", "component": "runtime/index.mjs"});
+    assert!(serde_json::from_value::<ManifestV2>(json_node).is_err());
+
+    let mut json_wasm = serde_json::to_value(&base().manifest).unwrap();
+    json_wasm["runtime"] = json!({"engine": "wasm", "entry": "runtime/app.wasm"});
+    assert!(serde_json::from_value::<ManifestV2>(json_wasm).is_err());
+
+    // Kernel without RequiredFeature::NodeV8 refuses a Node v2 package.
+    let bytes = packed(&node_fixture(), &[]);
+    let err = verify(&bytes, &policy()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IncompatibleProtocol);
+    assert!(err.message.contains("node-v8"), "{}", err.message);
+
+    // Policy that drops brokerContract 1.1.0 refuses a 1.1.0 Node package.
+    let mut v11 = node_fixture();
+    v11.manifest.broker_contract = Some(BROKER_CONTRACT_1_1.into());
+    v11.manifest.capabilities.event_routing = Some(crate::EventRouting {
+        generator: "dev.chariox.github".into(),
+        incoming: vec!["pull_request".into()],
+        max_routes: 10,
+    });
+    v11.manifest.required_features = v11.manifest.derive_features();
+    let v11_bytes = packed(&v11, &[]);
+    assert!(verify(&v11_bytes, &node_policy()).is_ok());
+    let mut only_1_0 = node_policy();
+    only_1_0.broker_contracts = vec![BROKER_CONTRACT_1_0.into()];
+    assert_eq!(
+        verify(&v11_bytes, &only_1_0).unwrap_err().code,
+        ErrorCode::IncompatibleContract
+    );
+
+    // 1.1.0 capabilities under brokerContract 1.0.0 are rejected.
+    let mut bad_1_0 = v11;
+    bad_1_0.manifest.broker_contract = Some(BROKER_CONTRACT_1_0.into());
+    assert_eq!(
+        bad_1_0
+            .manifest
+            .validate(&Limits::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManifest
+    );
+
+    // Native `.node` addons are rejected at pack time and non-UTF-8 entry payloads at verify time.
+    let mut with_addon = node_fixture();
+    with_addon
+        .files
+        .insert("runtime/evil.node".into(), b"\x7fELF".to_vec());
+    assert_eq!(
+        pack(
+            &with_addon.manifest,
+            &with_addon.files,
+            &key(),
+            &[],
+            &Limits::default()
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::UnsupportedFeature
+    );
+
+    let mut invalid_utf8 = node_fixture();
+    invalid_utf8
+        .files
+        .insert("runtime/index.mjs".into(), vec![0xff, 0xfe, 0x00]);
+    assert_eq!(
+        verify(&packed(&invalid_utf8, &[]), &node_policy())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidComponent
+    );
 }

@@ -67,7 +67,7 @@ export async function startShapedProxy({targets,uplinkMbps=8,oneWayDelayMs=30,ma
       client.on('error',()=>client.destroy());client.end('HTTP/1.1 403 Forbidden\r\n\r\n');return
     }
     client.pause()
-    const url=new URL('http://'+req.url),start=performance.now(),remote=connect({port:Number(url.port),host:url.hostname,allowHalfOpen:true})
+    const url=new URL('http://'+req.url),start=performance.now(),connectHost=url.hostname.endsWith('.chariox.test')?'127.0.0.1':url.hostname,remote=connect({port:Number(url.port),host:connectHost,allowHalfOpen:true})
     sockets.add(client);sockets.add(remote)
     // Which side ended this tunnel first, so a 1006 close can be attributed to the browser, the shaper or the server.
     const ending={authority:req.url,openedAt:Date.now()},first=(side,how)=>{if(ending.first)return;Object.assign(ending,{first:side,how,at:Date.now(),queuedUp:queued.up,queuedDown:queued.down});stats.endings.push(ending)}

@@ -62,7 +62,7 @@
   {
     "path": "apps/kernel/src/transport/relay_client/peer_client.rs",
     "method": "wait",
-    "context": "&target_ref).await?; authorize()?; let public_key = kernel.public_key; relay_crypto::decode_public_key(&public_key)?; state .write() .await .remember_peer_public_key(target_ref.clone(), public_key.clone()); public_key } }; let waiter = match enqueue_peer_request_to_known_kernel_via_relay_authorized( config, state, target, &target_public_key, request, response_timeout, authorize, ) .await { Ok(waiter) => waiter, Err(error) => { state.write().await.forget_peer_public_key(&target_ref); return Err(error); } }; let authority = waiter .authority .clone() .expect( ); let state = Arc::clone(state); Ok(RelayPeerResponseWaiter::new(async move { let result = waiter"
+    "context": "public_key.clone()); public_key } }; let refused = AtomicBool::new(false); let waiter = match enqueue_peer_request_to_known_kernel_via_relay_authorized( config, state, target, &target_public_key, request, response_timeout, || authorize().inspect_err(|_| refused.store(true, Ordering::Relaxed)), ) .await { Ok(waiter) => waiter, Err(error) => { if !refused.load(Ordering::Relaxed) { state.write().await.forget_peer_public_key(&target_ref); } return Err(error); } }; let authority = waiter .authority .clone() .expect( ); let state = Arc::clone(state); Ok(RelayPeerResponseWaiter::new(async move { let result = waiter"
   },
   {
     "path": "apps/kernel/src/transport/relay_client/peer_client.rs",
@@ -117,12 +117,12 @@
   {
     "path": "apps/kernel/src/room_terminal/service/pump_task.rs",
     "method": "wait",
-    "context": "{ pty, terminal, waiters, .. } = &mut *state; waiters.clear(); if handed_over { continue; } if let Some(run_id) = &terminal.run_id { if let Some(sweep) = &terminal.session_sweep { sweep.stop(); } if let Err(error) = pty.remove_process(run_id) { crate::logging::error_with_fields( , , serde_json::json!({ : terminal.record.terminal_id, : error.to_string()}), ); } terminal.end(RoomTerminalOutcome::KernelRestarted); } terminal.unsaved_since = None; self.inner.store.enqueue_save(&terminal.persisted_record()) }; owner.pump_wake.notify_one(); owner.output_changed.notify_waiters(); if let Err(error) = pending.and_then(|pending| pending"
+    "context": "pty, terminal, waiters, .. } = &mut *state; waiters.clear(); if handed_over { continue; } if let Some(run_id) = &terminal.run_id { if let Some(sweep) = &terminal.session_sweep { sweep.stop(); } if let Err(error) = pty.remove_process(run_id) { crate::logging::error_with_fields( , , serde_json::json!({ : terminal.record.terminal_id, : error.to_string()}), ); } terminal.end(RoomTerminalOutcome::KernelRestarted); } owner.mark_exited(); terminal.unsaved_since = None; self.inner.store.enqueue_save(&terminal.persisted_record()) }; owner.pump_wake.notify_one(); owner.output_changed.notify_waiters(); if let Err(error) = pending.and_then(|pending| pending"
   },
   {
     "path": "apps/kernel/src/durable_state/agent_lifecycle.rs",
     "method": "wait",
-    "context": "{ continue; }; let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event[ ]) else { continue; }; let occurrence = format!( ); event[ ] = occurrence.clone().into(); db.execute( , params![occurrence, encode(&event)?, sequence], ) .map_err(sql)?; } index_task_lookups(db)?; outside::initialize(db)?; created_peers::initialize(db)?; peer_follows::initialize(db)?; deadlines::initialize(db)?; wakes::initialize(db)?; leased_processes::initialize(db)?; worker_stops::initialize(db)?; workflow_tasks::initialize(db) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
+    "context": "Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event[ ]) else { continue; }; let occurrence = format!( ); event[ ] = occurrence.clone().into(); db.execute( , params![occurrence, encode(&event)?, sequence], ) .map_err(sql)?; } db.execute_batch( , ) .map_err(sql)?; index_task_lookups(db)?; outside::initialize(db)?; created_peers::initialize(db)?; peer_follows::initialize(db)?; deadlines::initialize(db)?; wakes::initialize(db)?; leased_processes::initialize(db)?; worker_stops::initialize(db)?; workflow_tasks::initialize(db) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
   },
   {
     "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
@@ -177,7 +177,7 @@
   {
     "path": "apps/kernel/src/runtime/state/remote_prompt_worker_submission_runtime.rs",
     "method": "wait",
-    "context": "}; let request = RelayPeerRequest::SubmitLeasedPrompt { leased_agent_id: remote_execution.leased_agent_id, expected_profile: crate::transport::relay_peer::RelayAgentExecutionProfile::from(&agent), provider_resume_state: Some(if fresh_workflow { crate::provider::ProviderResumeState::default() } else { agent.provider_resume_state().clone() }), prompt, hidden_system_context, attachments, workflow_context, git_context: Some(git_context), required_mcps, remote_extension_manifest: manifest, native_skill_selections, }; mark_transport_started.store(true, Ordering::Relaxed); let waiter = callback_state .enqueue_leased_worker_request(&config, target, request, response_timeout) .await?; Ok(waiter) }, ) .await; let result = match result { Ok(waiter) => { let result = match waiter"
+    "context": ", message: .into(), }) }; let waiter = match callback_state .enqueue_leased_worker_request_authorized( &config, target, request, response_timeout, boundary, ) .await { Ok(waiter) => waiter, Err(_) if *decided_send_boundary .lock() .unwrap_or_else(std::sync::PoisonError::into_inner) != RelaySendBoundary::Send => { return Ok(None); } Err(error) => return Err(error), }; Ok(Some(waiter)) }, ) .await; let result = match result { Ok(None) => Ok(None), Ok(Some(waiter)) => { let result = match waiter"
   },
   {
     "path": "apps/kernel/src/runtime/state/remote_agent_profile_runtime.rs",
@@ -187,7 +187,7 @@
   {
     "path": "apps/kernel/src/runtime/state/restart_recovery_runtime.rs",
     "method": "wait",
-    "context": "-> DurableRestartRecoveryTask { self.owned.reconcile_inactive_local_steers(); let recovery_targets = self.durable_restart_recovery_targets(); let queued_recovery_targets = self.durable_restart_queued_recovery_targets(); let idle_queue_agents = self.durable_restart_idle_queue_agents(&queued_recovery_targets); let uncertain_steer_targets = self.durable_restart_uncertain_remote_steer_targets(); let unconfirmed_inbox_steers = self .owned .durable_state_store .agent_unconfirmed_leased_steers() .unwrap_or_else(|error| { crate::logging::warn_with_fields( , , serde_json::json!({ : error.to_string()}), ); Vec::new() }); crate::logging::info_with_fields( , , serde_json::json!({ : recovery_targets.len(), : queued_recovery_targets.len(), : uncertain_steer_targets.len(), : unconfirmed_inbox_steers.len(), }), ); let state = self.clone(); DurableRestartRecoveryTask(tokio::spawn(async move { state.owned.publication_activation"
+    "context": "DurableRestartRecoveryTask { self.owned.reconcile_inactive_local_steers(); self.drop_cancelled_catalog_continuations(); let recovery_targets = self.durable_restart_recovery_targets(); let queued_recovery_targets = self.durable_restart_queued_recovery_targets(); let idle_queue_agents = self.durable_restart_idle_queue_agents(&queued_recovery_targets); let uncertain_steer_targets = self.durable_restart_uncertain_remote_steer_targets(); let unconfirmed_inbox_steers = self .owned .durable_state_store .agent_unconfirmed_leased_steers() .unwrap_or_else(|error| { crate::logging::warn_with_fields( , , serde_json::json!({ : error.to_string()}), ); Vec::new() }); crate::logging::info_with_fields( , , serde_json::json!({ : recovery_targets.len(), : queued_recovery_targets.len(), : uncertain_steer_targets.len(), : unconfirmed_inbox_steers.len(), }), ); let state = self.clone(); DurableRestartRecoveryTask(tokio::spawn(async move { state.owned.publication_activation"
   },
   {
     "path": "apps/kernel/src/runtime/state/remote_completion_harvest.rs",
@@ -223,5 +223,10 @@
     "path": "apps/kernel/src/runtime/state/file_copy_tool.rs",
     "method": "wait",
     "context": "} else { push( &local, &args.source.path, &remote, &args.destination.path, &options, ) .await } } } struct LeasedWorkspace<'a> { runtime: &'a KernelRuntimeState, config: crate::config::DaemonConfig, binding: crate::agent::RemoteAgentBinding, } impl LeasedWorkspace<'_> { async fn ask(&self, request: RelayPeerRequest) -> Result<RelayPeerResponse, LinkError> { let response = match self .runtime .enqueue_leased_worker_request( &self.config, chariox_relay::protocol::ClientTarget { daemon_id: Some(self.binding.worker_kernel_id.clone()), daemon_alias: None, }, request, SLICE_TIMEOUT, ) .await { Ok(waiter) => waiter"
+  },
+  {
+    "path": "apps/kernel/src/runtime/state/user_app_view_runtime.rs",
+    "method": "wait",
+    "context": "let (binding, frontend, view) = loop { let (binding, frontend) = match self.user_app_frontend(owner, installation).await { Ok(view) => view, Err(code) => return Ok(Err(code)), }; let handoff = match self.app_control().handoff_handle().get_or_reopen() { Ok(handoff) => handoff, Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)), }; if handoff .register_installation(owner, installation, binding.generation) .is_err() { return Ok(Err(AppRequestErrorCode::StorageUnavailable)); } match handoff.check_open_admission(owner, installation) { Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => { if waiter"
   }
 ]

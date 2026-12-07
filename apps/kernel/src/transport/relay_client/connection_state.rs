@@ -40,7 +40,10 @@ pub struct RelayClientState {
     registration_refused: Option<(String, RelayRegistrationRefusal)>,
     reply_queue_closed_relay_url: Option<String>,
     pub(super) connected_relay_url: Option<String>,
+    pub(super) ice_servers: Vec<chariox_relay::protocol::RelayIceServer>,
     pub(super) outgoing_tx: Option<RelayOutgoingSender>,
+    pub(super) peer_direct: Arc<super::peer_direct::PeerDirectManager>,
+    pub(super) router_weak: Option<std::sync::Weak<CommandRouter>>,
     pub(super) pending_peer_requests: BTreeMap<String, oneshot::Sender<RelayPeerResponseEnvelope>>,
     /// Kernel-list questions sent over this connection, by request id.
     pub(super) pending_metadata_requests: BTreeMap<String, oneshot::Sender<RelayEnvelope>>,

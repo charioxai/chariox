@@ -206,6 +206,7 @@ impl KernelRuntimeState {
                         session_id,
                         provider_run_id,
                         &provider_run,
+                        owned,
                     )
                 })
                 .await?;
@@ -440,10 +441,24 @@ impl KernelRuntimeState {
     ) -> Result<crate::app::ProviderRunExitSessionSummary, DaemonError> {
         let owned = &self.owned;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
-        if !provider_run_allows_quiet_pty_settlement(&provider_run)
-            || !owned
-                .prompt_output_quiet_after_response(provider_run_id, PTY_PROMPT_SETTLE_QUIET_FOR)
-        {
+        if !provider_run_allows_quiet_pty_settlement(&provider_run) {
+            return Ok(crate::app::ProviderRunExitSessionSummary {
+                had_active_prompt: false,
+                cancelled_prompt: false,
+                started_next_prompt: false,
+            });
+        }
+        if !owned.prompt_output_quiet_after_response(provider_run_id, PTY_PROMPT_SETTLE_QUIET_FOR) {
+            // If an early wake or sub-millisecond timer jitter popped the quiet
+            // deadline before `PTY_PROMPT_SETTLE_QUIET_FOR` elapsed, reschedule
+            // for the remaining quiet window instead of falling through to the
+            // 10-minute `QUIET_PROVIDER_RECHECK_MS` idle recheck.
+            if owned.prompt_has_response_content(provider_run_id) {
+                owned.schedule_provider_output_check_when_quiet(
+                    provider_run_id,
+                    PTY_PROMPT_SETTLE_QUIET_FOR,
+                );
+            }
             return Ok(crate::app::ProviderRunExitSessionSummary {
                 had_active_prompt: false,
                 cancelled_prompt: false,

@@ -193,9 +193,10 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
             let request = serde_json::from_slice::<RelayPeerRequest>(&decrypted.plaintext)
                 .expect("completion request should decode");
             match request {
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
+                    ..
                 } => {
                     assert_eq!(leased_agent_id, "termination-leased-agent");
                     assert_eq!(home_prompt_id, active_prompt.id());
@@ -2675,6 +2676,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
                 let durable = crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
                     &snapshot,
                     &remote_agent_id,
+                    &crate::runtime::prompt_state::PromptStateOwner::default(),
                 );
                 let encoded = serde_json::to_vec(&durable)
                     .expect("pre-send uncertainty should serialize into durable prompt state");
@@ -3737,6 +3739,7 @@ async fn remote_machine_agents_cancel_prompts_through_the_home_session_async() {
             attachment_id: attachment_id.clone(),
             target_agent_id: None,
             expected_prompt_id: None,
+            expected_stop_ends: None,
         })
     };
     let cancellation_request = cancel_request();

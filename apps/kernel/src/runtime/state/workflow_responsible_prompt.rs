@@ -35,9 +35,14 @@ pub(super) fn responsible_prompt(trailer: &str, envelope: &serde_json::Value) ->
         .and_then(|message| serde_json::from_str(message).ok())
         .unwrap_or(serde_json::Value::Null);
     let name = body["workflow_name"].as_str().unwrap_or("a workflow");
-    let run = match body["number"].as_u64() {
+    let number = match body["number"].as_u64() {
         Some(number) if number > 0 => format!("Run #{number}"),
         _ => "A run".to_owned(),
+    };
+    // The id is what the run's starter was given, so it can match this end to its start.
+    let run = match body["run_id"].as_str() {
+        Some(id) => format!("{number} ({id})"),
+        None => number,
     };
     let outcome = &body["outcome"];
     match outcome["kind"].as_str() {
@@ -84,6 +89,7 @@ mod tests {
             TRAILER,
             &envelope(serde_json::json!({
                 "workflow_name": "release-pipeline",
+                "run_id": "run-3",
                 "number": 3,
                 "status": "Failed",
                 "prompt": "ship it",
@@ -93,7 +99,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "release-pipeline · Run #3 failed — a step needs help: resend the diff. You are responsible for this workflow."
+            "release-pipeline · Run #3 (run-3) failed — a step needs help: resend the diff. You are responsible for this workflow."
         );
         assert!(!text.contains("ship it"), "the run's input never enters it");
     }
@@ -104,6 +110,7 @@ mod tests {
             TRAILER,
             &envelope(serde_json::json!({
                 "workflow_name": "release-pipeline",
+                "run_id": "run-4",
                 "number": 4,
                 "status": "Waiting",
                 "outcome": {"kind": "waiting", "on": "provider_profile_usage_exhausted", "node_id": "n"},
@@ -111,7 +118,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "release-pipeline · Run #4 is waiting on a provider usage limit. You are responsible for this workflow."
+            "release-pipeline · Run #4 (run-4) is waiting on a provider usage limit. You are responsible for this workflow."
         );
     }
 
@@ -121,10 +128,11 @@ mod tests {
             TRAILER,
             &envelope(serde_json::json!({
                 "workflow_name": "release-pipeline",
+                "run_id": "run-5",
                 "number": 5,
                 "status": "Completed",
             })),
         );
-        assert_eq!(text, "release-pipeline · Run #5 completed.");
+        assert_eq!(text, "release-pipeline · Run #5 (run-5) completed.");
     }
 }

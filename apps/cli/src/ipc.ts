@@ -28,6 +28,14 @@ export class LocalIpcClient extends KernelClient {
       && loadLocalKernelPresences().some(p => p.kernelId === target.daemon_id && (p.protocolVersion ?? 0) >= 520))
   }
 
+  protected override remoteDirectEligible(target: { daemon_id?: string | null }): boolean {
+    if (!target.daemon_id || target.daemon_id.startsWith("slice:")) return false
+    const localPresence = loadLocalKernelPresences().find(p => p.kernelId === target.daemon_id)
+    // An older same-machine kernel (< 520) must stay on relay without receiving direct connect requests.
+    if (localPresence && (localPresence.protocolVersion ?? 0) < 520) return false
+    return true
+  }
+
   protected override onControlConnectionChanged(): void {
     this.clearAdvertisedProtocol()
   }

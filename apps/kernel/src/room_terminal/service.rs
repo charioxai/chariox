@@ -402,11 +402,6 @@ impl RoomTerminalService {
             .ok()
             .flatten()
             .and_then(|pid| i32::try_from(pid).ok());
-        if shell_pid.is_some() {
-            // The session sweep ends what stays in the session, after a job that is
-            // detaching had time to leave; an immediate group kill would not wait.
-            pty.hand_group_cleanup_to_owner(&run_id);
-        }
         let record = TerminalRecord {
             terminal_id: terminal_id.clone(),
             scope: spec.scope.clone(),
@@ -555,6 +550,9 @@ impl RoomTerminalService {
         terminal
             .driver
             .record_write(actor, submitted_lines, input, now);
+        if submitted_lines > 0 || terminal.driver.has_submission() {
+            owner.mark_busy();
+        }
         let driver = terminal.driver.observe(at_prompt);
         drop(state);
         self.pump_soon(&owner);
@@ -919,6 +917,53 @@ impl RoomTerminalService {
         Ok(())
     }
 
+    /// The person cancelled a wake: interrupt the command it watches, as its driver's Ctrl-C, only
+    /// while that command holds the terminal: a program runs that the wake's agent drives, and it
+    /// is the line the agent typed before arming the wake or a later one. Another actor's command
+    /// and a prompt someone types at are left alone. Returns whether a command was interrupted.
+    pub fn interrupt_watched_command(
+        &self,
+        scope: impl Into<TerminalScope>,
+        terminal_id: &str,
+        wake_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let owner = self.find(&scope.into(), terminal_id)?;
+        self.pump_terminal(&owner, false);
+        let mut state = owner.lock_open()?;
+        let TerminalState { pty, terminal, .. } = &mut *state;
+        let Some(run_id) = terminal.run_id.clone() else {
+            return Ok(false);
+        };
+        let Some((watcher, line)) = terminal.watches.watched_command(wake_id) else {
+            return Ok(false);
+        };
+        let agent = TerminalActor::Agent(watcher.agent_id.clone());
+        let now = Instant::now();
+        let its_command = !terminal.at_prompt(pty, now)
+            && terminal.driver.observe(false)
+                == (RoomTerminalDriver::Busy {
+                    driven_by: agent.clone(),
+                })
+            && line.is_none_or(|line| terminal.commands_started >= line);
+        if !its_command {
+            return Ok(false);
+        }
+        match pty.signal_key_behind_blocked_input(&run_id, b'\x03')? {
+            Some(dropped) => {
+                terminal.dropped_input_bytes += dropped as u64;
+                if dropped > 0 {
+                    terminal.driver.discard_submissions(true);
+                }
+            }
+            None => pty.input_writer(&run_id)?.enqueue_input(b"\x03")?,
+        }
+        terminal.driver.record_write(&agent, 0, b"\x03", now);
+        drop(state);
+        self.pump_soon(&owner);
+        self.report_work();
+        Ok(true)
+    }
+
     /// The wake was cancelled: forget its watches.
     pub fn cancel_watch(&self, scope: impl Into<TerminalScope>, terminal_id: &str, wake_id: &str) {
         if let Ok(owner) = self.find(&scope.into(), terminal_id) {
@@ -1077,8 +1122,40 @@ impl RoomTerminalService {
     }
 
     #[cfg(test)]
-    pub(super) fn use_shell_for_test(&self, shell: &str) {
+    pub(crate) fn use_shell_for_test(&self, shell: &str) {
         *self.inner.shell_for_test.lock().unwrap() = Some(shell.to_string());
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_settled_shell_for_test(&self, id: &str) {
+        let owner = self.terminal_for_test(id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let notified = owner.output_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (ready, sweep, epoch) = {
+                let state = owner.lock();
+                let terminal = &state.terminal;
+                let prompt_ready =
+                    terminal.mark_tracking || terminal.first_prompt_deadline.is_none();
+                let idle = prompt_ready
+                    && !terminal.is_busy(&state.pty)
+                    && !terminal.driver.has_submission();
+                (idle, terminal.session_sweep, owner.work_epoch())
+            };
+            if ready
+                && !sweep.is_some_and(|sweep| sweep.has_jobs())
+                && !owner.record_sweep_work(epoch, false)
+            {
+                self.report_work();
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "shell never reached its first prompt");
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
     }
 
     #[cfg(test)]

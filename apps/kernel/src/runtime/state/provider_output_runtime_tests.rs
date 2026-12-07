@@ -169,6 +169,7 @@ mod diagnostics_timeouts;
 mod ended_run_compaction;
 mod external_queue;
 mod finished_child_cleanup;
+mod finished_publication;
 mod focus_recovery_tests;
 mod headless_turn_settlement;
 mod history_projection;
@@ -612,6 +613,7 @@ mod popup_notices;
 mod restored_turn_settlement;
 
 mod catalog_continuation;
+mod catalog_continuation_restart;
 
 mod native_context_rejection;
 

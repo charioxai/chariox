@@ -417,6 +417,19 @@ pub(crate) struct Registration {
     #[serde(default)]
     pub peer: bool,
 }
+/// What a claimed publication tells the finished task's parent, kept with the claim until the
+/// parent was told: a telling cut short is told again with the same words.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PublicationDelivery {
+    pub(crate) failure: Option<crate::provider::TurnOutcome>,
+    pub(crate) public_answer: Option<serde_json::Value>,
+}
+/// A worker task whose end a blocking call returned, and the Room of its claimed publication.
+#[derive(Debug, Clone)]
+pub(crate) struct ReturnedWorkerTask {
+    pub(crate) task: String,
+    pub(crate) task_room: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InboxEvent {
     pub sequence: u64,
@@ -453,12 +466,23 @@ impl InboxEvent {
             None => format!("agent-event-{}-{}", self.agent_id, self.sequence),
         }
     }
+    /// A fire its timer's cancel retired after the fire was admitted to a turn: it starts no
+    /// turn and no turn reads it (row 619).
+    pub(crate) fn is_retired_fire(&self) -> bool {
+        self.kind == "timer_fired" && self.payload[super::wakes::TIMER_CANCELLED] == true
+    }
     /// The outcome of a source the recipient waited on: the receipt of a source or a child's `child_finished`.
     pub(crate) fn is_source_outcome(&self) -> bool {
         matches!(
             self.kind.as_str(),
             "source_completed" | "source_lost" | "child_finished" | "peer_event"
         )
+    }
+    /// A process output match its watched process's cancel retired after the match was admitted to
+    /// a turn: it starts no turn if handed back to the queue.
+    pub(crate) fn is_retired_process_match(&self) -> bool {
+        self.kind == "process_output_matched"
+            && self.payload[super::wakes::PROCESS_CANCELLED] == true
     }
     /// The outcome is about this obligation source (a child's task id also names its `child_finished`).
     pub(crate) fn reports_source(&self, source: &str) -> bool {
@@ -780,6 +804,8 @@ pub(crate) enum Operation {
         room: String,
         agent: String,
         generation: u64,
+        /// The follow came with the spawn that created `agent` for that kernel's agent.
+        creator: bool,
     },
     /// Ends a follow, only for the kernel that holds it and never with an older generation.
     UnfollowPeer {
@@ -888,6 +914,20 @@ pub(crate) enum Operation {
         run: String,
         submit_epoch: u64,
         now: u64,
+        /// The bind comes before any provider I/O (the local send boundary), so a prompt its
+        /// timers' cancels emptied is withdrawn here, and their retired fires are cut out of a
+        /// batch that also carries live rows. A leased worker's receipt binds an attempt
+        /// the worker already sent.
+        before_send: bool,
+    },
+    /// The send boundary of a leased agent's prompt: the home is about to relay it to the
+    /// worker. A prompt its timers' cancels emptied is withdrawn, and retired fires are cut out of
+    /// a batch with live rows, as at the local bind.
+    WithdrawRetiredSend {
+        room: String,
+        agent: String,
+        sequence: u64,
+        prompt: String,
     },
     Receipt {
         room: String,
@@ -943,10 +983,51 @@ pub(crate) enum Operation {
         room: String,
         source: String,
     },
-    WorkerResultReturned {
+    /// The owner moved a delegate under another parent: the old parent's tasks, in whichever
+    /// room they are, give up their claim on its work, which now belongs to the new parent.
+    /// The move is recorded for the delegate's spawn receipt.
+    ReleaseMovedDelegate {
+        parent: String,
+        delegate: String,
+    },
+    /// The spawn receipt: `delegate` took up `parent`'s delegate obligation `obligation`.
+    /// When the owner moved the delegate before that, the move found no claim to end; any such
+    /// move, even back to `parent`, ended the delegation the spawn began, so the claim ends in
+    /// the same transaction that accepts it and Stop on `parent` never sees it accepted.
+    SpawnReceipt {
+        parent: String,
+        delegate: String,
+        obligation: String,
+    },
+    /// A blocking call returned its aggregate to its caller: the one receipt of every worker end
+    /// in it. Each worker's receipt, its claimed publication (left pending while the call held
+    /// the end) and the inbox events of those ends (`handled`) commit in one step, so a stop or
+    /// a failure before it leaves every end to be told.
+    WorkerResultsReturned {
         room: String,
         parent: String,
+        returned: Vec<ReturnedWorkerTask>,
+        handled: Vec<u64>,
+        now: u64,
+    },
+    /// A path publishing a finished task claims the telling of its parent; the first claim stays.
+    /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
+    /// so a claim whose telling was cut short is told again from it.
+    ClaimTaskPublication {
+        room: String,
         task: String,
+        delivery: serde_json::Value,
+        /// The `SourceOutcome` that records the task's own terminal outcome, committed in the
+        /// same step: a kernel stop between the two would leave a task recorded as finished
+        /// whose parent no path tells.
+        terminal: Option<Box<Operation>>,
+    },
+    /// The claimed publication reached the parent: its blocking call took the end (`event`
+    /// none), or `event` enters the parent's inbox in the same step.
+    TaskPublished {
+        room: String,
+        task: String,
+        event: Option<InboxEvent>,
     },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,
@@ -1131,6 +1212,12 @@ pub(crate) enum Operation {
         prompt: Option<String>,
         pending: bool,
     },
+    /// Row 868: the kernel ends a wake whose purpose is gone (a declared wait once the agent's
+    /// next turn started; a command whose provider woke the agent for it itself). It settles like
+    /// the agent's own cancellation: its receipt is handled and nothing wakes.
+    SettleSupersededWake {
+        id: String,
+    },
     WakeAlerted {
         id: String,
         sequence: u64,
@@ -1145,18 +1232,47 @@ pub(crate) enum Operation {
         now: u64,
     },
 }
+/// What the send boundary's cut undid of a batch's admission (row 619), rebuilt from the rows
+/// the cut wrote (`agent_prompt_cut`).
+#[derive(Debug)]
+pub(crate) struct CutBatch {
+    /// The tasks the batch had resumed that no row it keeps wakes, as they are now: they waited
+    /// again at the cut.
+    pub released: Vec<AgentTaskExecution>,
+    /// The rows the batch carried when it was admitted, cut ones included: one of them ended
+    /// the wait of each released task.
+    pub admitted: Vec<InboxEvent>,
+}
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Deadline(Option<crate::local::AgentDeadline>),
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    /// A failed start settled the lead and any siblings sharing its prompt; `failure` is the
+    /// highest-attempt start failure among rows that returned to `pending` (none if every row
+    /// retired).
+    StartFailed {
+        events: Vec<InboxEvent>,
+        failure: Option<super::start_failures::StartFailure>,
+    },
+    /// The send boundary cut fires their timers' cancels retired out of a prompt's batch and
+    /// bound nothing: the prompt is sent again, rendered from the rows it still carries.
+    Cut,
     Settled {
         task: AgentTaskExecution,
         correction: bool,
     },
     Swept(Vec<AgentTaskExecution>),
     Wakes(Vec<AgentWake>),
+    /// The wakes an owner's cancel ended, and how the agent hears of it, decided in the cancel's
+    /// own transaction: `notice` when no yield waits on them (a notice at its next turn); else the
+    /// cancel receipt is the waiting yield's wake.
+    OwnerCancelled {
+        wakes: Vec<AgentWake>,
+        notice: bool,
+    },
     PeerFollowed(super::peer_follows::PeerFollowed),
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.
     CreatedPeerRecorded {

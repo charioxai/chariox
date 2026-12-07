@@ -109,6 +109,28 @@ impl OpenCodeMessageInfo {
     pub fn total_tokens(&self) -> u64 {
         self.tokens.total()
     }
+
+    pub fn model_turn_usage(&self) -> Option<crate::provider::ModelTurnUsage> {
+        if self.role != "assistant" || self.tokens.total() == 0 {
+            return None;
+        }
+        let model = self.resolved_model()?;
+        let input_tokens = self
+            .tokens
+            .input
+            .saturating_add(self.tokens.cache.read)
+            .saturating_add(self.tokens.cache.write);
+        let output_tokens = self.tokens.output.saturating_add(self.tokens.reasoning);
+        Some(crate::provider::ModelTurnUsage {
+            model,
+            tokens: crate::provider::ModelTokenCounts {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens: self.tokens.cache.read,
+                cache_write_input_tokens: self.tokens.cache.write,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

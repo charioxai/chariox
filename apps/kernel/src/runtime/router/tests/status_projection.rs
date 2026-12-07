@@ -605,8 +605,11 @@ async fn relay_status_uses_config_projection_without_app_lock() {
     // The isolated runner has no HOME; keep vault configuration in this test's
     // unique scratch namespace instead of resolving the operator's profile.
     config.user_config.credential_vault.path = config
-        .local_socket_path
-        .with_extension("vault.json")
+        .durable_state_path()
+        .parent()
+        .expect("test durable state path has parent dir")
+        .join("vault")
+        .join("vault.json")
         .display()
         .to_string();
     config.relay_url = Some("ws://127.0.0.1:9".to_string());

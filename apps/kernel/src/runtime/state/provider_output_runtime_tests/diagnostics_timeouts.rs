@@ -806,9 +806,18 @@ async fn opencode_empty_idle_failure_retires_resume_without_explicit_termination
         .is_some_and(|diagnostic| diagnostic.contains(terminal_failure)));
 }
 
-#[tokio::test]
-async fn structured_submit_resume_failure_clears_agent_and_session_state() {
-    let worktree = crate::test_support::TestWorktree::new("diagnostics-submit-resume");
+/// A Codex agent's structured prompt dispatching onto its saved thread `stale-thread`.
+struct StaleCodexDispatch {
+    runtime: KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    run_id: String,
+    prompt_id: String,
+    _worktree: crate::test_support::TestWorktree,
+}
+
+async fn stale_codex_dispatch(label: &str) -> StaleCodexDispatch {
+    let worktree = crate::test_support::TestWorktree::new(label);
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -897,16 +906,278 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
 
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
+    StaleCodexDispatch {
+        runtime,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+        run_id: run.id().to_string(),
+        prompt_id,
+        _worktree: worktree,
+    }
+}
+
+/// Live drill on #1849: the thread's rollout goes away while Codex keeps running, so its refusal
+/// reaches the kernel through turn-output polling (`thread/turns/list`), not a resume. The turn
+/// ends failed with Codex's reason and the thread is retired, so the next prompt starts a new one.
+#[tokio::test]
+async fn a_thread_whose_rollout_went_away_under_a_running_codex_is_retired_by_output_polling() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-poll-missing-rollout").await;
+    let refusal = "invalid paginated history lineage for stale-thread: missing source rollout";
+    assert!(
+        runtime
+            .settle_repeated_structured_poll_failure_if_matches(
+                &session_id,
+                &run_id,
+                Some(&prompt_id),
+                &crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run_id.clone(),
+                    operation: "thread/turns/list",
+                    message: refusal.to_string(),
+                },
+            )
+            .await
+            .expect("the polling failure settles"),
+        "the polling failure ends the turn"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("agent should exist")
+            .provider_resume_state()
+            .codex_thread_id(),
+        None,
+        "the thread is retired, so the next prompt starts a new one"
+    );
+    assert!(runtime
+        .owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .is_none());
+    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+            {
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's settlement is recorded");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+    );
+    assert!(
+        serde_json::to_string(&settlement.metadata)
+            .unwrap()
+            .contains(refusal),
+        "the turn ends with Codex's reason: {settlement:?}"
+    );
+}
+
+/// Review P1 on #1849 (r10d): the same polling refusal while the write that retires the thread
+/// fails. The turn waits, held with its thread, and nothing announces its end; once storage
+/// recovers the settlement's retry retires the thread, ends the turn failed once and moves the
+/// queue on, so the prompt accepted behind it starts on a new thread.
+#[tokio::test]
+async fn a_polling_refusal_whose_thread_retirement_fails_is_finished_by_its_retry() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-poll-retire-fault").await;
+    let owned = runtime.owned.clone();
+    let source_attachment_id = owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .expect("the turn is active")
+        .source_attachment_id()
+        .to_string();
+    let next = runtime
+        .app
+        .lock()
+        .await
+        .prompt_owner_submit_prepared_prompt(
+            &session_id,
+            crate::session::PromptQueueItem::new(
+                "next-after-gone-thread",
+                source_attachment_id,
+                &agent_id,
+                "the next accepted prompt\n",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("the next prompt is accepted");
+    // A queued prompt takes the id the Room gives it.
+    let next_id = match next {
+        crate::session::PromptSubmissionOutcome::Started { prompt }
+        | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_string(),
+    };
+    let connection = rusqlite::Connection::open(owned.durable_state_store.path())
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_thread_retirement
+             BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.runtime_profile_updated'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected thread retirement failure');
+             END;",
+        )
+        .expect("thread retirement failure trigger should install");
+    let refusal = "invalid paginated history lineage for stale-thread: missing source rollout";
+    let _ = runtime
+        .settle_repeated_structured_poll_failure_if_matches(
+            &session_id,
+            &run_id,
+            Some(&prompt_id),
+            &crate::error::DaemonError::ProviderProtocol {
+                provider_run_id: run_id.clone(),
+                operation: "thread/turns/list",
+                message: refusal.to_string(),
+            },
+        )
+        .await;
+    let thread = || {
+        owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id()
+            .map(str::to_string)
+    };
+    assert_eq!(thread(), Some("stale-thread".to_string()));
+    assert!(
+        owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none(),
+        "the turn's end waits for its thread's retirement"
+    );
+    let session = owned.session_store.get_session(&session_id).unwrap();
+    assert!(
+        session.active_prompt_for_agent(&agent_id).is_none(),
+        "the turn's removal is durable"
+    );
+    assert_eq!(
+        owned
+            .prompt_state_owner
+            .held_ended_turn(&session_id, &agent_id)
+            .and_then(|held| held.failed_thread)
+            .map(|failed| failed.provider_session_id),
+        Some("stale-thread".to_string()),
+        "the turn is held with the thread it failed on"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER fail_thread_retirement;")
+        .expect("thread retirement failure trigger should be removed");
+    let mut promotions = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while owned
+            .prompt_state_owner
+            .held_ended_turn(&session_id, &agent_id)
+            .is_some()
+        {
+            promotions.extend(owned.reap_structured_prompt_jobs().project_queue_promotions);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the settlement's retry ends the turn");
+    assert_eq!(thread(), None, "the thread is retired");
+    let settlement = owned
+        .operational_history_store
+        .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+        .unwrap()
+        .expect("the turn's end is stored");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+    );
+    let (events, _) = owned
+        .operational_history_store
+        .load_newest_agent_events(&session_id, &agent_id, 16 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |event| event.prompt_id.as_deref() == Some(prompt_id.as_str())
+                    && event
+                        .metadata
+                        .contains_key(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            )
+            .count(),
+        1,
+        "the turn ends once"
+    );
+    assert_eq!(
+        promotions,
+        vec![(session_id.clone(), agent_id.clone())],
+        "the queue moves on once"
+    );
+    let session = owned.session_store.get_session(&session_id).unwrap();
+    assert_eq!(
+        owned
+            .prompt_state_owner
+            .activate_next_queued_prompt_for_dispatch(&session, &agent_id, None)
+            .unwrap()
+            .map(|prompt| prompt.id().to_string()),
+        Some(next_id),
+        "the accepted prompt starts"
+    );
+    assert_eq!(thread(), None, "on a new thread");
+}
+
+#[tokio::test]
+async fn structured_submit_resume_failure_clears_agent_and_session_state() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-submit-resume").await;
     runtime
         .owned
         .provider_store
         .push_finished_structured_prompt_submit_for_test(
-            session.id().to_string(),
-            run.id().to_string(),
-            agent.id().to_string(),
+            session_id.as_str().to_string(),
+            run_id.as_str().to_string(),
+            agent_id.as_str().to_string(),
             prompt_id,
             Err(crate::error::DaemonError::ProviderProtocol {
-                provider_run_id: run.id().to_string(),
+                provider_run_id: run_id.as_str().to_string(),
                 operation: "thread/resume",
                 message: "no rollout found for thread".to_string(),
             }),
@@ -943,15 +1214,15 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
 
     let failed_clear_session = runtime
         .owned
-        .session_snapshot(session.id())
+        .session_snapshot(session_id.as_str())
         .expect("session snapshot should exist after failed clear");
     assert_eq!(
         failed_clear_session.active_provider_run_id(),
-        Some(run.id()),
+        Some(run_id.as_str()),
         "the failed provider must remain active until resume invalidation is durable",
     );
     let failed_clear_prompt = failed_clear_session
-        .active_prompt_for_agent(agent.id())
+        .active_prompt_for_agent(agent_id.as_str())
         .expect("failed delivery intent should remain active");
     assert_eq!(
         failed_clear_prompt.status(),
@@ -962,7 +1233,7 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
         runtime
             .owned
             .agent_store
-            .get_agent(agent.id())
+            .get_agent(agent_id.as_str())
             .expect("agent should exist")
             .provider_resume_state()
             .codex_thread_id(),
@@ -973,7 +1244,7 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
         runtime
             .owned
             .provider_store
-            .get_run(run.id())
+            .get_run(run_id.as_str())
             .expect("provider run should exist")
             .state(),
         crate::provider::ProviderRunState::Running,
@@ -987,7 +1258,7 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
             runtime.owned.reap_structured_prompt_jobs();
             if runtime
                 .owned
-                .session_snapshot(session.id())
+                .session_snapshot(session_id.as_str())
                 .unwrap()
                 .active_provider_run_id()
                 .is_none()
@@ -1002,15 +1273,17 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
 
     let session_state = runtime
         .owned
-        .session_snapshot(session.id())
+        .session_snapshot(session_id.as_str())
         .expect("session snapshot should exist");
     assert_eq!(session_state.active_provider_run_id(), None);
-    assert!(session_state.active_prompt_for_agent(agent.id()).is_none());
+    assert!(session_state
+        .active_prompt_for_agent(agent_id.as_str())
+        .is_none());
     assert_eq!(
         runtime
             .owned
             .agent_store
-            .get_agent(agent.id())
+            .get_agent(agent_id.as_str())
             .expect("agent should exist")
             .provider_resume_state()
             .codex_thread_id(),
@@ -1020,16 +1293,211 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
         runtime
             .owned
             .provider_store
-            .get_run(run.id())
+            .get_run(run_id.as_str())
             .expect("provider run should exist")
             .state(),
         crate::provider::ProviderRunState::Ended
     );
 }
 
+/// Review P2 on #1849: Codex refuses the gone thread and the first write that clears it fails.
+/// The retried settlement finds the turn cancelling by the refusal's own mark, not by the owner,
+/// so nobody cancelled and the turn still ends failed.
 #[tokio::test]
-async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_are_durable() {
-    let worktree = crate::test_support::TestWorktree::new("diagnostics-ack-retry");
+async fn a_resume_refusal_retried_after_a_failed_clear_still_ends_the_turn_failed() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-refusal-retry").await;
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session_id.clone(),
+            run_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderRefusal {
+                message: "no rollout found for thread id stale-thread".to_string(),
+            }),
+        );
+    let connection = rusqlite::Connection::open(runtime.owned.durable_state_store.path())
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_resume_clear_append
+             BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.runtime_profile_updated'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected provider resume clear persistence failure');
+             END;",
+        )
+        .expect("resume clear failure trigger should install");
+    runtime.owned.reap_structured_prompt_jobs();
+    let marked = runtime
+        .owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .cloned()
+        .expect("the failed clear keeps the turn for a retry");
+    assert_eq!(marked.status(), crate::session::PromptStatus::Cancelling);
+    assert!(marked.durable_delivery_failure_pending());
+
+    connection
+        .execute_batch("DROP TRIGGER fail_resume_clear_append;")
+        .expect("resume clear failure trigger should be removed");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            runtime.owned.reap_structured_prompt_jobs();
+            if runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retried settlement ends the turn");
+    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+            {
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's settlement is recorded");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+        "nobody cancelled, so the refusal ends the turn: {settlement:?}"
+    );
+}
+
+/// The owner's cancellation reaches the prompt while its deferred `thread/resume` is in flight, and
+/// Codex then refuses the gone thread: the cancellation owns the turn's end, and the thread is retired.
+#[tokio::test]
+async fn an_owner_cancellation_before_a_resume_refusal_ends_the_turn_cancelled() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-cancel-before-resume-refusal").await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let cancelling = runtime
+        .owned
+        .prompt_state_owner
+        .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(&prompt_id))
+        .expect("the owner's cancellation marks the dispatching prompt");
+    assert_eq!(
+        cancelling.status(),
+        crate::session::PromptStatus::Cancelling
+    );
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session_id.clone(),
+            run_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderRefusal {
+                message: "no rollout found for thread id stale-thread".to_string(),
+            }),
+        );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            runtime.owned.reap_structured_prompt_jobs();
+            if runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the refused dispatch settles the prompt");
+
+    assert_eq!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id(),
+        None,
+        "the refusal still retires the gone thread"
+    );
+    // The prompt's settlement as the Room's history records it.
+    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+            {
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's settlement is recorded");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
+        "the owner's cancellation owns the turn's end: {settlement:?}"
+    );
+}
+
+/// A structured Codex prompt whose submit is durably Dispatching on its run.
+async fn dispatching_structured_codex_prompt(
+    name: &str,
+) -> (
+    crate::test_support::TestWorktree,
+    KernelRuntimeState,
+    crate::session::RuntimeSession,
+    crate::agent::AgentInstance,
+    crate::provider::RuntimeProviderRun,
+    String,
+) {
+    let worktree = crate::test_support::TestWorktree::new(name);
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -1109,6 +1577,13 @@ async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_ar
 
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
+    (worktree, runtime, session, agent, run, prompt_id)
+}
+
+#[tokio::test]
+async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_are_durable() {
+    let (_worktree, runtime, session, agent, run, prompt_id) =
+        dispatching_structured_codex_prompt("diagnostics-ack-retry").await;
     runtime
         .owned
         .provider_store
@@ -1275,6 +1750,110 @@ async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_ar
     );
 }
 
+// Row 787: a leased worker reports its skill receipt to the home over the relay.
+// A refused or unreachable home must not leave the provider's accepted prompt
+// Dispatching, where its output is never read and the turn never ends.
+#[tokio::test]
+async fn a_skill_receipt_the_home_refuses_still_delivers_the_prompt() {
+    struct HomeRefusesReceipt;
+    impl crate::provider::skill_delivery::SkillPromptBridge for HomeRefusesReceipt {
+        fn acknowledge_prompt(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DaemonError> {
+            Err(DaemonError::RelayTransport {
+                operation: "read relay peer response",
+                code: "transport_error".into(),
+                message: "sender prompt or leased worker binding is no longer current".into(),
+                retryable: true,
+            })
+        }
+        fn acknowledge_hook_context(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn acknowledge_tools(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &crate::provider::ProviderPromptSignalBatch,
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn acknowledge_typed_leased(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
+            _: &str,
+            _: &[crate::provider::skill_delivery::TypedSkillLoad],
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn prepare(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::prompt_assembly::PromptEnvelope,
+        ) -> Result<Option<crate::provider::skill_delivery::ProviderSkillDelivery>, DaemonError>
+        {
+            Ok(None)
+        }
+    }
+    let (_worktree, runtime, session, agent, run, prompt_id) =
+        dispatching_structured_codex_prompt("diagnostics-ack-home-refuses").await;
+    runtime
+        .owned
+        .provider_store
+        .set_skill_prompt_bridge(Arc::new(HomeRefusesReceipt));
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session.id().to_string(),
+            run.id().to_string(),
+            agent.id().to_string(),
+            prompt_id,
+            Ok(crate::provider::ProviderPromptSubmitAcknowledgement {
+                resume_state: crate::provider::ProviderResumeState::from_codex_thread_id(
+                    "codex-thread-acknowledged",
+                ),
+            }),
+        );
+
+    runtime.owned.reap_structured_prompt_jobs();
+
+    assert_eq!(
+        runtime
+            .owned
+            .session_snapshot(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .expect("the delivered prompt stays active until its turn ends")
+            .durable_delivery_phase(),
+        Some(crate::session::DurablePromptDeliveryPhase::Delivered),
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .resume_state()
+            .codex_thread_id(),
+        Some("codex-thread-acknowledged"),
+    );
+}
+
 #[tokio::test]
 async fn structured_output_resume_retries_without_losing_the_finished_batch() {
     let worktree = crate::test_support::TestWorktree::new("diagnostics-output-resume");
@@ -1380,13 +1959,9 @@ async fn structured_output_resume_retries_without_losing_the_finished_batch() {
         .prompt_state_owner
         .mark_active_prompt_running(&current_session, agent.id())
         .expect("acknowledged prompt should be running");
-    let (active_prompt, queued_prompts) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&current_session, agent.id());
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(session.id(), agent.id(), active_prompt, queued_prompts)
+        .mirror_prompt_owner_agent_state(session.id(), agent.id())
         .expect("running prompt state should persist");
     runtime
         .owned

@@ -11,6 +11,7 @@ import { fixtureUploadBrowser } from "./upload-browser.fixture.mjs";
 const [directory, pidFile] = process.argv.slice(2);
 const { BrowserControllerStdioServer } = await import(pathToFileURL(join(directory, "browser-controller.mjs")));
 const { BrowserCdpClient, BrowserControllerError } = await import(pathToFileURL(join(directory, "browser-controller-cdp.mjs")));
+const { BrowserMemory } = await import(pathToFileURL(join(directory, "browser-memory.mjs")));
 // The production supervisor may fence and restart the controller while the
 // external browser remains alive. Keep the current generation convenient for
 // assertions and retain every PID so cleanup can prove that none leaked.
@@ -447,6 +448,9 @@ const chromium = {
 };
 const browser = new BrowserCdpClient({
     connectionFactory: async () => chromium,
+    // Keep synthetic-CDP routing tests independent of host runner RAM swings;
+    // browser_memory_pressure itself is verified in browser-memory.test.mjs.
+    memory: new BrowserMemory({ availableMemory: () => 2 * 1024 * 1024 * 1024 }),
     applyCanonicalDisplay: async () => {
       if (existsSync(join(dirname(pidFile), "unavailable-canonical-capture"))) {
         throw new BrowserControllerError("viewport_apply_failed", "canonical physical display apply failed");

@@ -503,12 +503,36 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<Option<crate::app::KernelPromptSubmission>, DaemonError> {
-        let Some(mut submission) = self
+        let Some(submission) = self
             .owned
             .advance_next_queued_remote_prompt_dispatch(session_id, agent_id)?
         else {
             return Ok(None);
         };
+        self.start_promoted_remote_prompt(submission).await
+    }
+
+    /// Starts a prompt just promoted from the remote queue: its workflow startup, then its
+    /// projection drain and worker dispatch. Boxed: a prompt whose startup fails settles through
+    /// the dispatch settlement, which may itself promote the next prompt here.
+    pub(super) fn start_promoted_remote_prompt(
+        &self,
+        submission: crate::app::KernelPromptSubmission,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<crate::app::KernelPromptSubmission>, DaemonError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(self.start_promoted_remote_prompt_inner(submission))
+    }
+
+    async fn start_promoted_remote_prompt_inner(
+        &self,
+        mut submission: crate::app::KernelPromptSubmission,
+    ) -> Result<Option<crate::app::KernelPromptSubmission>, DaemonError> {
         if let Err(error) = self
             .finish_owned_prompt_submission(&mut submission, false)
             .await
@@ -602,6 +626,50 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
+    /// The leased send boundary withdrew this prompt (`relay_send_boundary`): its timers'
+    /// cancels retired every fire it carried before the home relayed it, so the worker never got
+    /// it. The prompt ends here: the task its admission opened is withdrawn, the prompt ends
+    /// cancelled (also when a cancel already waits for an acknowledgement that will never come)
+    /// and the agent's queue moves on.
+    pub(super) fn end_withdrawn_remote_prompt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<(), DaemonError> {
+        let (room, agent) = (&dispatch.session_id, &dispatch.agent_id);
+        let owned = &self.owned;
+        let session = owned.session_store.get_session(room)?;
+        let Some(prompt) = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|prompt| prompt.id() == dispatch.prompt_id)
+        else {
+            return Ok(());
+        };
+        if owned
+            .durable_state_store
+            .agent_task(&dispatch.prompt_id)?
+            .is_some()
+        {
+            owned.withdraw_agent_task(&dispatch.prompt_id)?;
+        }
+        if prompt.status() != crate::session::PromptStatus::Cancelling {
+            if owned
+                .prompt_state_owner
+                .begin_cancelling_prompt_if_matches(&session, agent, Some(&dispatch.prompt_id))
+                .is_none()
+            {
+                return Ok(());
+            }
+            owned.mirror_prompt_owner_agent_state(room, agent)?;
+        }
+        self.finalize_remote_prompt_cancellation_and_advance(
+            room,
+            agent,
+            prompt.source_attachment_id(),
+        )?;
+        Ok(())
+    }
+
     /// The leased turn ended at home: its prompt clears, and its cancelled task settles at once
     /// outside the lanes, as a local Stop's does, so the parent hears of it now and not from a
     /// later supervision sweep that may hold the task behind its ask backoff.
@@ -664,7 +732,8 @@ impl KernelRuntimeState {
     /// A10: a leased turn's completion settles its home task through the same
     /// settlement as a local turn, so delegators and reply waiters wake. A
     /// `failure` (the worker's provider run ended abnormally) never promotes
-    /// the partial output to Done: the task ends like a failed local turn.
+    /// the partial output to Done: the task ends like a failed local turn. A write that fails
+    /// is returned, so a caller keeping the turn's ending retries it; the ledger ends a task once.
     pub(super) async fn settle_leased_agent_task(
         &self,
         session_id: &str,
@@ -673,7 +742,7 @@ impl KernelRuntimeState {
         leased_agent_id: &str,
         worker_provider_run_id: &str,
         failure: Option<&crate::provider::TurnOutcome>,
-    ) {
+    ) -> Result<(), DaemonError> {
         let run = crate::provider::projected_leased_provider_run_id(
             leased_agent_id,
             worker_provider_run_id,
@@ -744,13 +813,7 @@ impl KernelRuntimeState {
         {
             self.spawn_remote_prompt_projection_drain(session_id.to_string(), agent_id.to_string());
         }
-        if let Err(error) = settled {
-            crate::logging::warn_with_fields(
-                "daemon.agent_lifecycle",
-                "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for sweep",
-                serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
-            );
-        }
+        settled
     }
 
     fn verify_remote_prompt_cancellation_run(
@@ -1039,55 +1102,35 @@ impl KernelRuntimeState {
                     .map(|message| crate::provider::TurnOutcome::classify(&adapter_key, message))
             });
         // The worker completion is committed; settle its home receipt even after revocation.
-        let completion = owned.complete_remote_prompt_owner_for_receipt(
+        let completion = match owned.complete_remote_prompt_owner_for_receipt(
             session_id,
             target_agent_id,
             remote_provider_run_id,
             next_queued_prompt,
-            provider_termination.clone(),
-            provider_failure.clone(),
+            provider_termination,
+            provider_failure,
+            provider_diagnostic.as_deref(),
             Some((prompt_id, remote_execution)),
-        )?;
-        // A10: home alone commits the leased task outcome.
-        let task_failure = provider_failure.clone().or_else(|| {
-            provider_termination.as_ref().map(|termination| {
-                crate::provider::TurnOutcome::new(
-                    crate::provider::TurnOutcomeKind::ProviderCrashed,
-                    true,
-                    &termination.reason,
-                )
-            })
-        });
-        self.settle_leased_agent_task(
-            session_id,
-            target_agent_id,
-            &completion.completed,
-            &remote_execution.leased_agent_id,
-            remote_provider_run_id,
-            task_failure.as_ref(),
-        )
-        .await;
-        if completion.completed.workflow_run_id().is_some() {
-            if let Some(diagnostic) = provider_termination
-                .as_ref()
-                .map(|termination| termination.reason.as_str())
-                .or(provider_diagnostic.as_deref())
-            {
-                let dispatches = owned.workflow_fail_provider_prompt(
-                    session_id,
-                    &completion.completed,
-                    Some(remote_provider_run_id),
-                    diagnostic,
-                )?;
-                self.spawn_workflow_prompt_dispatches(dispatches);
-            } else {
-                let dispatches = owned.workflow_complete_prompt(
-                    session_id,
-                    &completion.completed,
-                    Some(remote_provider_run_id),
-                )?;
-                self.spawn_workflow_prompt_dispatches(dispatches);
+        ) {
+            Ok(completion) => completion,
+            Err(error) => {
+                // What failed after the ending committed is finished from its record.
+                if owned
+                    .durable_state_store
+                    .remote_prompt_ending_pending(session_id, prompt_id)
+                {
+                    self.retry_remote_prompt_settlement(session_id, prompt_id);
+                }
+                return Err(error);
             }
+        };
+        // The successor goes to its worker even if the ending cannot finish yet: its record
+        // keeps it, and it is retried until written.
+        let finished = self
+            .resume_remote_prompt_settlement(session_id, completion.completed.id())
+            .await;
+        if finished.is_err() {
+            self.retry_remote_prompt_settlement(session_id, completion.completed.id());
         }
         if let Some(started_next) = completion.started_next.as_ref() {
             let agent = self.owned.agent_store.get_agent(target_agent_id)?;
@@ -1144,42 +1187,111 @@ impl KernelRuntimeState {
                     .map(str::to_string),
                 workflow_context,
             };
-            let provider_run_id = super::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
+            let Some(provider_run_id) = super::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
                 self,
                 &mut dispatch,
                 remote_prompt,
                 attachments,
             )
-            .await?;
-            owned
-                .agent_store
-                .set_remote_execution_active_worker_provider_run_id(
-                    target_agent_id,
-                    Some(provider_run_id.clone()),
-                )?;
-            owned.mark_active_prompt_delivery(
-                session_id,
-                target_agent_id,
-                started_next.id(),
-                crate::session::DurablePromptDeliveryPhase::Delivered,
-                Some(provider_run_id.clone()),
-                None,
-            )?;
-            let _ = owned.session_snapshot(session_id)?;
-            let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                &dispatch.leased_agent_id,
-                &provider_run_id,
-            );
-            owned.echo_promoted_queued_prompt_to_attachments(
-                session_id,
-                &projected_provider_run_id,
-                started_next.id(),
-                started_next.source_attachment_id(),
-                started_next.prompt(),
-                started_next.attachments(),
-            );
+            .await?
+            else {
+                // The send boundary withdrew it and ended it; the queue already moved on.
+                return Ok(completion);
+            };
+            // The worker accepted the successor: its acknowledgement retries on the same run
+            // until it is written, without another submission.
+            if let Err(error) = self.acknowledge_inline_successor(&dispatch, &provider_run_id) {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "worker accepted the next prompt but its acknowledgement could not be written yet; retrying",
+                    serde_json::json!({
+                        "session_id": dispatch.session_id,
+                        "agent_id": dispatch.agent_id,
+                        "prompt_id": dispatch.prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                self.retry_inline_successor_acknowledgement(dispatch, provider_run_id);
+            }
         }
+        finished?;
         Ok(completion)
+    }
+
+    /// Acknowledged like any dispatch: the successor's delivery, its worker run and the agent
+    /// state it leaves (out of a failed predecessor's Error) commit in one write under the
+    /// ending's ownership locks.
+    fn acknowledge_inline_successor(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+        let owned = &self.owned;
+        match owned.settle_remote_dispatch_if_current(dispatch, Ok(provider_run_id))? {
+            RemotePromptDispatchSettlement::Settled(delivered) => {
+                owned.settle_prompt_delivery(
+                    &owned.session_store.get_session(&dispatch.session_id)?,
+                    &dispatch.agent_id,
+                    &delivered,
+                );
+                owned.provider_process_projection.invalidate();
+                let _ = owned.session_snapshot(&dispatch.session_id)?;
+                let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
+                    &dispatch.leased_agent_id,
+                    provider_run_id,
+                );
+                owned.echo_promoted_queued_prompt_to_attachments(
+                    &dispatch.session_id,
+                    &projected_provider_run_id,
+                    &dispatch.prompt_id,
+                    &dispatch.source_attachment_id,
+                    &dispatch.prompt,
+                    &dispatch.attachments,
+                );
+            }
+            RemotePromptDispatchSettlement::BindingChanged(prompt) => {
+                self.report_uncertain_remote_dispatch(dispatch, &prompt);
+            }
+            // The successor already ended or was cancelled; that path carries it.
+            RemotePromptDispatchSettlement::Superseded
+            | RemotePromptDispatchSettlement::Rejected(_) => {}
+        }
+        Ok(())
+    }
+
+    fn retry_inline_successor_acknowledgement(
+        &self,
+        dispatch: crate::app::KernelRemotePromptDispatch,
+        provider_run_id: String,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut attempt = 0_u32;
+            loop {
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(
+                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
+                )
+                .await;
+                match state.acknowledge_inline_successor(&dispatch, &provider_run_id) {
+                    Ok(()) => return,
+                    Err(error) if attempt.is_multiple_of(12) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.remote_prompt_dispatch",
+                            "an accepted prompt's acknowledgement could not be written yet; retrying",
+                            serde_json::json!({
+                                "session_id": dispatch.session_id,
+                                "prompt_id": dispatch.prompt_id,
+                                "attempt": attempt,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
     }
 }
 

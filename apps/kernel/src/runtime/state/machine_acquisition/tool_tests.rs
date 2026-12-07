@@ -400,6 +400,7 @@ pub(super) async fn relay() -> Relay {
                 let connected = RelayEnvelope::ClientConnected {
                     target,
                     daemon_public_key,
+                    ice_servers: Vec::new(),
                 };
                 socket.send(text(&connected)).await.unwrap();
                 while let Some(Ok(Message::Text(request))) = socket.next().await {

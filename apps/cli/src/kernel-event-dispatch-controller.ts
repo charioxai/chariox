@@ -240,6 +240,10 @@ export function createKernelEventDispatchController(
       case "kernel_resource_changed":
         // The TUI reads the Vault, accounts and Apps by request; it never watches kernel resources.
         return
+      case "ui_action_requested":
+      case "ui_action_cancelled":
+        // Only a shell tab registers a UI surface; the TUI never opens a ui_surface subscription.
+        return
       case "relay_status_changed":
         deps.recordDaemonActivity("kernel_relay_status_changed")
         await applyRelayStatusChanged(event)

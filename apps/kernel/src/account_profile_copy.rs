@@ -13,15 +13,123 @@ mod native;
 #[path = "account_profile_copy/tests.rs"]
 mod tests;
 
-/// Where a native login lives inside the profile, as the export names it.
-const OPENCODE_COPY_CREDENTIAL_PATH: &str = "data/opencode/auth.json";
+/// Versioned bundle used when a native login spans multiple portable files.
+const NATIVE_COPY_BUNDLE_VERSION: u8 = 1;
 
-fn native_copy_credential_path(provider: &str) -> Option<&'static str> {
-    match provider {
-        "codex" => Some("auth.json"),
-        "opencode" => Some(OPENCODE_COPY_CREDENTIAL_PATH),
-        _ => None,
+pub(super) type NativeCopyFiles = BTreeMap<String, zeroize::Zeroizing<Vec<u8>>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeCopyBundle {
+    version: u8,
+    files: BTreeMap<String, String>,
+}
+
+fn encode_native_copy_credential(
+    provider: &str,
+    materialization: &ProviderAccountMaterialization,
+) -> Result<ProviderAccountCopyCredential, DaemonError> {
+    let paths = native_login_relative_paths(provider)
+        .ok_or_else(|| crate::provider_account_copy::unsupported_provider_copy(provider))?;
+    if paths.len() == 1 {
+        let path = paths[0];
+        let file = materialization
+            .files
+            .iter()
+            .find(|file| file.relative_path == path)
+            .ok_or_else(|| failure("provider_account_copy_profile"))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&file.contents_base64)
+            .map_err(|_| failure("provider_account_copy_profile"))?;
+        let value =
+            String::from_utf8(bytes).map_err(|_| failure("provider_account_copy_profile"))?;
+        if value.is_empty() {
+            return Err(failure("provider_account_copy_profile"));
+        }
+        if value.len() > MAX_COPY_CREDENTIAL_BYTES {
+            return Err(failure("provider_account_copy_credential_too_large"));
+        }
+        return Ok(ProviderAccountCopyCredential::new(value));
     }
+
+    let mut files = BTreeMap::new();
+    let mut raw_total = 0usize;
+    for file in &materialization.files {
+        if !paths.contains(&file.relative_path.as_str()) {
+            return Err(failure("provider_account_copy_profile"));
+        }
+        let decoded = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(&file.contents_base64)
+                .map_err(|_| failure("provider_account_copy_profile"))?,
+        );
+        if file.relative_path == paths[0] && decoded.is_empty() {
+            return Err(failure("provider_account_copy_profile"));
+        }
+        raw_total = raw_total.saturating_add(decoded.len());
+        if raw_total > MAX_COPY_CREDENTIAL_BYTES {
+            return Err(failure("provider_account_copy_credential_too_large"));
+        }
+        files.insert(
+            file.relative_path.clone(),
+            base64::engine::general_purpose::STANDARD.encode(decoded.as_slice()),
+        );
+    }
+    if !files.contains_key(paths[0]) {
+        return Err(failure("provider_account_copy_profile"));
+    }
+    let value = serde_json::to_string(&NativeCopyBundle {
+        version: NATIVE_COPY_BUNDLE_VERSION,
+        files,
+    })
+    .map_err(|_| failure("provider_account_copy_profile"))?;
+    if value.len() > MAX_COPY_CREDENTIAL_BYTES {
+        return Err(failure("provider_account_copy_credential_too_large"));
+    }
+    Ok(ProviderAccountCopyCredential::new(value))
+}
+
+pub(super) fn decode_native_copy_files(
+    provider: &str,
+    credential: &ProviderAccountCopyCredential,
+) -> Result<NativeCopyFiles, DaemonError> {
+    let paths = native_login_relative_paths(provider)
+        .ok_or_else(|| crate::provider_account_copy::unsupported_provider_copy(provider))?;
+    if credential.value().is_empty() {
+        return Err(failure("provider_account_copy_rejected"));
+    }
+    if paths.len() == 1 {
+        let mut files = NativeCopyFiles::new();
+        files.insert(
+            paths[0].to_string(),
+            zeroize::Zeroizing::new(credential.value().as_bytes().to_vec()),
+        );
+        return Ok(files);
+    }
+    let bundle: NativeCopyBundle = serde_json::from_str(credential.value())
+        .map_err(|_| failure("provider_account_copy_rejected"))?;
+    if bundle.version != NATIVE_COPY_BUNDLE_VERSION || bundle.files.is_empty() {
+        return Err(failure("provider_account_copy_rejected"));
+    }
+    let mut files = NativeCopyFiles::new();
+    for (relative_path, mut contents_base64) in bundle.files {
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&contents_base64);
+        zeroize::Zeroize::zeroize(&mut contents_base64);
+        let decoded = zeroize::Zeroizing::new(
+            decoded.map_err(|_| failure("provider_account_copy_rejected"))?,
+        );
+        if !paths.contains(&relative_path.as_str()) {
+            return Err(failure("provider_account_copy_rejected"));
+        }
+        if relative_path == paths[0] && decoded.is_empty() {
+            return Err(failure("provider_account_copy_rejected"));
+        }
+        files.insert(relative_path, decoded);
+    }
+    if !files.contains_key(paths[0]) {
+        return Err(failure("provider_account_copy_rejected"));
+    }
+    Ok(files)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +183,7 @@ impl ProviderAccountProfileRegistry {
         // A normal non-native Install proves the original transfer digest without
         // opening today's Vault value. The receipt-only request carries no value.
         // Native installed receipts already survive official-tool credential refresh.
-        if native_copy_credential_path(&binding.provider).is_none() {
+        if native_login_relative_paths(&binding.provider).is_none() {
             if let Some(credential) = credential {
                 let digest = format!("{:x}", Sha256::digest(credential.value().as_bytes()));
                 if digest != recorded.credential_sha256 {
@@ -86,6 +194,35 @@ impl ProviderAccountProfileRegistry {
         Ok(Some(ProviderAccountCopyReceipt::installed(binding)))
     }
 
+    pub(crate) fn ensure_copy_source_profile(
+        &self,
+        owner: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<ProviderAccountProfile, DaemonError> {
+        let document = self.read_document()?;
+        let stored = match normalize_provider(provider) {
+            Ok(normalized) => find_stored_profile(&document, owner, normalized, profile_id),
+            Err(_) => document.profiles.iter().find(|stored| {
+                stored.public.owner_user_id == owner
+                    && stored.public.provider == provider
+                    && stored.public.profile_id == profile_id
+            }),
+        }
+        .ok_or_else(|| failure("provider_account_copy_profile"))?;
+        if stored.public.profile_id != profile_id
+            || stored.public.auth_state != ProviderAccountAuthState::Authenticated
+        {
+            return Err(failure("provider_account_copy_profile"));
+        }
+        if !crate::provider_account_copy::provider_supports_account_copy(&stored.public.provider) {
+            return Err(crate::provider_account_copy::unsupported_provider_copy(
+                &stored.public.provider,
+            ));
+        }
+        Ok(project_usage_freshness(stored.public.clone()))
+    }
+
     pub(crate) fn export_account_copy_credential(
         &self,
         config: &crate::config::DaemonConfig,
@@ -93,6 +230,12 @@ impl ProviderAccountProfileRegistry {
         provider: &str,
         profile_id: &str,
     ) -> Result<ProviderAccountCopyCredential, DaemonError> {
+        if !crate::provider_account_copy::provider_supports_account_copy(provider) {
+            self.ensure_copy_source_profile(owner, provider, profile_id)?;
+            return Err(crate::provider_account_copy::unsupported_provider_copy(
+                provider,
+            ));
+        }
         let copy_logout_gate =
             self.copy_logout_gate(owner, provider, profile_id, super::CopyLogoutRole::Export)?;
         let _copy_logout_guard = copy_logout_gate
@@ -100,33 +243,24 @@ impl ProviderAccountProfileRegistry {
             .map(|gate| gate.lock(self))
             .transpose()?;
         let source = self.credential_source_profile_id(owner, provider, profile_id)?;
-        if let Some(path) = native_copy_credential_path(provider) {
+        if native_login_relative_paths(provider).is_some() {
             let materialization = self
-                .export_managed_context_materialization(owner, provider, &source)
-                .map_err(|_error| {
+                .export_managed_context_materialization_checked(owner, provider, &source)
+                .map_err(|error| {
                     #[cfg(test)]
                     if let Some(gate) = &copy_logout_gate {
-                        gate.source_read_failure_for_test(&_error);
+                        gate.source_read_failure_for_test(error.as_daemon_error());
                     }
-                    failure("provider_account_copy_profile")
+                    match error {
+                        AccountMaterializationExportError::SizeLimit(_) => {
+                            failure("provider_account_copy_credential_too_large")
+                        }
+                        AccountMaterializationExportError::Other(_) => {
+                            failure("provider_account_copy_profile")
+                        }
+                    }
                 })?;
-            let file = materialization
-                .files
-                .iter()
-                .find(|file| file.relative_path == path)
-                .ok_or_else(|| failure("provider_account_copy_profile"))?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&file.contents_base64)
-                .map_err(|_| failure("provider_account_copy_profile"))?;
-            let value =
-                String::from_utf8(bytes).map_err(|_| failure("provider_account_copy_profile"))?;
-            if value.is_empty() {
-                return Err(failure("provider_account_copy_profile"));
-            }
-            if value.len() > MAX_COPY_CREDENTIAL_BYTES {
-                return Err(failure("provider_account_copy_credential_too_large"));
-            }
-            let credential = ProviderAccountCopyCredential::new(value);
+            let credential = encode_native_copy_credential(provider, &materialization)?;
             #[cfg(test)]
             if let Some(gate) = &copy_logout_gate {
                 gate.phase_for_test(super::CopyLogoutPhase::ExportRead);
@@ -136,15 +270,21 @@ impl ProviderAccountProfileRegistry {
             self.record_credential_issued(owner, &materialization)?;
             return Ok(credential);
         }
-        let selected =
-            crate::provider::resolve_provider_account_credentials(config, owner, provider, &source)
-                .map_err(|error| crate::provider_account_copy::credential_read_failure(&error))?;
-        let value = selected
-            .iter()
-            .find(|(name, _)| *name == crate::provider::CLAUDE_OAUTH_TOKEN_ENV)
-            .map(|(_, value)| value.to_string())
-            .ok_or_else(|| failure("provider_account_copy_profile"))?;
-        Ok(ProviderAccountCopyCredential::new(value))
+        if provider == "claude" {
+            let selected = crate::provider::resolve_provider_account_credentials(
+                config, owner, provider, &source,
+            )
+            .map_err(|error| crate::provider_account_copy::credential_read_failure(&error))?;
+            let value = selected
+                .iter()
+                .find(|(name, _)| *name == crate::provider::CLAUDE_OAUTH_TOKEN_ENV)
+                .map(|(_, value)| value.to_string())
+                .ok_or_else(|| failure("provider_account_copy_profile"))?;
+            return Ok(ProviderAccountCopyCredential::new(value));
+        }
+        Err(crate::provider_account_copy::unsupported_provider_copy(
+            provider,
+        ))
     }
 
     pub(crate) fn install_account_copy(
@@ -212,36 +352,41 @@ impl ProviderAccountProfileRegistry {
         }
         let expected_profile = existing.map(|index| guard.profiles[index].clone());
         drop(guard);
-        let native_auth = if binding.provider == "codex" {
-            Some(native::verify_codex_copy(&root, credential)?)
-        } else if binding.provider == "opencode" {
-            Some(native::verify_opencode_copy(&root, credential)?)
-        } else {
-            create_private_roots(&locator).map_err(map_storage)?;
-            let mut environment = locator.environment();
-            environment.insert(
-                crate::provider::CLAUDE_OAUTH_TOKEN_ENV.into(),
-                credential.value().into(),
-            );
-            let checked = crate::provider::resolve_claude_executable()
-                .map_err(native::cli_missing_or_failed)
-                .and_then(|executable| {
-                    crate::provider::verify_claude_setup_token(&executable, &environment).map_err(
-                        |error| match error {
-                            crate::provider::ClaudeCredentialCheckError::Rejected => {
-                                failure("provider_account_copy_rejected")
-                            }
-                            crate::provider::ClaudeCredentialCheckError::Inconclusive(_) => {
-                                failure("provider_account_copy_verification_failed")
-                            }
-                        },
-                    )
-                });
-            if let Some(value) = environment.get_mut(crate::provider::CLAUDE_OAUTH_TOKEN_ENV) {
-                zeroize::Zeroize::zeroize(value);
+        let native_auth = match binding.provider.as_str() {
+            "codex" => Some(native::verify_codex_copy(&root, credential)?),
+            "opencode" => Some(native::verify_opencode_copy(&root, credential)?),
+            "antigravity" => Some(native::verify_antigravity_copy(&root, credential)?),
+            "claude" => {
+                create_private_roots(&locator).map_err(map_storage)?;
+                let mut environment = locator.environment();
+                environment.insert(
+                    crate::provider::CLAUDE_OAUTH_TOKEN_ENV.into(),
+                    credential.value().into(),
+                );
+                let checked = crate::provider::resolve_claude_executable()
+                    .map_err(native::cli_missing_or_failed)
+                    .and_then(|executable| {
+                        crate::provider::verify_claude_setup_token(&executable, &environment)
+                            .map_err(|error| match error {
+                                crate::provider::ClaudeCredentialCheckError::Rejected => {
+                                    failure("provider_account_copy_rejected")
+                                }
+                                crate::provider::ClaudeCredentialCheckError::Inconclusive(_) => {
+                                    failure("provider_account_copy_verification_failed")
+                                }
+                            })
+                    });
+                if let Some(value) = environment.get_mut(crate::provider::CLAUDE_OAUTH_TOKEN_ENV) {
+                    zeroize::Zeroize::zeroize(value);
+                }
+                checked?;
+                None
             }
-            checked?;
-            None
+            other => {
+                return Err(crate::provider_account_copy::unsupported_provider_copy(
+                    other,
+                ))
+            }
         };
         let mut guard = self.write_document().map_err(map_storage)?;
         let operation = guard
@@ -276,8 +421,8 @@ impl ProviderAccountProfileRegistry {
         // Never publish an authenticated account until its own credential exists.
         // An orphan credential after a crash is overwritten by the same retry; it
         // has no registered profile and therefore cannot be selected for launch.
-        // An OpenCode login lives only in its native store, so its copy needs no Vault.
-        if binding.provider != "opencode" {
+        // Native OpenCode and Antigravity logins live only in their own stores and need no Vault.
+        if crate::provider_account_copy::copy_uses_target_vault(&binding.provider) {
             crate::provider::store_provider_account_copy_credential(
                 config,
                 owner,
@@ -287,15 +432,34 @@ impl ProviderAccountProfileRegistry {
             )
             .map_err(|error| vault_store_failure(&error))?;
         }
-        if let Some(auth) = native_auth {
+        if let Some(files) = native_auth {
             create_private_roots(&locator).map_err(map_storage)?;
             if let ProviderAccountLocator::Codex { codex_home } = &locator {
                 enforce_codex_file_credentials(codex_home).map_err(map_storage)?;
             }
-            let path = native_copy_credential_path(&binding.provider)
-                .ok_or_else(|| failure("provider_account_copy_install_failed"))?;
-            let destination = materialization_destination(&locator, path).map_err(map_storage)?;
-            atomic_write_private(&destination, auth.as_bytes()).map_err(map_storage)?;
+            for (relative_path, contents) in &files {
+                let destination =
+                    materialization_destination(&locator, relative_path).map_err(map_storage)?;
+                atomic_write_private(&destination, contents).map_err(map_storage)?;
+            }
+            // When replacing an existing native profile with a bundle that omits
+            // an optional file (e.g. Antigravity `jetski_state.pbtxt`), remove any
+            // stale file from the previous account so credentials never mix.
+            if let Some(table_paths) = native_login_relative_paths(&binding.provider) {
+                for relative_path in table_paths {
+                    if !files.contains_key(*relative_path) {
+                        let destination = materialization_destination(&locator, relative_path)
+                            .map_err(map_storage)?;
+                        match fs::remove_file(&destination) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => {
+                                return Err(failure("provider_account_copy_install_failed"));
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut next = guard.clone();
         let mut public = existing
@@ -477,7 +641,7 @@ fn installed_receipt(
     if !profile_exists {
         return Err(failure("provider_account_copy_conflict"));
     }
-    if native_copy_credential_path(&binding.provider).is_some() {
+    if native_login_relative_paths(&binding.provider).is_some() {
         // Installed receipts are immutable. The official provider or a fresh
         // login may already have replaced the transferred credential.
         return Ok(ProviderAccountCopyReceipt::installed(binding));

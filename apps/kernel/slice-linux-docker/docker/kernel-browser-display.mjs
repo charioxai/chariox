@@ -105,7 +105,7 @@ export class PortableEncoder {
           if(!rekeyed){raw.nativeRetireState?.(this.nativeSession);return this.nativeEncode(raw,bitrate,true,stripes,true);}
           throw Object.assign(Error('MD-DISPLAY: native chain gap'),{busy:true});}
         this.chainSequence=row.sequence;
-        if(unprotected&&raw.nativeArm){const now=performance.timeOrigin+performance.now();if(!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
+        if(unprotected&&raw.nativeArm){const now=performance.timeOrigin+performance.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
       this.nativeRevision=reply.revision;return {stripes:reply.stripes,native_revision:reply.revision,native_deliver:raw.nativeDelivered,...(reply.packet?{packet:reply.packet}:{})};
     }
   async hash(png) { return this.exchange({png,operation:'fingerprint'}); }
@@ -312,7 +312,17 @@ export class DisplayStream {
   // record is renewed only while the frame's synchronous binding still holds.
   renewLease(offer,currentBinding){
     clearInterval(this.leaseTimer);
-    this.leaseTimer=setInterval(()=>{if(!offer.current()||!currentBinding())this.endLease();else offer.renew();},100);
+    let checking=false,lastLive=this.now(),lastVerified=this.now();
+    this.leaseTimer=setInterval(()=>{
+      if(!offer.current()||!currentBinding()){this.endLease();return;}
+      const checkRegion=this.regionTarget?.kind==='region'&&this.regionLease?.publishCurrent;
+      if(checkRegion&&!checking&&this.now()-lastLive>=200){
+        checking=true;lastLive=this.now();
+        void Promise.resolve(this.regionLease.publishCurrent()).then(ok=>{checking=false;if(ok){lastVerified=this.now();}else if(this.leased){this.endLease();}},()=>{checking=false;if(this.leased)this.endLease();});
+      }
+      if(checkRegion&&this.now()-lastVerified>=400){this.endLease();return;}
+      offer.renew();
+    },100);
     this.leaseTimer.unref?.();
   }
   // L3: a credit reaching Node ends any lease; the kernel sent up to afterSequence.
@@ -346,7 +356,9 @@ export class DisplayStream {
     this.timing('png_decode', at); at = timestamp();
     // Already-admitted 419 credits may lag the delivered sequence. Eight
     // frames is the hard recovery window; clients still validate every base.
-    const bound = documentId === this.document_id && this.acceptsCredit(afterSequence);
+    // An unprotected Tab display keeps its continuous H.264 reference chain across same-geometry documents.
+    const tabContinuity = Boolean(this.tabDisplay && this.dependencies && this.previous && this.compositorMasks === '[]' && source.motion && !(source[displayMaskRegions]?.length) && current.width === this.previous.width && current.height === this.previous.height);
+    const bound = (documentId === this.document_id || tabContinuity) && this.acceptsCredit(afterSequence);
     // MP-11: tile-only native work belongs to an existing compositor base.
     // Its serial is a scheduling hint and can never become a full PNG.
     if(source.native_repair&&(!bound||!this.previous)){this.invalidate(true,'repair_unbound');return null;}
@@ -500,7 +512,7 @@ export class DisplayStream {
     // L3 stage 2b: only a push-delivered whole video frame from the worker's
     // unprotected auto packet, with references on and no repair owed.
     if(payload.kind==='video'){const at=this.now();this.streak=at-this.streakAt<=LEASE_GAP_MS?this.streak+1:1;this.streakAt=at;}
-    if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window'].includes(this.regionTarget.kind))){
+    if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window','region'].includes(this.regionTarget.kind))){
       const {key,sequence,native_packet,...template}=packet;
       packet[directLease]=()=>{
         if(!offer.current()||!currentBinding())return null;
@@ -519,7 +531,12 @@ export class DisplayStream {
     const was = this.parked;
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
     if (this.parked === was) return;
-    this.invalidate(true,'park'); this.regionSource?.park?.(this.parked);
+    // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
+    // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
+    if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
+      this.producer.dropPending(); this.refiner?.invalidate();
+    } else this.invalidate(true,'park');
+    this.regionSource?.park?.(this.parked);
     if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
   }
   waitUnparked(ms) {

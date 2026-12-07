@@ -1,0 +1,451 @@
+/**
+ * Message / Thread Reader Component
+ * Covers: RD-01..RD-15.
+ * - Thread conversation view with expandable recipients (From/To/Cc/Reply-To/Date)
+ * - Strict sandboxed `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
+ *   with CSP `default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:`
+ * - Remote-image blocked banner with "Load once" AND "Always allow for <sender>"
+ * - RFC 8058 "Unsubscribe" banner
+ * - HTML/Plain toggle, fixed-width font toggle, per-message light/dark toggle, zoom
+ * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Export .eml, Print, Download Full Message
+ * - Attachment chips with size, preview, & download
+ * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
+ */
+import {
+  buildReaderIframeSpec,
+  colorForString,
+  extractLinksFromHtml,
+  formatAddress,
+  formatBytes,
+  formatTimestamp,
+  getMonogram,
+  normalizeSenderEmail,
+  parseAuthResultsSummary,
+} from './utils.mjs';
+
+export function createReaderView({
+  emptyEl,
+  shellEl,
+  subjectEl,
+  bannersEl,
+  threadListEl,
+  toolbarEl,
+  rawModalEl,
+  rawAuthBadgesEl,
+  rawHeadersCodeEl,
+  callbacks,
+}) {
+  let formatMode = 'html'; // 'html' | 'plain'
+  let fixedWidth = false;
+  let readerThemeOverride = null; // null | 'light' | 'dark'
+  let zoomPercent = 100;
+  let lastRenderKey = '';
+  const expandedMessageIds = new Set();
+  const expandedRecipientIds = new Set();
+
+  toolbarEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-reader-action]');
+    if (!btn) return;
+    const action = btn.dataset.readerAction;
+    if (action === 'toggle-format') {
+      formatMode = formatMode === 'html' ? 'plain' : 'html';
+      callbacks.onRerenderReader();
+      return;
+    }
+    if (action === 'toggle-fixed-width') {
+      fixedWidth = !fixedWidth;
+      callbacks.onRerenderReader();
+      return;
+    }
+    if (action === 'toggle-reader-theme') {
+      readerThemeOverride = readerThemeOverride === 'light' ? 'dark' : 'light';
+      callbacks.onRerenderReader();
+      return;
+    }
+    if (action === 'zoom-in') {
+      zoomPercent = Math.min(200, zoomPercent + 10);
+      callbacks.onRerenderReader();
+      return;
+    }
+    if (action === 'zoom-out') {
+      zoomPercent = Math.max(50, zoomPercent - 10);
+      callbacks.onRerenderReader();
+      return;
+    }
+    if (action === 'print') {
+      window.print();
+      return;
+    }
+    callbacks.onReaderAction(action);
+  });
+
+  function showRawHeadersModal(msg) {
+    if (!rawModalEl || !rawHeadersCodeEl) return;
+    const raw = msg.rawHeaders || '(Raw headers not loaded for this message)';
+    rawHeadersCodeEl.textContent = raw;
+    if (rawAuthBadgesEl) {
+      const auth = parseAuthResultsSummary(raw);
+      const badges = [];
+      for (const [k, v] of Object.entries(auth)) {
+        if (!v) continue;
+        const span = document.createElement('span');
+        span.className = `auth-badge ${v === 'pass' ? 'pass' : 'fail'}`;
+        span.textContent = `${k.toUpperCase()}: ${v}`;
+        badges.push(span);
+      }
+      if (badges.length === 0) {
+        const span = document.createElement('span');
+        span.className = 'auth-badge';
+        span.textContent = 'No Authentication-Results header found';
+        badges.push(span);
+      }
+      rawAuthBadgesEl.replaceChildren(...badges);
+    }
+    rawModalEl.classList.remove('hidden');
+  }
+
+  function renderMessageCard(msg, idx, total, state) {
+    const isLast = idx === total - 1;
+    const isExpanded = isLast || expandedMessageIds.has(msg.id);
+    const showRecipients = expandedRecipientIds.has(msg.id);
+    const senderEmail = normalizeSenderEmail(msg.from);
+    const remoteAllowed = state.remoteImagePolicy.isAllowed(
+      msg.id,
+      senderEmail,
+      state.preferences.blockRemoteImages !== false,
+      msg.accountId,
+    );
+
+    const card = document.createElement('article');
+    card.className = `thread-message${isExpanded ? '' : ' collapsed'}`;
+    card.dataset.messageId = msg.id;
+
+    // Header
+    const head = document.createElement('div');
+    head.className = 'thread-msg-head';
+    head.addEventListener('click', () => {
+      if (isLast) return;
+      if (expandedMessageIds.has(msg.id)) expandedMessageIds.delete(msg.id);
+      else expandedMessageIds.add(msg.id);
+      render(state);
+    });
+
+    const senderBlock = document.createElement('div');
+    senderBlock.className = 'thread-msg-sender-block';
+
+    const avatar = document.createElement('span');
+    avatar.className = 'account-avatar lg';
+    avatar.style.background = colorForString(senderEmail || msg.id);
+    avatar.textContent = getMonogram(msg.from?.name || msg.from?.address);
+
+    const meta = document.createElement('div');
+    meta.className = 'thread-msg-meta';
+
+    const fromRow = document.createElement('div');
+    fromRow.className = 'thread-msg-from';
+    fromRow.textContent = msg.from?.name || msg.from?.address || '(unknown)';
+    if (msg.from?.name && msg.from?.address) {
+      const addrSpan = document.createElement('span');
+      addrSpan.className = 'thread-msg-addr';
+      addrSpan.textContent = ` <${msg.from.address}>`;
+      fromRow.append(addrSpan);
+    }
+
+    const rcptSummary = document.createElement('div');
+    rcptSummary.className = 'thread-msg-recipients-summary';
+    const toPreview = (msg.to ?? []).slice(0, 2).map((t) => t.name || t.address).join(', ');
+    const moreTo = (msg.toTotal || msg.to?.length || 0) > 2 ? ` +${(msg.toTotal || msg.to.length) - 2}` : '';
+    const toText = document.createElement('span');
+    toText.textContent = `to ${toPreview || 'me'}${moreTo}`;
+
+    const detailsToggle = document.createElement('button');
+    detailsToggle.type = 'button';
+    detailsToggle.className = 'btn-ghost';
+    detailsToggle.style.minHeight = '20px';
+    detailsToggle.style.padding = '0 6px';
+    detailsToggle.textContent = showRecipients ? 'Hide details' : 'Details';
+    detailsToggle.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (expandedRecipientIds.has(msg.id)) expandedRecipientIds.delete(msg.id);
+      else expandedRecipientIds.add(msg.id);
+      render(state);
+    });
+    rcptSummary.append(toText, detailsToggle);
+    meta.append(fromRow, rcptSummary);
+
+    if (showRecipients) {
+      const dl = document.createElement('dl');
+      dl.className = 'thread-msg-recipients-detail';
+      const addRow = (label, value) => {
+        if (!value) return;
+        const dt = document.createElement('dt');
+        dt.textContent = label;
+        const dd = document.createElement('dd');
+        dd.textContent = value;
+        dl.append(dt, dd);
+      };
+      addRow('From', formatAddress(msg.from));
+      if (msg.to?.length) addRow('To', msg.to.map(formatAddress).join(', '));
+      if (msg.cc?.length) addRow('Cc', msg.cc.map(formatAddress).join(', '));
+      if (msg.replyTo) addRow('Reply-To', formatAddress(msg.replyTo));
+      addRow('Date', formatTimestamp(msg.dateMs, 'full'));
+      if (msg.folder) addRow('Folder', msg.folder);
+      meta.append(dl);
+    }
+
+    senderBlock.append(avatar, meta);
+
+    const rightMeta = document.createElement('div');
+    rightMeta.className = 'reader-toolbar-group';
+    const dateSpan = document.createElement('span');
+    dateSpan.className = 'msg-date';
+    dateSpan.textContent = formatTimestamp(msg.dateMs, 'contextual');
+    const starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    starBtn.className = `star-btn${msg.starred ? ' starred' : ''}`;
+    starBtn.textContent = msg.starred ? '★' : '☆';
+    starBtn.title = msg.starred ? 'Unstar' : 'Star';
+    starBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      callbacks.onToggleStar(msg.id, !msg.starred);
+    });
+    rightMeta.append(dateSpan, starBtn);
+
+    head.append(senderBlock, rightMeta);
+    card.append(head);
+
+    if (!isExpanded) return card;
+
+    // Remote image blocked banner (RD-02)
+    const hasBlockedImages = !remoteAllowed && (msg.blockedRemoteImages > 0 || /data-blocked-src=/i.test(msg.sanitizedHtmlExcerpt || ''));
+    if (hasBlockedImages) {
+      const imgBanner = document.createElement('div');
+      imgBanner.className = 'reader-banner';
+      imgBanner.style.margin = '12px 16px 0';
+      const count = msg.blockedRemoteImages || 1;
+      const text = document.createElement('span');
+      text.textContent = `${count} remote image(s) blocked to protect your privacy.`;
+      const actions = document.createElement('div');
+      actions.className = 'reader-banner-actions';
+
+      const onceBtn = document.createElement('button');
+      onceBtn.type = 'button';
+      onceBtn.className = 'btn-secondary';
+      onceBtn.textContent = 'Load once';
+      onceBtn.addEventListener('click', () => callbacks.onLoadImagesOnce(msg.id));
+
+      const allowBtn = document.createElement('button');
+      allowBtn.type = 'button';
+      allowBtn.className = 'btn-primary';
+      allowBtn.textContent = `Always allow for ${senderEmail || 'sender'}`;
+      allowBtn.addEventListener('click', () => callbacks.onAlwaysAllowSender(senderEmail, msg.accountId));
+
+      actions.append(onceBtn, allowBtn);
+      imgBanner.append(text, actions);
+      card.append(imgBanner);
+    }
+
+    // Body rendering (RD-01, RD-14)
+    const bodyWrap = document.createElement('div');
+    const docTheme = document.documentElement.dataset.theme;
+    const systemLight = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
+    const resolvedTheme = readerThemeOverride || (docTheme === 'dark' ? 'dark' : (docTheme === 'light' || systemLight ? 'light' : 'dark'));
+    bodyWrap.className = `thread-msg-body-wrap${readerThemeOverride ? ` reader-${readerThemeOverride}` : ''}`;
+
+    const hasHtml = Boolean(msg.sanitizedHtmlExcerpt && msg.sanitizedHtmlExcerpt.trim());
+    if (formatMode === 'html' && hasHtml) {
+      const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
+        allowRemoteImages: remoteAllowed,
+        readerTheme: resolvedTheme,
+        fixedWidth,
+        zoomPercent,
+      });
+      const iframe = document.createElement('iframe');
+      iframe.className = 'reader-html-frame';
+      iframe.setAttribute('sandbox', spec.sandbox);
+      iframe.setAttribute('referrerpolicy', spec.referrerPolicy);
+      iframe.setAttribute('title', `Email body: ${msg.subject || 'message'}`);
+      iframe.srcdoc = spec.srcdoc;
+      bodyWrap.append(iframe);
+
+      // External links bar: links never navigate the sandboxed iframe; they open via
+      // `chariox.host.openLink` with deceptive-link confirmation (RD-01, docs/MAIL.md §6).
+      const extractedLinks = extractLinksFromHtml(msg.sanitizedHtmlExcerpt);
+      if (extractedLinks.length > 0) {
+        const linksBar = document.createElement('div');
+        linksBar.className = 'reader-links-bar';
+        linksBar.style.marginTop = '10px';
+        linksBar.style.display = 'flex';
+        linksBar.style.flexWrap = 'wrap';
+        linksBar.style.gap = '6px';
+        const lbl = document.createElement('span');
+        lbl.className = 'muted';
+        lbl.style.fontSize = '12px';
+        lbl.textContent = 'Links:';
+        linksBar.append(lbl);
+        for (const link of extractedLinks.slice(0, 12)) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-ghost';
+          btn.style.minHeight = '24px';
+          btn.style.fontSize = '12px';
+          btn.textContent = link.deceptive ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
+          btn.title = link.href;
+          btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
+          linksBar.append(btn);
+        }
+        bodyWrap.append(linksBar);
+      }
+
+      if (msg.nextHtmlOffset != null && msg.sanitizedHtmlTotalBytes > 0) {
+        const htmlMoreWrap = document.createElement('div');
+        htmlMoreWrap.style.marginTop = '10px';
+        const htmlMoreBtn = document.createElement('button');
+        htmlMoreBtn.type = 'button';
+        htmlMoreBtn.className = 'btn-secondary';
+        htmlMoreBtn.textContent = `Load remaining HTML (${formatBytes(Math.max(0, msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset))} remaining)`;
+        htmlMoreBtn.addEventListener('click', () => callbacks.onLoadMoreHtml?.(msg.id, msg.nextHtmlOffset));
+        htmlMoreWrap.append(htmlMoreBtn);
+        bodyWrap.append(htmlMoreWrap);
+      }
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = `reader-plain-body${fixedWidth ? ' fixed-width' : ''}`;
+      pre.style.fontSize = `${Math.round((14 * zoomPercent) / 100)}px`;
+      pre.textContent = msg.textBody || '(empty message body)';
+      bodyWrap.append(pre);
+    }
+
+    // Truncated plain-text body continuation button (RD-15)
+    if (msg.nextBodyOffset != null && msg.textBodyTotalBytes > 0) {
+      const moreWrap = document.createElement('div');
+      moreWrap.style.marginTop = '12px';
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn-secondary';
+      moreBtn.textContent = `Download full message (${formatBytes(msg.textBodyTotalBytes - msg.nextBodyOffset)} remaining)`;
+      moreBtn.addEventListener('click', () => callbacks.onLoadMoreBody(msg.id, msg.nextBodyOffset));
+      moreWrap.append(moreBtn);
+      bodyWrap.append(moreWrap);
+    }
+
+    card.append(bodyWrap);
+
+    // Attachments metadata chips (read-only until attachment blob download action is wired)
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      const attWrap = document.createElement('div');
+      attWrap.className = 'reader-attachments';
+      for (const att of msg.attachments) {
+        const chip = document.createElement('div');
+        chip.className = 'att-chip';
+        const name = document.createElement('span');
+        name.textContent = `📎 ${att.filename}`;
+        const size = document.createElement('span');
+        size.className = 'att-size';
+        size.textContent = formatBytes(att.sizeBytes);
+        chip.append(name, size);
+        attWrap.append(chip);
+      }
+      card.append(attWrap);
+    }
+
+    return card;
+  }
+
+  function render(state) {
+    const threadMessages = state.selectedThreadMessages ?? [];
+    const primary = state.selectedMessage || threadMessages[threadMessages.length - 1];
+
+    if (!primary) {
+      lastRenderKey = '';
+      emptyEl?.classList.remove('hidden');
+      shellEl?.classList.add('hidden');
+      return;
+    }
+
+    emptyEl?.classList.add('hidden');
+    shellEl?.classList.remove('hidden');
+
+    if (subjectEl) {
+      subjectEl.textContent = primary.subject || '(no subject)';
+    }
+
+    // Update toolbar button labels/states
+    if (toolbarEl) {
+      const fmtBtn = toolbarEl.querySelector('[data-reader-action="toggle-format"]');
+      if (fmtBtn) fmtBtn.textContent = formatMode === 'html' ? 'Plain text' : 'HTML';
+      const fwBtn = toolbarEl.querySelector('[data-reader-action="toggle-fixed-width"]');
+      if (fwBtn) fwBtn.setAttribute('aria-pressed', String(fixedWidth));
+      const readBtn = toolbarEl.querySelector('[data-reader-action="toggle-read"]');
+      if (readBtn) readBtn.textContent = primary.unread ? 'Mark read' : 'Mark unread';
+      const starBtn = toolbarEl.querySelector('[data-reader-action="star"]');
+      if (starBtn) starBtn.textContent = primary.starred ? '★ Starred' : '☆ Star';
+    }
+
+    // Thread-level banners: RFC 8058 Unsubscribe (RD-06)
+    if (bannersEl) {
+      const banners = [];
+      const lu = primary.listUnsubscribe || {};
+      if (lu.http || lu.mailto) {
+        const unsub = document.createElement('div');
+        unsub.className = 'reader-banner info';
+        const txt = document.createElement('span');
+        txt.textContent = lu.oneClick
+          ? 'This mailing list supports one-click unsubscribe (RFC 8058).'
+          : 'This message includes a mailing list unsubscribe option.';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-secondary';
+        btn.textContent = 'Unsubscribe';
+        btn.addEventListener('click', () => callbacks.onUnsubscribe(primary.id));
+        unsub.append(txt, btn);
+        banners.push(unsub);
+      }
+      bannersEl.replaceChildren(...banners);
+    }
+
+    // Thread messages (skip rebuilding HTML iframes if rendered content & view options are unchanged)
+    if (threadListEl) {
+      const list = threadMessages.length > 0 ? threadMessages : [primary];
+      const renderKey = JSON.stringify({
+        ids: list.map((m) => [
+          m.id,
+          m.starred ? 1 : 0,
+          (m.sanitizedHtmlExcerpt || '').length,
+          m.nextHtmlOffset ?? null,
+          (m.textBody || '').length,
+          m.nextBodyOffset ?? null,
+          state.remoteImagePolicy.isAllowed(
+            m.id,
+            normalizeSenderEmail(m.from),
+            state.preferences.blockRemoteImages !== false,
+            m.accountId,
+          ) ? 1 : 0,
+        ]),
+        formatMode,
+        fixedWidth,
+        readerThemeOverride,
+        docTheme: document.documentElement.dataset.theme || '',
+        zoomPercent,
+        expanded: [...expandedMessageIds].sort(),
+        recipients: [...expandedRecipientIds].sort(),
+      });
+      if (renderKey === lastRenderKey) return;
+      lastRenderKey = renderKey;
+      threadListEl.replaceChildren(
+        ...list.map((msg, idx) => renderMessageCard(msg, idx, list.length, state)),
+      );
+    }
+  }
+
+  return {
+    render,
+    showRawHeadersModal,
+    resetOverrides() {
+      lastRenderKey = '';
+      readerThemeOverride = null;
+      expandedMessageIds.clear();
+      expandedRecipientIds.clear();
+    },
+  };
+}

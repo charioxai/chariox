@@ -57,9 +57,10 @@ impl KernelRuntimeOwnedState {
             .filter(is_run_step)
     }
 
-    /// A step whose provider failed blocked its task; the failed run already says why, so the
-    /// task ends as the agent's own instead of waiting for a decision nobody will be asked.
-    pub(super) fn end_blocked_task_of_failed_step(
+    /// A step that ended leaves its blocked task (a failed provider blocks it) to nobody: the run
+    /// already says why, so the task ends as the agent's own instead of waiting for a decision
+    /// nobody will be asked.
+    pub(super) fn end_blocked_task_of_ended_step(
         &self,
         room_id: &str,
         agent_id: &str,
@@ -142,15 +143,15 @@ impl KernelRuntimeState {
                 .get_session(&current.room_id)?
                 .owner_user_id()
                 .to_owned();
-            if let Outcome::Task(cancelled) =
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::CancelTaskByAgent {
-                        task: current.task_id.clone(),
-                        owner,
-                        revision: current.revision,
-                    })?
-            {
+            if let Outcome::Task(cancelled) = self.owned.commit_task_cancellation(
+                &current.room_id,
+                &current.agent_id,
+                Operation::CancelTaskByAgent {
+                    task: current.task_id.clone(),
+                    owner,
+                    revision: current.revision,
+                },
+            )? {
                 // The run has ended; stopping what the task still holds is best effort.
                 if let Err(error) = self.cancel_agent_task_resources(&cancelled).await {
                     tracing::warn!(%error, "the resources of a step that needs help were not all stopped");

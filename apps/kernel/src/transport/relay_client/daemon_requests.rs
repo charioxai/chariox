@@ -248,6 +248,9 @@ pub(super) async fn handle_prepared_daemon_request(
                     }
                 }
             }
+            if let Some(answered) = super::ui_surface::answer(router, &caller, &request.request) {
+                return kernel_resources_outcome(answered, &daemon_private_key, &client_public_key);
+            }
             if let LocalDaemonRequest::WatchKernelResources(watch) = &request.request {
                 let watched =
                     super::kernel_resources::watch(display_subscriptions, caller, watch.clone())
@@ -414,7 +417,7 @@ pub(super) async fn handle_prepared_daemon_request(
             };
             ("local_terminal_renew", None, false, result)
         }
-        ParsedRelayClientMessage::LocalTerminalConnect(LocalTerminalConnectRequest {}) => {
+        ParsedRelayClientMessage::LocalTerminalConnect(LocalTerminalConnectRequest { offer }) => {
             let identity = match require_bound_client_sender(
                 caller_identity.as_ref(),
                 &encrypted_request,
@@ -430,7 +433,10 @@ pub(super) async fn handle_prepared_daemon_request(
                 }
             };
             let result = match local_browser {
-                Some(direct) => direct.issue_terminal_grant(identity).await,
+                Some(direct) => match offer.as_deref() {
+                    Some(offer) => direct.issue_terminal_rtc_grant(identity, offer).await,
+                    None => direct.issue_terminal_grant(identity).await,
+                },
                 None => Err(relay_error(
                     "local_browser_unavailable",
                     "local terminal connect is only issued over the relay",
@@ -889,7 +895,10 @@ struct LocalTerminalConnectEnvelope {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LocalTerminalConnectRequest {}
+struct LocalTerminalConnectRequest {
+    #[serde(default)]
+    offer: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalTerminalRenewEnvelope {
@@ -1706,13 +1715,17 @@ mod reply_ceiling_tests {
     use super::*;
 
     fn seal(plaintext: Vec<u8>) -> RelayRequestOutcome {
+        seal_for("machine_file.read", plaintext)
+    }
+
+    fn seal_for(request_kind: &'static str, plaintext: Vec<u8>) -> RelayRequestOutcome {
         let daemon = crate::config::DaemonConfig::for_tests();
         let client = crate::config::DaemonConfig::for_tests();
         seal_reply(
             plaintext,
             None,
             SealContext {
-                request_kind: "machine_file.read",
+                request_kind,
                 command_id: Some("read-1"),
                 received_at_ms: crate::session::unix_epoch_ms(),
                 daemon_private_key: &daemon.relay_private_key,
@@ -1720,6 +1733,37 @@ mod reply_ceiling_tests {
                 framed: false,
             },
         )
+    }
+
+    #[test]
+    fn a_full_person_asset_chunk_reply_seals_under_the_relay_ceiling() {
+        use base64::Engine;
+        let data = vec![0u8; crate::local::PERSON_ASSET_CHUNK_BYTES as usize];
+        let reply = serde_json::to_vec(&serde_json::json!({
+            "response": {
+                "PersonAssetChunk": {
+                    "sha256": "ab".repeat(32),
+                    "offset": u64::MAX,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(data),
+                    "size": u64::MAX,
+                    "eof": false
+                }
+            }
+        }))
+        .unwrap();
+        let sealed = seal_for("person_doc.asset_read", reply);
+        assert!(
+            sealed.error.is_none(),
+            "full PersonAssetChunk reply was refused: {:?}",
+            sealed.error
+        );
+        assert!(sealed.encrypted_response.is_some());
+        let envelope = chariox_relay::protocol::RelayEnvelope::DaemonResponse {
+            relay_request_id: "person-asset-chunk".into(),
+            encrypted_response: sealed.encrypted_response,
+            error: None,
+        };
+        assert!(crate::transport::relay_client::relay_envelope_uses_event_lane(&envelope));
     }
 
     // The per-client bound on bulk replies only covers a reply the relay client queues as bulk:

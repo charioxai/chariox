@@ -23,7 +23,7 @@ use crate::provider::{
 use crate::runtime::bounded_process::BoundedChildExt as _;
 
 use super::{
-    antigravity_acp_profile_args, antigravity_base_process_env, antigravity_provider_env_remove,
+    antigravity_acp_profile_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
     resolve_antigravity_executable, ANTIGRAVITY_GEMINI_DIR_ENV,
 };
 
@@ -568,18 +568,7 @@ fn spawn_antigravity_probe_process(
     account_env: &BTreeMap<String, String>,
     operation: &'static str,
 ) -> Result<(Child, ChildStdin, Receiver<Value>), DaemonError> {
-    let mut env = antigravity_base_process_env();
-    env.extend(account_env.clone());
-    if let Some(gemini_dir) = account_env
-        .get(ANTIGRAVITY_GEMINI_DIR_ENV)
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-    {
-        env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
-        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
-    }
-
+    let env = antigravity_acp_profile_env(account_env);
     let args = antigravity_acp_profile_args(account_env);
     let mut command = Command::new(executable);
     command
@@ -788,5 +777,120 @@ mod tests {
             .get("gpt-oss-120b-medium")
             .expect("gpt-oss-120b-medium");
         assert!(gpt.variants.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_and_logout_force_file_token_storage_for_isolated_profiles_only() {
+        crate::test_support::isolated_env_test!();
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = crate::env_lock::lock();
+        let previous_home = std::env::var_os("HOME");
+        let previous_bin = std::env::var_os("CHARIOX_ANTIGRAVITY_BIN");
+        let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+        let previous_force = std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+
+        let root = crate::test_support::TestWorktree::new("agy-probe-force-file-storage");
+        let home = root.path().join("home");
+        let default_gemini = home.join(".gemini");
+        let isolated_gemini = root.path().join("copied-profile");
+        let log_file = root.path().join("invocations.log");
+        fs::create_dir_all(&default_gemini).unwrap();
+        fs::create_dir_all(&isolated_gemini).unwrap();
+
+        let fake_cli = root.path().join("fake-agy-probe");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+IFS= read -r _ || exit 1
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentInfo":{{"version":"1.5.24"}}}}}}'
+IFS= read -r req || exit 1
+case "$req" in
+  *'"method":"logout"'*)
+    printf 'logout:%s:%s\n' "$GEMINI_HOME" "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-unset}}" >> "$LOG"
+    printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+    ;;
+  *)
+    printf 'session:%s:%s\n' "$GEMINI_HOME" "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-unset}}" >> "$LOG"
+    printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1","models":{{"currentModelId":"gemini-4-carbon","availableModels":[{{"modelId":"gemini-4-carbon","name":"Gemini 4 Carbon"}}]}}}}}}'
+    ;;
+esac
+"#,
+            log = log_file.display()
+        );
+        fs::write(&fake_cli, script).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_cli);
+        std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+        std::env::remove_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+
+        let isolated_env = BTreeMap::from([(
+            super::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            isolated_gemini.display().to_string(),
+        )]);
+        let default_env = BTreeMap::from([(
+            super::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            default_gemini.display().to_string(),
+        )]);
+
+        super::invalidate_antigravity_account_catalog("test-owner", "isolated-probe");
+        let status = super::antigravity_auth_status("test-owner", "isolated-probe", &isolated_env)
+            .expect("isolated auth status probe should succeed");
+        assert_eq!(status.auth_state, "authenticated");
+
+        super::invalidate_antigravity_account_catalog("test-owner", "isolated-probe");
+        let catalog =
+            super::antigravity_provider_catalog("test-owner", "isolated-probe", &isolated_env);
+        assert_eq!(catalog.connected, vec!["antigravity"]);
+
+        super::logout_antigravity("test-owner", "isolated-probe", &isolated_env)
+            .expect("isolated logout should succeed");
+
+        super::invalidate_antigravity_account_catalog("test-owner", "default-probe");
+        let default_status =
+            super::antigravity_auth_status("test-owner", "default-probe", &default_env)
+                .expect("default auth status probe should succeed");
+        assert_eq!(default_status.auth_state, "authenticated");
+
+        super::logout_antigravity("test-owner", "default-probe", &default_env)
+            .expect("default logout should succeed");
+
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match previous_bin {
+            Some(value) => std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", value),
+            None => std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN"),
+        }
+        match previous_isolation {
+            Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+            None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+        }
+        match previous_force {
+            Some(value) => std::env::set_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", value),
+            None => std::env::remove_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+        }
+
+        let recorded: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                format!("session:{}:1", isolated_gemini.display()),
+                format!("session:{}:1", isolated_gemini.display()),
+                format!("logout:{}:1", isolated_gemini.display()),
+                format!("session:{}:unset", default_gemini.display()),
+                format!("logout:{}:unset", default_gemini.display()),
+            ]
+        );
     }
 }

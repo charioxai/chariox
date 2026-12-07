@@ -193,6 +193,21 @@ impl SessionService {
         Ok(())
     }
 
+    pub(crate) fn restore_workflow_run_for_resume(
+        &mut self,
+        session_id: &str,
+        workflow_run: WorkflowRun,
+    ) -> Result<(), DaemonError> {
+        let session =
+            self.store
+                .get_mut(session_id)
+                .ok_or_else(|| DaemonError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        session.restore_workflow_run_for_resume(workflow_run);
+        Ok(())
+    }
+
     pub(crate) fn restore_workflow_hot_state(
         &mut self,
         session_id: &str,
@@ -553,6 +568,16 @@ impl SessionService {
             sessions.insert(session.id().to_owned(), session.clone());
         }
         Ok(sessions.into_values().collect())
+    }
+
+    /// The project's Rooms its archive ended; Rooms that ended on their own are not among them.
+    pub fn sessions_ended_by_project_archive(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<RuntimeSession>, DaemonError> {
+        self.durable_state.as_ref().map_or(Ok(Vec::new()), |state| {
+            state.project_archive_ended_sessions(&self.host_daemon_id, project_id)
+        })
     }
 
     pub fn set_project_pinned(

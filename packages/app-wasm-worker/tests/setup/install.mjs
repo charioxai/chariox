@@ -5,7 +5,7 @@ import { chmod, copyFile, mkdir, readFile, readlink, writeFile } from 'node:fs/p
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assemble, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
+import { assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
 import { installLocal } from '../../../../apps/setup/installer.mjs';
 
@@ -17,7 +17,7 @@ async function put(path, bytes, mode = 0o644) {
   await chmod(path, mode);
 }
 const executables = join(root, 'executables');
-for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup'])
+for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-node-worker'])
   await put(join(executables, 'bin', name), '#!/bin/sh\necho 967\n', 0o755);
 await copyFile(worker, join(executables, 'bin/chariox-app-wasm-worker'));
 await chmod(join(executables, 'bin/chariox-app-wasm-worker'), 0o755);
@@ -26,13 +26,16 @@ await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source
 await put(join(sliceBuildContext, SLICE_PROVISIONER), '#!/bin/sh\n', 0o755);
 await put(join(sliceBuildContext, SLICE_DOCKERFILE), 'FROM scratch\nCOPY apps/kernel /kernel\n');
 const version = '0.3.0', platform = `${process.platform}-${process.arch}`;
+for (const rel of PLATFORMS[platform]?.lib ?? []) {
+  await put(join(executables, 'lib', rel), 'stub\n');
+}
 const name = `chariox-${version}-${platform}`, bundle = join(root, name);
 const keys = generateKeyPairSync('ed25519');
 const options = { platform, version, sourceCommit: 'a'.repeat(40), executables, sliceBuildContext, sourceRoot, output: bundle };
 if (platform === 'darwin-arm64') {
   const { createHash } = await import('node:crypto');
   const files = [];
-  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-wasm-worker']) {
+  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
     const path = `bin/${name}`;
     files.push({ path, role: 'executable', sha256: createHash('sha256').update(await readFile(join(executables, path))).digest('hex') });
   }

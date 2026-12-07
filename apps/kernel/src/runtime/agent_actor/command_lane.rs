@@ -33,6 +33,8 @@ pub(super) enum AgentCommand {
     CancelActivePrompt {
         request: crate::local::CancelActivePromptRequest,
         target_agent_id: String,
+        /// Who asked: the Stop is checked against the list this user is shown.
+        requester: String,
     },
     SteerQueuedPrompt {
         request: crate::local::SteerQueuedPromptRequest,

@@ -5013,6 +5013,14 @@ mod skill_hook_fakes {
             Ok(())
         }
         fn note_turn_work(&self, _: &str, _: Option<&str>) {}
+        fn turn_ends_at_stop(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::session::PromptQueueItem,
+        ) {
+        }
     }
     /// Counts the turns the provider accepted, which is when a pending
     /// conversation handoff is consumed.
@@ -5065,6 +5073,14 @@ mod skill_hook_fakes {
             Ok(())
         }
         fn note_turn_work(&self, _: &str, _: Option<&str>) {}
+        fn turn_ends_at_stop(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::session::PromptQueueItem,
+        ) {
+        }
     }
 }
 

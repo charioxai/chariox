@@ -119,10 +119,6 @@ impl CommandRouter {
                     .set_agent_deadline(&command_caller_user_id(&command), request)
                     .await
             }),
-            LocalDaemonRequest::GetAgentSettings(request) => boxed_handler(|| async move {
-                self.runtime_state
-                    .read_agent_settings(&command_caller_user_id(&command), request)
-            }),
             LocalDaemonRequest::GetAgentDeadline(request) => boxed_handler(|| async move {
                 self.runtime_state
                     .read_agent_deadline(&command_caller_user_id(&command), request)
@@ -288,8 +284,15 @@ impl CommandRouter {
             }
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
-                self.runtime_state
-                    .agent_usage_snapshot_response(request, &kernels)
+                let runtime_state = self.runtime_state.clone();
+                tokio::task::spawn_blocking(move || {
+                    runtime_state.agent_usage_snapshot_response(request, &kernels)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "read agent usage snapshot",
+                    message: format!("agent usage snapshot worker failed: {error}"),
+                })?
             }),
             request @ (LocalDaemonRequest::GetProviderRun(_)
             | LocalDaemonRequest::UpdateProviderRunSelection(_)) => boxed_handler(|| async move {
@@ -340,6 +343,15 @@ impl CommandRouter {
                 .await
             }),
             // The relay connection that holds the subscription answers it before the router.
+            LocalDaemonRequest::RegisterUiSurface(_)
+            | LocalDaemonRequest::UpdateUiState(_)
+            | LocalDaemonRequest::AnswerUiAction(_)
+            | LocalDaemonRequest::UnregisterUiSurface(_) => boxed_handler(|| async move {
+                Err(DaemonError::MachineRequest {
+                    code: "ui_surface_relay_only".into(),
+                    message: "UI surface requests are answered over the relay link that holds the ui_surface subscription; send them there".into(),
+                })
+            }),
             LocalDaemonRequest::WatchKernelResources(_) => boxed_handler(|| async move {
                 Err(DaemonError::MachineRequest {
                     code: "kernel_resources_relay_only".into(),
@@ -525,6 +537,15 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::SyncPersonDoc(request) => {
+                boxed_handler(|| async move { self.sync_person_doc(&command, request) })
+            }
+            LocalDaemonRequest::ReadPersonAsset(request) => {
+                boxed_handler(|| async move { self.read_person_asset(&command, request).await })
+            }
+            LocalDaemonRequest::WritePersonAsset(request) => {
+                boxed_handler(|| async move { self.write_person_asset(&command, request).await })
+            }
             LocalDaemonRequest::SetInboxCardState(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_card_state(
                     &self.runtime_state,

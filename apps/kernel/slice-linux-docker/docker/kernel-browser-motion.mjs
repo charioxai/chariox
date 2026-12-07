@@ -43,7 +43,7 @@ export class MotionEncoder {
  pump(){if(this.active||!this.pending||this.closed||this.frames.length>=2)return;this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});}
  async run(){
   while(this.pending&&!this.closed&&!this.failure&&this.frames.length<2){
-   const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
+   const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
    try{
    // MP-08/MP-10/MP-11: one small protected native PNG establishes the
    // canvas without eight cold decoder-worker fetches. Motion stays video.
@@ -103,7 +103,7 @@ export class MotionEncoder {
    if(revision!==this.revision){this.encoder.discard?.(encoded);if(encoded.stripes&&!this.key)for(const row of encoded.stripes)this.resetRows.add(row.row);else this.keyed('stale_revision');continue;}
    if(this.frames.length>=2||this.frames.reduce((n,f)=>n+frameBytes(f),(JSON.stringify(encoded).length+(encoded.packet?.length??0)))>1024*1024){this.encoder.discard?.(encoded);this.invalidate(true,'queue_bound');continue;}
    this.frames.push({...sample,encoded,encode_started_ms:at,encoded_ms:performance.timeOrigin+this.now()});this.wakeReady();
-   }finally{sample.raw?.release?.()}
+   }finally{this.activeKey=false;this.activeDocumentId=null;sample.raw?.release?.()}
   }
  }
  // MP-08/MP-10: native x264 sessions retune their rate live (no IDR);
@@ -125,6 +125,8 @@ export class MotionEncoder {
  }
  // Video queued or encoding: retiring it costs a key.
  get holdsVideo(){return Boolean(this.frames.length||this.active);}
+ // Drop only an unencoded pending raw sample without advancing or resetting the encoder reference chain.
+ dropPending(){this.pending?.raw?.release?.();this.pending=null;this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  invalidateRows(reoffer=true,cause){if(!this.rowMode||this.frames.some(frame=>!frame.encoded?.stripes))return this.invalidate(reoffer,cause);for(const frame of this.frames)for(const row of frame.encoded.stripes)this.resetRows.add(row.row);this.revision++;for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  // Diagnostics: the first reason a key was asked for since the last one shipped (display_key timing label).

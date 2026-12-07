@@ -14,6 +14,8 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
         schema_version: 1,
         display_name: None,
         icon: None,
+        window_mode: None,
+        links: vec![],
     };
     let requests = vec![
         LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
@@ -45,6 +47,8 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
                 active_release: Some(release.clone()),
                 display_name: None,
                 icon: None,
+                window_mode: None,
+                links: vec![],
                 pending_generation: Some("9223372036854775806".into()),
                 admission_paused: false,
                 data_kept: true,
@@ -292,8 +296,6 @@ fn app_worker_control_and_automation_shapes_are_versioned_and_owner_free() {
 
 #[test]
 fn app_view_shapes_are_versioned_and_name_no_owner_or_asset() {
-    use crate::runtime::browser_controller_app_view::{BrowserAppViewError, BrowserAppViewRequest};
-    use crate::transport::room_browser_controller::RoomBrowserControllerCommand;
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
         crate::test_support::expected_local_protocol_version()
@@ -308,36 +310,19 @@ fn app_view_shapes_are_versioned_and_name_no_owner_or_asset() {
         origin: "https://a0.app.chariox.internal".into(),
         bound_agent_id: Some("agent-1".into()),
     };
-    let commands = vec![
-        RoomBrowserControllerCommand::AppView {
-            request: BrowserAppViewRequest::Calls,
-        },
-        RoomBrowserControllerCommand::AppView {
-            request: BrowserAppViewRequest::Respond {
-                target_id: "target-1".into(),
-                call_id: "1".into(),
-                result: None,
-                error: Some(BrowserAppViewError {
-                    code: "APP_ERROR".into(),
-                    message: "failed".into(),
-                }),
-            },
-        },
-    ];
     let encoded = serde_json::to_vec(&request).unwrap();
     assert_eq!(
         serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),
         request
     );
-    let snapshot =
-        serde_json::json!({"request": request, "response": response, "commands": commands});
+    let snapshot = serde_json::json!({"request": request, "response": response});
     let digest = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
     );
     assert_eq!(
         digest,
-        "f0edd46cd7fa68987b5d4c3ef166d2417d75d5f5dd8053d626ebbb323c4292b2"
+        "8b9cf870eb8455654f2fb9c2e9bd719d938f17cd0363108b511d96d973e63d7b"
     );
     assert!(
         serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
@@ -556,6 +541,8 @@ fn app_inbox_shapes_are_versioned_and_name_no_owner() {
                 delivered: 2,
                 failed: 0,
                 expired: 0,
+                overflow_rejected: 0,
+                last_overflow_at_ms: None,
             }],
         },
         LocalDaemonResponse::AppInboxOccurrenceAccepted {
@@ -579,7 +566,7 @@ fn app_inbox_shapes_are_versioned_and_name_no_owner() {
     );
     assert_eq!(
         digest,
-        "271b20ef4f0e931a11279d9f2074bc3f98fae8e5e947f8cf17688e87c94a2689"
+        "cd56ed83a37ecd67f925eee6850d7d519ceffb33367bcb8caee68b34ebcd41c1"
     );
     assert!(
         serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
@@ -624,6 +611,8 @@ fn app_inbox_routes_from_generator_connections_are_versioned() {
             delivered: 0,
             failed: 0,
             expired: 0,
+            overflow_rejected: 2,
+            last_overflow_at_ms: Some(1_700_000_000_000),
         }],
     };
     let encoded = serde_json::to_vec(&request).unwrap();
@@ -637,7 +626,7 @@ fn app_inbox_routes_from_generator_connections_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "a11c7c98869f875bf570aa5c546b76c58c718b15b7d28087b47586a3454cbe65"
+        "0cea84fa4b15bec06498db908c9a5c86affdc1d1003fb284660850ddc35c6f87"
     );
     // A connection names no owner.
     assert!(
@@ -733,6 +722,8 @@ fn an_app_set_is_versioned_and_carries_no_app_data() {
                 schema_version: 1,
                 display_name: None,
                 icon: None,
+                window_mode: None,
+                links: vec![],
             },
             capabilities: serde_json::json!({"network": []}),
             automations: Vec::new(),
@@ -956,35 +947,6 @@ fn app_file_export_shapes_are_versioned_and_name_no_owner() {
 }
 
 #[test]
-fn app_view_reload_shape_is_versioned_and_names_only_the_tab_and_assets() {
-    use crate::runtime::browser_controller_app_view::{BrowserAppViewAsset, BrowserAppViewRequest};
-    use crate::transport::room_browser_controller::RoomBrowserControllerCommand;
-    assert_eq!(
-        LOCAL_DAEMON_PROTOCOL_VERSION,
-        crate::test_support::expected_local_protocol_version()
-    );
-    let command = RoomBrowserControllerCommand::AppView {
-        request: BrowserAppViewRequest::Reload {
-            target_id: "target-1".into(),
-            entry: "index.html".into(),
-            assets: vec![BrowserAppViewAsset {
-                path: "index.html".into(),
-                content_type: "text/html".into(),
-                body_base64: "PHA+PC9wPg==".into(),
-            }],
-        },
-    };
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&command).unwrap())
-    );
-    assert_eq!(
-        digest,
-        "97ef3e3e7ed8e932428508ed50da700f43b86eb33b1a0be9c3d6f66ace074240"
-    );
-}
-
-#[test]
 fn app_host_copy_link_shapes_are_versioned_and_acceptance_cannot_supply_an_owner_or_payload() {
     use crate::local::{AcceptAppHostActionRequest, AppHostAction};
     assert_eq!(
@@ -1123,6 +1085,8 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         schema_version: 1,
         display_name: Some("Todo list".into()),
         icon: Some("data:image/svg+xml;base64,PHN2Zy8+".into()),
+        window_mode: None,
+        links: vec![],
     };
     let installation = AppInstallationSummary {
         channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
@@ -1135,6 +1099,8 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         active_release: Some(release.clone()),
         display_name: release.display_name.clone(),
         icon: release.icon.clone(),
+        window_mode: None,
+        links: vec![],
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
@@ -1157,6 +1123,59 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         "package_digest": format!("sha256:{:064x}", 1), "schema_version": 1
     });
     let release: AppReleaseSummary = serde_json::from_value(bare.clone()).unwrap();
-    assert!(release.display_name.is_none() && release.icon.is_none());
+    assert!(
+        release.display_name.is_none()
+            && release.icon.is_none()
+            && release.window_mode.is_none()
+            && release.links.is_empty()
+    );
     assert_eq!(serde_json::to_value(&release).unwrap(), bare);
+}
+
+#[test]
+fn app_summaries_round_trip_signed_window_mode_and_links() {
+    let links = vec![chariox_app_package::UiLinkPattern {
+        route: "/issues/:id".into(),
+        external: Some("https://github.com/*/*/issues/*".into()),
+        title: Some("GitHub Issue".into()),
+    }];
+    let release = AppReleaseSummary {
+        version: "1.0.0".into(),
+        publisher_id: "publisher".into(),
+        package_digest: format!("sha256:{:064x}", 2),
+        schema_version: 1,
+        display_name: Some("GitHub".into()),
+        icon: None,
+        window_mode: Some(chariox_app_package::WindowMode::Multiple),
+        links: links.clone(),
+    };
+    let installation = AppInstallationSummary {
+        channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
+        dev_room_id: None,
+        installation_id: "github".into(),
+        events: vec![],
+        standing_permissions: 0,
+        app_id: "com.chariox.github".into(),
+        generation: "1".into(),
+        active_release: Some(release.clone()),
+        display_name: release.display_name.clone(),
+        icon: None,
+        window_mode: release.window_mode,
+        links,
+        pending_generation: None,
+        admission_paused: false,
+        data_kept: false,
+    };
+    let json = serde_json::to_value(&installation).unwrap();
+    assert_eq!(json["window_mode"], "multiple");
+    assert_eq!(json["active_release"]["window_mode"], "multiple");
+    assert_eq!(json["links"][0]["route"], "/issues/:id");
+    assert_eq!(
+        json["links"][0]["external"],
+        "https://github.com/*/*/issues/*"
+    );
+    assert_eq!(
+        serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
+        installation
+    );
 }

@@ -676,6 +676,26 @@ pub(crate) struct TurnSubstitute {
     pub(crate) tried: Vec<crate::agent::AgentSubstituteProfile>,
 }
 
+impl TurnSubstitute {
+    /// The turn a workflow node's substitute serves: the node run, whose
+    /// output follow-ups continue the same turn on the same provider session.
+    pub(crate) fn workflow_node_turn(workflow_node_run_id: &str) -> String {
+        format!("pending:{workflow_node_run_id}")
+    }
+
+    /// The turn `prompt` belongs to: its workflow node run, or the prompt itself.
+    pub(crate) fn turn_of(prompt: &crate::session::PromptQueueItem) -> String {
+        prompt
+            .workflow_node_run_id()
+            .map_or_else(|| prompt.id().to_string(), Self::workflow_node_turn)
+    }
+
+    /// Whether `prompt` is part of the turn this substitute was admitted for.
+    pub(crate) fn serves(&self, prompt: &crate::session::PromptQueueItem) -> bool {
+        self.prompt_id == prompt.id() || self.prompt_id == Self::turn_of(prompt)
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentExecutionMode {

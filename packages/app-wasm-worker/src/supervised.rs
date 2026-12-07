@@ -37,9 +37,13 @@ pub(crate) fn serve() -> wasmtime::Result<()> {
     launch
         .manifest
         .validate(&chariox_app_package::Limits::default())?;
+    let world = launch
+        .manifest
+        .world
+        .as_deref()
+        .ok_or_else(|| wasmtime::Error::msg("backend requires App world"))?;
     wasmtime::ensure!(
-        [chariox_app_wit::APP_WORLD, chariox_app_wit::APP_WORLD_1_1]
-            .contains(&launch.manifest.world.as_str()),
+        [chariox_app_wit::APP_WORLD, chariox_app_wit::APP_WORLD_1_1].contains(&world),
         "backend requires App world"
     );
     let bytes = read(6, chariox_app_wit::MAX_COMPONENT_BYTES)?;
@@ -76,7 +80,7 @@ pub(crate) fn serve() -> wasmtime::Result<()> {
         format!("sha256:{:x}", Sha256::digest(&bytes)) == launch.cache_key.component_digest,
         "trusted component digest mismatch"
     );
-    chariox_app_wit::check_component(&bytes, &launch.manifest.world)?;
+    chariox_app_wit::check_component(&bytes, world)?;
     let engine = WorkerEngine::new()?;
     let identity = crate::engine::runtime_identity(engine.engine(), build)?;
     wasmtime::ensure!(

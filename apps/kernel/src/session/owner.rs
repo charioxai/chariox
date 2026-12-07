@@ -216,6 +216,13 @@ impl SessionStateStore {
         self.read().sessions_in_project(project_id)
     }
 
+    pub(crate) fn sessions_ended_by_project_archive(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<RuntimeSession>, DaemonError> {
+        self.read().sessions_ended_by_project_archive(project_id)
+    }
+
     pub(crate) fn durable_projects(&self) -> Vec<RuntimeProject> {
         self.read().durable_projects()
     }
@@ -555,6 +562,7 @@ impl SessionStateStore {
             .room_environment_cancel_app_recovery_focus(session_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_room_environment_app_tabs(
         &self,
         session_id: &str,

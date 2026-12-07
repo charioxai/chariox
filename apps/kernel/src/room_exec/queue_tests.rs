@@ -49,19 +49,22 @@ pub(crate) fn timed_held(
     script: &str,
     timeout_ms: u64,
 ) -> String {
+    let command = vec!["/bin/sh".into(), "-c".into(), script.into()];
     service
         .open_launch(
             "room",
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             cwd,
-            &["/bin/sh".into(), "-c".into(), script.into()],
+            &command,
+            &command,
             None,
             None,
             None,
             false,
             0,
             Some(timeout_ms),
+            None,
             None,
             None,
         )
@@ -94,19 +97,22 @@ async fn queue_has_no_side_effect_and_cancel_never_spawns() {
 async fn command_deadline_expires_while_waiting_for_admission() {
     let directory = TempDir::new();
     let service = limited(0, u64::MAX / 2);
+    let command = vec!["/bin/sh".into(), "-c".into(), "touch started".into()];
     let id = service
         .open_launch(
             "room",
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
-            &["/bin/sh".into(), "-c".into(), "touch started".into()],
+            &command,
+            &command,
             None,
             None,
             None,
             false,
             0,
             Some(100),
+            None,
             None,
             None,
         )
@@ -248,11 +254,9 @@ async fn job_admission_still_waits_for_managed_memory() {
     drop(busy);
     let launched = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if service
-                .list("room")
-                .iter()
-                .any(|exec| exec.exec_id == id && exec.state == ExecState::Running)
-            {
+            if service.list("room").iter().any(|exec| {
+                exec.exec_id == id && matches!(exec.state, ExecState::Running | ExecState::Finished)
+            }) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -276,13 +280,15 @@ async fn a_named_stdin_file_replaced_by_fifo_during_admission_does_not_hold_the_
     let path = directory.path().join("input.bin");
     std::fs::write(&path, b"input").unwrap();
     let service = limited(0, u64::MAX / 2);
+    let command = vec!["/bin/sh".into(), "-c".into(), "touch started".into()];
     let id = service
         .open_launch(
             "room",
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
-            &["/bin/sh".into(), "-c".into(), "touch started".into()],
+            &command,
+            &command,
             None,
             None,
             None,
@@ -291,6 +297,7 @@ async fn a_named_stdin_file_replaced_by_fifo_during_admission_does_not_hold_the_
             Some(10_000),
             None,
             Some("input.bin"),
+            None,
         )
         .unwrap();
     queued(&service, &id).await;
@@ -323,4 +330,412 @@ async fn a_named_stdin_file_replaced_by_fifo_during_admission_does_not_hold_the_
         "the rejected FD releases its permit"
     );
     service.close("room", &id).unwrap();
+}
+
+#[tokio::test]
+async fn start_now_runs_memory_held_exec_open_job_and_releases_reservation() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo started-523; echo done-523".into(),
+            ],
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    queued(&service, &id).await;
+    service.start_now("room", &id).unwrap();
+    let settled = tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &id)).await;
+    if settled.is_err() {
+        let state = service
+            .list("room")
+            .into_iter()
+            .find(|exec| exec.exec_id == id)
+            .map(|exec| exec.state);
+        let _ = service.close("room", &id);
+        panic!("start_now left exec_open_job stuck without running its command: state={state:?}");
+    }
+    let (stdout, stderr, outcome) = settled.unwrap();
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "started-523\ndone-523\n");
+    assert!(!service.has_running_work());
+    service.close("room", &id).unwrap();
+
+    // The 4096 GiB reservation must be released so a subsequent job fitting the 2 GiB pool runs.
+    let second = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &["/bin/sh".into(), "-c".into(), "echo second-523".into()],
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &second))
+            .await
+            .expect("second job must not stay blocked by the finished first job's reservation");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "second-523\n");
+    service.close("room", &second).unwrap();
+}
+
+#[tokio::test]
+async fn start_now_preserves_written_job_environment_envelope() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf '%s:%s' \"$SELECTED_523\" \"$CHARIOX_AGENT_WAKE_ID\"".into(),
+    ];
+    let id = service
+        .open_enveloped_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &command,
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    queued(&service, &id).await;
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": { "SELECTED_523": "from-envelope" },
+        "job_id": "job-523-env"
+    })
+    .to_string()
+        + "\n";
+    let next = service
+        .write(
+            "room",
+            &id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+        )
+        .unwrap();
+    service.close_stdin("room", &id, next).unwrap();
+    service.start_now("room", &id).unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &id))
+            .await
+            .expect("enveloped job must complete after start_now");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "from-envelope:job-523-env"
+    );
+    assert!(!service.has_running_work());
+    service.close("room", &id).unwrap();
+}
+
+#[tokio::test]
+async fn start_now_and_read_before_envelope_write_do_not_close_enveloped_job_stdin() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf '%s:%s' \"$SELECTED_523\" \"$CHARIOX_AGENT_WAKE_ID\"".into(),
+    ];
+    let wrapped = crate::jobs::wrap_command_for_wire(command.clone());
+
+    // 1) Queued enveloped job: start_now arrives before offset-0 envelope write.
+    let queued_id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &wrapped,
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+        )
+        .unwrap();
+    queued(&service, &queued_id).await;
+    assert!(service
+        .list("room")
+        .iter()
+        .any(|exec| exec.exec_id == queued_id && exec.command == command));
+    service.start_now("room", &queued_id).unwrap();
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": { "SELECTED_523": "after-start-now" },
+        "job_id": "job-523-after-start-now"
+    })
+    .to_string()
+        + "\n";
+    let next = service
+        .write(
+            "room",
+            &queued_id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+        )
+        .expect("start_now must not close enveloped job stdin before offset-0 write");
+    service.close_stdin("room", &queued_id, next).unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &queued_id))
+            .await
+            .expect("enveloped job must complete when envelope arrives after start_now");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "after-start-now:job-523-after-start-now"
+    );
+    service.close("room", &queued_id).unwrap();
+
+    // 2) Immediate enveloped job: read arrives before offset-0 envelope write.
+    let read_id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &wrapped,
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+        )
+        .unwrap();
+    let _ = service
+        .read("room", &read_id, 0, Duration::from_millis(50))
+        .await
+        .unwrap();
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": { "SELECTED_523": "after-read" },
+        "job_id": "job-523-after-read"
+    })
+    .to_string()
+        + "\n";
+    let next = service
+        .write(
+            "room",
+            &read_id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+        )
+        .expect("read must not close enveloped job stdin before offset-0 write");
+    service.close_stdin("room", &read_id, next).unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &read_id))
+            .await
+            .expect("enveloped job must complete when envelope arrives after read");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "after-read:job-523-after-read"
+    );
+    assert!(!service.has_running_work());
+    service.close("room", &read_id).unwrap();
+
+    // 3) Atomic local enveloped job: envelope is attached before exposing exec_id.
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": { "SELECTED_523": "atomic-local" },
+        "job_id": "job-523-atomic-local"
+    })
+    .to_string()
+        + "\n";
+    let atomic_id = service
+        .open_enveloped_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &command,
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+            Some(envelope.into_bytes()),
+        )
+        .unwrap();
+    queued(&service, &atomic_id).await;
+    service.start_now("room", &atomic_id).unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &atomic_id))
+            .await
+            .expect("atomic local enveloped job must complete after start_now");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "atomic-local:job-523-atomic-local"
+    );
+    assert!(!service.has_running_work());
+    service.close("room", &atomic_id).unwrap();
+}
+
+#[tokio::test]
+async fn direct_exec_open_job_immediate_and_auto_resumed_finish_without_read_or_stdin_close() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+
+    // 1) Fits immediately in memory; poll only via list() without read() or close_stdin().
+    let immediate = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo direct-immediate".into(),
+            ],
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service
+                .list("room")
+                .iter()
+                .any(|exec| exec.exec_id == immediate && exec.state == ExecState::Finished)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if finished.is_err() {
+        let state = service.list("room");
+        let _ = service.close("room", &immediate);
+        panic!("immediate direct exec_open_job hung without read/stdin_close: {state:?}");
+    }
+    assert!(!service.has_running_work());
+    let (stdout, stderr, outcome) = tests::collect(&service, &immediate).await;
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "direct-immediate\n");
+    service.close("room", &immediate).unwrap();
+
+    // 2) Queued behind busy memory, then auto-resumes without start_now/read/close_stdin.
+    let busy = service
+        .inner
+        .admission
+        .reserve_with_memory(
+            "busy-command",
+            &["cat".into()],
+            directory.path(),
+            true,
+            service.inner.admission.capacity(),
+        )
+        .unwrap();
+    let resumed = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo direct-auto-resumed".into(),
+            ],
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    queued(&service, &resumed).await;
+    drop(busy);
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service
+                .list("room")
+                .iter()
+                .any(|exec| exec.exec_id == resumed && exec.state == ExecState::Finished)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if finished.is_err() {
+        let state = service.list("room");
+        let _ = service.close("room", &resumed);
+        panic!("auto-resumed direct exec_open_job hung without read/stdin_close: {state:?}");
+    }
+    assert!(!service.has_running_work());
+    let (stdout, stderr, outcome) = tests::collect(&service, &resumed).await;
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "direct-auto-resumed\n");
+    service.close("room", &resumed).unwrap();
 }

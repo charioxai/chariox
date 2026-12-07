@@ -105,7 +105,8 @@ impl FailingTurn {
             .get_agent(&self.agent_id)
             .unwrap();
         let turn = run.turn_substitute().expect("the run is a substitute's");
-        assert_eq!(turn.prompt_id, self.prompt_id);
+        assert_eq!(turn.prompt_id, TurnSubstitute::turn_of(&prompt));
+        assert!(turn.serves(&prompt));
         assert_eq!(
             turn.tried.last(),
             agent.substitutes().get(substitute_index),
@@ -673,6 +674,148 @@ async fn a_failed_workflow_turn_reruns_without_failing_its_workflow_run() {
     assert_ne!(
         workflow_run.status(),
         crate::session::WorkflowRunStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn a_failed_workflow_turn_keeps_its_output_follow_up_on_the_substitute_run() {
+    let turn = failing_turn_with(
+        &[("dev-stub", SUBSTITUTE_A, None)],
+        true,
+        "dev-stub",
+        crate::config::DaemonConfig::for_tests(),
+    )
+    .await;
+    let prompt = turn.active_prompt().expect("workflow turn is active");
+    let workflow_run_id = prompt
+        .workflow_run_id()
+        .expect("workflow run id")
+        .to_string();
+    let workflow_node_run_id = prompt
+        .workflow_node_run_id()
+        .expect("workflow node run id")
+        .to_string();
+    {
+        let mut sessions = turn.runtime.owned.session_store.write();
+        sessions
+            .prepare_workflow_turn(
+                &turn.session_id,
+                &workflow_run_id,
+                &workflow_node_run_id,
+                format!("workflow-ack:{workflow_node_run_id}"),
+                "review this change".to_string(),
+                None,
+                None,
+            )
+            .expect("workflow turn should prepare");
+        sessions
+            .start_workflow_node_run(&turn.session_id, &workflow_run_id, &workflow_node_run_id)
+            .expect("workflow node run should start");
+    }
+
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+
+    let substitute_id = turn
+        .live_run()
+        .expect("the substitute rerun is live")
+        .id()
+        .to_string();
+    assert_ne!(substitute_id, turn.failed_run_id);
+
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &substitute_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("substitute-without-output".to_string()),
+                    bytes: b"Done without structured output.".to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "substitute-without-output".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: false,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("plain completion should be accepted while output drains");
+    tokio::time::sleep(std::time::Duration::from_millis(
+        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+    ))
+    .await;
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &substitute_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("quiet drain should dispatch the output follow-up");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let follow_up = loop {
+        if let Some(active) = turn.active_prompt().filter(|active| {
+            active
+                .id()
+                .starts_with(crate::app::workflow_output_follow_up::FOLLOW_UP_PREFIX)
+                && active.durable_delivery_provider_run_id().is_some()
+        }) {
+            break active;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the output follow-up was never dispatched; active={:?}",
+            turn.active_prompt().map(|p| (
+                p.id().to_string(),
+                p.durable_delivery_provider_run_id().map(str::to_string)
+            ))
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(
+        follow_up.workflow_node_run_id(),
+        Some(workflow_node_run_id.as_str())
+    );
+    assert_eq!(
+        follow_up.durable_delivery_provider_run_id(),
+        Some(substitute_id.as_str()),
+        "the output follow-up must stay on the rerun substitute run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&substitute_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Running,
+        "the rerun substitute run must not be retired for the node's own output follow-up"
+    );
+    let agent_runs: Vec<_> = turn
+        .runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .filter(|run| run.agent_instance_id() == Some(turn.agent_id.as_str()))
+        .collect();
+    assert_eq!(
+        agent_runs.len(),
+        2,
+        "one provider run after the rerun (failed primary + one substitute): {:?}",
+        agent_runs
+            .iter()
+            .map(|r| (r.id().to_string(), r.model().to_string(), r.state()))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1257,4 +1400,93 @@ async fn reordering_substitutes_mid_turn_never_replays_a_tried_one() {
         2,
         "{SUBSTITUTE_A} is not tried again"
     );
+}
+
+#[tokio::test]
+async fn a_failing_substitute_whose_process_is_retiring_still_hands_off_to_the_next_one() {
+    let turn = failing_turn(&[
+        ("dev-stub", SUBSTITUTE_A, None),
+        ("dev-stub", SUBSTITUTE_B, None),
+    ])
+    .await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let first = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    let hold = Arc::new(
+        turn.runtime
+            .with_app_side_effect(|app| app.pty_mut().hold_retirement_for_test(&first))
+            .await
+            .expect("the first substitute has a managed PTY"),
+    );
+    let releaser_hold = Arc::clone(&hold);
+    let releaser = tokio::spawn(async move {
+        releaser_hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        releaser_hold.release();
+    });
+
+    turn.fail_run(&first, "OpenCode error: upstream request failed")
+        .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), releaser).await;
+    hold.release();
+
+    assert!(
+        hold.was_entered(),
+        "the first substitute retirement hold must be exercised"
+    );
+    let second = turn.assert_rerun_on(1, SUBSTITUTE_B);
+    assert_ne!(second, first);
+    let first_gone = turn
+        .runtime
+        .with_app_side_effect(|app| !app.pty().has_process(&first))
+        .await;
+    assert!(
+        first_gone,
+        "the first substitute process must finish retiring"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_substitute_whose_process_is_retiring_is_replaced_on_a_fresh_target() {
+    let turn = failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    turn.runtime
+        .owned
+        .complete_local_prompt_without_advance(&turn.session_id, &turn.agent_id, Some(&substitute))
+        .unwrap();
+    let hold = turn
+        .runtime
+        .with_app_side_effect(|app| app.pty_mut().hold_retirement_for_test(&substitute))
+        .await
+        .expect("the substitute has a managed PTY");
+
+    let next_run = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next primary run must launch without colliding on the retiring target");
+
+    assert!(
+        hold.was_entered(),
+        "the substitute process must still be retiring during replacement"
+    );
+    assert_ne!(next_run, substitute);
+    let next_record = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&next_run)
+        .unwrap();
+    assert_eq!(next_record.model(), PRIMARY_MODEL);
+    assert!(next_record.turn_substitute().is_none());
+    hold.release();
+    turn.runtime
+        .with_app_side_effect(|app| {
+            crate::test_support::finish_provider_retirements(app);
+            assert!(!app.pty().has_process(&substitute));
+            assert!(app.pty().has_process(&next_run));
+        })
+        .await;
 }

@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const WIRE_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const _: () = assert!(MAX_FRAME_BYTES < (1 << 24));
 pub const MAX_DEADLINE_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -384,7 +385,37 @@ impl<T: AsyncRead + Unpin> Reader<T> {
     }
 }
 
+/// Result of attempting to admit and write byte 0 of a frame length prefix.
+pub enum FirstBytePoll<E> {
+    /// Zero bytes written; retry when woken.
+    Pending,
+    /// Byte 0 was written to the stream; caller committed to sending this frame.
+    Admitted,
+    /// Aborted before any byte was written; stream framing remains intact.
+    Aborted(E),
+    /// Underlying stream returned an I/O error on byte 0.
+    Io(std::io::Error),
+}
+
+/// Outcome of `Writer::send_gated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome<E> {
+    /// Complete frame was written and flushed.
+    Sent,
+    /// Aborted before any byte was written; stream framing remains intact.
+    Aborted(E),
+}
+
 impl<T: AsyncWrite + Unpin> Writer<T> {
+    fn encode_frame(&self, message: &Message) -> Result<Vec<u8>, WireError> {
+        message.validate(&self.generation, self.local)?;
+        let mut writer = BoundedWriter(Vec::new());
+        serde_json::to_writer(&mut writer, message)?;
+        // Apply the same JSON-number/depth contract to outgoing values.
+        decode(&writer.0, &self.generation, self.local)?;
+        Ok(writer.0)
+    }
+
     /// Awaiting a write supplies backpressure. The supervisor must use a bounded
     /// outbound mailbox rather than spawning unbounded writer tasks.
     pub async fn send(&mut self, message: &Message, budget: Duration) -> Result<(), WireError> {
@@ -392,15 +423,11 @@ impl<T: AsyncWrite + Unpin> Writer<T> {
         if *closed.borrow() {
             return Err(WireError::Closed);
         }
-        message.validate(&self.generation, self.local)?;
-        let mut writer = BoundedWriter(Vec::new());
-        serde_json::to_writer(&mut writer, message)?;
-        // Apply the same JSON-number/depth contract to outgoing values.
-        decode(&writer.0, &self.generation, self.local)?;
+        let payload = self.encode_frame(message)?;
         let mut guard = IoGuard::new(self.closed.clone());
         let write = async {
-            self.stream.write_u32(writer.0.len() as u32).await?;
-            self.stream.write_all(&writer.0).await?;
+            self.stream.write_u32(payload.len() as u32).await?;
+            self.stream.write_all(&payload).await?;
             self.stream.flush().await.map_err(WireError::Io)
         };
         let result = tokio::select! {
@@ -410,6 +437,109 @@ impl<T: AsyncWrite + Unpin> Writer<T> {
         };
         guard.completed = result.is_ok();
         result
+    }
+
+    /// Validates `message`, then waits for the underlying stream to accept byte
+    /// 0 of the 4-byte big-endian length prefix (`0x00`, guaranteed because
+    /// `MAX_FRAME_BYTES < 1 << 24`).
+    ///
+    /// While zero bytes have been written, `admit_first_byte` may abort cleanly
+    /// without poisoning the channel or corrupting stream framing. Once byte 0
+    /// is written, `IoGuard` arms, `finalize_message` may update wire fields
+    /// (such as `deadline_ms`) to reflect first-byte admission time, and the
+    /// remaining header and payload are written and flushed within the same
+    /// single `budget` deadline started before the first-byte wait.
+    pub async fn send_gated<E, A, F>(
+        &mut self,
+        message: &mut Message,
+        budget: Duration,
+        mut admit_first_byte: A,
+        finalize_message: F,
+    ) -> Result<SendOutcome<E>, WireError>
+    where
+        A: FnMut(
+            &mut std::task::Context<'_>,
+            &mut dyn FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>>,
+        ) -> FirstBytePoll<E>,
+        F: FnOnce(&mut Message) -> bool,
+    {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow() {
+            return Err(WireError::Closed);
+        }
+        let initial_payload = self.encode_frame(message)?;
+        let frame_deadline = tokio::time::Instant::now() + budget;
+
+        let stream = &mut self.stream;
+        let first_byte = std::future::poll_fn(|cx| {
+            let mut write_zero_byte =
+                |cx: &mut std::task::Context<'_>| match std::pin::Pin::new(&mut *stream)
+                    .poll_write(cx, &[0u8])
+                {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(Ok(1)) => std::task::Poll::Ready(Ok(())),
+                    std::task::Poll::Ready(Ok(0)) => {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "failed to write frame length prefix byte",
+                        )))
+                    }
+                    std::task::Poll::Ready(Ok(_)) => std::task::Poll::Ready(Err(
+                        std::io::Error::other("unexpected write count for single-byte prefix"),
+                    )),
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+                };
+            match admit_first_byte(cx, &mut write_zero_byte) {
+                FirstBytePoll::Pending => std::task::Poll::Pending,
+                FirstBytePoll::Admitted => std::task::Poll::Ready(Ok(None)),
+                FirstBytePoll::Aborted(reason) => std::task::Poll::Ready(Ok(Some(reason))),
+                FirstBytePoll::Io(error) => std::task::Poll::Ready(Err(WireError::Io(error))),
+            }
+        });
+
+        tokio::select! {
+            biased;
+            _ = closed.changed() => return Err(WireError::Closed),
+            result = first_byte => match result {
+                Ok(Some(reason)) => return Ok(SendOutcome::Aborted(reason)),
+                Ok(None) => {}
+                Err(error) => {
+                    self.closed.send_replace(true);
+                    return Err(error);
+                }
+            },
+            _ = tokio::time::sleep_until(frame_deadline) => {
+                self.closed.send_replace(true);
+                return Err(WireError::Timeout);
+            }
+        }
+
+        // Byte 0 is now on the wire: any failure or cancellation from here must
+        // poison both halves so stream framing can never desynchronize.
+        let mut guard = IoGuard::new(self.closed.clone());
+        let payload = if finalize_message(message) {
+            self.encode_frame(message)?
+        } else {
+            initial_payload
+        };
+        let header = (payload.len() as u32).to_be_bytes();
+        debug_assert_eq!(header[0], 0u8);
+        let mut remaining = Vec::with_capacity(3 + payload.len());
+        remaining.extend_from_slice(&header[1..]);
+        remaining.extend_from_slice(&payload);
+        let write_rest = async {
+            self.stream.write_all(&remaining).await?;
+            self.stream.flush().await.map_err(WireError::Io)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = closed.changed() => Err(WireError::Closed),
+            result = tokio::time::timeout_at(frame_deadline, write_rest) => {
+                result.map_err(|_| WireError::Timeout)?
+            }
+        };
+        guard.completed = result.is_ok();
+        result.map(|()| SendOutcome::Sent)
     }
 }
 

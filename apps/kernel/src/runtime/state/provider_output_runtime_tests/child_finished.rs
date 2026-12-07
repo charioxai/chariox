@@ -434,6 +434,61 @@ async fn a_provider_that_died_after_an_earlier_restart_reports_the_crash() {
         .contains("137"));
 }
 
+/// Row 816 review: the kernel stops right after the write that records a finished task's own
+/// outcome commits. The restarted kernel's publisher still tells the parent of the task, once.
+#[tokio::test]
+async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_parent() {
+    use crate::durable_state::agent_lifecycle::faults::TestFaultDir;
+    let faults = std::env::temp_dir().join(format!(
+        "chariox-stop-after-outcome-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&faults).unwrap();
+    let guard = TestFaultDir::set(&faults);
+    let team = team("child-finished-stop-after-outcome", false, false).await;
+    drop(guard);
+    let store = &team.runtime.owned.durable_state_store;
+    // The child began another task, so the task's own outcome is the first completion it writes.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "later-turn".into(),
+            run: Some(team.child_run.clone()),
+            now: 3,
+        })
+        .unwrap();
+    // That write commits and its caller hears it failed, as when the kernel stops right after it.
+    std::fs::write(faults.join("drop-ack"), "completion").unwrap();
+    assert!(team
+        .runtime
+        .publish_agent_task_completion(&team.task, None, None)
+        .await
+        .is_err());
+    assert!(store.agent_task_terminal_recorded(&team.task).unwrap());
+    assert!(child_finished(&team).is_empty());
+
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while child_finished(&team).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    team.runtime.task_work_settled().await;
+    let _ = std::fs::remove_dir_all(&faults);
+    assert!(
+        told.is_ok(),
+        "the parent is told of a task whose outcome was recorded"
+    );
+    assert_eq!(child_finished(&team).len(), 1);
+}
+
 #[tokio::test]
 async fn a_child_stopped_by_its_deadline_says_so() {
     let team = team("child-finished-deadline", true, false).await;
@@ -880,6 +935,71 @@ async fn a_deadline_that_stops_a_working_child_tells_the_parent() {
     assert_eq!(events[0].payload["outcome"]["kind"], "cancelled");
     assert!(events[0].urgent);
     assert_missing_answer_excerpt(&team, &events[0].payload, "cancelled");
+}
+
+/// Row 816 review: a deadline that cancels a working child tells its parent, and the child's
+/// turn end then reaches the same cancelled task. The parent's blocking call takes the end
+/// once, and the parent's inbox gets no second `child_finished` for it.
+#[tokio::test]
+async fn a_deadline_cancelled_task_its_turn_end_also_reaches_is_announced_once() {
+    let team = team_with("child-finished-deadline-once", None, false).await;
+    let call = team
+        .runtime
+        .wait_for_worker(&team.parent, &team.child, "child");
+    let deadline_ms = crate::session::unix_epoch_ms() + 30;
+    let store = &team.runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::SetDeadline {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            deadline: Some(deadline_ms),
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .tick_agent_deadlines(crate::session::unix_epoch_ms())
+        .await
+        .unwrap();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call takes the deadline's end")
+        .unwrap();
+    assert_eq!(end.task.task_id, team.task.task_id);
+
+    // The child's turn ends after the deadline cancelled its task.
+    let Outcome::Settled { task, correction } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: team.child_prompt.id().into(),
+            run: team.child_run.clone(),
+            has_answer: false,
+            cancelled: true,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+    );
+    let _ = team.runtime.owned.complete_local_prompt_without_advance(
+        &team.room,
+        &team.child,
+        Some(&team.child_run),
+    );
+    team.runtime
+        .finish_agent_task_settlement(Some((task, correction)), &team.child_prompt)
+        .await
+        .unwrap();
+    team.runtime.sweep_agent_lifecycle().await.unwrap();
+    let events = child_finished(&team);
+    assert!(
+        events.is_empty(),
+        "the call took the end; the parent's inbox gets no second one: {events:?}"
+    );
 }
 
 // TL4: a parent's limit ends the parent only; the sub-agent below it keeps working.

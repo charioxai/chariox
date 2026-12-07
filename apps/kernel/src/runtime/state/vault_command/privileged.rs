@@ -246,16 +246,27 @@ impl KernelRuntimeState {
     }
 
     /// The machine a run is for: this kernel, named by its id. Another machine
-    /// of the owner needs its own kernel to run the command.
+    /// of the owner needs its own kernel and Vault to run the command.
     fn privileged_machine(&self, named: Option<&str>) -> Result<Machine, DaemonError> {
         let own = self.owned.config_projection.snapshot().daemon_id;
         match named {
             None | Some("this") => Machine::of(&own),
             Some(other) if other == own => Machine::of(&own),
-            Some(other) => Err(error(format!(
-                "machine_unknown: this kernel can run a privileged command only on its own machine ({own}); {other} is not it"
-            ))),
+            Some(other) => Err(error(cross_machine_refusal(&own, other))),
         }
+    }
+}
+
+fn cross_machine_refusal(own: &str, other: &str) -> String {
+    let target = other.trim();
+    if target.is_empty() {
+        format!(
+            "machine_unknown: this kernel ({own}) can run a privileged command only on its own machine using its own Vault. Omit machine (or pass `this` or `{own}`) for this machine, or run from a Room homed on the target machine to use that machine's Vault."
+        )
+    } else {
+        format!(
+            "machine_unknown: this kernel ({own}) can run a privileged command only on its own machine using its own Vault; {target} is not this machine. Privileged commands for {target} use {target}'s Vault; run from a Room homed on {target}."
+        )
     }
 }
 
@@ -455,5 +466,23 @@ mod unit_tests {
             refusal.contains("brew install coreutils") && refusal.contains("apt install coreutils")
         );
         assert!(refusal.contains("kernel-1"));
+    }
+
+    #[test]
+    fn a_cross_machine_refusal_names_the_target_vault_and_room_homed_there() {
+        let refusal = cross_machine_refusal("kernel-1", "machine-2");
+        assert!(refusal.starts_with("machine_unknown:"), "{refusal}");
+        assert!(refusal.contains("kernel-1"), "{refusal}");
+        assert!(refusal.contains("machine-2's Vault"), "{refusal}");
+        assert!(refusal.contains("Room homed on machine-2"), "{refusal}");
+
+        let blank = cross_machine_refusal("kernel-1", "   ");
+        assert!(blank.starts_with("machine_unknown:"), "{blank}");
+        assert!(blank.contains("kernel-1"), "{blank}");
+        assert!(
+            blank.contains("Room homed on the target machine"),
+            "{blank}"
+        );
+        assert!(blank.contains("that machine's Vault"), "{blank}");
     }
 }

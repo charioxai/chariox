@@ -164,7 +164,7 @@ impl KernelRuntimeState {
             agent_activity: self.agent_activity_for_session(&session),
             agent_activity_revision,
             jobs: self.session_jobs(session.id()),
-            processes: self.room_agent_processes(&session),
+            processes: self.session_agent_processes(&session),
             session,
         })
     }
@@ -176,13 +176,13 @@ impl KernelRuntimeState {
         self.owned.session_snapshot(session_id)
     }
 
-    pub(crate) fn room_agent_processes(
+    pub(crate) fn session_agent_processes(
         &self,
         session: &crate::session::RuntimeSession,
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
         self.session_processes(session.id())
             .into_iter()
-            .filter(|process| process.belongs_to_room_agent(session))
+            .filter(|process| process.belongs_to_session_agent(session))
             .collect()
     }
 

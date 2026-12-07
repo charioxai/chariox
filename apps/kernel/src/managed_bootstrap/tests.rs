@@ -1774,6 +1774,41 @@ impl AttestedReleaseFixture {
         target: &str,
         app_case: Option<&str>,
     ) -> Self {
+        Self::with_extras(
+            label,
+            attestation_source_commit,
+            attestation_source_tree,
+            target,
+            app_case,
+            None,
+        )
+    }
+
+    fn with_codecs(
+        label: &str,
+        attestation_source_commit: &str,
+        attestation_source_tree: &str,
+        target: &str,
+        codec_case: &str,
+    ) -> Self {
+        Self::with_extras(
+            label,
+            attestation_source_commit,
+            attestation_source_tree,
+            target,
+            None,
+            Some(codec_case),
+        )
+    }
+
+    fn with_extras(
+        label: &str,
+        attestation_source_commit: &str,
+        attestation_source_tree: &str,
+        target: &str,
+        app_case: Option<&str>,
+        codec_case: Option<&str>,
+    ) -> Self {
         use std::os::unix::fs::symlink;
 
         let owner = crate::test_support::TestTempDir::new(&format!("release-evidence-{label}"));
@@ -1789,6 +1824,16 @@ impl AttestedReleaseFixture {
         let source_tree = "b".repeat(40);
         let app_package = b"verified App package";
         let app_worker = b"verified App worker";
+        let codec_entries: [(&str, &[u8]); 4] = [
+            ("libavcodec.so.61", b"verified libavcodec"),
+            ("libavutil.so.59", b"verified libavutil"),
+            (
+                "COPYING.LGPLv2.1",
+                b"GNU LESSER GENERAL PUBLIC LICENSE Version 2.1",
+            ),
+            ("FFMPEG-NOTICE.txt", b"FFmpeg 7.1.6 notice"),
+        ];
+        let app_node_worker = b"verified Node App worker";
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
             "sourceCommit": attestation_source_commit,
@@ -1807,6 +1852,7 @@ impl AttestedReleaseFixture {
             for (name, bytes) in [
                 ("chariox-app-package", app_package.as_slice()),
                 ("chariox-app-wasm-worker", app_worker.as_slice()),
+                ("chariox-app-node-worker", app_node_worker.as_slice()),
             ] {
                 artifacts.push(serde_json::json!({"name": name, "sha256": format!("sha256:{:x}", Sha256::digest(bytes))}));
             }
@@ -1817,6 +1863,23 @@ impl AttestedReleaseFixture {
                 "wrong-name" => artifacts[4]["name"] = serde_json::json!("unknown-worker"),
                 "wrong-digest" => {
                     artifacts[4]["sha256"] = serde_json::json!(format!("sha256:{}", "c".repeat(64)))
+                }
+                _ => {}
+            }
+        }
+        if let Some(case) = codec_case {
+            let artifacts = attestation["artifacts"]
+                .as_array_mut()
+                .expect("artifact list");
+            for (name, bytes) in codec_entries {
+                artifacts.push(serde_json::json!({"name": name, "sha256": format!("sha256:{:x}", Sha256::digest(bytes))}));
+            }
+            match case {
+                "partial-attestation" => {
+                    artifacts.pop();
+                }
+                "wrong-digest" => {
+                    artifacts[3]["sha256"] = serde_json::json!(format!("sha256:{}", "e".repeat(64)))
                 }
                 _ => {}
             }
@@ -1877,6 +1940,7 @@ impl AttestedReleaseFixture {
             for (name, bytes) in [
                 ("chariox-app-package", app_package.as_slice()),
                 ("chariox-app-wasm-worker", app_worker.as_slice()),
+                ("chariox-app-node-worker", app_node_worker.as_slice()),
             ] {
                 if app_case == Some("missing-manifest") && name == "chariox-app-wasm-worker" {
                     continue;
@@ -1885,6 +1949,29 @@ impl AttestedReleaseFixture {
                     serde_json::json!({"name": name, "path": format!("/usr/local/bin/{name}"),
                     "sha256": format!("sha256:{:x}", Sha256::digest(bytes))}),
                 );
+            }
+        }
+        if let Some(case) = codec_case {
+            let artifacts = manifest["artifacts"]
+                .as_array_mut()
+                .expect("manifest artifact list");
+            for (name, bytes) in codec_entries {
+                if case == "incomplete-libs" && name != "libavcodec.so.61" {
+                    continue;
+                }
+                if case == "missing-notice" && name == "FFMPEG-NOTICE.txt" {
+                    continue;
+                }
+                let installed_path = if case == "wrong-path" && name == "libavcodec.so.61" {
+                    format!("/usr/local/bin/{name}")
+                } else {
+                    format!("/usr/local/lib/chariox/display-codecs/{name}")
+                };
+                artifacts.push(serde_json::json!({
+                    "name": name,
+                    "path": installed_path,
+                    "sha256": format!("sha256:{:x}", Sha256::digest(bytes)),
+                }));
             }
         }
         let manifest = serde_json::to_vec(&manifest).expect("encode release manifest");
@@ -1914,6 +2001,25 @@ impl AttestedReleaseFixture {
                 app_worker,
             )
             .expect("write App worker");
+            fs::write(
+                release_root.join("usr/local/bin/chariox-app-node-worker"),
+                app_node_worker,
+            )
+            .expect("write Node App worker");
+        }
+        if codec_case.is_some() {
+            let codec_dir = release_root.join("usr/local/lib/chariox/display-codecs");
+            fs::create_dir_all(&codec_dir).expect("create release codec directory");
+            for (name, bytes) in codec_entries {
+                fs::write(codec_dir.join(name), bytes).expect("write release codec artifact");
+            }
+            if codec_case == Some("wrong-path") {
+                fs::write(
+                    release_root.join("usr/local/bin/libavcodec.so.61"),
+                    codec_entries[0].1,
+                )
+                .expect("write misplaced codec artifact");
+            }
         }
         fs::write(
             release_chariox_root.join("build-attestation.json"),
@@ -2419,6 +2525,80 @@ fn managed_release_evidence_accepts_current_app_attestation() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn managed_release_evidence_verifies_display_codec_attestation() {
+    for (case, expected_error) in [
+        ("valid", None),
+        (
+            "incomplete-libs",
+            Some("incomplete display codec artifact set"),
+        ),
+        (
+            "missing-notice",
+            Some("incomplete display codec artifact set"),
+        ),
+        ("wrong-path", Some("libavcodec.so.61 artifact is ambiguous")),
+        (
+            "wrong-digest",
+            Some("libavcodec.so.61 artifact does not match"),
+        ),
+        (
+            "tampered-codec",
+            Some("libavcodec.so.61 artifact digest does not match"),
+        ),
+        (
+            "partial-attestation",
+            Some("source identity or target is invalid"),
+        ),
+    ] {
+        let fixture = AttestedReleaseFixture::with_codecs(
+            case,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            "x86_64-unknown-linux-gnu",
+            case,
+        );
+        let trusted_builder = fixture.root.join("trusted-builder-public-key");
+        fs::copy(
+            fixture
+                .release_root
+                .join("usr/lib/chariox/builder-public-key"),
+            &trusted_builder,
+        )
+        .expect("install independent builder pin");
+        if case == "tampered-codec" {
+            fs::write(
+                fixture
+                    .release_root
+                    .join("usr/local/lib/chariox/display-codecs/libavcodec.so.61"),
+                "tampered",
+            )
+            .expect("tamper bundled codec library");
+        }
+        let result = super::release::verify_release_evidence(
+            &fixture.config.manifest_path,
+            &fixture.config.signature_path,
+            &fixture.config.public_key_path,
+            &fixture.release_digest,
+            &fixture.config.kernel_binary,
+            Some(&trusted_builder),
+        );
+        if let Some(fragment) = expected_error {
+            let error = result.expect_err(&format!("invalid codec attestation must fail: {case}"));
+            assert!(
+                error.to_string().contains(fragment),
+                "case {case}: expected '{fragment}' in '{error}'"
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "complete display codec and LGPL notice release must verify: {result:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn bootstrap_forwards_authority_evidence_without_interpreting_its_policy() {
     crate::test_support::isolated_env_test!();
@@ -2661,5 +2841,231 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
             }
         ),
         "unexpected lock error: {lock_err:?}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::Command;
+
+    let temp = crate::test_support::TestTempDir::new("boot-release-evidence-parity");
+    let root = temp.path();
+    let inputs = root.join("inputs");
+    let source = root.join("source");
+    let packaged_dir = root.join("packaged");
+    fs::create_dir_all(&inputs).unwrap();
+    fs::create_dir_all(&source).unwrap();
+
+    for (name, content) in [
+        ("chariox-kernel", "#!/bin/sh\nexit 0\n"),
+        ("chariox-managed-bootstrap", "#!/bin/sh\nexit 0\n"),
+        ("chariox-relay", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-package", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-wasm-worker", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-node-worker", "#!/bin/sh\nexit 0\n"),
+        ("libavcodec.so.61", "synthetic libavcodec\n"),
+        ("libavutil.so.59", "synthetic libavutil\n"),
+        ("COPYING.LGPLv2.1", "LGPL 2.1\n"),
+        ("FFMPEG-NOTICE.txt", "FFmpeg notice\n"),
+        ("enrollment-observer.mjs", "export {}\n"),
+        (
+            "chariox-managed-bootstrap.service",
+            "[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n",
+        ),
+    ] {
+        fs::write(inputs.join(name), content).unwrap();
+    }
+
+    fs::write(source.join("README"), "boot release source\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "boot source",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    // Generate a real Ed25519 PKCS#8 PEM key for scripts/package-runtime-release.mjs.
+    let key_pem = inputs.join("signing-key.pem");
+    let keygen = Command::new("node")
+        .args([
+            "-e",
+            "const { generateKeyPairSync } = require('node:crypto'); const fs = require('node:fs'); const { privateKey } = generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });",
+            key_pem.to_str().unwrap(),
+        ])
+        .status()
+        .expect("generate Ed25519 signing key");
+    assert!(keygen.success(), "node Ed25519 keygen failed");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let packager = repo_root.join("scripts/package-runtime-release.mjs");
+    let output = Command::new("node")
+        .arg(&packager)
+        .args([
+            "--kernel",
+            inputs.join("chariox-kernel").to_str().unwrap(),
+            "--bootstrap",
+            inputs.join("chariox-managed-bootstrap").to_str().unwrap(),
+            "--enrollment-observer",
+            inputs.join("enrollment-observer.mjs").to_str().unwrap(),
+            "--bootstrap-unit",
+            inputs
+                .join("chariox-managed-bootstrap.service")
+                .to_str()
+                .unwrap(),
+            "--app-package",
+            inputs.join("chariox-app-package").to_str().unwrap(),
+            "--worker",
+            inputs.join("chariox-app-wasm-worker").to_str().unwrap(),
+            "--node-worker",
+            inputs.join("chariox-app-node-worker").to_str().unwrap(),
+            "--relay",
+            inputs.join("chariox-relay").to_str().unwrap(),
+            "--avcodec",
+            inputs.join("libavcodec.so.61").to_str().unwrap(),
+            "--avutil",
+            inputs.join("libavutil.so.59").to_str().unwrap(),
+            "--ffmpeg-license",
+            inputs.join("COPYING.LGPLv2.1").to_str().unwrap(),
+            "--ffmpeg-notice",
+            inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
+            "--signing-key",
+            key_pem.to_str().unwrap(),
+            "--source",
+            source.to_str().unwrap(),
+            "--output",
+            packaged_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run package-runtime-release.mjs");
+    assert!(
+        output.status.success(),
+        "package-runtime-release.mjs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse packager output");
+    let digest = summary["digest"].as_str().expect("digest");
+    let release_name = digest.strip_prefix("sha256:").expect("sha256 prefix");
+
+    // Materialize the exact boot-release.mjs versioned layout inside `image/`.
+    let image = root.join("image");
+    let chariox_root = image.join("usr/lib/chariox");
+    let release_root = chariox_root.join("releases").join(release_name);
+    let manifest_bytes = fs::read(packaged_dir.join("release-manifest.json")).unwrap();
+    let manifest_sig = fs::read(packaged_dir.join("release-manifest.sig")).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    for artifact in manifest_json["artifacts"].as_array().unwrap() {
+        let name = artifact["name"].as_str().unwrap();
+        let rel_path = artifact["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix('/')
+            .unwrap();
+        let dest = release_root.join(rel_path);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(packaged_dir.join("artifacts").join(name), &dest).unwrap();
+    }
+    let release_meta = release_root.join("usr/lib/chariox");
+    fs::create_dir_all(&release_meta).unwrap();
+    fs::write(release_meta.join("release-manifest.json"), &manifest_bytes).unwrap();
+    fs::write(release_meta.join("release-manifest.sig"), &manifest_sig).unwrap();
+    let builder_pub = fs::read(packaged_dir.join("artifacts/chariox-builder-public-key")).unwrap();
+    fs::write(release_meta.join("release-public-key"), &builder_pub).unwrap();
+
+    // Outside-image trusted builder public key pin.
+    let trusted_builder_key = root.join("trusted-builder-public-key");
+    fs::write(&trusted_builder_key, &builder_pub).unwrap();
+
+    symlink(
+        format!("releases/{release_name}"),
+        chariox_root.join("current"),
+    )
+    .unwrap();
+    for (target, facade) in [
+        (
+            "current/usr/lib/chariox/release-manifest.json",
+            chariox_root.join("release-manifest.json"),
+        ),
+        (
+            "current/usr/lib/chariox/release-manifest.sig",
+            chariox_root.join("release-manifest.sig"),
+        ),
+        (
+            "current/usr/lib/chariox/release-public-key",
+            chariox_root.join("release-public-key"),
+        ),
+    ] {
+        symlink(target, facade).unwrap();
+    }
+    let kernel_facade = image.join("usr/local/bin/chariox-kernel");
+    fs::create_dir_all(kernel_facade.parent().unwrap()).unwrap();
+    symlink(
+        "../../../usr/lib/chariox/current/usr/local/bin/chariox-kernel",
+        &kernel_facade,
+    )
+    .unwrap();
+
+    let verified = super::release::verify_release_evidence_with_kernel_manifest_path(
+        &chariox_root.join("release-manifest.json"),
+        &chariox_root.join("release-manifest.sig"),
+        &chariox_root.join("release-public-key"),
+        digest,
+        &kernel_facade,
+        Path::new("/usr/local/bin/chariox-kernel"),
+        Some(&trusted_builder_key),
+    )
+    .expect("package-runtime-release.mjs output must pass managed_bootstrap verification");
+    assert_eq!(verified.digest, digest);
+    assert_eq!(
+        verified.source_commit,
+        summary["sourceCommit"].as_str().unwrap()
+    );
+    assert_eq!(
+        verified.source_tree,
+        summary["sourceTree"].as_str().unwrap()
+    );
+    assert!(verified.manifest_signature_verified);
+    assert!(verified.manifest_digest_verified);
+    assert!(verified.kernel_artifact_verified);
+
+    // Tampering with chariox-app-node-worker inside the release must fail closed.
+    fs::write(
+        release_root.join("usr/local/bin/chariox-app-node-worker"),
+        "tampered node worker\n",
+    )
+    .unwrap();
+    let tampered = super::release::verify_release_evidence_with_kernel_manifest_path(
+        &chariox_root.join("release-manifest.json"),
+        &chariox_root.join("release-manifest.sig"),
+        &chariox_root.join("release-public-key"),
+        digest,
+        &kernel_facade,
+        Path::new("/usr/local/bin/chariox-kernel"),
+        Some(&trusted_builder_key),
+    );
+    assert!(
+        tampered.is_err(),
+        "tampered chariox-app-node-worker must be rejected by managed_bootstrap verification"
     );
 }

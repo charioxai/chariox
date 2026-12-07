@@ -27,7 +27,7 @@ const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker
 // spaces, quotes or line breaks, and no . or .. component.
 const CONTEXT_PATH = /^\.?[A-Za-z0-9_+-][A-Za-z0-9._+-]*(\/\.?[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$/u;
 const BINARIES = new Map([['chariox-kernel', true], ['chariox', true], ['chariox-app-package', false],
-  ['chariox-app-wasm-worker', true], ['chariox-relay', false], ['chariox-cli', false]]);
+  ['chariox-app-wasm-worker', true], ['chariox-app-node-worker', true], ['chariox-relay', false], ['chariox-cli', false]]);
 const IDENTITY = /^Developer ID Installer: [^\r\n]+ \(([A-Z0-9]{10})\)$/u;
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const HEX64 = /^[0-9a-f]{64}$/u;
@@ -149,8 +149,10 @@ async function contextFiles(bundle, kernel) {
   const provisioner = await lstat(join(bundle, SLICE_CONTEXT, SLICE_PROVISIONER)).catch(() => null);
   if (!provisioner?.isFile() || !(provisioner.mode & 0o100))
     throw new Error(`the bundle has no executable ${SLICE_CONTEXT}/${SLICE_PROVISIONER}: a release kernel runs local Docker slices from that slice build context`);
-  if ((await readdir(join(bundle, 'share'))).join('/') !== 'chariox' || (await readdir(join(bundle, 'share/chariox'))).join('/') !== 'slice-build-context')
-    throw new Error('share/ must hold only chariox/slice-build-context');
+  const shareChariox = (await readdir(join(bundle, 'share/chariox'))).sort();
+  const allowedShare = new Set(['slice-build-context', 'apps']);
+  if ((await readdir(join(bundle, 'share'))).join('/') !== 'chariox' || !shareChariox.includes('slice-build-context') || shareChariox.some(name => !allowedShare.has(name)))
+    throw new Error('share/ must hold only chariox/slice-build-context (and optional chariox/apps)');
   const context = await bundleFiles(bundle, SLICE_CONTEXT);
   for (const file of context.files) {
     if (!CONTEXT_PATH.test(file.path)) throw new Error(`${SLICE_CONTEXT}/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
@@ -178,7 +180,11 @@ export async function readBundle(input) {
     if (item.archs.join() !== archs.join()) throw new Error(`${label} is ${item.archs.join('+')}, but bin/chariox-kernel is ${archs.join('+')}`);
   if (archs.length !== 1) throw new Error(`bin/chariox-kernel is ${archs.join('+')}; build one package per architecture`);
   const context = await contextFiles(bundle, binaries.find(binary => binary.name === 'chariox-kernel').path);
-  return { bundle, binaries, context, archs, ignored: top.filter(name => !['bin', 'share'].includes(name)) };
+  const builtinAppsDir = join(bundle, 'share/chariox/apps');
+  const builtinApps = (await lstat(builtinAppsDir).catch(() => null))?.isDirectory()
+    ? (await bundleFiles(bundle, 'share/chariox/apps')).files
+    : [];
+  return { bundle, binaries, context, builtinApps, archs, ignored: top.filter(name => !['bin', 'share'].includes(name)) };
 }
 
 // Templates name host paths below @@ROOT@@, which is empty in the package.
@@ -235,6 +241,7 @@ export async function packagePlan(options) {
     content(`${PACKAGE_DIR}/slice-build-context.sha256`, 0o444, release.context.files.map(file => `${file.sha256}  /${CONTEXT_DIR}/${file.path}\n`).join('')),
     content(`Library/LaunchAgents/${AGENT_LABEL}.plist`, 0o644, await readFile(join(TEMPLATES, `${AGENT_LABEL}.plist`), 'utf8')),
     ...release.context.files.map(file => ({ path: `${CONTEXT_DIR}/${file.path}`, mode: file.mode, source: file.source })),
+    ...release.builtinApps.map(file => ({ path: `usr/local/share/chariox/apps/${file.path}`, mode: 0o644, source: file.source })),
   ];
   const postinstall = await renderTemplate('postinstall', { ROOT: '', VERSION: options.version });
   const root = join(work, 'root');

@@ -14,6 +14,9 @@ use super::{
     RemoteAgentBinding, UsageLimitStop,
 };
 
+/// The source of a record that changes only a leased agent's worker run.
+pub(crate) const REMOTE_WORKER_RUN_CHANGED: &str = "remote_worker_run_changed";
+
 #[derive(Debug, Clone)]
 pub struct AgentService {
     store: AgentStore,
@@ -799,6 +802,27 @@ impl AgentService {
         Ok(agent.clone())
     }
 
+    pub(crate) fn set_agent_model_selection(
+        &mut self,
+        agent_id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let agent = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        agent.set_model(model);
+        agent.set_effort(effort);
+        if service_tier.is_some() {
+            agent.set_service_tier(service_tier);
+        }
+        Ok(agent.clone())
+    }
+
     pub fn set_remote_extension_manifest_sync(
         &mut self,
         agent_id: &str,
@@ -1130,6 +1154,8 @@ impl AgentService {
         Ok(agent.clone())
     }
 
+    /// Records the worker run a native provider launch or a verified worker receipt found;
+    /// replay takes only that run from the record.
     pub fn set_remote_execution_active_worker_provider_run_id(
         &mut self,
         agent_id: &str,
@@ -1151,13 +1177,38 @@ impl AgentService {
             if let Err(error) = state.append_event(
                 "agent.updated",
                 Some(updated.id().to_string()),
-                serde_json::json!({ "agent": &updated, "source": "remote_worker_run_changed" }),
+                serde_json::json!({ "agent": &updated, "source": REMOTE_WORKER_RUN_CHANGED }),
             ) {
                 self.store.insert_restored(previous);
                 return Err(error);
             }
         }
         Ok(updated)
+    }
+
+    /// Applies what a prompt commit left on the agent, in memory only: the commit's own
+    /// prompt-state event records it, and a restart replays it in event order.
+    pub(crate) fn apply_committed_agent_fields(
+        &mut self,
+        agent_id: &str,
+        fields: &crate::durable_prompt_state::CommittedAgentFields,
+    ) -> Result<(), DaemonError> {
+        let agent = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if let Some(state) = fields.state {
+            agent.set_state(state);
+        }
+        if let Some(run) = &fields.worker_run {
+            agent.set_remote_execution_active_worker_provider_run_id(match run {
+                crate::durable_prompt_state::CommittedWorkerRun::Bound(run) => Some(run.clone()),
+                crate::durable_prompt_state::CommittedWorkerRun::Unbound => None,
+            });
+        }
+        Ok(())
     }
 
     pub fn clear_remote_execution(&mut self, agent_id: &str) -> Result<AgentInstance, DaemonError> {

@@ -627,3 +627,22 @@ for (const args of [["--session", "room"], ["--workspace", "/workspace"]]) test(
     await kernel.close()
   }
 })
+
+test("a stalled connection-loss probe still settles within the request timeout", async () => {
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("Ping" in frame.request) socket.terminate()
+    // Leave ListGatewayKernels unanswered to simulate a stalled kernel during probe.
+  })
+  let guard: NodeJS.Timeout | undefined
+  try {
+    const settled = await Promise.race([
+      sendRequest({ Ping: {} }, { socket: kernel.path, timeoutSeconds: 0.2 })
+        .then(() => "resolved", error => failureOf(error).code),
+      new Promise<string>(resolve => { guard = setTimeout(() => resolve("hung"), 1000) }),
+    ])
+    assert.equal(settled, "kernel_connection_lost")
+  } finally {
+    clearTimeout(guard)
+    await kernel.close()
+  }
+})

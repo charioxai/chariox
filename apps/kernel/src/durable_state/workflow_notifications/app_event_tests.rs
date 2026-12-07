@@ -150,3 +150,70 @@ fn a_disabled_source_delivers_nothing() {
     assert!(delivered(&f, &sub).is_empty());
     cleanup(f);
 }
+
+#[test]
+fn publish_outgoing_app_event_writes_through_durable_writer_and_dedupes() {
+    let f = Fixture::new();
+    let source = WorkflowNotificationSource {
+        kind: NotificationSourceKind::AppEvent,
+        source_id: "app_event_out_mail_test".into(),
+        owner_user_id: "local".into(),
+        kernel_id: "daemon-test".into(),
+        session_id: INSTALLATION.into(),
+        workflow_id: app_event::OUTGOING_ROUTE_ID.into(),
+        exit_node_id: "mail_received".into(),
+        enabled: true,
+        available: true,
+        name: "mail_received".into(),
+        exit_ordinal: 0,
+        display_name: "Mail received".into(),
+        options: Vec::new(),
+    };
+    let source = match f
+        .store
+        .notify(NotificationOperation::Register(SourceAdmission {
+            source,
+            workflow_json: String::new(),
+        }))
+        .unwrap()
+    {
+        NotificationOutcome::Source(source) => source,
+        other => panic!("{other:?}"),
+    };
+    let sub = follow(&f, &source);
+    let now_ms = crate::session::unix_epoch_ms();
+    let payload = json!({
+        "text": "New email from Alice: Live test",
+        "messageId": "msg-abc123",
+    });
+    assert!(f
+        .store
+        .publish_outgoing_app_event(
+            "local",
+            INSTALLATION,
+            "mail_received",
+            "evt1.1.occ1",
+            &payload,
+            now_ms,
+        )
+        .expect("outgoing app event must write through durable writer"));
+    assert!(!f
+        .store
+        .publish_outgoing_app_event(
+            "local",
+            INSTALLATION,
+            "mail_received",
+            "evt1.1.occ1",
+            &payload,
+            now_ms,
+        )
+        .expect("duplicate occurrenceId must return false"));
+    assert_eq!(
+        delivered(&f, &sub),
+        vec![(
+            "evt1.1.occ1".to_owned(),
+            "New email from Alice: Live test".to_owned(),
+        )]
+    );
+    cleanup(f);
+}

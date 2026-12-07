@@ -7,11 +7,16 @@ mod inventory;
 mod raster;
 mod sessions;
 mod worker;
-pub(crate) use crate::runtime::browser_controller_process::RASTER_SLOT_NAMES;
+pub(crate) use crate::RASTER_SLOT_NAMES;
 pub fn codec_decoder_library() -> &'static str {
     unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_decoder_library()) }
         .to_str()
         .expect("static decoder library")
+}
+pub fn codec_probe_report() -> String {
+    unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_probe_report()) }
+        .to_string_lossy()
+        .into_owned()
 }
 pub fn probe_codec() -> Result<(), String> {
     if unsafe { ffi::cx_codec_available() } == 0 {

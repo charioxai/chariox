@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/kernel",
+    "apps/kernel/display",
     "apps/relay",
     "apps/aegs-dummy",
     "packages/aegs-sdk",
@@ -13,6 +14,7 @@ members = [
     "packages/kernel-release-tests",
     "packages/app-runtime",
     "packages/app-wasm-worker",
+    "packages/app-node-worker",
     "adapters/rust",
 ]
 # Vendored upstreams and scratch worktrees carry their own Cargo manifests;

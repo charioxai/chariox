@@ -32,6 +32,7 @@ impl ExecPlacement for SecondKernel {
                 crate::session::DEFAULT_LOCAL_USER_ID,
                 &self.cwd,
                 &intent.command,
+                &intent.command,
                 None,
                 attributed_agent,
                 None,
@@ -39,6 +40,7 @@ impl ExecPlacement for SecondKernel {
                 0,
                 intent.timeout_ms,
                 deadline_unix_ms,
+                None,
                 None,
             )
         })

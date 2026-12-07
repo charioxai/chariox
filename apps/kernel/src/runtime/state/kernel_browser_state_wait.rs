@@ -140,8 +140,6 @@ impl KernelRuntimeState {
             if changed {
                 name_favicons(&mut state, Some(known_favicons));
                 state["revision"] = current.into();
-                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                self.restore_user_app_tabs(&user);
                 return Ok(state);
             }
             if let Some(rest) = MIN_GAP.checked_sub(started.elapsed()) {

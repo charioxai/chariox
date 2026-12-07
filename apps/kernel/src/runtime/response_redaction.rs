@@ -86,6 +86,17 @@ pub(crate) fn redact_response_for_user(
                     caller_user_id,
                     workflow_history,
                 )?;
+            // Filter processes and jobs before redacting `session`: redaction drops
+            // sub-agents from `session.agents()`, while visible sub-agents' held
+            // commands and jobs stay visible to viewers who can see them in the tree.
+            let processes = processes
+                .into_iter()
+                .filter(|process| process.visible_to_user(&session, caller_user_id))
+                .collect();
+            let jobs = jobs
+                .into_iter()
+                .filter(|job| session.can_view_agent_work(caller_user_id, &job.agent_id))
+                .collect();
             let session = redact_session(session)?;
             LocalDaemonResponse::SessionState {
                 room_workflows,
@@ -95,14 +106,8 @@ pub(crate) fn redact_response_for_user(
                     caller_user_id,
                 ),
                 agent_activity_revision,
-                processes: processes
-                    .into_iter()
-                    .filter(|process| process.belongs_to_room_agent(&session))
-                    .collect(),
-                jobs: jobs
-                    .into_iter()
-                    .filter(|job| session.agents().iter().any(|a| a.id() == job.agent_id))
-                    .collect(),
+                processes,
+                jobs,
                 session: session.without_room_workflow_details(),
             }
         }
@@ -1014,5 +1019,204 @@ mod tests {
             assert_eq!(session.agent_triggers().len(), 1);
             assert_eq!(session.trigger_deliveries().len(), 1);
         }
+    }
+
+    #[test]
+    fn session_state_processes_and_jobs_follow_tree_and_freeform_visibility() {
+        use crate::agent::AgentInstance;
+        use crate::local::{JobPlacement, JobView};
+        use crate::runtime::process_resources::{
+            ProcessSample, SessionProcess, SessionProcessOwner, SessionProcessState, WaitReason,
+            Waiting,
+        };
+        use crate::session::CollaborationLevel::{Full, Private, Transparent};
+
+        let mut session = RuntimeSession::new(
+            "row561-redaction",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "tree",
+            "machine",
+            "kernel",
+        );
+        session.add_member("private-user", None, Private);
+        session.add_member("transparent-user", None, Transparent);
+        session.add_member("full-user", None, Full);
+
+        let root = AgentInstance::new(
+            "agent-root",
+            "root",
+            session.id(),
+            None,
+            "dev-stub",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        let mut sub = AgentInstance::new(
+            "agent-sub",
+            "sub",
+            session.id(),
+            None,
+            "dev-stub",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        sub.set_parent_agent(Some(crate::agent::AgentRef::local("agent-root")));
+        let mut archived_sub = AgentInstance::new(
+            "agent-archived-sub",
+            "archived-sub",
+            session.id(),
+            None,
+            "dev-stub",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        archived_sub.set_parent_agent(Some(crate::agent::AgentRef::local("agent-root")));
+        archived_sub.set_archived(true);
+        let workflow_hidden = root.clone().materialized_for_workflow_runtime(
+            "agent-wf-hidden",
+            "wf-hidden",
+            session.id(),
+            "tree",
+        );
+        session.set_agents(vec![root, sub, archived_sub, workflow_hidden]);
+
+        let held_process = |owner: SessionProcessOwner, id: &str| SessionProcess {
+            owner,
+            process: ProcessSample {
+                process_id: id.into(),
+                pid: 0,
+                command: "/bin/sleep 120".into(),
+                resident_set_bytes: 0,
+                cpu_millis: 0,
+                disk_io_bytes: None,
+                disk_written_bytes: None,
+                deleted_open_bytes: 0,
+                outlived: false,
+                sampled_at_ms: 100,
+                age_ms: 10,
+            },
+            state: SessionProcessState::Held(Waiting {
+                reason: WaitReason::Memory,
+                position: 1,
+                need_bytes: 1 << 30,
+                free_bytes: 0,
+                command_line: "/bin/sleep 120".into(),
+                cwd: None,
+                since_ms: 90,
+            }),
+            remote_available: false,
+            remote_refusal: None,
+            estimate: None,
+            placement: None,
+        };
+        let job_view = |agent_id: &str, job_id: &str| JobView {
+            job_id: job_id.into(),
+            agent_id: agent_id.into(),
+            command: "/bin/sleep 120".into(),
+            state: "queued".into(),
+            placement: JobPlacement::Local,
+            started_at_ms: 90,
+            machine_label: None,
+            address: None,
+            class_id: None,
+            rate_per_minute: None,
+            estimate_micros: None,
+            deleted: false,
+            result: None,
+            read_error: None,
+        };
+
+        let response = LocalDaemonResponse::SessionState {
+            room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
+                &session,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            ),
+            session: session.clone(),
+            agent_activity: Default::default(),
+            agent_activity_revision: 1,
+            processes: vec![
+                held_process(SessionProcessOwner::Agent("agent-sub".into()), "job-sub"),
+                held_process(
+                    SessionProcessOwner::Agent("agent-archived-sub".into()),
+                    "job-archived",
+                ),
+                held_process(
+                    SessionProcessOwner::Agent("agent-wf-hidden".into()),
+                    "job-wf",
+                ),
+                held_process(SessionProcessOwner::Terminal("term-1".into()), "term-proc"),
+            ],
+            jobs: vec![
+                job_view("agent-sub", "job-sub"),
+                job_view("agent-archived-sub", "job-archived"),
+                job_view("agent-wf-hidden", "job-wf"),
+            ],
+        };
+
+        for viewer in [
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "full-user",
+            "transparent-user",
+        ] {
+            let LocalDaemonResponse::SessionState {
+                session,
+                processes,
+                jobs,
+                ..
+            } = redact_response_for_user(
+                response.clone(),
+                viewer,
+                viewer,
+                &ProviderRunProjectionStore::default(),
+                None,
+                None,
+            )
+            .expect("session state redacts")
+            else {
+                panic!("expected SessionState");
+            };
+            assert!(
+                !session
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.id() == "agent-sub"),
+                "{viewer}: sub-agent stays out of top-level session.agents()"
+            );
+            let proc_ids: Vec<&str> = processes
+                .iter()
+                .map(|row| row.process.process_id.as_str())
+                .collect();
+            let job_ids: Vec<&str> = jobs.iter().map(|job| job.job_id.as_str()).collect();
+            assert_eq!(proc_ids, vec!["job-sub"], "{viewer}");
+            assert_eq!(job_ids, vec!["job-sub"], "{viewer}");
+        }
+
+        let LocalDaemonResponse::SessionState {
+            processes, jobs, ..
+        } = redact_response_for_user(
+            response,
+            "private-user",
+            "private-user",
+            &ProviderRunProjectionStore::default(),
+            None,
+            None,
+        )
+        .expect("private session state redacts")
+        else {
+            panic!("expected SessionState");
+        };
+        assert!(
+            processes.is_empty(),
+            "private-user processes: {processes:?}"
+        );
+        assert!(jobs.is_empty(), "private-user jobs: {jobs:?}");
     }
 }

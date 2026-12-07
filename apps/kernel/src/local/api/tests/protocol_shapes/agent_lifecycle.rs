@@ -280,6 +280,7 @@ fn parked_stop_response_semantics_are_versioned() {
         attachment_id: "terminal".into(),
         target_agent_id: Some("agent".into()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("parked-stop-643.json")).unwrap();
@@ -301,7 +302,7 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
     let bytes = include_bytes!("owner-agent-cancellation-987.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7c1403759d369c557f1256a4774edca6cda85146884200c284ad173083bf2d8a"
+        "833b9077d73972546d4143392c4dab82e3934c0aae00297d915be935b3d104d1"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -309,6 +310,26 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
         let request: LocalDaemonRequest = serde_json::from_value(fixture[key].clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), fixture[key]);
     }
+}
+
+// Row 868: a Stop carries the list the person approved; a changed scope is refused with the list.
+#[test]
+fn stop_scope_1024_snapshot_and_hash() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1024);
+    }
+    let bytes = include_bytes!("stop-scope-1024.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "08116e7cd473430af3d02bf749cd2ef5c5a5d450dc39848d4b3de4488d11e2fa"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
+    let response: LocalDaemonResponse =
+        serde_json::from_value(fixture["response"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: idle Stop has an explicit successful wire result.

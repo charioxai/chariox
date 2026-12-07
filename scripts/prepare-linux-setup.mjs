@@ -21,6 +21,13 @@ export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, 
     if (!info.isFile() || !(info.mode & 0o100)) throw new Error(`${source} must be a regular executable`)
     await copyFile(source, join(executables, "bin", name))
   }
+  for (const rel of PLATFORMS[platform].lib) {
+    const source = join(binaries, "lib", rel), info = await lstat(source)
+    if (!info.isFile()) throw new Error(`${source} must be a regular file`)
+    const dest = join(executables, "lib", rel)
+    await mkdir(join(dest, ".."), { recursive: true })
+    await copyFile(source, dest)
+  }
   const buildArgs = ["scripts/build-chariox-setup.mjs", "--target", platform, "--version", version,
     "--public-key", pin, "--release-base", releaseBase, "--output", setup]
   if (controlPlaneUrl) buildArgs.push("--control-plane-url", controlPlaneUrl)

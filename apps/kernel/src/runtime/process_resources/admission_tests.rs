@@ -705,7 +705,7 @@ fn a_long_wait_inside_the_limit_does_not_emit_a_notice() {
 #[cfg(target_os = "linux")]
 /// A build: grows to `top` MiB at `rate` MiB/s, holds it a moment and ends.
 fn build(rate: u64, top: u64) -> String {
-    format!("python3 -c '{DIE_WITH_PARENT}import time\nb=[]\nfor _ in range({top}//8):\n b.append(bytearray(8*1048576)); time.sleep(8/{rate})\ntime.sleep(1.5); print(\"BUILD_FINISHED\", file=sys.stderr, flush=True)' build")
+    format!("python3 -c '{DIE_WITH_PARENT}import os,time\nb=[]\nfor _ in range({top}//4):\n t0=time.monotonic(); b.append(bytearray(4*1048576)); d=4/{rate}-(time.monotonic()-t0)\n if d>0: time.sleep(d)\ntime.sleep(1.5); print(\"BUILD_FINISHED\", file=sys.stderr, flush=True); os._exit(0)' build")
 }
 
 /// The scheduler state letter of a command (`T` once admission stopped it),
@@ -725,14 +725,20 @@ fn letter(pid: i32) -> Option<char> {
 #[cfg(target_os = "linux")]
 fn five_growing_builds(cgroup: bool) {
     const BUILDS: usize = 5;
-    take_wait_events();
+    let run_id = rand::random::<u64>();
+    let wait_events = waits::tap_wait_events();
     let pool = pool(1500);
+    let mut keys = std::collections::BTreeSet::new();
     let mut builds = (0..BUILDS)
         .map(|index| {
-            Workload::gated(
+            let workload = Workload::gated(
                 domain(&pool, &format!("build-{index}"), cgroup),
                 &[("job", build(100, 400))],
-            )
+            );
+            let key = format!("five-builds-{run_id:016x}-{index}");
+            workload.domain.bind_key(&key);
+            keys.insert(key);
+            workload
         })
         .collect::<Vec<_>>();
     // A terminal's resource watch is already running when its commands start.
@@ -747,9 +753,28 @@ fn five_growing_builds(cgroup: bool) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Start all five builds in order, waiting for each to register in admission
+    // so arrival order is strictly 0 < 1 < 2 < 3 < 4 while keeping build 0 far
+    // enough below its 400 MiB plateau that its remaining growth drives free
+    // memory well below growth_room after builds 1..4 pause.
     for build in &builds {
         build.go(&["job"]);
-        std::thread::sleep(Duration::from_millis(600));
+        let pid = build.pid("job") as u32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !build
+            .domain
+            .state
+            .lock()
+            .unwrap()
+            .admission
+            .contains_key(&pid)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "build was never observed by admission"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let pids = builds
         .iter()
@@ -757,25 +782,40 @@ fn five_growing_builds(cgroup: bool) {
         .collect::<Vec<_>>();
     let started = std::time::Instant::now();
     let mut paused = [false; BUILDS];
+    let mut exited = [false; BUILDS];
     let mut finished_at = vec![None::<Duration>; BUILDS];
     let mut stops = vec![Vec::<Duration>::new(); BUILDS];
     let mut resumes = vec![Vec::<Duration>::new(); BUILDS];
     let mut all_paused_since = None::<Duration>;
     let mut longest_all_paused = Duration::ZERO;
     let mut oldest_stopped = false;
-    while finished_at.iter().any(Option::is_none) && started.elapsed() < Duration::from_secs(90) {
+    while exited.iter().any(|done| !done) && started.elapsed() < Duration::from_secs(90) {
         let now = started.elapsed();
         let mut waiting = 0;
         let mut running = 0;
+        let mut states = [None::<char>; BUILDS];
         for index in 0..BUILDS {
-            if finished_at[index].is_some() {
+            if exited[index] {
                 continue;
             }
             // Reap an ended build so it reads as gone.
             let mut status = 0;
             unsafe { libc::waitpid(pids[index], &mut status, libc::WNOHANG) };
-            let Some(state) = letter(pids[index]) else {
+            states[index] = letter(pids[index]);
+            if states[index].is_none() {
+                exited[index] = true;
+                finished_at[index].get_or_insert(now);
+            } else if finished_at[index].is_none()
+                && builds[index].told("job").contains("BUILD_FINISHED")
+            {
+                // The build flushed BUILD_FINISHED right before os._exit(0):
+                // exit_mm can free its 400 MiB and wake the next build before
+                // /proc transitions the task to Z.
                 finished_at[index] = Some(now);
+            }
+        }
+        for index in 0..BUILDS {
+            let Some(state) = states[index] else {
                 continue;
             };
             let stopped = state == 'T';
@@ -872,9 +912,12 @@ fn five_growing_builds(cgroup: bool) {
         }
     }
     // The stopped builds were told, and the room too.
-    let began = take_wait_events()
-        .into_iter()
-        .filter(|event| matches!(event.change, WaitChange::Began))
+    let began = wait_events
+        .try_iter()
+        .filter(|event| {
+            event.keys.iter().any(|key| keys.contains(key))
+                && matches!(event.change, WaitChange::Began)
+        })
         .count();
     let paused_builds = (1..BUILDS)
         .filter(|index| !stops[*index].is_empty())

@@ -4,6 +4,8 @@
 // Run under a private systemd unit:
 //   node scripts/drills/remote-subagent-acceptance.mjs --kernel-binary K --relay-binary R --state-root S
 //     --evidence-dir E --provider codex --codex-profile-path P [--cells spawn,cli,steer,cancel,reload,restart,card,delete]
+//   or with --provider opencode (account-free opencode/big-pickle; CHARIOX_DRILL_OPENCODE overrides /usr/local/bin/opencode),
+//   or with --provider claude (claude-haiku-5-5 signed in on the home; the spawn copies the account to the worker).
 import { execFileSync } from "node:child_process"
 import { readdirSync, readFileSync } from "node:fs"
 import { setTimeout as delay } from "node:timers/promises"
@@ -14,8 +16,8 @@ import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 const wanted = new Set((flags.get("--cells") ?? "spawn,cli,steer,cancel,reload,restart,card,delete").split(","))
-const drill = await createDrill(flags, { kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1" } })
-const { a, b, room, model, record, save, state } = drill
+const drill = await createDrill(flags, { copyClaudeAccount: false, kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1", CHARIOX_OPENCODE_BIN: process.env.CHARIOX_DRILL_OPENCODE ?? "/usr/local/bin/opencode" } })
+const { a, b, room, provider, model, record, save, state } = drill
 const cells = []
 const cell = (name, ok, detail = {}) => { cells.push({ name, result: ok ? "PASS" : "FAIL", ...detail }); save("cells.json", cells); record(`cell ${name}`, { ok, ...detail }) }
 const B = b.status.daemon_id
@@ -82,7 +84,7 @@ try {
   await parent("You are the parent in an acceptance drill. In every later turn do only what that prompt says. When you are woken by an event about a child, read your inbox, acknowledge the events and end your turn with the word NOTED. Never send a message to, prompt or steer any agent unless a prompt from me tells you to. Reply READY.", "setup")
   // (1) spawn on the worker: parent edge on the home, the run on the worker, hidden from the home agent list.
   const seq0 = lastSeq()
-  const spawned = await parent(run(`agent spawn w1 --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Reply W1READY as your final answer. Do not use tools."`), "spawn")
+  const spawned = await parent(run(`agent spawn w1 --kernel ${B} --provider ${provider} --model ${model}${provider === "opencode" ? "" : " --effort low"} --permission yolo --task "Reply W1READY as your final answer. Do not use tools."`), "spawn")
   await until(async () => !!(await node("w1")), "w1 in the tree", 120000)
   const w1 = await node("w1"), id = w1.agent_id
   const listed = (await a.rpc({ ListAgents: { session_id: room.id } }).catch(e => ({ error: String(e) })))
@@ -135,14 +137,14 @@ try {
   if (wanted.has("cli")) {
     // Its own child, so a turn that does not end cannot hold w1's later cells.
     const seq = lastSeq()
-    await parent(run(`agent spawn wc --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Run this shell command and nothing else: chariox kernels; echo CLI-EXIT=$? . Reply with the CLI-EXIT line as your final answer."`), "cli")
+    await parent(run(`agent spawn wc --kernel ${B} --provider ${provider} --model ${model}${provider === "opencode" ? "" : " --effort low"} --permission yolo --task "Run this shell command and nothing else: chariox kernels; echo CLI-EXIT=$? . Reply with the CLI-EXIT line as your final answer."`), "cli")
     await until(async () => !!(await node("wc")), "wc in the tree", 120000)
     const wc = (await node("wc")).agent_id
     const end = await finished(wc, seq, "cli")
     cell("3-cli-in-leased-shell", !!end && JSON.stringify(end).includes("CLI-EXIT=0"), { event: end?.[0], node: await node("wc") })
   }
   if (wanted.has("delete")) {
-    await parent(run(`agent spawn w2 --kernel ${B} --provider codex --model ${model} --effort low --permission yolo --task "Run this shell command: sleep 900 . Then reply W2."`), "spawn-w2")
+    await parent(run(`agent spawn w2 --kernel ${B} --provider ${provider} --model ${model}${provider === "opencode" ? "" : " --effort low"} --permission yolo --task "Run this shell command: sleep 900 . Then reply W2."`), "spawn-w2")
     await until(() => workerProcesses("sleep 900").length > 0, "w2 sleeping on the worker", 240000)
     await parent(run("agent delete w1"), "delete-w1")
     await until(async () => !(await node("w1")), "w1 gone", 120000).catch(() => {})

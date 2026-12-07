@@ -107,13 +107,7 @@ impl KernelRuntimeState {
         let owner = self.provider_account_authority_owner_user_id(caller);
         let profile = self
             .provider_account_profile_registry()
-            .get(&owner, &binding.provider, &binding.source_profile_id)
-            .map_err(|_| failure("provider_account_copy_profile"))?;
-        if profile.profile_id != binding.source_profile_id
-            || profile.auth_state != crate::account_profile::ProviderAccountAuthState::Authenticated
-        {
-            return Err(failure("provider_account_copy_profile"));
-        }
+            .ensure_copy_source_profile(&owner, &binding.provider, &binding.source_profile_id)?;
         if binding.target_kernel_id == config.daemon_id {
             if caller != crate::session::DEFAULT_LOCAL_USER_ID
                 && config
@@ -529,6 +523,11 @@ impl KernelRuntimeState {
             identity,
             &binding,
         )?;
+        if !crate::provider_account_copy::provider_supports_account_copy(&binding.provider) {
+            return Err(crate::provider_account_copy::unsupported_provider_copy(
+                &binding.provider,
+            ));
+        }
         if credential.value().is_empty() || credential.value().len() > MAX_COPY_CREDENTIAL_BYTES {
             return Err(failure("invalid_request"));
         }
@@ -542,9 +541,9 @@ impl KernelRuntimeState {
         {
             return Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt });
         }
-        // An OpenCode login lives only in its native store: its copy neither needs
-        // nor changes the Vault.
-        let uses_vault = binding.provider != "opencode";
+        // Native OpenCode and Antigravity logins live only in their own stores: their
+        // copies neither need nor change the target Vault.
+        let uses_vault = crate::provider_account_copy::copy_uses_target_vault(&binding.provider);
         let lease = if uses_vault {
             let encrypted = config.user_config.credential_vault.backend
                 == crate::config::CredentialVaultBackend::CharioxEncrypted;

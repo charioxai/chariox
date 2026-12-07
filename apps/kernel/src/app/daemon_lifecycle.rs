@@ -18,9 +18,18 @@ impl DaemonApp {
     }
 
     pub fn shutdown_cleanup(&mut self) -> Result<(), DaemonError> {
+        #[cfg(unix)]
+        if crate::hot_reload::handing_over() {
+            crate::hot_reload::hand_over_leases(self.lease_handovers());
+        }
+        // The stop closed this when it began; callers that clean up without
+        // that stop need it before the runs are listed: a launch racing the
+        // cleanup either commits first and is ended below, or is refused.
+        self.providers.stop_launches_for_shutdown();
+        // Hidden Rooms (a leased agent's, a move's backing Room) run providers too.
         let session_ids = self
             .sessions
-            .list_sessions()
+            .list_non_ended_sessions_including_hidden()
             .into_iter()
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
@@ -79,7 +88,7 @@ impl DaemonApp {
     /// Clients attached before a hot reload resume their subscriptions on the
     /// same attachments, and their users keep their focus and grants.
     #[cfg(unix)]
-    fn adopt_handed_over_clients(&self) {
+    pub(crate) fn adopt_handed_over_clients(&self) {
         for attachment in crate::hot_reload::take_attachments() {
             let attachment_id = attachment.id().to_string();
             if let Err(error) = self
@@ -198,6 +207,30 @@ impl DaemonApp {
     }
 
     async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
+        self.run_inner(listener, None::<std::future::Pending<()>>, |_| {})
+            .await
+    }
+
+    /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
+    #[cfg(test)]
+    pub(crate) async fn run_until(
+        self,
+        listener: Option<TcpListener>,
+        stop: impl std::future::Future<Output = ()>,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+    ) -> Result<(), DaemonError> {
+        self.run_inner(listener, Some(stop), started).await
+    }
+
+    async fn run_inner(
+        self,
+        listener: Option<TcpListener>,
+        stop: Option<impl std::future::Future<Output = ()>>,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+    ) -> Result<(), DaemonError> {
+        // Row 497: once per kernel process, off every controller's start path.
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
+        crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
         let startup_probe = self
             .managed_kernel_registration()
             .map(|registration| (self.config().clone(), registration));
@@ -237,6 +270,7 @@ impl DaemonApp {
                 crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
             ),
         );
+        started(&router);
         let runtime_state = router.runtime_state();
         #[cfg(unix)]
         runtime_state.start_work_held_for_reload_on_reopen();
@@ -312,6 +346,11 @@ impl DaemonApp {
         let provider_usage_refresh_task = tokio::spawn(
             Arc::clone(runtime_state.provider_usage_refresher()).run(shutdown_rx.clone()),
         );
+        let person_asset_sweeper_task = tokio::spawn(
+            runtime_state
+                .clone()
+                .run_person_asset_sweeper(shutdown_rx.clone()),
+        );
         let provider_discovery_router = Arc::clone(&router);
         let provider_discovery_shutdown = shutdown_rx.clone();
         let provider_discovery_task = tokio::spawn(async move {
@@ -340,11 +379,25 @@ impl DaemonApp {
             // A hot reload stops like a planned restart, except that running
             // terminals are handed over; main then replaces the program.
             #[cfg(unix)]
-            stop_or_hand_over(StopSignals::register(), hot_reload).await;
+            match stop {
+                Some(stop) => {
+                    tokio::select! {
+                        () = stop => {}
+                        () = hot_reload => {}
+                    }
+                    if crate::hot_reload::handing_over() {
+                        crate::shutdown::begin_hot_reload();
+                    }
+                }
+                None => stop_or_hand_over(StopSignals::register(), hot_reload).await,
+            }
             #[cfg(not(unix))]
-            wait_for_shutdown_signal().await;
+            match stop {
+                Some(stop) => stop.await,
+                None => wait_for_shutdown_signal().await,
+            }
             crate::shutdown::begin();
-            runtime_state.finish_outside_waits_on_shutdown().await;
+            runtime_state.begin_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
         let result = match listener {
@@ -376,6 +429,8 @@ impl DaemonApp {
         let _ = external_provider_session_discovery_task.await;
         crate::shutdown::stage("provider usage refresh");
         let _ = provider_usage_refresh_task.await;
+        crate::shutdown::stage("person asset sweep");
+        let _ = person_asset_sweeper_task.await;
         crate::shutdown::stage("provider account discovery");
         let _ = provider_discovery_task.await;
         crate::shutdown::stage("event connection reconciliation");

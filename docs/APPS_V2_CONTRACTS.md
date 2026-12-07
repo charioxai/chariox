@@ -186,6 +186,25 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   enter a value it knows into a password or masked field; the product keeps
   masking what a Vault fill put there in model-bound observations. Anything
   richer uses `chariox.action`, whose schema the developer writes.
+- **Vault fill model-observation masking.**
+  - *All Vault values (any length, including 1–7 character PINs):* the kernel
+    guarantees masking of the Vault-filled field itself (DOM, accessibility,
+    frames, matching field key, and declared field descriptors — including
+    adjacent-character formatting such as `"PIN4829"` → `"PIN[masked:vault]"`
+    while preserving numeric superstrings such as `"48290"`), and of
+    kernel-owned echoes (tool call inputs, history, logs, and traces).
+  - *Non-trivial secrets (`>= 8` characters — passwords, API keys, tokens):*
+    the kernel additionally applies defense-in-depth exact-value redaction
+    (raw, JSON-escaped, URL-encoded, and base64 forms) across backend tool
+    result bodies and error messages (for example,
+    `"Invalid value: my-secret-pass"` → `"Invalid value: [masked:vault]"`).
+  - *Short values (`< 8` characters, e.g. 1–7 character PINs):* the kernel
+    masks only the filled field, declared field descriptors, and kernel-owned
+    echoes — never arbitrary unrelated backend JSON keys (such as
+    `"order_id": "4829"`) or generic error strings (such as
+    `"Expected 4 digits"` for a 1-digit PIN `"4"` or `"Order 4829 failed"`).
+    Apps are contractually required not to echo short secret inputs under
+    unrelated keys or in raw validation error messages.
 - **Updates and unsaved work.** When an update commits, the kernel reloads
   every open view onto the new release. A page that holds work in memory
   registers `chariox.view.beforeUpdate(handler)` (up to 8 handlers). The

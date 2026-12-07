@@ -1,0 +1,1084 @@
+// Real-Chrome opaque srcdoc iframe + trusted host + MessagePort integration test
+// for the Stage 1 Client Bridge & Handoff API and AV1 isolation invariants.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { packView } from '../pack.mjs';
+import { renderHostDocument } from '../document.mjs';
+import { clientViewChromiumArgs } from '../chromium-launch.mjs';
+
+const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+
+function findChrome() {
+  const candidates = [
+    process.env.CHARIOX_TEST_CHROME,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const path of candidates) {
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+// Minimal dependency-free IIFE bundler for the 5 host runtime modules so this test
+// executes the exact renderHostDocument() + HOST_CSP pipeline without requiring esbuild.
+async function buildHostHtml() {
+  const order = ['bundle.mjs', 'call-bridge.mjs', 'bootstrap.mjs', 'document.mjs', 'host.mjs'];
+  const chunks = ['(() => {', 'const __m = {};'];
+  for (const file of order) {
+    let src = await readFile(join(pkgRoot, file), 'utf8');
+    const exports = [];
+    src = src.replace(/import\s*\{([^}]+)\}\s*from\s*'([^']+)';/g, (_, names, spec) => {
+      const target = spec.replace(/^\.\//, '');
+      return `const {${names}} = __m[${JSON.stringify(target)}];`;
+    });
+    src = src.replace(/^export\s+async\s+function\s+(\w+)/gm, (_, name) => {
+      exports.push(name);
+      return `async function ${name}`;
+    });
+    src = src.replace(/^export\s+function\s+(\w+)/gm, (_, name) => {
+      exports.push(name);
+      return `function ${name}`;
+    });
+    src = src.replace(/^export\s+const\s+(\w+)/gm, (_, name) => {
+      exports.push(name);
+      return `const ${name}`;
+    });
+    chunks.push(`__m[${JSON.stringify(file)}] = (() => {\n${src}\nreturn { ${exports.join(', ')} };\n})();`);
+  }
+  chunks.push('})();');
+  // Match esbuild's inline-script escaping of raw-text HTML closing tags inside string literals.
+  return renderHostDocument(chunks.join('\n').replace(/<\/script/gi, '<\\/script'));
+}
+
+test('real Chrome opaque srcdoc iframe enforces AV1 isolation and runs full Stage 1 bridge & >400 KiB handoff roundtrip', async t => {
+  const chromePath = findChrome();
+  if (!chromePath) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const hostHtml = await buildHostHtml();
+  const hostPolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(hostHtml)?.[1];
+  assert.ok(hostPolicy, 'host document carries enforced AV1 CSP');
+
+  const clientSrc = await readFile(join(pkgRoot, 'client.mjs'), 'utf8');
+  const bridgeSrc = await readFile(join(pkgRoot, 'call-bridge.mjs'), 'utf8');
+
+  // Separate loopback egress-trap receiver: the sandboxed srcdoc iframe MUST NOT be able to hit it.
+  let egressHits = 0;
+  const trapServer = createServer((_req, res) => {
+    egressHits++;
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end('egress-leaked');
+  });
+  await new Promise(resolve => trapServer.listen(0, '127.0.0.1', resolve));
+  const trapUrl = `http://127.0.0.1:${trapServer.address().port}/leak`;
+  t.after(() => new Promise(resolve => { trapServer.closeAllConnections?.(); trapServer.close(resolve); }));
+
+  // Build real signed Ed25519 v2 bundles for Generation 1 and Generation 2 guest apps.
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = {
+    schema: 'chariox.app.v2',
+    appContractVersion: 2,
+    publisher: { id: 'com.chariox.test', keyId: 'k1' },
+    ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'floating' } },
+  };
+
+  const gen1Script = `
+const report = {};
+const tryOp = fn => { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, name: e.name, code: e.code ?? null }; } };
+report.origin = window.origin;
+report.parentAccess = tryOp(() => parent.document.body.innerText);
+report.evalBlocked = tryOp(() => eval('1 + 1'));
+report.fnBlocked = tryOp(() => new Function('return 2')());
+report.rtcType = typeof RTCPeerConnection;
+report.charioxFrozen = Object.isFrozen(window.chariox) && Object.isFrozen(window.chariox.ui) && Object.isFrozen(window.chariox.view);
+try { await fetch(${JSON.stringify(trapUrl)}); report.fetchBlocked = false; } catch (e) { report.fetchBlocked = true; }
+
+// Invalid raw HTML footer rejected client-side.
+try {
+  await window.chariox.ui.setFooter([{ kind: 'html', text: '<img src=x onerror=alert(1)>' }]);
+  report.badFooterRejected = false;
+} catch (e) {
+  report.badFooterRejected = e.code === 'INVALID_FOOTER';
+}
+
+// Valid footer + agent pane hints.
+const footerRes = await window.chariox.ui.setFooter([
+  { kind: 'status', id: 'st', text: '<img src=x onerror=alert(1)>', tone: 'muted', icon: 'check' },
+  { kind: 'button', id: 'save', label: 'Save', variant: 'primary' },
+  { kind: 'toggle', id: 'pin', label: 'Pin', pressed: false },
+]);
+report.footerCount = footerRes.count;
+const pane1 = await window.chariox.ui.setAgentPane({ placement: 'floating', size: 420, open: true });
+const pane2 = await window.chariox.ui.setAgentPanel({ preset: 'prompt' });
+report.panePlacements = [pane1.placement, pane2.placement];
+
+// Capture buffered + immediate navigation and footer actions.
+const navs = [];
+window.chariox.onNavigate(n => {
+  navs.push({ route: n.route, params: n.params });
+  void window.chariox.call('record_nav', { route: n.route, params: n.params });
+});
+window.chariox.ui.onFooterAction(a => {
+  void window.chariox.call('record_footer_action', a);
+});
+
+// Register beforeUpdate returning a ~400 KiB UTF-8 draft with multi-byte Unicode.
+const rows = [];
+for (let i = 0; i < 4200; i++) rows.push({ id: 'r-' + i, cell: '€-SUM(A' + i + ')-😀-' + 'z'.repeat(58) });
+const bigDraft = JSON.stringify({ workbook: 'Live-400K', rows });
+report.bigDraftBytes = new TextEncoder().encode(bigDraft).length;
+
+window.chariox.view.beforeUpdate(() => ({
+  entityId: 'wb-live-400k',
+  baseRevision: 'rev-9',
+  draft: bigDraft,
+}));
+
+await window.chariox.call('gen1_ready', report);
+`;
+
+  const gen2Script = `
+window.chariox.view.onHandoff(async restore => {
+  const initialMatches = window.chariox.view.initialDraft === restore;
+  await window.chariox.call('gen2_restored', {
+    handoffId: restore.handoffId,
+    entityId: restore.entityId,
+    baseRevision: restore.baseRevision,
+    totalBytes: restore.totalBytes,
+    sha256: restore.sha256,
+    initialMatches,
+    draftLength: restore.draft.length,
+    head: restore.draft.slice(0, 40),
+    tail: restore.draft.slice(-40),
+  });
+  await window.chariox.view.handoffApplied({
+    handoffId: restore.handoffId,
+    draftRestored: true,
+    appliedThroughSeq: -1,
+  });
+  window.chariox.view.onHandoffInput(async item => {
+    await window.chariox.view.handoffApplied({
+      handoffId: item.handoffId,
+      draftRestored: true,
+      appliedThroughSeq: item.seq,
+      draftSnapshot: {
+        entityId: restore.entityId,
+        baseRevision: restore.baseRevision,
+        draft: restore.draft + '::' + JSON.stringify(item.payload),
+      },
+    });
+  });
+});
+`;
+
+  const gen1Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen1Script, style: '' }, keyPair);
+  const gen2Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen2Script, style: '' }, keyPair);
+
+  let resolveReport, rejectReport;
+  const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
+
+  const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Bridge Harness</title></head><body>
+<div id="mount1"></div><div id="mount2"></div>
+<script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const gen1 = ${JSON.stringify(gen1Packed)};
+const gen2 = ${JSON.stringify(gen2Packed)};
+
+const waitFor = async (cond, label) => {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error('Timed out: ' + label);
+};
+
+async function run() {
+  const footerEvents = [];
+  const navEvents = [];
+  const paneHints = [];
+  let gen1Report = null;
+  let capturedDraft = null;
+  let gen2Restored = null;
+  const handoffAcks = [];
+
+  const mounted1 = mountAppView(document.getElementById('mount1'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen1.bundle,
+    trust: gen1.trust,
+    call: async (method, input) => {
+      if (method === 'chariox.ui.setFooter') return { ok: true, count: input.items.length };
+      if (method === 'chariox.ui.setAgentPane') {
+        paneHints.push(input);
+        return { ok: true, placement: input.placement };
+      }
+      if (method === 'record_nav') { navEvents.push(input); return { ok: true }; }
+      if (method === 'record_footer_action') { footerEvents.push(input); return { ok: true }; }
+      if (method === 'gen1_ready') { gen1Report = input; return { ok: true }; }
+      if (method === 'chariox.view.prepareReady') { capturedDraft = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+
+  // Queue an initial deep link BEFORE mount completes to prove pre-mount + pre-listener buffering!
+  const initialNavSent = mounted1.navigate({ route: '/documents/doc-42', params: { id: 'doc-42', engine: 'node' } });
+  await mounted1.ready;
+  await initialNavSent;
+  await waitFor(() => gen1Report !== null, 'gen1_ready');
+
+  // Send live GitHub deep link + footer actions.
+  await mounted1.navigate({ route: '/pull/charioxai/chariox/1843', params: { owner: 'charioxai', repo: 'chariox', number: '1843' } });
+  await mounted1.sendFooterAction({ id: 'save' });
+  await mounted1.sendFooterAction({ id: 'pin', pressed: true });
+  await waitFor(() => navEvents.length === 2 && footerEvents.length === 2, 'nav & footer actions');
+
+  // Trigger beforeUpdate to capture the ~400 KiB chunked draft with SHA-256 verification.
+  await mounted1.requestBeforeUpdate({ handoffId: 'live-h1', generation: '1', nextGeneration: '2', deadlineMs: 5000 });
+  await waitFor(() => capturedDraft !== null, 'prepareReady captured 400 KiB draft');
+
+  // Stage Generation 2, deliver the ~400 KiB chunked draft, and pace queued input seq 0.
+  const mounted2 = mountAppView(document.getElementById('mount2'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen2.bundle,
+    trust: gen2.trust,
+    call: async (method, input) => {
+      if (method === 'gen2_restored') { gen2Restored = input; return { ok: true }; }
+      if (method === 'chariox.view.handoffApplied') { handoffAcks.push(input); return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted2.ready;
+  await mounted2.restoreHandoff({
+    handoffId: 'live-h1',
+    entityId: capturedDraft.draft.entity_id,
+    baseRevision: capturedDraft.draft.base_revision,
+    draft: capturedDraft.draft.draft,
+    sha256: capturedDraft.draft.sha256,
+  });
+  await waitFor(() => gen2Restored !== null && handoffAcks.length === 1, 'gen2 restored and acked');
+  await mounted2.sendHandoffInput({ handoffId: 'live-h1', seq: 0, payload: { cell: 'A1', value: '42' } });
+  await waitFor(() => handoffAcks.length === 2, 'gen2 replayed input 0 with updated 400 KiB draftSnapshot');
+
+  const exactDraftMatch = handoffAcks[1].draft_snapshot.draft === capturedDraft.draft.draft + '::{"cell":"A1","value":"42"}';
+  const hostFrame = document.querySelector('#mount1 iframe');
+  const appFrame = hostFrame?.contentDocument?.querySelector('iframe');
+  const sandboxAttr = appFrame?.getAttribute('sandbox') ?? null;
+
+  mounted1.close();
+  mounted2.close();
+
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ok: true,
+      sandboxAttr,
+      gen1Report,
+      paneHints,
+      navEvents,
+      footerEvents,
+      capturedMeta: {
+        ok: capturedDraft.ok,
+        entity_id: capturedDraft.draft.entity_id,
+        base_revision: capturedDraft.draft.base_revision,
+        total_bytes: capturedDraft.draft.total_bytes,
+        sha256: capturedDraft.draft.sha256,
+      },
+      gen2Restored,
+      ackSeqs: handoffAcks.map(a => a.applied_through_seq),
+      exactDraftMatch,
+    }),
+  });
+}
+
+run().catch(async error => {
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ok: false, error: String(error?.stack ?? error) }),
+  });
+});
+</script></body></html>`;
+
+  const appServer = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/report' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        res.end('ok');
+        try { resolveReport(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectReport(err); }
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    if (path === '/assets/app-view-host/host.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      res.end(hostHtml);
+      return;
+    }
+    if (path === '/assets/app-view-host/client.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(clientSrc);
+      return;
+    }
+    if (path === '/assets/app-view-host/call-bridge.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(bridgeSrc);
+      return;
+    }
+    if (path === '/harness.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(harnessHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  const harnessUrl = `http://127.0.0.1:${appServer.address().port}/harness.html`;
+  t.after(() => new Promise(resolve => { appServer.closeAllConnections?.(); appServer.close(resolve); }));
+
+  const profileDir = await mkdtemp(join(tmpdir(), 'chariox-avh-'));
+  let chrome = null;
+  const stderrLines = [];
+  t.after(async () => {
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { if (chrome.exitCode === null) chrome.kill('SIGKILL'); resolve(); }, 2000);
+        chrome.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => { /* best-effort temp cleanup */ });
+  });
+
+  const args = [
+    '--headless=new',
+    `--user-data-dir=${profileDir}`,
+    '--disable-gpu',
+    ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...clientViewChromiumArgs,
+    harnessUrl,
+  ];
+  chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chrome.stderr.on('data', chunk => {
+    if (stderrLines.length < 40) stderrLines.push(chunk.toString('utf8'));
+  });
+
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`Chrome harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+  });
+  let report;
+  try {
+    report = await Promise.race([reportPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  assert.equal(report.ok, true, `Browser harness failed: ${report.error ?? 'unknown'}`);
+
+  // AV1 isolation invariants inside the real opaque srcdoc iframe.
+  assert.equal(report.sandboxAttr, 'allow-scripts', 'iframe sandbox has no allow-same-origin');
+  assert.equal(report.gen1Report.origin, 'null', 'opaque srcdoc origin is null');
+  assert.equal(report.gen1Report.parentAccess.ok, false);
+  assert.equal(report.gen1Report.parentAccess.name, 'SecurityError');
+  assert.equal(report.gen1Report.evalBlocked.ok, false);
+  assert.equal(report.gen1Report.evalBlocked.name, 'EvalError');
+  assert.equal(report.gen1Report.fnBlocked.ok, false);
+  assert.equal(report.gen1Report.fnBlocked.name, 'EvalError');
+  assert.equal(report.gen1Report.rtcType, 'undefined');
+  assert.equal(report.gen1Report.charioxFrozen, true);
+  assert.equal(report.gen1Report.fetchBlocked, true);
+  assert.equal(egressHits, 0, 'zero network egress reached the trap receiver');
+  assert.equal(report.gen1Report.badFooterRejected, true);
+
+  // Chrome bridge & deep-link verification.
+  assert.equal(report.gen1Report.footerCount, 3);
+  assert.deepEqual(report.gen1Report.panePlacements, ['floating', 'inline-prompt']);
+  assert.deepEqual(report.paneHints, [{ placement: 'floating', size: 420, open: true }, { placement: 'inline-prompt' }]);
+  assert.deepEqual(report.footerEvents, [{ id: 'save' }, { id: 'pin', pressed: true }]);
+  assert.deepEqual(report.navEvents, [
+    { route: '/documents/doc-42', params: { id: 'doc-42', engine: 'node' } },
+    { route: '/pull/charioxai/chariox/1843', params: { owner: 'charioxai', repo: 'chariox', number: '1843' } },
+  ]);
+
+  // >400 KiB chunked draft + SHA-256 + host-paced input replay verification.
+  assert.ok(report.gen1Report.bigDraftBytes > 390 * 1024, `expected ~400 KiB draft, got ${report.gen1Report.bigDraftBytes}`);
+  assert.equal(report.capturedMeta.ok, true);
+  assert.equal(report.capturedMeta.total_bytes, report.gen1Report.bigDraftBytes);
+  assert.equal(report.gen2Restored.initialMatches, true);
+  assert.equal(report.gen2Restored.totalBytes, report.capturedMeta.total_bytes);
+  assert.equal(report.gen2Restored.sha256, report.capturedMeta.sha256);
+  assert.deepEqual(report.ackSeqs, [-1, 0]);
+  assert.equal(report.exactDraftMatch, true);
+});
+
+test('real Chrome automatic form capture preserves positional repeated slots and prototype-named fields without pollution', async t => {
+  const chromePath = findChrome();
+  if (!chromePath) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const hostHtml = await buildHostHtml();
+  const hostPolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(hostHtml)?.[1];
+  assert.ok(hostPolicy, 'host document carries enforced AV1 CSP');
+
+  const clientSrc = await readFile(join(pkgRoot, 'client.mjs'), 'utf8');
+  const bridgeSrc = await readFile(join(pkgRoot, 'call-bridge.mjs'), 'utf8');
+
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = {
+    schema: 'chariox.app.v2',
+    appContractVersion: 2,
+    publisher: { id: 'com.chariox.test', keyId: 'k1' },
+    ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
+  };
+
+  // Gen 1 builds two real DOM forms with NO beforeUpdate handler registered so automatic capture runs:
+  // 1) `auto-form` places a disabled same-name `tag` control at index 0 before 3 editable `tag` controls,
+  //    plus checkboxes, prototype-named fields, password, and Vault-marked fields.
+  // 2) `cleared-form` starts with prefilled defaults (`defaultValue`, `defaultChecked`) and clears EVERY field.
+  const gen1Script = `
+const form = document.createElement('form');
+form.id = 'auto-form';
+const addInput = (parentForm, name, value, type = 'text', extra = {}) => {
+  const el = document.createElement('input');
+  el.type = type;
+  el.name = name;
+  if (extra.defaultValue !== undefined) el.defaultValue = extra.defaultValue;
+  el.value = value;
+  if (extra.defaultChecked) el.defaultChecked = true;
+  if (extra.checked !== undefined) el.checked = extra.checked;
+  if (extra.disabled) el.disabled = true;
+  if (extra.vaultAttr) el.setAttribute('data-chariox-vault-filled', 'true');
+  parentForm.append(el);
+};
+addInput(form, 'tag', 'locked', 'text', { disabled: true });
+addInput(form, 'tag', 'alpha');
+addInput(form, 'tag', '');
+addInput(form, 'tag', 'gamma');
+addInput(form, 'flag', 'urgent', 'checkbox', { checked: true });
+addInput(form, 'flag', 'ignored', 'checkbox', { checked: false });
+addInput(form, 'flag', 'backend', 'checkbox', { checked: true });
+addInput(form, 'constructor', 'ctor-val');
+addInput(form, 'prototype', 'proto-val');
+addInput(form, '__proto__', 'dunder-val');
+addInput(form, 'secret', 'do-not-leak', 'password');
+addInput(form, 'vaulted', 'vault-secret', 'text', { vaultAttr: true });
+document.getElementById('app').append(form);
+
+const clearedForm = document.createElement('form');
+clearedForm.id = 'cleared-form';
+addInput(clearedForm, 'note', '', 'text', { defaultValue: 'prefilled-default' });
+addInput(clearedForm, 'opt', 'on', 'checkbox', { defaultChecked: true, checked: false });
+document.getElementById('app').append(clearedForm);
+
+await window.chariox.call('gen1_forms_ready', { formCount: document.forms.length });
+`;
+
+  // Gen 2 starts with pre-populated defaults (including disabled index 0, non-empty middle tag slot,
+  // and prefilled/checked defaults in `cleared-form`) and restores each captured entry back into
+  // the exact positional (name, index) DOM control under the shared indexing rule.
+  const gen2Script = `
+const addInput = (parentForm, name, value, type = 'text', extra = {}) => {
+  const el = document.createElement('input');
+  el.type = type;
+  el.name = name;
+  if (extra.defaultValue !== undefined) el.defaultValue = extra.defaultValue;
+  el.value = value;
+  if (extra.defaultChecked) el.defaultChecked = true;
+  if (extra.checked !== undefined) el.checked = extra.checked;
+  if (extra.disabled) el.disabled = true;
+  parentForm.append(el);
+};
+const form = document.createElement('form');
+form.id = 'auto-form';
+addInput(form, 'tag', 'locked', 'text', { disabled: true });
+addInput(form, 'tag', 'stale-1');
+addInput(form, 'tag', 'stale-middle');
+addInput(form, 'tag', 'stale-3');
+addInput(form, 'flag', 'urgent', 'checkbox', { checked: false });
+addInput(form, 'flag', 'ignored', 'checkbox', { checked: true });
+addInput(form, 'flag', 'backend', 'checkbox', { checked: false });
+addInput(form, 'constructor', '');
+addInput(form, 'prototype', '');
+addInput(form, '__proto__', '');
+document.getElementById('app').append(form);
+
+const clearedForm = document.createElement('form');
+clearedForm.id = 'cleared-form';
+addInput(clearedForm, 'note', 'prefilled-default', 'text', { defaultValue: 'prefilled-default' });
+addInput(clearedForm, 'opt', 'on', 'checkbox', { defaultChecked: true, checked: true });
+document.getElementById('app').append(clearedForm);
+
+const restoreForm = (targetForm, capturedForm) => {
+  const byName = new Map();
+  for (const el of Array.from(targetForm.elements)) {
+    if (typeof el.name !== 'string' || !el.name) continue;
+    if (!byName.has(el.name)) byName.set(el.name, []);
+    byName.get(el.name).push(el);
+  }
+  for (const entry of capturedForm.entries) {
+    const target = byName.get(entry.name)?.[entry.index];
+    if (!target) continue;
+    if (entry.kind === 'checkbox' || entry.kind === 'radio') target.checked = entry.checked;
+    else if (entry.kind === 'value') target.value = entry.value;
+  }
+  return byName;
+};
+
+window.chariox.view.onHandoff(async restore => {
+  const parsed = JSON.parse(restore.draft);
+  const autoCaptured = parsed.forms.find(f => f.id === 'auto-form');
+  const clearedCaptured = parsed.forms.find(f => f.id === 'cleared-form');
+  const byName = restoreForm(form, autoCaptured);
+  const clearedByName = restoreForm(clearedForm, clearedCaptured);
+  const tagValues = byName.get('tag').map(el => el.value);
+  const flagStates = byName.get('flag').map(el => el.checked);
+  const protoValues = {
+    ctor: byName.get('constructor')[0].value,
+    proto: byName.get('prototype')[0].value,
+    dunder: byName.get('__proto__')[0].value,
+  };
+  await window.chariox.call('gen2_forms_restored', {
+    entityId: restore.entityId,
+    tagValues,
+    flagStates,
+    protoValues,
+    clearedNote: clearedByName.get('note')[0].value,
+    clearedOpt: clearedByName.get('opt')[0].checked,
+    prototypeIntact: Object.getPrototypeOf(parsed) === Object.prototype && Object.prototype.polluted === undefined,
+  });
+});
+`;
+
+  const gen1Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen1Script, style: '' }, keyPair);
+  const gen2Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen2Script, style: '' }, keyPair);
+
+  let resolveReport, rejectReport;
+  const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
+
+  const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Form Bridge Harness</title></head><body>
+<div id="mount1"></div><div id="mount2"></div>
+<script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const gen1 = ${JSON.stringify(gen1Packed)};
+const gen2 = ${JSON.stringify(gen2Packed)};
+const waitFor = async (cond, label) => {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error('Timed out: ' + label);
+};
+async function run() {
+  let gen1Ready = false;
+  let captured = null;
+  let gen2Restored = null;
+  const mounted1 = mountAppView(document.getElementById('mount1'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen1.bundle,
+    trust: gen1.trust,
+    call: async (method, input) => {
+      if (method === 'gen1_forms_ready') { gen1Ready = true; return { ok: true }; }
+      if (method === 'chariox.view.prepareReady') { captured = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted1.ready;
+  await waitFor(() => gen1Ready, 'gen1_forms_ready');
+  await mounted1.requestBeforeUpdate({ handoffId: 'live-forms-1', generation: '1', nextGeneration: '2', deadlineMs: 5000 });
+  await waitFor(() => captured !== null, 'automatic form prepareReady');
+
+  const mounted2 = mountAppView(document.getElementById('mount2'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen2.bundle,
+    trust: gen2.trust,
+    call: async (method, input) => {
+      if (method === 'gen2_forms_restored') { gen2Restored = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted2.ready;
+  await mounted2.restoreHandoff({
+    handoffId: 'live-forms-1',
+    entityId: captured.draft.entity_id,
+    baseRevision: captured.draft.base_revision,
+    draft: captured.draft.draft,
+    sha256: captured.draft.sha256,
+  });
+  await waitFor(() => gen2Restored !== null, 'gen2_forms_restored');
+  mounted1.close();
+  mounted2.close();
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ok: true,
+      capturedDraft: captured.draft.draft,
+      capturedOk: captured.ok,
+      gen2Restored,
+    }),
+  });
+}
+run().catch(async error => {
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ok: false, error: String(error?.stack ?? error) }),
+  });
+});
+</script></body></html>`;
+
+  const appServer = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/report' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        res.end('ok');
+        try { resolveReport(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectReport(err); }
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    if (path === '/assets/app-view-host/host.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      res.end(hostHtml);
+      return;
+    }
+    if (path === '/assets/app-view-host/client.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(clientSrc);
+      return;
+    }
+    if (path === '/assets/app-view-host/call-bridge.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(bridgeSrc);
+      return;
+    }
+    if (path === '/harness.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(harnessHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  const harnessUrl = `http://127.0.0.1:${appServer.address().port}/harness.html`;
+  t.after(() => new Promise(resolve => { appServer.closeAllConnections?.(); appServer.close(resolve); }));
+
+  const profileDir = await mkdtemp(join(tmpdir(), 'chariox-avh-forms-'));
+  let chrome = null;
+  const stderrLines = [];
+  t.after(async () => {
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { if (chrome.exitCode === null) chrome.kill('SIGKILL'); resolve(); }, 2000);
+        chrome.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => { /* best-effort temp cleanup */ });
+  });
+
+  const args = [
+    '--headless=new',
+    `--user-data-dir=${profileDir}`,
+    '--disable-gpu',
+    ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...clientViewChromiumArgs,
+    harnessUrl,
+  ];
+  chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chrome.stderr.on('data', chunk => {
+    if (stderrLines.length < 40) stderrLines.push(chunk.toString('utf8'));
+  });
+
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`Chrome form harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+  });
+  let report;
+  try {
+    report = await Promise.race([reportPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  assert.equal(report.ok, true, `Browser form harness failed: ${report.error ?? 'unknown'}`);
+  assert.equal(report.capturedOk, true);
+  assert.ok(!report.capturedDraft.includes('do-not-leak'), 'password field must never be captured');
+  assert.ok(!report.capturedDraft.includes('vault-secret'), 'Vault-filled field must never be captured');
+  assert.equal(report.gen2Restored.entityId, '__chariox_forms__');
+  assert.deepEqual(report.gen2Restored.tagValues, ['locked', 'alpha', '', 'gamma']);
+  assert.deepEqual(report.gen2Restored.flagStates, [true, false, true]);
+  assert.deepEqual(report.gen2Restored.protoValues, {
+    ctor: 'ctor-val',
+    proto: 'proto-val',
+    dunder: 'dunder-val',
+  });
+  assert.equal(report.gen2Restored.clearedNote, '');
+  assert.equal(report.gen2Restored.clearedOpt, false);
+  assert.equal(report.gen2Restored.prototypeIntact, true);
+});
+
+test('real Chrome automatic form capture preserves cleared sole single-select (-1) and distinguishes empty-valued option', async t => {
+  const chromePath = findChrome();
+  if (!chromePath) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const hostHtml = await buildHostHtml();
+  const hostPolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(hostHtml)?.[1];
+  assert.ok(hostPolicy, 'host document carries enforced AV1 CSP');
+
+  const clientSrc = await readFile(join(pkgRoot, 'client.mjs'), 'utf8');
+  const bridgeSrc = await readFile(join(pkgRoot, 'call-bridge.mjs'), 'utf8');
+
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = {
+    schema: 'chariox.app.v2',
+    appContractVersion: 2,
+    publisher: { id: 'com.chariox.test', keyId: 'k1' },
+    ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
+  };
+
+  // Gen 1 builds two forms with NO beforeUpdate handler:
+  // 1) `sole-cleared`: a single `<select>` with NO `selected` attribute whose Clear action sets `selectedIndex = -1`.
+  // 2) `empty-vs-cleared`: two `<select>`s both starting with `<option value="">` + `<option value="a">`,
+  //    one with `<option value="">` explicitly selected (index 0) and one cleared (`selectedIndex = -1`).
+  const gen1Script = `
+const makeSelect = (name, options) => {
+  const select = document.createElement('select');
+  select.name = name;
+  for (const spec of options) {
+    const opt = document.createElement('option');
+    opt.value = spec.value;
+    opt.textContent = spec.label;
+    if (spec.defaultSelected) opt.defaultSelected = true;
+    select.append(opt);
+  }
+  return select;
+};
+
+const soleForm = document.createElement('form');
+soleForm.id = 'sole-cleared';
+const soleSelect = makeSelect('priority', [
+  { value: 'low', label: 'Low' },
+  { value: 'high', label: 'High' },
+]);
+soleForm.append(soleSelect);
+document.getElementById('app').append(soleForm);
+// Clear the sole single-select with no explicit selected attribute.
+soleSelect.selectedIndex = -1;
+
+const compareForm = document.createElement('form');
+compareForm.id = 'empty-vs-cleared';
+const emptyOptSelect = makeSelect('empty_opt', [
+  { value: '', label: 'Unassigned' },
+  { value: 'a', label: 'Alpha', defaultSelected: true },
+]);
+const clearedEmptySelect = makeSelect('cleared_opt', [
+  { value: '', label: 'Unassigned' },
+  { value: 'a', label: 'Alpha' },
+]);
+compareForm.append(emptyOptSelect, clearedEmptySelect);
+document.getElementById('app').append(compareForm);
+emptyOptSelect.selectedIndex = 0;
+clearedEmptySelect.selectedIndex = -1;
+
+await window.chariox.call('gen1_selects_ready', {
+  soleIndex: soleSelect.selectedIndex,
+  emptyOptIndex: emptyOptSelect.selectedIndex,
+  clearedEmptyIndex: clearedEmptySelect.selectedIndex,
+});
+`;
+
+  const gen2Script = `
+const makeSelect = (name, options) => {
+  const select = document.createElement('select');
+  select.name = name;
+  for (const spec of options) {
+    const opt = document.createElement('option');
+    opt.value = spec.value;
+    opt.textContent = spec.label;
+    if (spec.defaultSelected) opt.defaultSelected = true;
+    select.append(opt);
+  }
+  return select;
+};
+
+const soleForm = document.createElement('form');
+soleForm.id = 'sole-cleared';
+const soleSelect = makeSelect('priority', [
+  { value: 'low', label: 'Low' },
+  { value: 'high', label: 'High' },
+]);
+soleForm.append(soleSelect);
+document.getElementById('app').append(soleForm);
+
+const compareForm = document.createElement('form');
+compareForm.id = 'empty-vs-cleared';
+const emptyOptSelect = makeSelect('empty_opt', [
+  { value: '', label: 'Unassigned' },
+  { value: 'a', label: 'Alpha', defaultSelected: true },
+]);
+const clearedEmptySelect = makeSelect('cleared_opt', [
+  { value: '', label: 'Unassigned' },
+  { value: 'a', label: 'Alpha' },
+]);
+compareForm.append(emptyOptSelect, clearedEmptySelect);
+document.getElementById('app').append(compareForm);
+
+const restoreForm = (targetForm, capturedForm) => {
+  const byName = new Map();
+  for (const el of Array.from(targetForm.elements)) {
+    if (typeof el.name !== 'string' || !el.name) continue;
+    if (!byName.has(el.name)) byName.set(el.name, []);
+    byName.get(el.name).push(el);
+  }
+  for (const entry of capturedForm.entries) {
+    const target = byName.get(entry.name)?.[entry.index];
+    if (!target) continue;
+    if (entry.kind === 'checkbox' || entry.kind === 'radio') target.checked = entry.checked;
+    else if (entry.kind === 'select-one') {
+      if (typeof entry.selectedIndex === 'number' && entry.selectedIndex === -1) {
+        target.selectedIndex = -1;
+      } else if (typeof entry.selectedIndex === 'number' && entry.selectedIndex >= 0
+          && entry.selectedIndex < target.options.length
+          && target.options[entry.selectedIndex].value === entry.value) {
+        target.selectedIndex = entry.selectedIndex;
+      } else {
+        target.value = entry.value;
+      }
+    } else if (entry.kind === 'value') target.value = entry.value;
+  }
+};
+
+window.chariox.view.onHandoff(async restore => {
+  const parsed = JSON.parse(restore.draft);
+  restoreForm(soleForm, parsed.forms.find(f => f.id === 'sole-cleared'));
+  restoreForm(compareForm, parsed.forms.find(f => f.id === 'empty-vs-cleared'));
+  await window.chariox.call('gen2_selects_restored', {
+    soleIndex: soleSelect.selectedIndex,
+    soleValue: soleSelect.value,
+    emptyOptIndex: emptyOptSelect.selectedIndex,
+    emptyOptValue: emptyOptSelect.value,
+    clearedEmptyIndex: clearedEmptySelect.selectedIndex,
+    clearedEmptyValue: clearedEmptySelect.value,
+  });
+});
+`;
+
+  const gen1Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen1Script, style: '' }, keyPair);
+  const gen2Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen2Script, style: '' }, keyPair);
+
+  let resolveReport, rejectReport;
+  const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
+
+  const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Select Clear Bridge Harness</title></head><body>
+<div id="mount1"></div><div id="mount2"></div>
+<script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const gen1 = ${JSON.stringify(gen1Packed)};
+const gen2 = ${JSON.stringify(gen2Packed)};
+const waitFor = async (cond, label) => {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error('Timed out: ' + label);
+};
+async function run() {
+  let gen1State = null;
+  let captured = null;
+  let gen2State = null;
+  const mounted1 = mountAppView(document.getElementById('mount1'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen1.bundle,
+    trust: gen1.trust,
+    call: async (method, input) => {
+      if (method === 'gen1_selects_ready') { gen1State = input; return { ok: true }; }
+      if (method === 'chariox.view.prepareReady') { captured = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted1.ready;
+  await waitFor(() => gen1State !== null, 'gen1_selects_ready');
+  await mounted1.requestBeforeUpdate({ handoffId: 'h-sel', generation: '1', nextGeneration: '2', deadlineMs: 5000 });
+  await waitFor(() => captured !== null, 'select clear prepareReady');
+
+  const mounted2 = mountAppView(document.getElementById('mount2'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen2.bundle,
+    trust: gen2.trust,
+    call: async (method, input) => {
+      if (method === 'gen2_selects_restored') { gen2State = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted2.ready;
+  await mounted2.restoreHandoff({
+    handoffId: 'h-sel',
+    entityId: captured.draft.entity_id,
+    baseRevision: captured.draft.base_revision,
+    draft: captured.draft.draft,
+    sha256: captured.draft.sha256,
+  });
+  await waitFor(() => gen2State !== null, 'gen2_selects_restored');
+  mounted1.close();
+  mounted2.close();
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ok: true,
+      gen1State,
+      capturedOk: captured.ok,
+      capturedDraft: captured.draft?.draft ?? null,
+      gen2State,
+    }),
+  });
+}
+run().catch(async error => {
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ok: false, error: String(error?.stack ?? error) }),
+  });
+});
+</script></body></html>`;
+
+  const appServer = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/report' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        res.end('ok');
+        try { resolveReport(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectReport(err); }
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    if (path === '/assets/app-view-host/host.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      res.end(hostHtml);
+      return;
+    }
+    if (path === '/assets/app-view-host/client.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(clientSrc);
+      return;
+    }
+    if (path === '/assets/app-view-host/call-bridge.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(bridgeSrc);
+      return;
+    }
+    if (path === '/harness.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(harnessHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  const harnessUrl = `http://127.0.0.1:${appServer.address().port}/harness.html`;
+  t.after(() => new Promise(resolve => { appServer.closeAllConnections?.(); appServer.close(resolve); }));
+  const profileDir = await mkdtemp(join(tmpdir(), 'chariox-select-clear-chrome-'));
+  const stderrLines = [];
+  let chrome = null;
+
+  t.after(async () => {
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { if (chrome.exitCode === null) chrome.kill('SIGKILL'); resolve(); }, 2000);
+        chrome.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => { /* best-effort temp cleanup */ });
+  });
+
+  const args = [
+    '--headless=new',
+    `--user-data-dir=${profileDir}`,
+    '--disable-gpu',
+    ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...clientViewChromiumArgs,
+    harnessUrl,
+  ];
+  chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chrome.stderr.on('data', chunk => {
+    if (stderrLines.length < 40) stderrLines.push(chunk.toString('utf8'));
+  });
+
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`Chrome select-clear harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+  });
+  let report;
+  try {
+    report = await Promise.race([reportPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  assert.equal(report.ok, true, `Browser select-clear harness failed: ${report.error ?? 'unknown'}`);
+  assert.equal(report.capturedOk, true);
+  assert.ok(report.capturedDraft, 'clearing sole single-select must emit a captured draft');
+  assert.deepEqual(JSON.parse(report.capturedDraft), {
+    forms: [
+      {
+        id: 'sole-cleared',
+        entries: [{ name: 'priority', index: 0, kind: 'select-one', value: '', selectedIndex: -1 }],
+      },
+      {
+        id: 'empty-vs-cleared',
+        entries: [
+          { name: 'empty_opt', index: 0, kind: 'select-one', value: '', selectedIndex: 0 },
+          { name: 'cleared_opt', index: 0, kind: 'select-one', value: '', selectedIndex: -1 },
+        ],
+      },
+    ],
+  });
+  assert.equal(report.gen1State.soleIndex, -1);
+  assert.equal(report.gen1State.emptyOptIndex, 0);
+  assert.equal(report.gen1State.clearedEmptyIndex, -1);
+  assert.equal(report.gen2State.soleIndex, -1, 'cleared sole single-select must restore to selectedIndex === -1');
+  assert.equal(report.gen2State.soleValue, '');
+  assert.equal(report.gen2State.emptyOptIndex, 0, 'explicitly selected empty-valued option must restore to selectedIndex === 0');
+  assert.equal(report.gen2State.emptyOptValue, '');
+  assert.equal(report.gen2State.clearedEmptyIndex, -1, 'cleared select with empty-valued option must remain distinct (selectedIndex === -1)');
+  assert.equal(report.gen2State.clearedEmptyValue, '');
+});

@@ -10,12 +10,24 @@ mod queue_promotion;
 mod skill_authority;
 pub(crate) use profile_transition::AgentProfileTransitionClaim;
 
-pub(crate) const PROMPT_QUEUE_LIMIT: usize = 128;
+#[doc(hidden)]
+pub const PROMPT_QUEUE_LIMIT: usize = 128;
 
 pub(crate) enum RemotePromptDelivery<'a> {
     Delivered(&'a str),
     WaitingForMemory(&'a str),
     Rejected,
+}
+
+/// Row 664: a tool-refresh continuation is the next turn of a task the agent already took on. It
+/// takes the place its loader turn left, so a full queue never refuses it; refused, it would have
+/// nowhere to wait.
+fn continues_catalog_task(prompt: &PromptQueueItem) -> bool {
+    prompt.id().starts_with("task-catalog:")
+        && prompt.durable_operation_id() == Some(prompt.id())
+        && prompt
+            .durable_operation_fingerprint()
+            .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
 }
 
 pub(crate) fn prompt_claims_provider_run(
@@ -224,15 +236,102 @@ impl PromptStateKey {
     }
 }
 
+/// A turn's removal being written (`PromptStateOwner::begin_turn_removal`): the turn is off its
+/// agent and the slot is fenced, and only this removal knows the turn's ended record, which its
+/// own append (`payload`) is the one write to carry. Dropped without `commit`, the turn goes back
+/// to its slot ahead of any prompt accepted meanwhile.
+pub(crate) struct TurnRemoval<'a> {
+    owner: &'a PromptStateOwner,
+    key: PromptStateKey,
+    session: RuntimeSession,
+    taken: PromptQueueItem,
+    ended_turn: crate::durable_prompt_state::EndedTurnSettlement,
+    committed: bool,
+    _writes: std::sync::MutexGuard<'a, ()>,
+    _checkpoints: std::sync::MutexGuard<'a, ()>,
+}
+
+impl TurnRemoval<'_> {
+    /// The agent's prompts after the removal, read while every other prompt-state write waits.
+    pub(crate) fn parts(&self) -> (Option<PromptQueueItem>, VecDeque<PromptQueueItem>) {
+        self.owner.state_parts(&self.session, &self.key.agent_id)
+    }
+
+    /// The removal's append: the agent's prompts without the turn, and the turn's ended record.
+    pub(crate) fn payload(
+        &self,
+        session: &RuntimeSession,
+    ) -> crate::durable_prompt_state::DurablePromptStateEventPayload {
+        let (active_prompt, queued_prompts) = self.parts();
+        crate::durable_prompt_state::DurablePromptStateEventPayload::capture_parts(
+            session,
+            &self.key.agent_id,
+            active_prompt,
+            queued_prompts,
+            Some(self.ended_turn.clone()),
+        )
+    }
+
+    /// The removal's append committed: the turn is held until its settlement is published.
+    pub(crate) fn commit(mut self) -> crate::durable_prompt_state::EndedTurnSettlement {
+        self.committed = true;
+        self.owner
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.key.clone(), self.ended_turn.clone());
+        self.ended_turn.clone()
+    }
+}
+
+impl Drop for TurnRemoval<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.owner
+                .restore_removed_turn(&self.session, &self.key.agent_id, self.taken.clone());
+        }
+        // Held (or back in its slot) before the fence lifts, so nothing starts in between.
+        self.owner
+            .removing_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// Which active turn a removal takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnTake {
+    /// The turn, whatever its status.
+    Any,
+    /// The turn only once a cancellation marked it Cancelling.
+    Cancelling,
+}
+
 /// What a submission that refuses to queue says when the agent already has a turn: the caller
 /// keeps its work and starts it at the next possible point. Nobody shows it to a sender.
 pub(crate) const TARGET_BUSY_MESSAGE: &str =
     "target agent is busy; retry when its provider is ready";
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PromptStateOwner {
+#[doc(hidden)]
+pub struct PromptStateOwner {
     state: Arc<StdMutex<PromptStateOwnerState>>,
     delivery_settlement_claims: Arc<StdMutex<BTreeSet<PromptStateKey>>>,
+    /// Turns whose removal is durable and whose settlement is not published yet. Its own lock:
+    /// every prompt-state append reads it, including appends made under the state lock.
+    ended_turns:
+        Arc<StdMutex<BTreeMap<PromptStateKey, crate::durable_prompt_state::EndedTurnSettlement>>>,
+    /// Agents whose turn's removal is being written (`begin_turn_removal`): their slot stays
+    /// taken. The ended record itself is the removal's own until its append commits.
+    removing_turns: Arc<StdMutex<BTreeSet<PromptStateKey>>>,
+    /// Taken by a turn's removal until it commits or rolls back, and by a checkpoint while it
+    /// reads the Room's prompt state and the held turns, so a checkpoint sees a removal whole or
+    /// not at all.
+    turn_removals: Arc<StdMutex<()>>,
+    /// Taken from reading an agent's prompt state to storing it by a submission's mirror and a
+    /// turn's removal, so neither stores a copy older than one the other already stored.
+    prompt_state_writes: Arc<StdMutex<()>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -430,7 +529,7 @@ impl PromptStateOwner {
                     None,
                     None,
                 );
-                settled.set_durable_delivery_failure_pending(false);
+                settled.clear_durable_delivery_failure();
                 settled.set_durable_delivery_reconciliation_pending(false);
                 if settled.status() == PromptStatus::Cancelling {
                     // The worker proved that no provider turn needs to be cancelled.
@@ -532,6 +631,7 @@ impl PromptStateOwner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compare_and_mark_active_prompt_delivery_failure(
         &self,
         session: &RuntimeSession,
@@ -540,6 +640,7 @@ impl PromptStateOwner {
         provider_run_id: &str,
         provider_session_id: &str,
         status_transition: (PromptStatus, PromptStatus),
+        failure_reason: &str,
     ) -> Option<PromptQueueItem> {
         let (expected_status, next_status) = status_transition;
         let mut owner =
@@ -561,7 +662,14 @@ impl PromptStateOwner {
             state.sudo_process_cutoff = None;
         }
         active.set_status(next_status);
-        active.set_durable_delivery_failure_pending(next_status == PromptStatus::Cancelling);
+        if next_status == PromptStatus::Cancelling {
+            active.mark_durable_delivery_failure(
+                expected_status == PromptStatus::Cancelling,
+                failure_reason,
+            );
+        } else {
+            active.clear_durable_delivery_failure();
+        }
         Some(active.clone())
     }
 
@@ -598,7 +706,7 @@ impl PromptStateOwner {
             Some(provider_run_id.to_string()),
             Some(current_provider_session_id.to_string()),
         );
-        active.set_durable_delivery_failure_pending(false);
+        active.clear_durable_delivery_failure();
         Some((previous, active.clone()))
     }
 
@@ -675,6 +783,25 @@ impl PromptStateOwner {
             .states
             .get(&key)
             .and_then(|state| state.active_prompt.clone())
+    }
+
+    /// The agent's active prompt and the first one queued behind it, read without creating state.
+    pub(crate) fn turn_prompts_snapshot(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (Option<PromptQueueItem>, Option<PromptQueueItem>) {
+        let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner
+            .states
+            .get(&PromptStateKey::new(session_id, agent_id))
+            .map_or((None, None), |state| {
+                (
+                    state.active_prompt.clone(),
+                    state.queued_prompts.front().cloned(),
+                )
+            })
     }
 
     pub(crate) fn active_prompt_agent_id(&self, session: &RuntimeSession) -> Option<String> {
@@ -765,11 +892,8 @@ impl PromptStateOwner {
             .collect()
     }
 
-    pub(crate) fn queued_prompt_count_for_agent(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-    ) -> usize {
+    #[doc(hidden)]
+    pub fn queued_prompt_count_for_agent(&self, session: &RuntimeSession, agent_id: &str) -> usize {
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ensure_agent_state(session, agent_id)
@@ -777,7 +901,8 @@ impl PromptStateOwner {
             .len()
     }
 
-    pub(crate) fn submit_prepared_prompt(
+    #[doc(hidden)]
+    pub fn submit_prepared_prompt(
         &self,
         session: &RuntimeSession,
         prompt: PromptQueueItem,
@@ -843,6 +968,7 @@ impl PromptStateOwner {
             // Its backlog reserves admission until the oldest turn is activated.
             !force_queue
                 && !profile_transition_pending
+                && !self.holds_ended_turn(session.id(), &agent_id)
                 && state.active_prompt.is_none()
                 && (state.queued_prompts.is_empty()
                     || backlog_parked
@@ -874,7 +1000,8 @@ impl PromptStateOwner {
                 owner.next_pending_prompt_id()
             };
             let state = owner.ensure_agent_state(session, &agent_id);
-            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT {
+            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT && !continues_catalog_task(&prompt)
+            {
                 crate::logging::warn_with_fields(
                     "daemon.prompt_queue",
                     "agent prompt queue overloaded",
@@ -979,6 +1106,29 @@ impl PromptStateOwner {
         )
     }
 
+    /// Run a synchronous ownership transition while `prompt_id` is in the agent's queue and
+    /// cannot leave it, neither activated nor removed; `None` when it already left the queue.
+    pub(crate) fn with_queued_prompt<R>(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        operation: impl FnOnce() -> Result<R, DaemonError>,
+    ) -> Result<Option<R>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter()
+            .any(|prompt| prompt.id() == prompt_id)
+        {
+            return Ok(None);
+        }
+        operation().map(Some)
+    }
+
     pub(crate) fn complete_active_prompt_if_matches(
         &self,
         session: &RuntimeSession,
@@ -997,6 +1147,33 @@ impl PromptStateOwner {
         let mut completed = state.take_active_prompt()?;
         completed.set_status(PromptStatus::Completed);
         Some(completed)
+    }
+
+    /// Complete the active prompt only once `commit` made its ending durable, while admission
+    /// and cancellation cannot replace it: a failed commit leaves it active for a retry. The
+    /// callback gets the prompt and its queue and must not reenter this owner.
+    pub(crate) fn complete_active_prompt_with_commit(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        expected_prompt_id: Option<&str>,
+        commit: impl FnOnce(&PromptQueueItem, &VecDeque<PromptQueueItem>) -> Result<(), DaemonError>,
+    ) -> Result<Option<PromptQueueItem>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let Some(current) = state.active_prompt.as_ref().filter(|prompt| {
+            expected_prompt_id.is_none_or(|expected_prompt_id| prompt.id() == expected_prompt_id)
+        }) else {
+            return Ok(None);
+        };
+        commit(current, &state.queued_prompts)?;
+        let mut completed = state
+            .take_active_prompt()
+            .expect("the active prompt was checked above under this lock");
+        completed.set_status(PromptStatus::Completed);
+        Ok(Some(completed))
     }
 
     /// Failure cannot take a turn whose physical cancellation owns settlement.
@@ -1022,6 +1199,7 @@ impl PromptStateOwner {
         Some(completed)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_active_prompt_only(
         &self,
         session: &RuntimeSession,
@@ -1034,6 +1212,48 @@ impl PromptStateOwner {
         let mut cancelled = state.take_active_prompt()?;
         cancelled.set_status(PromptStatus::Cancelled);
         Some(cancelled)
+    }
+
+    /// Takes the active prompt `prompt_id` for its removal; `None` when another turn has the slot
+    /// or `take` refuses its status.
+    fn take_active_prompt_for_removal(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        take: TurnTake,
+    ) -> Option<PromptQueueItem> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let active = state.active_prompt.as_ref()?;
+        if prompt_id.is_some_and(|prompt_id| active.id() != prompt_id)
+            || (take == TurnTake::Cancelling && active.status() != PromptStatus::Cancelling)
+        {
+            return None;
+        }
+        state.take_active_prompt()
+    }
+
+    /// Puts back a turn whose removal was not written, keeping every prompt queued meanwhile. Its
+    /// open removal kept the slot empty; should something else hold it, the turn goes to the
+    /// queue's head rather than being lost.
+    fn restore_removed_turn(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt: PromptQueueItem,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if state.active_prompt.is_none() {
+            state.set_active_prompt(Some(prompt));
+        } else {
+            state.queued_prompts.push_front(prompt);
+        }
     }
 
     pub(crate) fn bind_sudo_turn(
@@ -1400,35 +1620,6 @@ impl PromptStateOwner {
         Ok(active.clone())
     }
 
-    pub(crate) fn finalize_active_prompt_cancellation(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
-        self.finalize_active_prompt_cancellation_if_matches(session, agent_id, None)
-    }
-
-    pub(crate) fn finalize_active_prompt_cancellation_if_matches(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-        expected_prompt_id: Option<&str>,
-    ) -> Option<PromptQueueItem> {
-        let mut owner =
-            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = owner.ensure_agent_state(session, agent_id);
-        let active = state.active_prompt.as_ref()?;
-        if active.status() != PromptStatus::Cancelling
-            || expected_prompt_id.is_some_and(|expected| active.id() != expected)
-        {
-            return None;
-        }
-        let mut cancelled = state.take_active_prompt()?;
-        cancelled.set_status(PromptStatus::Cancelled);
-        Some(cancelled)
-    }
-
     pub(crate) fn peek_next_queued_prompt(
         &self,
         session: &RuntimeSession,
@@ -1588,6 +1779,7 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
+            || self.holds_ended_turn(session.id(), agent_id)
         {
             return Ok(None);
         }
@@ -1598,6 +1790,7 @@ impl PromptStateOwner {
     /// Opportunistic queue dispatch claims only the head it observed, while idle.
     /// Preparation runs only for the eligible head, under this lock; it must
     /// not reenter the prompt owner. This keeps workspace claims with the winner.
+    /// Preparation answers `false` to leave the head queued for whoever ends it.
     /// Another admission or completion may win between the caller's peek and
     /// this lock; that is deferred work, not a provider initialization failure.
     pub(crate) fn try_activate_next_queued_prompt_for_dispatch(
@@ -1605,13 +1798,14 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
         expected_prompt_id: &str,
-        prepare: impl FnOnce(&PromptQueueItem) -> Result<(), DaemonError>,
+        prepare: impl FnOnce(&PromptQueueItem) -> Result<bool, DaemonError>,
     ) -> Result<Option<PromptQueueItem>, DaemonError> {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
         if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
+            || self.holds_ended_turn(session.id(), agent_id)
         {
             return Ok(None);
         }
@@ -1630,7 +1824,9 @@ impl PromptStateOwner {
             .front()
             .expect("eligible head checked above");
         validate_prompt_target_agent("activate queued prompt", agent_id, front)?;
-        prepare(front)?;
+        if !prepare(front)? {
+            return Ok(None);
+        }
         Self::activate_owned_queued_prompt(state, agent_id, Some(expected_prompt_id))
     }
 
@@ -2310,6 +2506,10 @@ impl PromptStateOwner {
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
         owner.states.retain(|key, _| key.session_id != session_id);
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.session_id != session_id);
     }
 
     pub(crate) fn remove_agent(&self, session_id: &str, agent_id: &str) {
@@ -2318,6 +2518,10 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         let key = PromptStateKey::new(session_id, agent_id);
         owner.states.remove(&key);
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
     }
 
     fn remove_queued_prompts_matching(
@@ -2673,6 +2877,63 @@ mod tests {
         );
     }
 
+    /// Row 664: a tool-refresh continuation is the next turn of a task the agent already took
+    /// on. A full queue still takes it; a new request is still refused.
+    #[test]
+    fn row664_a_full_queue_still_takes_a_catalog_continuation() {
+        let owner = PromptStateOwner::default();
+        let session = RuntimeSession::new(
+            "session-1",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace-1",
+            "worktree-1",
+            "machine-1",
+            "daemon-1",
+        );
+        for index in 0..PROMPT_QUEUE_LIMIT {
+            owner
+                .submit_prepared_prompt(
+                    &session,
+                    PromptQueueItem::new(
+                        format!("prompt-{index}"),
+                        "attachment-1",
+                        "agent-1",
+                        "queued",
+                        PromptStatus::Queued,
+                    ),
+                    true,
+                )
+                .expect("prompt should fit while under queue limit");
+        }
+        let continuation = PromptQueueItem::new(
+            "task-catalog:prompt-loader",
+            "attachment-1",
+            "agent-1",
+            "open example.com in my browser",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("task-catalog:prompt-loader", "task:prompt-loader:2");
+        let outcome = owner
+            .submit_prepared_prompt(&session, continuation, true)
+            .expect("the continuation takes its place");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        let error = owner
+            .submit_prepared_prompt(
+                &session,
+                PromptQueueItem::new(
+                    "prompt-overflow",
+                    "attachment-1",
+                    "agent-1",
+                    "overflow",
+                    PromptStatus::Queued,
+                ),
+                true,
+            )
+            .expect_err("a new request is still refused");
+        assert!(error.to_string().contains("agent prompt queue overloaded"));
+    }
+
     #[test]
     fn durable_submission_replay_does_not_duplicate_active_or_queued_prompts() {
         let owner = PromptStateOwner::default();
@@ -2851,7 +3112,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("busy is ordinary contention")
             .is_none());
@@ -2876,7 +3137,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("consumed head is ordinary contention")
             .is_none());
@@ -2892,7 +3153,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[1],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("current idle head can progress")
             .expect("second queued turn");
@@ -3869,6 +4130,170 @@ mod tests {
 mod dispatch_intent_tests;
 
 impl PromptStateOwner {
+    /// Holds (or, with `None`, forgets) the agent's turn whose removal is durable and whose
+    /// settlement is not published yet; it stays held until `release_ended_turn`.
+    pub(crate) fn hold_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        ended_turn: Option<crate::durable_prompt_state::EndedTurnSettlement>,
+    ) {
+        let key = PromptStateKey::new(session_id, agent_id);
+        let mut ended_turns = self
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match ended_turn {
+            Some(ended_turn) => {
+                ended_turns.insert(key, ended_turn);
+            }
+            None => {
+                ended_turns.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn held_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&PromptStateKey::new(session_id, agent_id))
+            .cloned()
+    }
+
+    /// The agent's next turn waits while the turn before it is held or its removal is being
+    /// written: it starts after that turn's outcome is published, never before.
+    fn holds_ended_turn(&self, session_id: &str, agent_id: &str) -> bool {
+        let key = PromptStateKey::new(session_id, agent_id);
+        self.removing_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+            || self
+                .ended_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&key)
+    }
+
+    /// The settlement the agent's stored prompt state carries: its held turn's. A removal still
+    /// being written is not in it: only that removal's own append may store it.
+    pub(crate) fn stored_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        self.held_ended_turn(session_id, agent_id)
+    }
+
+    /// The one way a turn ends: fences the agent's slot, then, under the writes every other
+    /// prompt-state write takes, takes the turn (`prompt_id`, else whichever is active, as `take`
+    /// allows) and builds its ended record with `ended`. `None` when no such turn is active.
+    /// Until the returned removal commits or drops, checkpoints wait.
+    pub(crate) fn begin_turn_removal(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        take: TurnTake,
+        ended: impl FnOnce(&PromptQueueItem) -> crate::durable_prompt_state::EndedTurnSettlement,
+    ) -> Option<TurnRemoval<'_>> {
+        let checkpoints = self
+            .turn_removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = PromptStateKey::new(session.id(), agent_id);
+        self.removing_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        let writes = self.lock_prompt_state_writes();
+        let Some(taken) = self.take_active_prompt_for_removal(session, agent_id, prompt_id, take)
+        else {
+            drop(writes);
+            self.removing_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            return None;
+        };
+        let ended_turn = ended(&taken);
+        Some(TurnRemoval {
+            owner: self,
+            key,
+            session: session.clone(),
+            taken,
+            ended_turn,
+            committed: false,
+            _writes: writes,
+            _checkpoints: checkpoints,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_removal_open(&self) -> bool {
+        self.turn_removals.try_lock().is_err()
+    }
+
+    /// Waits for any turn removal being written and keeps new ones out while held.
+    pub(crate) fn lock_turn_removals(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn_removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Held from reading an agent's prompt state to storing it (`prompt_state_writes`).
+    pub(crate) fn lock_prompt_state_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.prompt_state_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Every held ended turn, as (session, agent, turn).
+    pub(crate) fn held_ended_turns(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        crate::durable_prompt_state::EndedTurnSettlement,
+    )> {
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(key, ended_turn)| {
+                (
+                    key.session_id.clone(),
+                    key.agent_id.clone(),
+                    ended_turn.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Takes the held ended turn of `prompt_id`; only one caller gets it, so its settlement is
+    /// published once.
+    pub(crate) fn release_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        let key = PromptStateKey::new(session_id, agent_id);
+        let mut ended_turns = self
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ended_turns.get(&key)?.prompt.id() != prompt_id {
+            return None;
+        }
+        ended_turns.remove(&key)
+    }
+
     pub(crate) fn set_room_setup(&self, store: crate::session::RoomSetupStore) {
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -109,7 +109,7 @@ impl AppHostBroker {
                             .check()
                             .map_err(|_| super::app_view_authority::not_granted())?;
                         store.offer_app_host_action(offer, budget).map_err(|code| {
-                            crate::runtime::browser_controller_app_view::BrowserAppViewError {
+                            crate::local::AppViewChannelError {
                                 code: code.into(),
                                 message: code.into(),
                             }

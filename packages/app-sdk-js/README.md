@@ -26,7 +26,7 @@ and logo every client shows, such as the Desktop tile: an original SVG of at mos
 up to 512 by 512, listed in the bundle. `pack` refuses scripts and outside references in an SVG.
 An App without them is shown under its app id with a letter tile.
 
-See [builds, polyfill limits and integration gates](../app-sdk-tools/README.md).
+See [App build tools and integration gates](../app-sdk-tools/README.md).
 
 
 ## Browser UI handlers

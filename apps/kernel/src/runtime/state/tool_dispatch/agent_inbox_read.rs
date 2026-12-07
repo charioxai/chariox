@@ -62,6 +62,13 @@ pub(in crate::runtime::state) struct EventSender {
 }
 
 impl EventSender {
+    pub(in crate::runtime::state) fn room_id(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .map(|agent| agent.session_id())
+            .or_else(|| self.remote.as_ref().map(|stamp| stamp.room_id.as_str()))
+    }
+
     /// What `chariox.send_agent_message` needs to answer this sender, when its name is not enough:
     /// the sender is in another room or on another kernel.
     pub(in crate::runtime::state) fn reply_route(
@@ -307,13 +314,22 @@ impl KernelRuntimeState {
                 None => (None, None),
             },
         };
+        let needs_answer = self.decision_open(room, event);
+        let mut guidance = relation.guidance(name);
+        if needs_answer {
+            guidance.push_str(&self.child_decision_action_guidance(
+                room,
+                event,
+                sender_room.as_deref(),
+            ));
+        }
         let mut view = serde_json::json!({
             "sequence": event.sequence,
             "arrived_at_ms": event.arrived_at_ms,
             "state": event.state,
             "kind": event.kind,
             "urgent": event.urgent,
-            "needs_answer": self.decision_open(room, event),
+            "needs_answer": needs_answer,
             "reply_requested": event.reply_requested,
             "source": {
                 "kind": source_kind,
@@ -323,7 +339,7 @@ impl KernelRuntimeState {
                 "room": sender_room,
                 "relation": relation.name(),
             },
-            "guidance": relation.guidance(name),
+            "guidance": guidance,
             "summary": summary,
             "payload": window.value,
             "payload_bytes": window.total,
@@ -352,7 +368,7 @@ impl KernelRuntimeState {
         let work = self.owned.sudo_work_task(room, actor);
         if let Some(through) = args["through"].as_u64() {
             let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
-            let mut cursor = 0;
+            let (mut cursor, mut settled) = (0, 0);
             loop {
                 let page = self.owned.durable_state_store.agent_work_inbox(
                     room,
@@ -371,6 +387,10 @@ impl KernelRuntimeState {
                     .into_iter()
                     .map(|event| event.sequence)
                     .collect();
+                settled += page
+                    .iter()
+                    .filter(|event| event.sequence <= through && !ledger::is_open(event))
+                    .count();
                 for event in page
                     .iter()
                     .filter(|event| event.sequence <= through && ledger::is_open(event))
@@ -420,7 +440,12 @@ impl KernelRuntimeState {
                 }));
                 skipped.sort_by_key(|skip| skip["sequence"].as_u64());
             }
-            return Ok(serde_json::json!({"acknowledged": acknowledged, "skipped": skipped}));
+            let mut result = serde_json::json!({"acknowledged": acknowledged, "skipped": skipped});
+            if acknowledged.is_empty() {
+                result["reason"] =
+                    nothing_acknowledged(through, settled, &skipped, work.is_some()).into();
+            }
+            return Ok(result);
         }
         let seq = args["sequence"]
             .as_u64()
@@ -455,4 +480,30 @@ impl KernelRuntimeState {
             })?;
         Ok(serde_json::json!({"acknowledged": seq}))
     }
+}
+
+/// Why an ack through `through` acknowledged nothing, and what to do next.
+fn nothing_acknowledged(
+    through: u64,
+    settled: usize,
+    skipped: &[serde_json::Value],
+    in_sudo_work: bool,
+) -> String {
+    if !skipped.is_empty() {
+        return format!("Every open event at or below {through} was skipped; each skipped entry names why. Handle those, then acknowledge again.");
+    }
+    if settled > 0 {
+        let (events, are) = if settled == 1 {
+            ("event", "is")
+        } else {
+            ("events", "are")
+        };
+        return format!("The {settled} {events} at or below {through} {are} already settled (acknowledged, handled, expired or failed); nothing is left to acknowledge.");
+    }
+    let inbox = if in_sudo_work {
+        "This sudo work's inbox"
+    } else {
+        "This inbox"
+    };
+    format!("{inbox} has no event at or below {through}. Read chariox.events.inbox for the sequences to acknowledge.")
 }

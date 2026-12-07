@@ -4,6 +4,7 @@
 //! same name. The signed declarations still decide what may run.
 
 use super::*;
+use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::app_view_runtime::ViewCaller;
 
 /// The backend lists the actions it registers, in the shape of the signed declarations.
@@ -22,15 +23,64 @@ const FEED_MAX_BYTES: usize = 1024 * 1024;
 /// How often a waiting reader asks the backend again.
 const FEED_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn serves_view(catalog: &chariox_app_runtime::app_catalog::AppCatalog) -> bool {
+pub(super) fn serves_view(catalog: &chariox_app_runtime::app_catalog::AppCatalog) -> bool {
     [ACTIONS_TOOL, STATE_TOOL]
         .iter()
         .all(|reserved| catalog.tools().any(|tool| tool.local_name == *reserved))
 }
 
 impl KernelRuntimeState {
+    /// Applies Desktop App Vault model-observation masking to a model-bound observation or error.
+    pub(super) fn mask_desktop_vault_answer(
+        &self,
+        context: &ViewContext,
+        answer: Result<Value, ViewError>,
+    ) -> Result<Value, ViewError> {
+        let vault = self.app_control().client_view_vault();
+        match answer {
+            Ok(mut value) => {
+                match &context.user_view {
+                    Some(BoundUserView { owner, view_id, .. }) => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_json_for_model(&scope, &mut value);
+                    }
+                    None => {
+                        vault.mask_json_for_installation(
+                            &context.binding.owner,
+                            &context.binding.installation,
+                            &mut value,
+                        );
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let message = match &context.user_view {
+                    Some(BoundUserView { owner, view_id, .. }) => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_vault_values_for_model(&scope, &error.message)
+                    }
+                    None => vault.mask_text_for_installation(
+                        &context.binding.owner,
+                        &context.binding.installation,
+                        &error.message,
+                    ),
+                };
+                Err(ViewError { message, ..error })
+            }
+        }
+    }
+
     /// The backend-served view of an App the agent holds, named by its installation id. `None`
-    /// when the App is not installed or its backend serves no view: the page path answers then.
+    /// when the App is not installed or its backend serves no view.
     pub(super) async fn backend_view(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -64,9 +114,8 @@ impl KernelRuntimeState {
         Ok(Some(ViewContext {
             agent_id: agent.id().to_owned(),
             session: agent.session_id().to_owned(),
-            queue_session: agent.session_id().to_owned(),
-            target: installation.to_owned(),
-            host: ViewHost::Backend { changes },
+            changes,
+            user_view: None,
             binding: AppViewBinding {
                 owner: agent.owner_user_id().to_owned(),
                 installation: installation.to_owned(),
@@ -80,13 +129,10 @@ impl KernelRuntimeState {
         }))
     }
 
-    /// What the page would have answered, answered by the backend.
     pub(super) async fn backend_view_call(
         &self,
         context: &ViewContext,
-        kind: ViewAgentCallKind,
-        invoke: Option<(&str, Value)>,
-        changes: Option<(u64, u64)>,
+        call: BackendCall<'_>,
     ) -> Result<Value, ViewError> {
         let agent = self
             .owned
@@ -95,7 +141,31 @@ impl KernelRuntimeState {
             .map_err(|_| app_view_authority::not_granted())?;
         let (state, agent) = (self, &agent);
         let run = |tool: String, input: Value, approved: bool| async move {
-            let mut call = state.app_control().views().detached_call();
+            #[cfg(test)]
+            if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved) {
+                return answer;
+            }
+            let mut call = match &context.user_view {
+                Some(BoundUserView { owner, view_id, .. }) => {
+                    let tracked = state
+                        .app_control()
+                        .views()
+                        .track_call(view_id, view_id, None);
+                    // A Close or lease lapse between lookup and tracking wins immediately.
+                    if state
+                        .app_control()
+                        .user_views()
+                        .get(owner, view_id)
+                        .is_none()
+                    {
+                        state.app_control().views().forget_session(view_id);
+                        state.app_control().views().keep_pumping(view_id);
+                        return Err(failure("unknown_view", "The App view closed; reopen it"));
+                    }
+                    tracked
+                }
+                None => state.app_control().views().detached_call(),
+            };
             let caller = if approved {
                 ViewCaller::ApprovedAgent(agent)
             } else {
@@ -106,27 +176,19 @@ impl KernelRuntimeState {
                 () = context.authority.cancelled() => Err(app_view_authority::not_granted()),
             }
         };
-        match (kind, invoke) {
-            (ViewAgentCallKind::Registrations, _) => {
-                run(ACTIONS_TOOL.to_owned(), json!({}), false).await
-            }
-            (ViewAgentCallKind::State, _) => run(STATE_TOOL.to_owned(), json!({}), false).await,
-            (ViewAgentCallKind::Invoke, Some((action, input))) => {
+        let result = match call {
+            BackendCall::Registrations => run(ACTIONS_TOOL.to_owned(), json!({}), false).await,
+            BackendCall::State => run(STATE_TOOL.to_owned(), json!({}), false).await,
+            BackendCall::Invoke(action, input) => {
                 #[cfg(test)]
                 if let Some(answer) =
                     test_backend::answer(&context.session, action, &input, context.approved)
                 {
-                    return Ok(answer);
+                    return answer;
                 }
                 run(action.to_owned(), input, context.approved).await
             }
-            (ViewAgentCallKind::Invoke, None) => Err(failure(
-                "invalid_arguments",
-                "an action call names its action",
-            )),
-            // A backend-served view has no page to preview in: its own tool, the one the signed
-            // action names as its confirmation view, answers with the preview rows.
-            (ViewAgentCallKind::PrepareConfirmation, Some((action, input))) => {
+            BackendCall::PrepareConfirmation(action, input) => {
                 let preview_tool = context
                     .declared
                     .iter()
@@ -140,18 +202,13 @@ impl KernelRuntimeState {
                     })?;
                 run(preview_tool, input, false).await
             }
-            (ViewAgentCallKind::PrepareConfirmation, None) => {
-                Err(failure("invalid_arguments", "a preview names its action"))
-            }
-            (ViewAgentCallKind::ClearConfirmation, _) => Ok(Value::Null),
-            (ViewAgentCallKind::Changes, _) => {
-                let ViewHost::Backend { changes: true } = context.host else {
+            BackendCall::Changes(since, wait_ms) => {
+                if !context.changes {
                     return Err(failure(
                         "changes_unavailable",
                         "This App's backend keeps no change feed; read its state again with chariox.app_view_state",
                     ));
-                };
-                let (since, wait_ms) = changes.unwrap_or_default();
+                }
                 changes_after(since, wait_ms, |since| async move {
                     checked_feed(
                         run(CHANGES_TOOL.to_owned(), json!({ "since": since }), false).await?,
@@ -159,18 +216,20 @@ impl KernelRuntimeState {
                 })
                 .await
             }
-        }
+        };
+        self.mask_desktop_vault_answer(context, result)
     }
 }
 
 /// What a rig's backend answers to a tool call: the rig runs no App backend.
 #[cfg(test)]
 pub(super) mod test_backend {
+    use super::ViewError;
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
 
-    type Calls = HashMap<(String, String), (Value, Vec<(Value, bool)>)>;
+    type Calls = HashMap<(String, String), (Result<Value, ViewError>, Vec<(Value, bool)>)>;
     static CALLS: LazyLock<Mutex<Calls>> = LazyLock::new(Default::default);
 
     /// The session's backend answers `tool` with `answer` from now on.
@@ -178,7 +237,21 @@ pub(super) mod test_backend {
         CALLS
             .lock()
             .unwrap()
-            .insert((session.into(), tool.into()), (answer, Vec::new()));
+            .insert((session.into(), tool.into()), (Ok(answer), Vec::new()));
+    }
+
+    /// The session's backend fails `tool` with `(code, message)` from now on.
+    pub(crate) fn serve_error(session: &str, tool: &str, code: &str, message: &str) {
+        CALLS.lock().unwrap().insert(
+            (session.into(), tool.into()),
+            (
+                Err(ViewError {
+                    code: code.into(),
+                    message: message.into(),
+                }),
+                Vec::new(),
+            ),
+        );
     }
 
     /// The inputs the session's backend was asked `tool` with.
@@ -211,7 +284,7 @@ pub(super) mod test_backend {
         tool: &str,
         input: &Value,
         approved: bool,
-    ) -> Option<Value> {
+    ) -> Option<Result<Value, ViewError>> {
         let mut calls = CALLS.lock().unwrap();
         let (answer, inputs) = calls.get_mut(&(session.into(), tool.into()))?;
         inputs.push((input.clone(), approved));

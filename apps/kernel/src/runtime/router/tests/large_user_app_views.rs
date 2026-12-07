@@ -1,10 +1,9 @@
-//! A view larger than one relay reply opens, whichever host shows it: the reply never carries the
+//! A view larger than one relay reply opens cleanly: the reply never carries the
 //! view's files, so a client far away on the relay gets its answer however big the view is.
 use super::*;
 use crate::{local::*, transport::relay_client::MAX_REPLY_BYTES};
 use chariox_app_package::{verify, VerificationPolicy};
 use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
-use std::os::unix::fs::PermissionsExt;
 
 const VIEW_BYTES: usize = 3 * 1024 * 1024 / 2;
 
@@ -34,7 +33,7 @@ fn relayed_bytes(response: &LocalDaemonResponse) -> usize {
 }
 
 #[test]
-fn a_view_over_one_relay_reply_opens_on_every_host_and_the_kernel_browser_still_gets_its_files() {
+fn a_view_over_one_relay_reply_opens_without_carrying_files_in_the_reply() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
@@ -93,53 +92,7 @@ async fn large_view_drill() {
         .unwrap();
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
 
-    // The kernel browser host: a controller that records what it is asked to open.
-    let seen = scratch.0.join("controller-open.json");
-    let controller = scratch.0.join("controller.sh");
-    // awk, not a shell `read`: a shell reads a pipe one byte at a time, too slowly for a request that holds the whole view.
-    std::fs::write(
-        &controller,
-        format!(
-            r#"#!/bin/sh
-exec awk '
-BEGIN {{ "echo $PPID" | getline pid }}
-{{
-  id = $0; sub(/^[^:]*:/, "", id); sub(/,.*/, "", id)
-  if (index($0, "\"method\":\"health\"")) {{
-    printf "{{\"id\":%s,\"ok\":true,\"result\":{{\"state\":\"ready\",\"process_id\":%s,\"diagnostic_code\":null}}}}\n", id, pid
-  }} else if (index($0, "\"method\":\"browser.app.open\"")) {{
-    print $0 > "{}"; close("{}")
-    label = $0; sub(/.*\"origin_label\":\"/, "", label); sub(/\".*/, "", label)
-    printf "{{\"id\":%s,\"ok\":true,\"result\":{{\"target_id\":\"large-target\",\"origin\":\"https://app.%s.invalid\",\"tab_id\":\"host-tab-large\",\"generation\":1}}}}\n", id, label
-  }} else if (index($0, "\"method\":\"browser.app.calls\"")) {{
-    printf "{{\"id\":%s,\"ok\":true,\"result\":{{\"calls\":[]}}}}\n", id
-  }} else {{
-    printf "{{\"id\":%s,\"ok\":true,\"result\":{{}}}}\n", id
-  }}
-  fflush()
-}}'
-"#,
-            seen.display(), seen.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let host = router.runtime_state.kernel_browser_host_for_test();
-    host.install_fixture_backend("alice", &controller, &scratch.0);
-    host.protected_request(
-        "alice",
-        None,
-        "host.browser",
-        serde_json::json!({"op":"start"}),
-        serde_json::json!({"values":[],"targets":[],"unknown":false}),
-    )
-    .unwrap();
-
-    for host in [
-        None,
-        Some(UserAppViewHost::ClientNative),
-        Some(UserAppViewHost::KernelBrowser),
-    ] {
+    for host in [None, Some(UserAppViewHost::ClientNative)] {
         let opened = request(&router, open(host)).await;
         let size = relayed_bytes(&opened);
         assert!(
@@ -174,12 +127,4 @@ BEGIN {{ "echo $PPID" | getline pid }}
         )
         .await;
     }
-
-    // The files went where they are shown: to the kernel browser, in the kernel.
-    let asked = std::fs::read_to_string(&seen).unwrap();
-    assert!(
-        asked.len() > VIEW_BYTES,
-        "the kernel browser was handed the view's files"
-    );
-    assert!(asked.contains("data-2.bin"));
 }

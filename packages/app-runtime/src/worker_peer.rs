@@ -37,6 +37,9 @@ pub enum PeerError {
     Invalid,
     #[error("app_peer_deadline")]
     Deadline,
+    /// The call's dispatch deadline passed while queued before it was sent to the worker.
+    #[error("app_peer_dispatch_expired")]
+    DispatchExpired,
     #[error("app_peer_protocol")]
     Protocol,
     #[error("app_peer_io")]
@@ -247,6 +250,8 @@ impl Drop for Control {
 struct Call {
     message: Message,
     deadline: Instant,
+    timeout: Duration,
+    dispatch_deadline: Option<Instant>,
     reply: oneshot::Sender<Result<Message>>,
     permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -313,15 +318,13 @@ impl WorkerPeer {
             })
             .map_err(|_| PeerError::Closed)?;
         let deadline = Instant::now() + timeout;
-        let deadline_ms = wall_ms()?
-            .checked_add(timeout.as_millis() as u64)
-            .filter(|value| *value <= 9_007_199_254_740_991)
-            .ok_or(PeerError::Invalid)?;
+        let deadline_ms = deadline_ms_from_now(timeout)?;
         Ok(RequestSlot::new(
             self.clone(),
             format!("host-{}", sequence + 1),
             deadline_ms,
             deadline,
+            timeout,
             permit,
         ))
     }
@@ -349,6 +352,13 @@ fn wall_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .filter(|value| *value <= 9_007_199_254_740_991)
+        .ok_or(PeerError::Invalid)
+}
+
+pub(super) fn deadline_ms_from_now(timeout: Duration) -> Result<u64> {
+    wall_ms()?
+        .checked_add(timeout.as_millis() as u64)
         .filter(|value| *value <= 9_007_199_254_740_991)
         .ok_or(PeerError::Invalid)
 }

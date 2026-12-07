@@ -63,8 +63,8 @@ test("row 524 a node's wait reason and age sit at the right edge, a long one lea
     waiting("rest", 5, undefined, "idle"),
   ] }
   const rows = subAgentsCardRows(visibleSubAgentRows(subAgentRows(t, now), new Set()), 0, new Set(), 80)
-  assert.deepEqual(rows.map(row => row.text.slice(row.text.search(/ (waiting|stalled|idle)/) + 1)), [
-    "waiting: cargo test (12 min)", "waiting: sub-agent builder (5 min)", "waiting: your answer on 'Value for the Vault' (2 min)",
+  assert.deepEqual(rows.map(row => row.text.slice(row.text.search(/ (waiting|stalled|idle)/i) + 1)), [
+    "Waiting on: cargo test (12 min)", "Waiting on: sub-agent builder (5 min)", "Waiting on: your answer on 'Value for the Vault' (2 min)",
     "stalled: no provider activity for 1 h 30 min", "idle",
   ])
   assert.ok(rows.every(row => row.text.length === 80))

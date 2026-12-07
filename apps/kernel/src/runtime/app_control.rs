@@ -75,12 +75,17 @@ pub(crate) struct AppControlService {
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
+    client_view_vault: super::client_app_view_vault::ClientAppViewVaultRegistry,
+    #[cfg(test)]
+    vault_config: crate::config::UserCredentialVaultConfig,
     validation_pump: super::app_wake_pump::AppWakePump,
     /// Shown prompts: operation → (owner, the session showing it once known).
     validation_prompts:
         Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Option<String>)>>>,
     publishers: super::app_publisher_control::AppPublisherControl,
     approved_operations: super::app_approved_operations::ApprovedOperations,
+    confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
+    oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -124,18 +129,33 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let views = super::app_views::AppViews::default();
+        let user_views = super::user_app_views::UserAppViews::default();
+        let client_view_vault = super::client_app_view_vault::ClientAppViewVaultRegistry::new();
+        let handoff_notifier = {
+            let user_views = user_views.clone();
+            Arc::new(move |owner: &str| user_views.record_change(owner))
+        };
+        let client_views = super::client_app_views::ClientAppViews::open_durable_with_notifier(
+            &store.path().with_extension("client-app-view-handoff.db"),
+            Some(handoff_notifier),
+        )
+        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone());
+        let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
+        let oauth_flows = super::app_oauth::AppOAuthFlowRegistry::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let lifecycle = super::app_lifecycle::AppLifecycleService::new(
             store.clone(),
             admission.clone(),
-            AppWorkerPublisher::new(workers.clone(), event_pump.clone()),
+            AppWorkerPublisher::new(workers.clone(), event_pump.clone())
+                .with_handoff(client_views.handoff_handle()),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
             uploads.clone(),
-            vault_config,
+            vault_config.clone(),
             kernel_id,
         );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -144,6 +164,7 @@ impl AppControlService {
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
+            client_views.handoff_handle(),
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -166,13 +187,18 @@ impl AppControlService {
             event_pump,
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
-            views: Default::default(),
-            user_views: Default::default(),
-            client_views: Default::default(),
+            views,
+            user_views,
+            client_views,
+            client_view_vault,
+            #[cfg(test)]
+            vault_config,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,
             approved_operations: Default::default(),
+            confirmation_inputs,
+            oauth_flows,
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -202,6 +228,20 @@ impl AppControlService {
         &self.lifecycle
     }
 
+    #[cfg(all(
+        test,
+        any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+    ))]
+    pub(crate) fn fixture_node_runtime(
+        &self,
+        worker: std::path::PathBuf,
+        node: std::path::PathBuf,
+    ) {
+        self.preparation
+            .fixture_node_runtime(worker.clone(), node.clone());
+        self.lifecycle.fixture_node_runtime(worker, node);
+    }
+
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub(crate) fn installs(&self) -> &super::app_install_control::AppInstallControl {
         &self.installs
@@ -229,6 +269,14 @@ impl AppControlService {
         &self.event_pump
     }
 
+    pub(crate) fn confirmation_inputs(&self) -> &super::app_tcp::fence::AppConfirmationInputStore {
+        &self.confirmation_inputs
+    }
+
+    pub(crate) fn oauth_flows(&self) -> &super::app_oauth::AppOAuthFlowRegistry {
+        &self.oauth_flows
+    }
+
     /// Shared across runtime clones: only one wake scheduler may run.
     pub(crate) fn reserve_wake_scheduler(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.wake_scheduler.clone().try_acquire_owned().ok()
@@ -238,27 +286,85 @@ impl AppControlService {
         &self.wake_pump
     }
 
+    pub(crate) fn client_view_vault(
+        &self,
+    ) -> &super::client_app_view_vault::ClientAppViewVaultRegistry {
+        &self.client_view_vault
+    }
+
+    #[cfg(test)]
     pub(crate) async fn client_view_request(
         &self,
         owner: &str,
         request: crate::local::ClientAppViewRequest,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
+        self.client_view_request_with_vault_config(owner, request, &self.vault_config)
+            .await
+    }
+
+    pub(crate) async fn client_view_request_with_vault_config(
+        &self,
+        owner: &str,
+        request: crate::local::ClientAppViewRequest,
+        vault_config: &crate::config::UserCredentialVaultConfig,
+    ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
+        if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
+            // Keep held Open alive across the actual handoff and replacement
+            // lifetime (prepare callback, old-worker drain, preparation/admission
+            // queuing, and commit) with no App permit held while awaiting; caller
+            // request cancellation drops the waiter cleanly.
+            loop {
+                let permit = self.try_admit()?;
+                let (views, store, owner_owned, inst_owned) = (
+                    self.client_views.clone(),
+                    self.store.clone(),
+                    owner.to_owned(),
+                    installation_id.clone(),
+                );
+                let step = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    views.open_or_held(&store, &owner_owned, &inst_owned)
+                })
+                .await
+                .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)??;
+                match step {
+                    Ok(response) => return Ok(response),
+                    Err(waiter) => {
+                        // Blocking permit is already released before awaiting the handoff barrier.
+                        waiter
+                            .wait()
+                            .await
+                            .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?;
+                    }
+                }
+            }
+        }
         let permit = self.try_admit()?;
-        let (views, store, owner) = (
+        let (views, store, vault_config, owner) = (
             self.client_views.clone(),
             self.store.clone(),
+            vault_config.clone(),
             owner.to_owned(),
         );
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            views.handle(&store, &owner, request)
+            views.handle(&store, &vault_config, &owner, request)
         })
         .await
         .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn client_views(&self) -> &super::client_app_views::ClientAppViews {
+        &self.client_views
+    }
+
     pub(crate) fn user_views(&self) -> &super::user_app_views::UserAppViews {
         &self.user_views
+    }
+
+    pub(crate) fn handoff_handle(&self) -> super::client_app_views::HandoffSlotHandle {
+        self.client_views.handoff_handle()
     }
 
     pub(crate) fn views(&self) -> &super::app_views::AppViews {

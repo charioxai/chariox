@@ -593,20 +593,10 @@ refresh_slice_support_files() {
     || fail "failed to refresh required slice support overlay: Browser Controller dialogs"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-compatibility.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller compatibility"
-  run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-apps.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-apps.mjs" \
-    || fail "failed to refresh required slice support overlay: Browser Controller App views"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-capture.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-capture.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller Vault capture"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-bar.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller browser bar"
-  run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-restore.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-restore.mjs" \
-    || fail "failed to refresh required slice support overlay: safe App session restore"
-  run_with_timeout 30 docker exec -u root "$SLICE_NAME" chmod 0644 /opt/chariox-slice/browser-app-restore.mjs \
-    || fail "failed to set permissions on safe App session restore overlay"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-drafts.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-drafts.mjs" "Browser Controller App drafts"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-input-callers.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-input-callers.mjs" "Browser Controller App input callers"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-view-actions.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-view-actions.mjs" "Browser Controller App view actions"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-confirmation-views.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-confirmation-views.mjs" "Browser Controller App confirmation views"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-events.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller events"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-files.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-files.mjs" \
@@ -664,7 +654,6 @@ refresh_slice_support_files() {
     /opt/chariox-slice/browser-controller-cookie-fence.mjs \
     /opt/chariox-slice/browser-controller-dialogs.mjs \
     /opt/chariox-slice/browser-controller-compatibility.mjs \
-    /opt/chariox-slice/browser-controller-apps.mjs \
     /opt/chariox-slice/browser-controller-capture.mjs \
     /opt/chariox-slice/browser-controller-bar.mjs \
     /opt/chariox-slice/browser-controller-events.mjs \
@@ -1359,6 +1348,34 @@ ensure_protected_runtime_barrier() {
   fi
 }
 
+# The slice kernel starts provider processes only inside a cgroup of its own
+# (runtime::containment), which needs the container's cgroup namespace writable
+# by `slice`. Docker mounts it read-only, and every container start mounts it
+# again. A one-shot sidecar in the slice's PID namespace is the only process
+# ever given CAP_SYS_ADMIN (with SYS_CHROOT and CHOWN for nsenter and chown,
+# and SYS_PTRACE to open the namespaces of the slice's first process, which
+# runs as `slice`): it enters the slice's mount and cgroup namespaces, mounts
+# the slice's own cgroup there read-write, hands its root to `slice`, and exits.
+# Rootless Docker binds the host's cgroup mount in read-only for good, so it
+# cannot be remounted; the fresh mount goes on a small tmpfs over it, as the
+# same mount cannot sit twice on one mount point. The slice container, its
+# kernel and providers never hold a capability, and no host cgroup is mounted
+# into the slice.
+delegate_slice_cgroup() {
+  local slice_uid
+  slice_uid="$(run_with_timeout 20 docker exec -u slice "$SLICE_NAME" id -u)" \
+    || fail "could not read the slice user's id; stop then start this slice"
+  [[ "$slice_uid" =~ ^[1-9][0-9]*$ ]] || fail "unexpected slice user id: $slice_uid"
+  run_with_timeout 60 docker run --rm "${DRILL_LABELS[@]}" \
+    --pid "container:$SLICE_NAME" --network none --user root \
+    --cap-drop ALL --cap-add SYS_ADMIN --cap-add SYS_CHROOT --cap-add CHOWN --cap-add SYS_PTRACE \
+    --security-opt apparmor=unconfined --security-opt no-new-privileges \
+    --entrypoint nsenter "$SLICE_IMAGE" \
+    --target 1 --mount --cgroup -- \
+    sh -ec 'mount -t tmpfs -o size=4k,mode=0755 none /sys/fs/cgroup && mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup && cd /sys/fs/cgroup && chown "$0" . cgroup.procs cgroup.threads cgroup.subtree_control' "$slice_uid" \
+    || fail "could not give the slice kernel a cgroup of its own; stop then start this slice"
+}
+
 start_slice_services() {
   if [[ "${CHARIOX_SLICE_OWNED_WORKSPACE:-0}" == "1" ]]; then
     run_with_timeout 30 docker exec -u root "$SLICE_NAME" chown 1001:1001 /workspace \
@@ -1374,6 +1391,7 @@ start_slice_services() {
   fi
   if [[ "$SLICE_START_RUNTIME" == "1" ]]; then
     require_slice_free_space "runtime" /home/slice /tmp
+    delegate_slice_cgroup
     run_required_phase runtime exec_slice /opt/chariox-slice/start-runtime.sh
   fi
   if [[ "$SLICE_START_PROVIDER_SERVERS" == "1" ]]; then
@@ -2031,6 +2049,7 @@ main() {
       if [[ -n "${CHARIOX_SLICE_PRIVATE_HOST_ROOT:-}" ]]; then
         node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-first-boot.mjs"
       fi
+      delegate_slice_cgroup
       exec_slice /opt/chariox-slice/start-runtime.sh
       ;;
     start-providers)

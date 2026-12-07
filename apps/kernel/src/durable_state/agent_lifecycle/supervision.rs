@@ -42,13 +42,76 @@ fn close_outlived(
         }
     }
     if !told_elsewhere {
-        let mut told =
-            super::transitions::source_end(t, source, occurrence, success, public_answer, false);
+        let mut told = super::transitions::source_end(
+            t,
+            source,
+            occurrence,
+            success,
+            public_answer,
+            super::transitions::EndHeardBy::Waiter,
+        );
         told.payload["after_turn"] = true.into();
         event(tx, told)?;
     }
     t.revision += 1;
     save(tx, t)
+}
+
+/// Ends the open delegate obligations of `t` that `release` picks, and the registrations that
+/// follow them: the delegate is gone or no longer this task's. A task parked on one of them wakes
+/// to see it ended.
+fn release_delegates(
+    tx: &Transaction<'_>,
+    room: &str,
+    mut t: AgentTaskExecution,
+    source: &str,
+    occurrence_kind: &str,
+    release: impl Fn(&AgentObligation) -> bool,
+) -> Result<(), DaemonError> {
+    let mut released = Vec::new();
+    for o in &mut t.obligations {
+        if o.kind == "delegate" && o.status == "open" && release(o) {
+            o.status = "cancelled".into();
+            o.dispatch_state = "cancelled".into();
+            released.push(o.id.clone());
+        }
+    }
+    if released.is_empty() {
+        return Ok(());
+    }
+    for mut reg in registrations(tx, &t.task_id)? {
+        if reg.live
+            && reg
+                .obligation_id
+                .as_ref()
+                .is_some_and(|id| released.contains(id))
+        {
+            reg.live = false;
+            tx.execute(
+                "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                params![reg.id, encode(&reg)?],
+            )
+            .map_err(sql)?;
+            if t.wait
+                .as_ref()
+                .is_some_and(|w| w.registration_ids.contains(&reg.id))
+            {
+                event(
+                    tx,
+                    occurrence(
+                        room,
+                        &t.agent_id,
+                        source,
+                        &format!("{occurrence_kind}-{}-{}", reg.id, t.revision),
+                        "source_lost",
+                        serde_json::json!({"task_id":t.task_id,"registration_id":reg.id}),
+                    ),
+                )?;
+            }
+        }
+    }
+    t.revision += 1;
+    save(tx, &t)
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
@@ -92,64 +155,121 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     }
                 }
             }
-            for mut t in source_tasks(tx, &room, &source)? {
-                let mut released = Vec::new();
-                for o in &mut t.obligations {
-                    if o.kind == "delegate"
-                        && o.status == "open"
-                        && o.completion_task_id.is_none()
+            for t in source_tasks(tx, &room, &source)? {
+                release_delegates(tx, &room, t, &source, "spawn-released", |o| {
+                    o.completion_task_id.is_none()
                         && o.resource_id.as_deref() == Some(source.as_str())
-                    {
-                        o.status = "cancelled".into();
-                        o.dispatch_state = "cancelled".into();
-                        released.push(o.id.clone());
-                    }
-                }
-                if released.is_empty() {
-                    continue;
-                }
-                for mut reg in registrations(tx, &t.task_id)? {
-                    if reg.live
-                        && reg
-                            .obligation_id
-                            .as_ref()
-                            .is_some_and(|id| released.contains(id))
-                    {
-                        reg.live = false;
-                        tx.execute(
-                            "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
-                            params![reg.id, encode(&reg)?],
-                        )
-                        .map_err(sql)?;
-                        // A task parked on the registration wakes to see it ended.
-                        if t.wait
-                            .as_ref()
-                            .is_some_and(|w| w.registration_ids.contains(&reg.id))
-                        {
-                            event(
-                                tx,
-                                occurrence(
-                                    &room,
-                                    &t.agent_id,
-                                    &source,
-                                    &format!("spawn-released-{}-{}", reg.id, t.revision),
-                                    "source_lost",
-                                    serde_json::json!({"task_id":t.task_id,"registration_id":reg.id}),
-                                ),
-                            )?;
-                        }
-                    }
-                }
-                t.revision += 1;
-                save(tx, &t)?;
+                })?;
             }
             Ok(Outcome::Saved)
         }
-        Operation::WorkerResultReturned { room, parent, task } => {
+        Operation::ReleaseMovedDelegate { parent, delegate } => {
             tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
-                 VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room, format!("worker-result-returned:{task}"), parent],
+                "INSERT INTO agent_moved_delegates(delegate_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                params![delegate],
+            )
+            .map_err(sql)?;
+            for t in obligated_agent_tasks(tx, &parent)? {
+                let room = t.room_id.clone();
+                release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
+                    o.resource_id.as_deref() == Some(delegate.as_str())
+                })?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::SpawnReceipt {
+            parent,
+            delegate,
+            obligation,
+        } => {
+            super::transitions::apply(
+                tx,
+                Operation::DispatchReceipt {
+                    id: obligation.clone(),
+                    accepted: true,
+                    resource: Some(delegate.clone()),
+                },
+            )?;
+            let moved: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_moved_delegates WHERE delegate_id=?1)",
+                    params![delegate],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if moved {
+                for t in obligated_agent_tasks(tx, &parent)? {
+                    let room = t.room_id.clone();
+                    release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
+                        o.id == obligation
+                    })?;
+                }
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::WorkerResultsReturned {
+            room,
+            parent,
+            returned,
+            handled,
+            now,
+        } => {
+            for sequence in handled {
+                super::delivery::apply(
+                    tx,
+                    Operation::Ack {
+                        room: room.clone(),
+                        agent: parent.clone(),
+                        sequence,
+                        handled: true,
+                        reader: None,
+                        now,
+                    },
+                )?;
+            }
+            for ReturnedWorkerTask { task, task_room } in returned {
+                tx.execute(
+                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
+                     VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                    params![room, format!("worker-result-returned:{task}"), parent],
+                )
+                .map_err(sql)?;
+                tx.execute(
+                    "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                     WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
+                    params![task_room, publication_source(&task)],
+                )
+                .map_err(sql)?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::ClaimTaskPublication {
+            room,
+            task,
+            mut delivery,
+            terminal,
+        } => {
+            if let Some(terminal) = terminal {
+                apply(tx, *terminal)?;
+            }
+            // `success` 0 holds the claim not yet delivered, with what to deliver beside it.
+            crate::secret_redaction::redact_json_secrets(&mut delivery);
+            tx.execute(
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
+                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room, publication_source(&task), encode(&delivery)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
+        Operation::TaskPublished { room, task, event } => {
+            if let Some(e) = event {
+                super::event(tx, e)?;
+            }
+            tx.execute(
+                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
+                params![room, publication_source(&task)],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
@@ -186,7 +306,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 .1
                 .map(|v| decode::<serde_json::Value>(&v))
                 .transpose()?;
-            for mut t in source_tasks(tx, &room, &source)? {
+            let tasks = source_tasks(tx, &room, &source)?;
+            // One receipt per recipient: how an agent hears this end is chosen once for it, before
+            // any of its tasks' follows change below, so all of them write the same receipt. Only
+            // an answer tells a creator from a follower.
+            let mut creators = std::collections::BTreeSet::new();
+            if public_answer.is_some() {
+                let recipients: std::collections::BTreeSet<_> =
+                    tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
+                for (room, agent) in recipients {
+                    if super::created_peers::hears_as_creator(tx, room, agent, &source)? {
+                        creators.insert((room.clone(), agent.clone()));
+                    }
+                }
+            }
+            for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
                 // A finished task is done with its sources, unless it still follows this peer or
                 // ended while this source was running.
@@ -279,12 +413,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         &id,
                         success,
                         &public_answer,
-                        peers_ended && !obligations_changed,
+                        if !peers_ended || obligations_changed {
+                            super::transitions::EndHeardBy::Waiter
+                        } else if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
+                            super::transitions::EndHeardBy::Creator
+                        } else {
+                            super::transitions::EndHeardBy::Follower
+                        },
                     );
                     let told = event(tx, e)?;
-                    // The child's end was already handled through its child_finished, so its
-                    // receipt arrives handled: it settles what it reports as a handled ack does.
-                    if told.state == "handled" && folded_into_handled_child_end(tx, &told)? {
+                    // The child's end was already handled through its child_finished, or the
+                    // run's end told by the agent's notification of it, so its receipt arrives
+                    // handled: it settles what it reports as a handled ack does.
+                    if told.state == "handled"
+                        && (folded_into_handled_child_end(tx, &told)? || run_end_told(tx, &told)?)
+                    {
                         for o in &mut t.obligations {
                             if o.completion_source() == Some(&source)
                                 && matches!(o.status.as_str(), "failed" | "settling")
@@ -297,7 +440,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     save(tx, &t)?;
                 }
             }
-            super::peer_follows::turn_ended(tx, &room, &source, &id, success, now)?;
+            super::peer_follows::turn_ended(
+                tx,
+                &room,
+                &source,
+                &id,
+                success,
+                public_answer.as_ref(),
+                now,
+            )?;
             replies::forward_to_sender_room(
                 tx,
                 &room,
@@ -342,7 +493,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             continue;
                         }
                     };
-                    if super::settled_waits::finish(tx, &mut t, now)? {
+                    if super::settled_waits::finish(tx, &mut t, now, None)? {
                         t.revision += 1;
                         save(tx, &t)?;
                         changed.push(t);
@@ -1163,7 +1314,7 @@ fn settle_refused_wake(
                 released = true;
             }
         }
-        let finished = super::settled_waits::finish(tx, &mut task, now)?;
+        let finished = super::settled_waits::finish(tx, &mut task, now, None)?;
         if finished {
             task.state = ExecutionState::Cancelled;
             task.reason = reason.to_owned();

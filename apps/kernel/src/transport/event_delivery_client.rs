@@ -32,6 +32,41 @@ impl EventDeliveryClientConfig {
     }
 }
 
+/// Rate-limits repeated identical unacknowledged-delivery warnings (e.g. inbox backpressure
+/// retries) so sustained saturation stays visible without flooding daemon logs.
+struct UnackedWarningLimiter {
+    interval: Duration,
+    last_error: Option<String>,
+    last_emitted_at: Option<Instant>,
+    suppressed: u64,
+}
+
+impl UnackedWarningLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_error: None,
+            last_emitted_at: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, error: &str, now: Instant) -> Option<u64> {
+        let same_error = self.last_error.as_deref() == Some(error);
+        let within_interval = self
+            .last_emitted_at
+            .is_some_and(|at| now.saturating_duration_since(at) < self.interval);
+        if same_error && within_interval {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        let suppressed = std::mem::take(&mut self.suppressed);
+        self.last_error = Some(error.to_owned());
+        self.last_emitted_at = Some(now);
+        Some(suppressed)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct EventDeliveryConnectionHealth {
     connected: bool,
@@ -251,6 +286,7 @@ async fn connect_once(
     let (delivery_result_tx, mut delivery_result_rx) =
         mpsc::unbounded_channel::<(String, Duration, Result<(), String>)>();
     let mut pending_delivery_ids = std::collections::BTreeSet::new();
+    let mut unacked_warning_limiter = UnackedWarningLimiter::new(Duration::from_secs(30));
     loop {
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
@@ -378,15 +414,22 @@ async fn connect_once(
                         }).await?;
                     }
                     Err(error) => {
-                        crate::logging::warn_with_fields(
-                            "daemon.event_delivery",
-                            "AEDS delivery was not acknowledged",
-                            serde_json::json!({
-                                "delivery_id": delivery_id,
-                                "error": error,
-                                "acceptance_ms": elapsed.as_millis(),
-                            }),
-                        );
+                        if let Some(suppressed) =
+                            unacked_warning_limiter.record(&error, Instant::now())
+                        {
+                            crate::logging::warn_with_fields(
+                                "daemon.event_delivery",
+                                "AEDS delivery was not acknowledged",
+                                serde_json::json!({
+                                    "delivery_id": delivery_id,
+                                    "error": error,
+                                    "acceptance_ms": elapsed.as_millis(),
+                                    "suppressed_similar_warnings": suppressed,
+                                }),
+                            );
+                        }
+                        #[cfg(test)]
+                        notify_test_rejected_delivery(&delivery_id);
                     }
                 }
             }
@@ -647,6 +690,21 @@ where
     sink.send(Message::Text(encoded.into()))
         .await
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+static TEST_REJECTED_DELIVERY_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<String>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn notify_test_rejected_delivery(delivery_id: &str) {
+    if let Some(tx) = TEST_REJECTED_DELIVERY_TX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = tx.send(delivery_id.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -1412,5 +1470,442 @@ mod tests {
             metaagent_events,
             workspace_coordinator,
         )
+    }
+
+    #[test]
+    fn unacked_warning_limiter_rate_limits_identical_backpressure_and_emits_on_change_or_window() {
+        let mut limiter = UnackedWarningLimiter::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        assert_eq!(limiter.record("inbox full", t0), Some(0));
+        assert_eq!(
+            limiter.record("inbox full", t0 + Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            limiter.record("inbox full", t0 + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            limiter.record("inbox full", t0 + Duration::from_secs(31)),
+            Some(2)
+        );
+        assert_eq!(
+            limiter.record("inbox full", t0 + Duration::from_secs(35)),
+            None
+        );
+        assert_eq!(
+            limiter.record("storage unavailable", t0 + Duration::from_secs(36)),
+            Some(1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connector_withholds_ack_on_full_inbox_stays_connected_acks_after_drain_and_persists_overflow(
+    ) {
+        use crate::durable_state::app_inbox::{AppInboxOperation, AppInboxOutcome};
+        use crate::durable_state::app_state::fixture_inbox_installation;
+        use chariox_app_package::{verify, VerificationPolicy};
+        use chariox_app_runtime::app_inbox::{InboxRoute, InboxSource, MAX_PENDING};
+        use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
+
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        // Retain the TestTempDir Arc across `drop(runtime_state)` so reopening `db_path` reads the real file.
+        let _keep_test_dir = daemon_config.clone();
+        let app =
+            crate::app::DaemonApp::bootstrap(daemon_config.clone()).expect("bootstrap test daemon");
+        let store = app.durable_state_store();
+        let db_path = store.path().to_path_buf();
+        let (bytes, publisher) = fixture_inbox_installation(&store, "local");
+        let package = verify(
+            &bytes,
+            &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+        )
+        .unwrap();
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &package,
+                &bytes,
+                StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let runtime_state = runtime_state_from_app(app);
+        let identity = GatewayIdentity::from_config(&daemon_config);
+        let kernel_id = identity.kernel_id().to_string();
+        let environment_id = "environment-backpressure-test".to_string();
+        let route = InboxRoute {
+            route_id: "gen-route".into(),
+            owner_id: "local".into(),
+            installation_id: "installed".into(),
+            event_name: "received".into(),
+            source_event_type: "dev.chariox.dummy/incoming".into(),
+            source_event_version: 1,
+            active: true,
+            paused: false,
+            app_managed: false,
+            source: Some(InboxSource {
+                generator_id: "dev.chariox.dummy".into(),
+                connection_id: "conn-1".into(),
+                connection_scope: "default".into(),
+                filter_json: "null".into(),
+                payload_schema_json: None,
+                manifest_digest: None,
+            }),
+        };
+        let now_ms = crate::session::unix_epoch_ms();
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: route.clone(),
+                now_ms,
+            })
+            .unwrap();
+        runtime_state
+            .event_connection_registry()
+            .upsert(
+                "local",
+                "00000000000000000000000000000001",
+                chariox_event_protocol::AegsConnectionSummary {
+                    generator_id: "dev.chariox.dummy".into(),
+                    connection_id: "conn-1".into(),
+                    status: chariox_event_protocol::AegsConnectionStatus::Ready,
+                    metadata: serde_json::json!({}),
+                    expires_at_ms: None,
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+        for i in 0..MAX_PENDING {
+            store
+                .app_inbox(AppInboxOperation::Accept {
+                    owner: "local".into(),
+                    installation: "installed".into(),
+                    route_id: "gen-route".into(),
+                    occurrence_id: format!("fill-{i}"),
+                    payload: serde_json::json!({"text": format!("msg-{i}")}),
+                    generation: 1,
+                    now_ms,
+                })
+                .unwrap();
+        }
+        let binding_id = runtime_state
+            .event_delivery_resumes(&kernel_id, &environment_id)
+            .unwrap()
+            .into_iter()
+            .flat_map(|env| env.routes.into_iter())
+            .find(|r| r.binding_id.starts_with("app-route-"))
+            .expect("bound app route")
+            .binding_id;
+
+        let make_envelope = |delivery_id: &str| chariox_event_protocol::EventDeliveryEnvelope {
+            delivery_id: delivery_id.into(),
+            binding_id: binding_id.clone(),
+            event_type: "dev.chariox.dummy/incoming".into(),
+            event_type_version: 1,
+            occurrence_id: "occ-connector-backpressure".into(),
+            occurred_at: "2026-12-03T00:00:00Z".into(),
+            prompt: "held for retry".into(),
+            data: None,
+            artifacts: Vec::new(),
+            metadata: serde_json::Value::Null,
+            reply_context: None,
+            expires_at_ms: u64::MAX,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind AEDS fixture");
+        let address = listener.local_addr().expect("resolve AEDS fixture");
+        let first_rejected = Arc::new(tokio::sync::Notify::new());
+        let retry_while_full = Arc::new(tokio::sync::Notify::new());
+        let second_rejected = Arc::new(tokio::sync::Notify::new());
+        let drained = Arc::new(tokio::sync::Notify::new());
+        let acked_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_first_rejected = first_rejected.clone();
+        let server_retry_full = retry_while_full.clone();
+        let server_second_rejected = second_rejected.clone();
+        let server_drained = drained.clone();
+        let server_acked = acked_ids.clone();
+        let delivery_id = "del-backpressure-same-id";
+        let original_env = make_envelope(delivery_id);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept connector");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade connector");
+            send_challenge(&mut socket).await;
+            socket.next().await.expect("hello").expect("readable hello");
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::HelloAccepted {
+                        protocol_version: EVENT_DELIVERY_PROTOCOL_VERSION,
+                        heartbeat_interval_ms: 150,
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+            // Helper: assert the connector stays connected, sends a Heartbeat, and emits zero Ack while full.
+            async fn assert_heartbeat_without_ack(
+                socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            ) {
+                let mut saw_heartbeat = false;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(2_500);
+                while tokio::time::Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(remaining, socket.next()).await {
+                        Ok(Some(Ok(msg))) => {
+                            let parsed: KernelToAedsMessage =
+                                serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                            match parsed {
+                                KernelToAedsMessage::Ack { delivery_id, .. } => {
+                                    panic!("connector MUST withhold Ack while inbox is full (got Ack for {delivery_id})");
+                                }
+                                KernelToAedsMessage::Heartbeat { .. } => {
+                                    saw_heartbeat = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(Some(Err(err))) => {
+                            panic!("connector socket errored while saturated: {err}")
+                        }
+                        Ok(None) => panic!("connector dropped socket while saturated"),
+                        Err(_) => break,
+                    }
+                }
+                assert!(
+                    saw_heartbeat,
+                    "connector must remain connected and send heartbeats while withholding Ack"
+                );
+            }
+
+            // Attempt 1 while full: connector must withhold Ack and release delivery_id from pending_delivery_ids.
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::Delivery {
+                        delivery: original_env.clone(),
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert_heartbeat_without_ack(&mut socket).await;
+            server_first_rejected.notify_one();
+
+            // Attempt 2 while STILL full using the EXACT SAME delivery_id on the same socket.
+            server_retry_full.notified().await;
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::Delivery {
+                        delivery: original_env.clone(),
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert_heartbeat_without_ack(&mut socket).await;
+            server_second_rejected.notify_one();
+
+            // Attempt 3 after a slot drains: resend the EXACT SAME delivery_id on the SAME socket.
+            server_drained.notified().await;
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::Delivery {
+                        delivery: original_env,
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < ack_deadline {
+                let remaining = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let msg = tokio::time::timeout(remaining, socket.next())
+                    .await
+                    .expect("timed out waiting for Ack after drain")
+                    .expect("socket closed before Ack")
+                    .expect("readable Ack");
+                let parsed: KernelToAedsMessage =
+                    serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if let KernelToAedsMessage::Ack { delivery_id, .. } = parsed {
+                    server_acked.lock().unwrap().push(delivery_id);
+                    break;
+                }
+            }
+            // Confirm no duplicate Ack follows on the wire.
+            let extra_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+            while tokio::time::Instant::now() < extra_deadline {
+                let remaining =
+                    extra_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, socket.next()).await {
+                    Ok(Some(Ok(msg))) => {
+                        let parsed: KernelToAedsMessage =
+                            serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                        if let KernelToAedsMessage::Ack { delivery_id, .. } = parsed {
+                            server_acked.lock().unwrap().push(delivery_id);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        struct RejectedDeliveryHookGuard;
+        impl Drop for RejectedDeliveryHookGuard {
+            fn drop(&mut self) {
+                *TEST_REJECTED_DELIVERY_TX
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let (rejected_tx, mut rejected_rx) = mpsc::unbounded_channel();
+        *TEST_REJECTED_DELIVERY_TX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rejected_tx);
+        let _rejected_hook_guard = RejectedDeliveryHookGuard;
+
+        let config = EventDeliveryClientConfig {
+            url: Some(format!("ws://{address}")),
+            identity,
+            environment_id: environment_id.clone(),
+            generator_management_targets: BTreeMap::new(),
+            config_projection: DaemonConfigProjectionStore::new(daemon_config),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_event_delivery_connector(
+            runtime_state.clone(),
+            config,
+            shutdown_rx,
+        ));
+
+        // Synchronize directly on the connector completing rejection handling and removing
+        // `delivery_id` from `pending_delivery_ids` BEFORE sending each same-ID retry.
+        let rejected_id_1 = tokio::time::timeout(Duration::from_secs(10), rejected_rx.recv())
+            .await
+            .expect("timed out waiting for connector to finish rejection 1")
+            .expect("rejection hook channel closed unexpectedly");
+        assert_eq!(rejected_id_1, delivery_id);
+        tokio::time::timeout(Duration::from_secs(10), first_rejected.notified())
+            .await
+            .expect("mock AEDS server did not finish first saturated check in time");
+        let read_counts = || -> chariox_app_runtime::app_inbox::InboxCounts {
+            let AppInboxOutcome::Routes(routes) = store
+                .app_inbox(AppInboxOperation::Routes {
+                    owner: "local".into(),
+                    installation: "installed".into(),
+                })
+                .unwrap()
+            else {
+                panic!("expected Routes outcome");
+            };
+            routes
+                .into_iter()
+                .find(|(r, _)| r.route_id == "gen-route")
+                .expect("gen-route must exist")
+                .1
+        };
+        let counts_after_first = read_counts();
+        assert_eq!(counts_after_first.overflow_rejected, 1);
+        assert!(
+            acked_ids.lock().unwrap().is_empty(),
+            "zero Acks while inbox is full"
+        );
+
+        retry_while_full.notify_one();
+        let rejected_id_2 = tokio::time::timeout(Duration::from_secs(10), rejected_rx.recv())
+            .await
+            .expect("timed out waiting for connector to finish rejection 2")
+            .expect("rejection hook channel closed unexpectedly");
+        assert_eq!(rejected_id_2, delivery_id);
+        tokio::time::timeout(Duration::from_secs(10), second_rejected.notified())
+            .await
+            .expect("mock AEDS server did not finish second saturated check in time");
+        let counts_before_drain = read_counts();
+        assert_eq!(counts_before_drain.overflow_rejected, 2);
+        assert!(counts_before_drain.last_overflow_at_ms.is_some());
+        assert!(
+            acked_ids.lock().unwrap().is_empty(),
+            "zero Acks while inbox remains full"
+        );
+
+        let AppInboxOutcome::Due(due) = store
+            .app_inbox(AppInboxOperation::Due {
+                now_ms: now_ms + 1,
+                limit: 1,
+            })
+            .unwrap()
+        else {
+            panic!("expected due occurrence to drain");
+        };
+        store
+            .app_inbox(AppInboxOperation::Delivered {
+                sequence: due[0].sequence,
+                generation: 1,
+            })
+            .unwrap();
+        drained.notify_one();
+
+        server.await.expect("mock AEDS server should complete");
+        assert_eq!(
+            acked_ids.lock().unwrap().as_slice(),
+            [delivery_id],
+            "connector must emit exactly one Ack for the exact retried delivery_id after drain"
+        );
+        shutdown_tx.send(true).expect("stop connector");
+        connector.await.expect("join connector");
+
+        // Verify single durable receipt: replaying the same occurrence through the real entry
+        // point deduplicates idempotently (Ok) without increasing pending or overflow_rejected!
+        let replay_env = make_envelope("del-replay-4");
+        let replay = tokio::task::spawn_blocking({
+            let state = runtime_state.clone();
+            let kernel_id = kernel_id.clone();
+            let environment_id = environment_id.clone();
+            move || state.accept_app_event_delivery(replay_env, &kernel_id, &environment_id)
+        })
+        .await
+        .unwrap();
+        assert!(
+            replay.is_ok(),
+            "replaying occ-connector-backpressure must deduplicate idempotently: {replay:?}"
+        );
+
+        // Reopen the durable SQLite database from disk and verify overflow fields persisted cleanly.
+        drop(store);
+        drop(runtime_state);
+        let reopened = crate::durable_state::DurableKernelStateStore::open(db_path)
+            .expect("reopen durable state store");
+        let AppInboxOutcome::Routes(reopened_routes) = reopened
+            .app_inbox(AppInboxOperation::Routes {
+                owner: "local".into(),
+                installation: "installed".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected Routes from reopened store");
+        };
+        let reopened_counts = reopened_routes
+            .into_iter()
+            .find(|(r, _)| r.route_id == "gen-route")
+            .expect("gen-route must survive reopen")
+            .1;
+        assert_eq!(reopened_counts.overflow_rejected, 2);
+        assert_eq!(
+            reopened_counts.last_overflow_at_ms,
+            counts_before_drain.last_overflow_at_ms
+        );
+        assert_eq!(reopened_counts.pending, MAX_PENDING as u64);
+        assert_eq!(reopened_counts.delivered, 1);
     }
 }

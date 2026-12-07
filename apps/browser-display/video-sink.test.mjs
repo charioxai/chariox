@@ -248,3 +248,77 @@ test('Row 487 grey frame: a new canvas sink keeps the overlay until its first fr
  {const {canvas,sink}=make();const job=sink.commit({image:image(),decodedAt:0},{width:1280,height:800});run();await job;sink.overlay({width:1280,height:800});
   run();run();assert.equal(sink.overlayActive,true,'a repair drawn meanwhile is newer and stays');assert.notEqual(canvas.style.opacity,'0');sink.close();}
 });
+test('skipDraw retains cloned VideoFrame and sizes canvas without 2D drawImage',async()=>{
+ let draws=0,closed=0;
+ const canvas={isConnected:false,width:0,height:0,ownerDocument:{hidden:false},getContext:()=>({drawImage(){draws++}})};
+ const image={n:7,clone(){return {n:7,close(){closed++}}}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,skipDraw:true});
+ const outcome=await sink.commit({image,decodedAt:1},{width:640,height:360});
+ assert.equal(outcome.drawn,true);assert.equal(draws,0);assert.equal(canvas.width,640);assert.equal(canvas.height,360);assert.equal(sink.last.n,7);
+ sink.close();assert.equal(closed,1);
+});
+test('skipDraw materializes the last decoded VideoFrame onto the driver canvas before a partial tiles repair',async()=>{
+ const draws=[];let closed=0;
+ const canvas={isConnected:false,width:0,height:0,ownerDocument:{hidden:false},getContext:()=>({drawImage:(img,x,y,w,h)=>draws.push({n:img.n,x,y,w,h})})};
+ const image={n:42,clone(){return {n:42,close(){closed++}}}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,skipDraw:true});
+ await sink.commit({image,decodedAt:1},{width:640,height:360});
+ assert.equal(draws.length,0);
+ // First partial repair after skipped video frame materializes the full base before tiles draw on top.
+ sink.overlay({width:640,height:360},true);
+ assert.deepEqual(draws,[{n:42,x:0,y:0,w:640,h:360}]);
+ // A subsequent partial repair does not redraw the stale video base over the prior tiles.
+ sink.overlay({width:640,height:360},true);
+ assert.equal(draws.length,1);
+ // Snapshot also reads the retained video frame if no repair materialized it yet.
+ await sink.commit({image:{n:43,clone(){return {n:43,close(){closed++}}}},decodedAt:2},{width:640,height:360});
+ const snap=[];sink.snapshot({globalCompositeOperation:'source-over',drawImage:(img)=>snap.push(img.n)});
+ assert.deepEqual(snap,[43]);
+ sink.close();assert.equal(closed,2);
+});
+test('skipDraw paced frames commit synchronously on the next rAF boundary when two frames arrive before first paint',async()=>{
+ const ticks=[];
+ const view={requestAnimationFrame:cb=>{ticks.push(cb);return ticks.length},cancelAnimationFrame(){}};
+ const canvas={isConnected:false,width:8,height:8,ownerDocument:{hidden:false,defaultView:view},getContext:()=>({drawImage(){}})};
+ const frame=n=>({image:{n,close(){},clone(){return {n,close(){}}}},decodedAt:n});
+ const sink=new VideoSink(canvas,()=>{},{direct:true,paced:true,skipDraw:true});
+ try{
+  const first=sink.commit(frame(1),{width:8,height:8});
+  assert.equal((await first).drawn,true);
+  let secondDone=false;
+  const second=sink.commit(frame(2),{width:8,height:8}).then(o=>{secondDone=true;return o;});
+  assert.equal(secondDone,false);
+  ticks.shift()?.();
+  // Frame 2 commits synchronously in the rAF tick without setTimeout deferral.
+  assert.equal(sink.last.n,2);
+  assert.equal((await second).drawn,true);
+  assert.equal(secondDone,true);
+ }finally{sink.close()}
+});
+test('worker-direct external sink rebinds via sinkFactory on decoder replacement, preserves disjoint tile repairs, and reports snapshot presence',async()=>{
+ const draws=[];const attached=[];
+ const canvas={isConnected:false,width:640,height:360,dataset:{},ownerDocument:{hidden:false},getContext:()=>({drawImage:(img,x,y,w,h)=>draws.push({n:img.n??'canvas',x,y,w,h})})};
+ let factoryCalls=0;
+ const sink=new VideoSink(canvas,()=>{},{direct:true,skipDraw:true,sinkFactory:()=>({id:++factoryCalls})});
+ const dec1={sinks:[],setSink(w){this.sinks.push(w);attached.push(['d1',w.id]);},writeSink(){},lastSinkFrame:async()=>({n:77,close(){},clone(){return {n:77,close(){}}}})};
+ const dec2={sinks:[],setSink(w){this.sinks.push(w);attached.push(['d2',w.id]);},writeSink(){}};
+ try{
+  sink.ensureExternalSink(()=>dec1);
+  assert.deepEqual(attached,[['d1',1]]);
+  await sink.commit({writtenAt:10,decodedAt:5,timestamp:100},{width:640,height:360,sequence:1});
+  const emptySnap=[];
+  assert.equal(sink.snapshot({globalCompositeOperation:'source-over',drawImage:(img)=>emptySnap.push(img)}),false);
+  assert.equal(emptySnap.length,0);
+  await sink.syncLast();
+  sink.overlay({width:640,height:360},true);
+  assert.equal(draws.length,1);
+  assert.equal(draws[0].n,77);
+  sink.overlay({width:640,height:360},true);
+  assert.equal(draws.length,1,'second disjoint tile repair must not overwrite prior patched canvas with stale video frame');
+  const fullSnap=[];
+  assert.equal(sink.snapshot({globalCompositeOperation:'source-over',drawImage:(img)=>fullSnap.push(img)}),true);
+  assert.deepEqual(fullSnap,[canvas],'snapshot returns the complete patched canvas instead of stale video frame');
+  assert.equal(sink.setup(dec2),true);
+  assert.deepEqual(attached,[['d1',1],['d2',2]]);
+ }finally{sink.close()}
+});

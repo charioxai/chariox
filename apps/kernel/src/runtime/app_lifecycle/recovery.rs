@@ -56,6 +56,43 @@ impl AppLifecycleService {
                         break;
                     }
                     if first {
+                        if let Ok(op) = service
+                            .0
+                            .store
+                            .first_app_install_status(owner, installation)
+                        {
+                            if op.token.base_generation > 0 {
+                                // Approved public updates must pass through AppInstallControl's
+                                // pre-quiescence handoff barrier before lifecycle recovery starts
+                                // a replacement worker. An update already claimed (`Starting`, e.g.
+                                // interrupted across restart) may proceed once no live view or
+                                // unquiesced barrier blocks it.
+                                let blocked = match op.phase {
+                                    InstallPhase::AwaitingApproval => !matches!(
+                                        service.0.publisher.require_quiescent_handoff_for_recovery(
+                                            owner,
+                                            &op.token.installation_id,
+                                            installation,
+                                            op.token.generation,
+                                        ),
+                                        Ok(true)
+                                    ),
+                                    InstallPhase::Starting => !matches!(
+                                        service.0.publisher.is_direct_update_blocked_for_recovery(
+                                            owner,
+                                            &op.token.installation_id,
+                                            installation,
+                                            op.token.generation,
+                                        ),
+                                        Ok(false)
+                                    ),
+                                    _ => false,
+                                };
+                                if blocked {
+                                    continue;
+                                }
+                            }
+                        }
                         let _ =
                             service.start_first_blocking(owner, installation, task_runtime.clone());
                     } else if service.0.publisher.is_dormant(owner, installation) {

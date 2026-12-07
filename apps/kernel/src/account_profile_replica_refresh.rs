@@ -89,18 +89,15 @@ impl ReplicaFileRefresh {
 }
 
 fn portable_account_paths(provider: &str) -> Result<Vec<PathBuf>, DaemonError> {
-    let paths = match provider {
-        "codex" => vec![PathBuf::from("codex/auth.json")],
+    let locator = ProviderAccountLocator::managed(provider, Path::new(""))?;
+    let Some(paths) = native_login_relative_paths(provider) else {
         // Claude's credential backend owns its auth-file refresh transaction.
-        "claude" => Vec::new(),
-        "opencode" => vec![PathBuf::from("data/opencode/auth.json")],
-        "antigravity" => vec![
-            PathBuf::from("antigravity/oauth_creds.json"),
-            PathBuf::from("antigravity/user_settings.pb"),
-        ],
-        _ => return Err(unsupported_provider(provider)),
+        return Ok(Vec::new());
     };
-    Ok(paths)
+    paths
+        .iter()
+        .map(|relative| materialization_destination(&locator, relative))
+        .collect()
 }
 
 #[cfg(not(unix))]
