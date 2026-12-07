@@ -343,3 +343,39 @@ fn naming_a_cancelling_earlier_process_watch_is_still_refused() {
     assert!(err.contains("earlier turn is still waiting"), "{err}");
     assert_eq!(task(&f, "p").state, ExecutionState::Waiting);
 }
+
+/// Row 861 P2: when an earlier foldable watch is provisionally folded before adoption refuses
+/// a yield from a turn with no live registrations of its own, the refusal must still tell the
+/// agent to finish its turn instead of pointing it at this turn's empty subscriptions.
+#[test]
+fn refused_yield_after_provisional_fold_keeps_finish_turn_hint() {
+    let f = Fixture::new();
+    f.create("old", "timer", Some(1_000), None);
+    f.wait_on(&["old"]);
+    begin(&f, "q");
+    let err = f
+        .store
+        .agent_lifecycle(Operation::Yield {
+            task: "q".into(),
+            prompt: "q".into(),
+            registrations: vec!["completion-missing".into()],
+            cursor: 0,
+            deadline: Some(10_000_000),
+            reason: "wake".into(),
+            now: 50,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "If you were only waiting on the earlier watches, finish this turn. They keep their owners."
+        ),
+        "expected finish-turn fallback hint, got: {err}"
+    );
+    assert!(
+        !err.contains("Use only this turn's live registrations"),
+        "provisionally folded watch must not corrupt fallback hint: {err}"
+    );
+    assert_eq!(task(&f, "p").state, ExecutionState::Waiting);
+    assert_eq!(f.wake("old").task_id, "p");
+}
