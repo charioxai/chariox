@@ -79,6 +79,29 @@ test("describeCliError turns an unauthenticated provider refusal into one plain 
   }
 })
 
+// The kernel names who asked before the account (format_local_message with a requester).
+test("describeCliError names the provider when the kernel refusal names the requesting agent first", () => {
+  const cases = [
+    [
+      "agent `codex-drill` needs codex account `codex-1-gd1amkbh`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+      "Codex is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      "agent `writer` (using the default claude account) needs claude account `default`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+      "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      "substitute for agent `needs review` needs opencode account `work:prod`: not authenticated",
+      "OpenCode is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+  ] as const
+  for (const [message, expected] of cases) {
+    const text = describeCliError(new LocalIpcError("handle kernel response", message, "provider_profile_unauthenticated", false))
+    assert.equal(text, expected)
+    assert.doesNotMatch(text, /not authenticated|account `|agent `/i)
+  }
+})
+
 test("describeCliError prints a room tool refusal as the kernel's own sentence", () => {
   const sentence = "only the agents above an agent in this room can control it"
   assert.equal(
