@@ -589,3 +589,72 @@ test("binding recovery cannot reuse the subscription invalidated by transport lo
   assert.equal(calls.includes("daemon-disconnected:false"), true)
   controller.disposeConnectionDisplay()
 })
+
+test("row325 broadcast runtime notice already hydrated from session outline is shown once", async () => {
+  const { createHydratedNoticeDeduplicator } = await import("./runtime-notice-filter.js")
+  const dedup = createHydratedNoticeDeduplicator()
+  dedup.recordFromEntries([
+    { role: "notice", text: "Chariox trusted /work/proj for Claude Code.", historyEntryIndex: 4 },
+  ])
+  const { deps, notices } = createDeps({
+    consumeHydratedNotice: dedup.consume,
+  })
+  const controller = createKernelEventController(deps as never)
+  controller.applyRuntimeNotices([
+    { message: "Chariox trusted /work/proj for Claude Code." },
+    { message: "Chariox trusted /work/proj for Claude Code." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    notices.map((n) => n.message),
+    ["Chariox trusted /work/proj for Claude Code."],
+  )
+
+  // After initial catch-up finishes (or expires), a genuine future live notice with matching text is NOT suppressed.
+  dedup.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 9 },
+  ])
+  dedup.finishInitialCatchup()
+  controller.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    notices.map((n) => n.message),
+    ["Chariox trusted /work/proj for Claude Code.", "Permission changed to yolo by you."],
+  )
+
+  // Window expiry also stops suppressing future live notices even without an explicit poll drain.
+  let clock = 1_000
+  const timed = createHydratedNoticeDeduplicator({ windowMs: 5_000, now: () => clock })
+  timed.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 10 },
+  ])
+  clock = 7_000
+  assert.equal(timed.consume("Permission changed to yolo by you."), false)
+
+  // Event-stream path closes catch-up immediately after the first runtime_notices batch so a
+  // second genuine notice with matching text within the 5s window is not suppressed.
+  const streamDedup = createHydratedNoticeDeduplicator()
+  streamDedup.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 11 },
+  ])
+  const { deps: streamDeps, notices: streamNotices } = createDeps({
+    consumeHydratedNotice: (message: string) => streamDedup.consume(message),
+    finishHydratedNoticeCatchup: () => streamDedup.finishInitialCatchup(),
+  })
+  const streamController = createKernelEventController(streamDeps as never)
+  streamController.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(streamNotices, [], "initial catch-up batch deduplicates hydrated notice")
+  streamController.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    streamNotices.map((n) => n.message),
+    ["Permission changed to yolo by you."],
+    "subsequent live event-stream notice after catch-up is rendered",
+  )
+  streamController.disposeConnectionDisplay()
+
+  controller.disposeConnectionDisplay()
+})

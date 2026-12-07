@@ -8,6 +8,7 @@ import type {
   SessionHistoryOutlineTurn,
 } from "./kernel-types.js"
 import {
+  deferredSessionHistoryRoomNotices,
   hydrateSessionHistoryOutlineAgentEntries,
   hydrateSessionHistoryTranscriptEntries,
   mergePrependedHistoryTranscriptFragments,
@@ -1169,4 +1170,83 @@ test("MP-08/MP-10 empty internal prompt projection retains only the provider rep
   assert.deepEqual(entries.map(entry => entry.role), ["assistant"])
   assert.equal(entries[0]?.text, "Reminder delivered")
   assert.equal(entries[0]?.promptId, "agent-event-1")
+})
+
+test("row325 turn-less agent and room notices hydrate before turns in sequence order without duplicates", () => {
+  const noticePage = (entry_index: number, agent_id: string | null, text: string, timestamp_ms: number) => ({
+    entry_index,
+    fragment_start: 0,
+    fragment_end: text.length,
+    total_chars: text.length,
+    entry: {
+      provider_run_id: null,
+      agent_id,
+      source_attachment_id: null,
+      kind: "notice" as const,
+      text,
+      timestamp_ms,
+    },
+  })
+  const entries = hydrateSessionHistoryOutlineAgentEntries(
+    {
+      agent_id: "agent-1",
+      notices: [noticePage(5, "agent-1", "Chariox trusted /work/proj for Claude Code.", 100)],
+      turns: [outlineTurn(10, "prompt-1", "hi", "hello")],
+      next_cursor: null,
+    },
+    {
+      roomNotices: [
+        noticePage(3, null, "Kernel storage has space again. The kernel is saving changes again.", 90),
+        noticePage(5, "agent-1", "Chariox trusted /work/proj for Claude Code.", 100),
+      ],
+    },
+  )
+  assert.deepEqual(
+    entries.map((entry) => ({ role: entry.role, text: entry.text })),
+    [
+      { role: "notice", text: "Kernel storage has space again. The kernel is saving changes again." },
+      { role: "notice", text: "Chariox trusted /work/proj for Claude Code." },
+      { role: "user", text: "hi" },
+      { role: "assistant", text: "hello" },
+    ],
+  )
+
+  // When next_cursor is non-null (older turns remain above this page), pre-turn roomNotices older
+  // than the earliest loaded turn are held back so pagination and cached-history reconciliation stay ordered.
+  const pagedEntries = hydrateSessionHistoryOutlineAgentEntries(
+    {
+      agent_id: "agent-1",
+      turns: [outlineTurn(10, "prompt-2", "second", "reply-2")],
+      next_cursor: { before_sequence: 10 },
+    },
+    {
+      roomNotices: [
+        noticePage(3, null, "Pre-turn room notice.", 90),
+        noticePage(15, null, "Recent room notice.", 150),
+      ],
+    },
+  )
+  assert.deepEqual(
+    pagedEntries.map((entry) => ({ role: entry.role, text: entry.text })),
+    [
+      { role: "notice", text: "Recent room notice." },
+      { role: "user", text: "second" },
+      { role: "assistant", text: "reply-2" },
+    ],
+  )
+
+  // deferredSessionHistoryRoomNotices returns ONLY pre-turn roomNotices (< earliestTurnSeq) so
+  // loading the oldest page delivers held-back pre-turn notices without duplicating recent ones.
+  const deferred = deferredSessionHistoryRoomNotices(
+    {
+      agent_id: "agent-1",
+      turns: [outlineTurn(10, "prompt-2", "second", "reply-2")],
+      next_cursor: { before_sequence: 10 },
+    },
+    [
+      noticePage(3, null, "Pre-turn room notice.", 90),
+      noticePage(15, null, "Recent room notice.", 150),
+    ],
+  )
+  assert.deepEqual(deferred.map((entry) => entry.entry_index), [3])
 })

@@ -54,7 +54,7 @@ fn mp08_mp10_initial_session_view_reuses_state_history_and_attachment_paths() {
         panic!("expected ordinary state");
     };
     assert_eq!(projected.id(), session.id());
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = *history else {
         panic!("expected ordinary outline");
     };
     assert_eq!(agents.len(), projected.agents().len());
@@ -170,7 +170,7 @@ fn mp08_mp10_initial_session_view_selects_the_preferred_six_agent_group() {
     else {
         panic!("expected view");
     };
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = *history else {
         panic!("expected outline")
     };
     let mut expected = session.agents()[6..]
@@ -286,7 +286,7 @@ fn mp08_mp10_mp11_initial_view_is_a_bounded_latest_turn_not_a_blob_download() {
     let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
         panic!("view")
     };
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = *history else {
         panic!("outline")
     };
     assert_eq!(agents.len(), 6);
@@ -328,7 +328,7 @@ fn mp08_mp10_mp11_initial_view_is_a_bounded_latest_turn_not_a_blob_download() {
                     .as_deref()
                     == Some(tool_body.as_str())
             ));
-        let LocalDaemonResponse::SessionHistoryOutline { agents: older } = harness
+        let LocalDaemonResponse::SessionHistoryOutline { agents: older, .. } = harness
             .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
                 crate::local::GetSessionHistoryOutlineRequest {
                     session_id: session.id().into(),
@@ -349,4 +349,70 @@ fn mp08_mp10_mp11_initial_view_is_a_bounded_latest_turn_not_a_blob_download() {
             "initial preview preserves ordinary older-history paging"
         );
     }
+}
+
+#[test]
+fn row325_late_session_view_attach_receives_pre_existing_turnless_notices() {
+    use crate::history::{HistoryEventTurnContext, SessionHistoryEntry};
+    let harness = LocalRouterTestHarness::new();
+    let request = harness.fixture_session_request("row325-late-view");
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    let store = harness.with_app(|app| app.operational_history_store());
+    store
+        .append_transcript(
+            &SessionHistoryEntry::notice(
+                session.id(),
+                None,
+                Some(agent.id()),
+                "Chariox trusted /workspace/row325 for Claude Code.",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some(session.id().into()),
+                agent_id: Some(agent.id().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .append_transcript(
+            &SessionHistoryEntry::notice(
+                session.id(),
+                None,
+                None,
+                "Kernel storage has space again. The kernel is saving changes again.",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some(session.id().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let response = harness
+        .dispatch(view_request(session.id(), None))
+        .expect("late client view attach should succeed");
+    let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
+        panic!("expected SessionViewAttached");
+    };
+    let LocalDaemonResponse::SessionHistoryOutline { agents, notices } = *history else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].turns.len(), 0);
+    assert_eq!(agents[0].notices.len(), 1);
+    assert_eq!(
+        agents[0].notices[0].entry.text,
+        "Chariox trusted /workspace/row325 for Claude Code."
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].entry.text,
+        "Kernel storage has space again. The kernel is saving changes again."
+    );
 }

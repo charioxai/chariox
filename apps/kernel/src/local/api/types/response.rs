@@ -475,7 +475,11 @@ pub enum LocalDaemonResponse {
     ProviderProcessesListed { processes: Vec<ProviderProcessInfo>, },
     ProviderProcessesTornDown { processes: Vec<ProviderProcessInfo>, },
     SessionUsage { report: crate::usage_accounting::report::SessionUsageReport },
-    SessionHistoryOutline { agents: Vec<SessionHistoryOutlineAgent>, },
+    SessionHistoryOutline {
+        agents: Vec<SessionHistoryOutlineAgent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<SessionHistoryPageEntry>,
+    },
     SessionHistoryBlobContent { blob_id: String, entries: Vec<SessionHistoryPageEntry>, },
     SessionHistoryBlobContents { blobs: Vec<SessionHistoryBlobContentPage>, },
     AgentTranscriptPeek { peek: AgentTranscriptPeek, },

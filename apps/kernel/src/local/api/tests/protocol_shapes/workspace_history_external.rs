@@ -305,7 +305,9 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
             next_cursor: Some(crate::local::SessionHistoryOutlineCursor {
                 before_sequence: 10,
             }),
+            notices: Vec::new(),
         }],
+        notices: Vec::new(),
     };
     let blob_response = LocalDaemonResponse::SessionHistoryBlobContent {
         blob_id: "history:11:11".to_string(),
@@ -1250,6 +1252,6 @@ fn local_daemon_protocol_session_process_memory_outcomes_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "e139b27a7e476a872430a88f5f8110cffcf52ece38ace69cfaa7e254685e860b"
+        "9ea3c93be1e8584400d14feae4ae71518440862d71c25ab88a4949b9b87e203d"
     );
 }

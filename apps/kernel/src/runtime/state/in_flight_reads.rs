@@ -96,7 +96,10 @@ mod tests {
     use std::sync::Arc;
 
     fn response() -> LocalDaemonResponse {
-        LocalDaemonResponse::SessionHistoryOutline { agents: Vec::new() }
+        LocalDaemonResponse::SessionHistoryOutline {
+            agents: Vec::new(),
+            notices: Vec::new(),
+        }
     }
 
     #[tokio::test]
