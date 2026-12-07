@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -643,6 +643,143 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
     assert_eq!(
         service.lock().uploads.snapshot(OWNER, "remote-1").unwrap(),
         half_sec
+    );
+}
+
+fn resolve_live_cache_root() -> PathBuf {
+    if let Ok(explicit) = std::env::var("CHARIOX_VOICE_LIVE_CACHE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("CHARIOX_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("live-cache");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".chariox")
+        .join("dev")
+        .join("voice")
+        .join("live-cache")
+}
+
+/// Real whisper.cpp streaming partials on real 16 kHz mono s16le Piper speech.
+/// Run with `--ignored --nocapture` on a host with `CHARIOX_VOICE_LIVE_CACHE` (or `$HOME/.chariox/dev/voice/live-cache`).
+#[tokio::test]
+#[ignore = "uses real Whisper ggml-base-q5_1.bin and Piper PCM sample from CHARIOX_VOICE_LIVE_CACHE"]
+async fn live_whisper_streaming_partials_on_piper_speech() {
+    let cache_root = resolve_live_cache_root();
+    let pcm_path = cache_root.join("sample_en_16k.pcm");
+    let dictation_dir = cache_root.join("dictation");
+
+    let pcm = std::fs::read(&pcm_path).expect("sample_en_16k.pcm must exist in live-cache");
+    assert!(
+        pcm.len() > 57_600 && pcm.len().is_multiple_of(2),
+        "expected >1.8 s of 16 kHz s16le PCM, got {} bytes",
+        pcm.len()
+    );
+
+    let service = DictationService::new(dictation_dir);
+    let upload_id = "vo05-live-whisper-stream";
+
+    // 4 progressive chunks: 0.6s, 1.2s, 1.8s, remainder + 0.25s trailing silence.
+    let mut final_chunk = pcm[57_600..].to_vec();
+    final_chunk.extend(std::iter::repeat_n(0_u8, 8_000));
+    let chunks: [&[u8]; 4] = [
+        &pcm[..19_200],
+        &pcm[19_200..38_400],
+        &pcm[38_400..57_600],
+        &final_chunk,
+    ];
+
+    let mut offset: u64 = 0;
+    let mut prev_stable = String::new();
+    let mut partials = Vec::with_capacity(chunks.len());
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: upload_id.into(),
+                    offset,
+                    pcm_base64: encode_pcm(chunk),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk.len() as u64;
+
+        let started = Instant::now();
+        let partial = service.transcribe_partial(OWNER, upload_id).await.unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        println!(
+            "VO-05 partial #{}: processed_bytes={} text={:?} stable_prefix={:?} language={:?} elapsed_ms={}",
+            idx + 1,
+            partial.processed_bytes,
+            partial.text,
+            partial.stable_prefix,
+            partial.language,
+            elapsed_ms
+        );
+
+        assert!(
+            partial.stable_prefix.starts_with(&prev_stable),
+            "stable_prefix must grow monotonically: prev={prev_stable:?}, next={:?}",
+            partial.stable_prefix
+        );
+        assert!(
+            partial.stable_prefix.len() >= prev_stable.len(),
+            "stable_prefix length must not shrink"
+        );
+        prev_stable = partial.stable_prefix.clone();
+        partials.push(partial);
+    }
+
+    assert!(
+        partials.iter().any(|partial| !partial.text.is_empty()),
+        "expected at least one non-empty partial transcript before final Transcribe"
+    );
+
+    let final_started = Instant::now();
+    let DictationResult::Transcript { text, language } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: upload_id.into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    let final_elapsed_ms = final_started.elapsed().as_millis();
+    println!(
+        "VO-05 final: total_bytes={offset} text={text:?} language={language:?} elapsed_ms={final_elapsed_ms}"
+    );
+
+    let lower = text.to_lowercase();
+    assert!(
+        lower.contains("build") || lower.contains("built"),
+        "expected final transcript to contain 'build'/'built', got {text:?}"
+    );
+    assert!(
+        lower.contains("finished"),
+        "expected final transcript to contain 'finished', got {text:?}"
+    );
+    assert!(
+        lower.contains("zero"),
+        "expected final transcript to contain 'zero', got {text:?}"
+    );
+    assert!(
+        lower.contains("error"),
+        "expected final transcript to contain 'error', got {text:?}"
     );
 }
 
