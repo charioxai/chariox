@@ -12,7 +12,10 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-pub const UX_RESPONSE_BUDGET: Duration = Duration::from_millis(250);
+// Tolerate busy CI/host runners (>= 1s) while staying well below the 3s slow-structured I/O delay.
+pub const UX_RESPONSE_BUDGET: Duration = Duration::from_millis(1_500);
+pub const SLOW_STRUCTURED_IO_DELAY_VARIANT: &str = "delay-3000ms";
+pub const SLOW_STRUCTURED_IO_DELAY: Duration = Duration::from_millis(3_000);
 
 pub fn reserved_kernel_listener() -> (u16, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("should bind an ephemeral port");

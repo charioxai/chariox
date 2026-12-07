@@ -29,6 +29,13 @@ use super::native_interaction::ProviderNativeInteractionBridgeStore;
 use super::runtime_slots::ProviderRunRuntimeRegistry;
 use super::ProviderPromptSubmitAcknowledgement;
 
+fn slow_structured_io_delay(run: &RuntimeProviderRun) -> Duration {
+    match run.variant() {
+        Some("delay-3000ms") => Duration::from_millis(3_000),
+        _ => Duration::from_millis(750),
+    }
+}
+
 pub(super) fn execute_submit_command(
     runtime_registry: &ProviderRunRuntimeRegistry,
     run: RuntimeProviderRun,
@@ -67,7 +74,7 @@ pub(super) fn execute_submit_command(
         if run.process_label() == "receipt-held" {
             thread::sleep(Duration::from_millis(750));
         }
-        thread::sleep(Duration::from_millis(750));
+        thread::sleep(slow_structured_io_delay(&run));
         return Ok(ProviderPromptSubmitAcknowledgement {
             resume_state: run.resume_state().clone(),
         });
@@ -173,7 +180,7 @@ pub(super) fn execute_abort_command(
     let run_id = run.id().to_string();
     runtime_registry.take_assessment_output(&run_id);
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
-        thread::sleep(Duration::from_millis(750));
+        thread::sleep(slow_structured_io_delay(&run));
         return Ok(());
     }
     if run.adapter_key() == "antigravity" {
@@ -520,7 +527,7 @@ pub(super) fn execute_output_poll_command(
         return Ok(Some(output));
     }
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
-        thread::sleep(Duration::from_millis(750));
+        thread::sleep(slow_structured_io_delay(run));
         return Ok(None);
     }
     if run.adapter_key() == "antigravity" {
