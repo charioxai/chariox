@@ -243,6 +243,7 @@ async fn schedule_triggers_coalesce_active_and_restored_occurrences() {
                 crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
                     &snapshot,
                     agent.id(),
+                    &crate::runtime::prompt_state::PromptStateOwner::default(),
                 ),
             )
             .unwrap(),

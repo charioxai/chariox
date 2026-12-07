@@ -532,6 +532,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "chariox-app-node-worker"
+version = "0.1.0"
+dependencies = [
+ "chariox-app-package",
+ "chariox-app-runtime",
+ "ed25519-dalek",
+ "libc",
+ "rand 0.8.6",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "chariox-app-package"
 version = "0.1.0"
 dependencies = [
@@ -673,12 +689,12 @@ dependencies = [
  "argon2",
  "base64",
  "bytes",
- "cc",
  "chariox-aegs-sdk",
  "chariox-app-package",
  "chariox-app-runtime",
  "chariox-app-wasm-worker",
  "chariox-event-protocol",
+ "chariox-kernel-display",
  "chariox-relay",
  "chrono",
  "chrono-tz",
@@ -737,6 +753,19 @@ dependencies = [
  "wit-component 0.262.0",
  "wit-parser 0.262.0",
  "zeroize",
+]
+
+[[package]]
+name = "chariox-kernel-display"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "cc",
+ "libc",
+ "png",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

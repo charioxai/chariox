@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {prepareNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
+import {hostFailureMessage} from './kernel-browser-error-label.mjs';
 
 test('MP-08/MP-10 installs a missing default codec before retrying the native worker probe and reuses it',async()=>{
  const calls=[],environment={CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/browser/display-codecs'};
@@ -22,14 +23,28 @@ test('MP-08/MP-10 installs a missing default codec before retrying the native wo
  assert.equal(calls.length,3,'a warm process reuses the successful probe and install');
 });
 
-test('MP-08/MP-10 explicit library and encoder overrides skip codec setup',async()=>{
+// Row 497 review: an explicit OpenH264 or encoder choice downloads nothing, but its codec library is still probed: a
+// library that does not load (a missing x264 soname) is incompatible, a timed-out or failed probe stays retryable.
+test('Row 497 explicit library and encoder overrides are probed and classified without codec setup',async()=>{
+ const abi='MD-DISPLAY: native codec unavailable: requires libx264.so.164 ABI; install that library or rebuild the kernel for this distribution\nMD-DISPLAY: native stage native_codec_unavailable\n';
  for(const environment of [
   {CHARIOX_BROWSER_DISPLAY_OPENH264:'/owned/custom/libopenh264.so.8'},
   {CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER:'libx264'},
  ]){
-  let calls=0;
-  assert.equal(await prepareNativeCodecEnvironment({worker:'/kernel/worker',environment,run:async()=>{calls++;throw Error('unexpected codec setup')}}),environment);
-  assert.equal(calls,0);
+  const calls=[];
+  const probed=answer=>async(command,args,env)=>{calls.push({args,env});assert.equal(args[0],'--display-native-codec-probe','an explicit choice downloads nothing');return answer;};
+  assert.equal(await prepareNativeCodecEnvironment({worker:'/kernel/worker',environment,run:probed({code:0,stdout:'',stderr:''})}),environment);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].env,environment,'the probe sees the explicit choice');
+  let attempt=0;
+  const failure=async answer=>{
+   // A fresh worker each time: a probe that passed is reused, one that failed is asked again.
+   try{await prepareNativeCodecEnvironment({worker:`/kernel/worker-${++attempt}`,environment,run:probed(answer)});}catch(error){return hostFailureMessage(error);}
+   assert.fail('setup succeeded');
+  };
+  assert.match(await failure({code:1,stdout:'',stderr:abi}),/\(Error native_worker_native_codec_incompatible\)$/);
+  assert.match(await failure({code:null,stdout:'',stderr:'',expired:true}),/\(Error native_worker_native_codec_unavailable\)$/);
+  assert.match(await failure({code:1,stdout:'',stderr:'MD-DISPLAY: native stage native_codec_unavailable\n'}),/\(Error native_worker_native_codec_unavailable\)$/);
  }
 });
 
@@ -49,4 +64,40 @@ test('MP-08/MP-10 setup failures reject clearly and can be retried',async()=>{
  const afterFirst=calls;
  await assert.rejects(prepareNativeCodecEnvironment(options),/native browser display codec setup failed/);
  assert.equal(calls,afterFirst*2,'a failed setup is not cached as a permanently rejected promise');
+});
+
+// Row 497 review: a viewer stops asking for region video only when the kernel's codec library itself does not load
+// (an FFmpeg or x264 ABI its build did not use); a timed-out probe or a failed OpenH264 download stays retryable.
+test('Row 497 a codec library that does not load is refused as incompatible; other setup failures stay retryable',async()=>{
+ const refusal=async run=>{
+  try{await prepareNativeCodecEnvironment({worker:'/kernel/worker',python:'python3',environment:{CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/abi-codecs'},run});}catch(error){return hostFailureMessage(error);}
+  assert.fail('setup succeeded');
+ };
+ const abi='MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)\nMD-DISPLAY: native stage native_codec_unavailable\n';
+ const incompatible=await refusal(async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:abi}:assert.fail('nothing to download for an ABI that does not load'));
+ assert.match(incompatible,/\(Error native_worker_native_codec_incompatible\)$/);
+ for(const run of [
+  async()=>({code:null,stdout:'',stderr:'',expired:true}),
+  async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:'MD-DISPLAY: native stage native_codec_unavailable\n'}:{code:1,stdout:'',stderr:'download failed'},
+ ]){
+  const retryable=await refusal(run);
+  assert.match(retryable,/\(Error native_worker_native_codec_unavailable\)$/);
+ }
+});
+
+// Row 497 review: the kernel's probe answers 75 when its own codec load reaches its deadline, before this guard
+// expires; that is a timeout, retryable on the next setup, and never a reason to download OpenH264.
+test('Row 497 a probe that timed out (status 75) is retryable and never runs the installer',async()=>{
+ const calls=[];
+ const run=async(command,args)=>{
+  calls.push(args[0]);
+  if(args[0]!=='--display-native-codec-probe')assert.fail('the installer never runs after a timed-out probe');
+  return {code:75,stdout:'',stderr:'MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s\n'};
+ };
+ const options={worker:'/kernel/worker',python:'python3',environment:{CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/timed-out-codecs'},run};
+ for(let attempt=1;attempt<=2;attempt++){
+  try{await prepareNativeCodecEnvironment(options);assert.fail('setup succeeded');}
+  catch(error){assert.match(hostFailureMessage(error),/\(Error native_worker_native_codec_unavailable\)$/);}
+  assert.deepEqual(calls,Array(attempt).fill('--display-native-codec-probe'),'one probe per setup, nothing else');
+ }
 });

@@ -77,69 +77,24 @@ fn detached_passkey_is_redacted_from_kernel_command_and_debug() {
 }
 
 #[test]
-fn user_app_view_protocol_443_kernel_browser_host_selection_snapshot() {
-    use crate::runtime::browser_controller_app_view::BrowserAppViewRequest;
+fn user_app_view_host_accepts_client_native_and_rejects_removed_kernel_browser() {
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
         crate::test_support::expected_local_protocol_version()
     );
     let request = LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
         installation_id: "todo".into(),
-        host: Some(UserAppViewHost::KernelBrowser),
+        host: Some(UserAppViewHost::ClientNative),
     });
     let expected =
-        serde_json::json!({"OpenUserAppView":{"installation_id":"todo","host":"kernel_browser"}});
+        serde_json::json!({"OpenUserAppView":{"installation_id":"todo","host":"client_native"}});
     assert_eq!(serde_json::to_value(&request).unwrap(), expected);
     assert_eq!(
-        serde_json::from_value::<LocalDaemonRequest>(expected.clone()).unwrap(),
+        serde_json::from_value::<LocalDaemonRequest>(expected).unwrap(),
         request
     );
-    let view = UserAppView {
-        view_id: "v".into(),
-        installation_id: "todo".into(),
-        generation: "7".into(),
-        origin: "https://app.a.invalid".into(),
-        browser: Some(UserAppViewBrowser {
-            tab_id: "host-tab-t".into(),
-            generation: 2,
-        }),
-    };
-    let view = serde_json::to_value(view).unwrap();
-    assert_eq!(
-        view,
-        serde_json::json!({"view_id":"v","installation_id":"todo","generation":"7","origin":"https://app.a.invalid","browser":{"tab_id":"host-tab-t","generation":2}})
-    );
-    let close = BrowserAppViewRequest::Close {
-        target_id: "internal-target".into(),
-    };
-    assert_eq!(
-        serde_json::to_value(&close).unwrap(),
-        serde_json::json!({"op":"close","target_id":"internal-target"})
-    );
-    assert_eq!(close.method(), "browser.app.close");
-    assert_eq!(
-        close.params(),
-        serde_json::json!({"target_id":"internal-target"})
-    );
-    let hosted_open = BrowserAppViewRequest::Open {
-        projection: crate::runtime::browser_controller_app_view::AppViewProjection::Human,
-        origin_label: "a".into(),
-        installation_id: "todo".into(),
-        instance_id: Some("v".into()),
-        entry: "index.html".into(),
-        assets: vec![],
-        page: None,
-    };
-    let snapshot =
-        serde_json::json!({"open":expected,"view":view,"close":close,"hosted_open":hosted_open});
-    assert_eq!(
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
-        ),
-        "19f81bf671f5dd1087609b81195b6ff580537600d88b4d1bdddd40833cba4019"
-    );
     for host in [
+        serde_json::json!("kernel_browser"),
         serde_json::json!("slice"),
         serde_json::json!({"controller":"forged"}),
     ] {
@@ -194,6 +149,33 @@ fn client_app_view_protocol_999_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "7ed45bee9cee3a20c8c81a37e7f505aa69efcbd4c36b534f6ae1da8940a37084"
+        "96dfee0df85045759975d1bef82fd5d24ce4f573ff934e66683951edb1df854b"
     );
+}
+
+#[test]
+fn app_view_handoff_protocol_1024_shapes_round_trip() {
+    let requests = serde_json::json!([
+        {"AppViewPrepareReady":{"installation_id":"todo","handoff_id":"handoff-1"}},
+        {"AppViewPrepareReady":{"installation_id":"todo","handoff_id":"handoff-1","view_id":"v1","draft_ref":{"ref_id":"draft-1","total_bytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000001","entity_id":"doc-1","base_revision":"rev-1"}}},
+        {"GetAppViewOperation":{"installation_id":"todo","scope_id":"v1","generation":1,"operation_id":"op-1"}},
+        {"CallUserAppView":{"view_id":"v1","method":"save","input":{"text":"hi"},"operation_id":"op-1","scope_id":"v1","prepare_save":true,"expected_state_revision":"rev-1"}}
+    ]);
+    for request in requests.as_array().unwrap() {
+        let parsed: LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *request);
+        let mut forged = request.clone();
+        forged.as_object_mut().unwrap().values_mut().next().unwrap()["owner_id"] =
+            serde_json::json!("foreign-owner");
+        assert!(serde_json::from_value::<LocalDaemonRequest>(forged).is_err());
+    }
+    let responses = serde_json::json!([
+        {"AppViewPrepareReadyAck":{"handoff_id":"handoff-1","remaining_views":0,"prepare_saves_closed":true}},
+        {"AppViewOperation":{"receipt":{"state":{"kind":"committed","result":{"ok":true}}}}},
+        {"UserAppViewsChanged":{"cursor":9,"views":[],"interactions":[],"handoffs":[{"kind":"prepare_update","installation_id":"todo","handoff_id":"handoff-1","from_generation":"1","next_generation":"2","deadline_ms":5000,"participants":["v1"]}]}}
+    ]);
+    for response in responses.as_array().unwrap() {
+        let parsed: LocalDaemonResponse = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *response);
+    }
 }

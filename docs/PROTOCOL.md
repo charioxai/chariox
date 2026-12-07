@@ -1576,6 +1576,47 @@ Current implementation notes:
 - current replay is bounded by the daemon's retained recent-event window; if a resume cursor falls outside that window, the M4.5 contract requires an explicit replay-gap response plus a fresh projection snapshot
 - event ids should not be treated as daemon-restart durable until a persisted event log or equivalent projection checkpoint/tail-event store lands
 
+### Waiting on long work, whichever way the agent waits — carried by local 1024 / relay peer 460
+
+Row 868. An agent whose turn ended while long work runs shows as waiting, and clients say
+`Waiting on: <what>`. The agent picks how to wait; the kernel tracks every way:
+
+1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
+   `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
+   from the containment layer; macOS cannot reach a member that left the group).
+2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
+   be a running process of the agent's own run: on Linux it carries the run's
+   `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
+   started after the provider did; and it is not the provider or the provider's own server. The
+   wake is an `adopted_process` wake with `detail.adoption: "handed_over"`.
+3. **Declare only:** `chariox.events.timer` with `declare: true`: `label` says what, `delay_ms`
+   when the agent expects it. It shows as wait kind `declared` (`detail`, `due_at_ms`), ends
+   unseen when the agent's next turn starts (whoever starts it), holds no message, and wakes the
+   agent once if overdue.
+4. **Automatic net:** at turn end, a process of the run that is still alive becomes an
+   `adopted_process` wake: one left detached (`left_running`), or one still below the provider's
+   shell tool (`below_provider`). The provider's own long-lived processes are excluded per
+   provider: Claude's commands run in a shell that sources its shell snapshot; Codex and OpenCode
+   start each command in a session of its own, while their servers (MCP and language servers,
+   `codex-code-mode-host`, the provider program) do not. Claude reports its own background tasks:
+   such a wake (`provider_wakes: true`) waits 20 s after the command ends and is settled unseen when
+   Claude starts the agent's turn itself, so one end is one turn.
+
+An adopted command's end (`background_command_ended`) carries `exit_code` when the kernel read it
+from the zombie before its parent reaped it, else `null` with a note. The person's cancel
+(`CancelAgentWake`, `CancelAgentWait`) ends the wait and stops what runs: a watched process as
+before, an adopted command and everything below it (TERM, KILL after 3 s, each by PID and start
+time), a terminal's command with Ctrl-C. The agent gets a notice at its next turn (for a declared
+wait: to stop the work it started for it) and is not woken. The wire change is the
+`AgentWaitKind` value `declared` (snapshot `agent-declared-wait-1024.json`). A Stop
+carries the list the person approved (`CancelActivePrompt.expected_stop_ends`, the agent's
+`stop_ends`); when the agent's list holds other items (order aside), or a turn started although the Stop expected none
+(no `expected_prompt_id`), nothing is cancelled and the answer is `StopScopeChanged {session_id,
+agent_id, stop_ends, active_prompt_id?}` for the person to confirm again (snapshot
+`stop-scope-1024.json`). Without the field, Stop is unchanged. Every agent's runtime
+note carries one line on waiting for long work. Focused checks: `cargo test -p chariox-kernel --lib
+row868` and `node --test packages/kernel-client/dist/wait-reason.test.js`.
+
 ### Same-machine browser carrier (local protocol 520, MP-08/MP-11)
 
 MP-08 / MP-11: at protocol 520, relay-addressed detached/native TUI launches
@@ -2964,6 +3005,40 @@ Protocol v295 clients may render Actor colors and pointer presence and may publi
 
 No minimum version changes for clients that do not use these Environment controls. A released client that invokes `environment.start`, `environment.stop`, or `environment.retry` must require protocol v270 or newer; one that updates the canonical viewport must require v271 or newer; one that requests or depends on human takeover state must require v272 or newer; one that releases input must require v273 or newer; one that renders Action ordering or queue state must require v274 or newer; one that replays Environment events must require v275 or newer; one that renders active cancellation state must require v276 or newer; one that cancels Actions must require v277 or newer; one that renders Action timing or terminal outcomes must require v278 or newer; one that lists Action history must require v279 or newer; one that submits human pointer clicks must require v294 or newer; one that renders or publishes pointer presence must require v295 or newer; one that captures a Room screenshot or reads its chunks must require v296 or newer; one that submits human pointer movement, drag, scroll, text, or key input must require v302 or newer; one that writes or reads the human clipboard contract must require v303 or newer.
 
+## 4.1.0 UI Surfaces (protocol 1025)
+
+A person's shell tab offers its UI to agents (Apps v2 view actions, carried to the person's client). The relay peer
+protocol is unchanged: a leased agent's UI call runs on its home kernel, which holds the person's links.
+
+```
+Subscribe { session_id: "__ui_surface__", attachment_id: "__ui_surface__", subscription_scope: "ui_surface", heartbeat_interval_ms? }
+Request  RegisterUiSurface { subscription_request_id, name, kind: "desktop"|"phone"|"tablet",
+                             registrations: [UiActionDeclaration], state: Object }   -> UiSurfaceRegistered { surface_id }
+Request  UpdateUiState { surface_id, revision: u64, state: Object }                  -> UiStateUpdated { revision }
+Request  AnswerUiAction { call_id, ok: bool, value?, code?, message? }               -> UiActionAnswered { call_id }
+Request  UnregisterUiSurface { surface_id }                                          -> UiSurfaceUnregistered { surface_id }
+Event    ui_action_requested { surface_id, call_id, agent: { id, name, colour }, action, input, deadline_ms }
+Event    ui_action_cancelled { surface_id, call_id, code }                           // CANCELLED | deadline
+```
+
+- Relay only, like `kernel_resources`: a direct socket refuses the scope and the four requests with `ui_surface_relay_only`.
+- The surface is bound to the named subscription and lives exactly as long as it; a new registration on it replaces the
+  surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
+  `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
+  Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
+- The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
+  `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
+  Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
+- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
+  (`client`, `name`, `kind`, each tab matched on both name and kind), else the origin client, else the only open client;
+  `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`. A turn lists, reads and drives only the surfaces of one person (the surface's
+  `KernelCaller.user_id`): its origin's person, or with no origin the Room's owner (the enrolled owner and `local` are one).
+  One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the
+  call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`). Focused check:
+  `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
+
 ## 4.1.1 Kernel Resource Subscription
 
 Status: protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`
@@ -3048,8 +3123,8 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox` and `pane_feed` (`{ session_id, agent_id }`, section
-3.3.2.1). `provider_catalog` and `provider_commands` take the
+`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
+(`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
 `room_list` scope and its `room_list_changed` /
@@ -4979,9 +5054,21 @@ as blocked obligations requiring exact reconciliation, without guessing success.
 Leased recipients (MP-08 / MP-09 / MP-10 / MP-11 A10, local protocol
 485, relay peer 83): the home kernel orders and delivers their events through the existing leased prompt
 dispatch. The worker's exact acceptance is the delivery receipt; a lost reply
-is reconciled from `GetLeasedPromptReceipt`, never a second turn; only a proven
+is reconciled from `ReconcileLeasedPromptReceipt`, never a second turn; only a proven
 worker rejection returns the event to pending, and the retry uses a new home
-prompt id because the worker fences a rejected one. A leased turn's completion
+prompt id because the worker fences a rejected one.
+`ReconcileLeasedPromptReceipt {leased_agent_id, home_prompt_id, execution_lease_id}` (relay peer 460,
+row 787) is the mutating reconciliation: the worker answers with its receipt for the exact home prompt
+under the home binding's execution lease, and when it has none it records `AdmissionRejected(not_received)`
+under the admission lock, so a submit that arrives later is refused and the home settles the turn once
+with that reason (no automatic replay). A worker that no longer holds the leased agent (a restart, a
+dropped lease) and kept no receipt of the prompt answers `not_received` for that lease too, once the
+caller's retained binding authorizes it. Its admission of a prompt the restart interrupted, left
+`Dispatching` or waiting for memory, it settles durably too: `not_received` before the prompt's provider
+run was bound, `interrupted` after, when the turn may have started. The home settles only on this encrypted answer after its usual
+receipt checks; a relay error, which the relay reports before the worker's key is checked, keeps the
+prompt in reconciliation.
+`GetLeasedPromptReceipt` stays read-only; the lease probe relies on it changing nothing. A leased turn's completion
 settles the home task as a local turn does, so delegators wake, and a leased
 run's `chariox.events.*` calls are forwarded home over `ForwardMetaRuntimeTool`
 with its current lease, worker run and running home prompt. Watched processes
@@ -8483,6 +8570,12 @@ with `sender_kernel_id`, never a prompt; one `request_id` of one kernel is one d
 minimums do not change. Snapshot: `fixtures/peer-agent-link-protocol.json`.
 Focused check: `cargo test -p chariox-kernel --lib -- peer_rooms::kernels peer_agent_link_shapes peer_agent_stamp`.
 
+Row 812 (relay peer 460): a followed peer's `event` outcome carries `public_answer`, the same final
+answer (bounded excerpt, secrets redacted) that a follower on the peer's own kernel gets with its
+`turn_ended` or `turn_failed`, so a parent following a child on another kernel learns what the child
+reported, as a same-kernel parent does from `child_finished`. The followed kernel keeps the answer
+in its outbox row until the follower takes it; `source_lost` carries none.
+
 ### Chunked kernel uploads and the measured window — relay peer 441
 
 MP-08 / MP-09 / MP-10 / MP-11: a small or control frame waits about a round trip behind bulk on a
@@ -9135,3 +9228,80 @@ outside the agent sandbox, typing the sudo password from the Vault entry `id` on
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,
 `needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`).
 `fixtures/owner-vault-protocol.json` and its SHA-256 test pin the shapes.
+
+### The person document — local 1026
+
+The person document (themes, appearance, layout) has one copy on every client and on every kernel the person
+owns; every write is one entry, merged by the engine in `apps/kernel/src/person_doc` and
+`packages/kernel-client` (`person-doc*.ts`), which share `fixtures/person-doc/merge-vectors.json`.
+
+`SyncPersonDoc{after, entries}` is one exchange in both directions. The client sends the entries this kernel has
+not had from it and the newest kernel sequence it saw (`after`, 0 the first time); the kernel checks every entry
+with the engine, merges them into its copy (a table of its durable store) and answers
+`PersonDocSynced{entries, sequence}`: its entries with a sequence after `after`, less the ones the request
+brought, and its newest sequence, the client's next `after`. The kernel numbers an entry with its own sequence
+when the entry first changes its copy; an entry it already holds changes nothing and takes no sequence. The
+client keeps one cursor per kernel; the kernel keeps nothing about clients. One refused entry refuses the
+request, `person_doc_entry_refused`, naming each refused entry by its index, path and refusal code (`shape`,
+`stamp`, `by`, `path`, `seen`, `value`), and nothing is stored. Only the kernel's owner may sync; anyone else,
+including a Room collaborator over the relay, is answered `not_owner`, and the client stops syncing with that
+kernel for the session.
+
+The `person_doc` kernel resource (no params) is `{sequence, preview}`. `sequence` moves when the kernel stores a
+new entry, and the client then syncs. `preview` is null, or the appearance an owner's agent shows on this kernel's
+open clients: `{tokens, seconds, ends_at_ms, by}`, token values by the name an override gives them, painted over
+the active theme and never written to the document. The kernel sends the resource again when `ends_at_ms` passes
+(the same lease wake an unlocked Vault's status uses), and a client also drops a preview `seconds` after it came.
+Only one preview is shown per kernel; a new one replaces it. The revision is the data's hash, as for every other
+resource. `person-doc-1026.json` and its SHA-256 test pin the shapes, the agent tools' input schemas included.
+Local 1026 also removes the unwired user config key `ui.theme`.
+
+The kernel owner's agents change this kernel's copy with the runtime tools `chariox.appearance_schema`,
+`chariox.appearance_read`, `chariox.appearance_set`, `chariox.appearance_preview`, `chariox.appearance_undo` and
+`chariox.appearance_reset` (listed and answered only for an agent whose owner is the kernel's; anyone else's is
+refused `not_owner`). Their entries are written `by` the agent's name and stamped by this copy's own replica id,
+made once when its store is created. Token names, types and values are checked against
+`fixtures/appearance/registry.json`, the copy of Cloud's token registry that Cloud's
+`scripts/generate-appearance-registry.mjs` writes; its `value_checks` hold Cloud's verdicts, which the kernel's check
+must give too. `set` takes `{tokens?, theme?, layout?}`: `theme` becomes `appearance.active`, `tokens` are
+`appearance.overrides.<active>.<token>` (null clears one), `layout` sets fields of `layout.desktop` or
+`layout.phone`; nothing is written when one value is refused. `undo` writes back, as new entries, the values the
+agent's last change replaced (the kernel keeps each agent's last change in its durable store), skipping a path
+someone changed since. `reset` is Reset look: the built-in default for `base` (light or dark; the active theme's
+when omitted) becomes active and its overrides are cleared; the person's own themes stay.
+
+### Person assets — local 1031
+
+A theme's files are named in the person document by their content: an asset reference is
+`{sha256, size, type}`, the lowercase hex sha256 of the bytes, the size in bytes (at least one) and the media type
+(`image/…` or `font/…`). They sit at `themes.<id>.assets.tiles.<app>` (a reference),
+`themes.<id>.assets.cursors.<role>` (`{file, hotspot: [x, y]}`) and `themes.<id>.assets.fonts.<name>`
+(`{family, file, weight?}`), newest wins per path like every theme field, and in image tokens: a token value that is
+a JSON object (`background-image`, `<prefix>background-image`, as a theme token or an override) is a reference.
+The engine refuses a malformed one (`value`); it never checks sizes, so a merge never fails. The shared vectors
+list, per merge case, the files its document refers to (`assets`).
+
+A kernel keeps the person's files in a content-addressed store beside its durable state,
+`person-assets/blobs/<aa>/<bb>/<sha256>` (the blob store the operational artifacts use), immutable. The limits are
+checked where a file enters, never in a merge: a file is at most 64 MiB (`person_asset_too_large`, naming its
+size) and all of them together at most 2 GiB (`person_assets_full`, naming the total held and the total the file
+would make).
+
+`ReadPersonAsset{sha256, offset}` answers `PersonAssetChunk{sha256, offset, data_base64, size, eof}`: up to 512 KiB
+from `offset` (`person_asset_not_found` when the kernel does not hold the file). `WritePersonAsset{sha256, size,
+offset, data_base64}` sends one chunk of at most 512 KiB (`person_asset_chunk_too_large`) and answers
+`PersonAssetWritten{sha256, received, complete}`. Chunks continue at the bytes the kernel has of the upload
+(`person-assets/partial/<sha256>`); several may be in flight, and one ahead waits up to 10 s for those before it,
+then fails `person_asset_offset_mismatch`, naming the offset to continue at. A chunk the kernel already has changes
+nothing and answers `received`, so a client resumes an interrupted upload by sending its first chunk again. When the
+last chunk lands the kernel hashes the bytes; a file that does not hash to `sha256` is refused,
+`person_asset_hash_mismatch`, and nothing of it is kept. A file already held answers `complete` at once. Both are
+owner only, as `SyncPersonDoc` (`not_owner`, also at the Room collaborator gate); one encoded 512 KiB chunk (~699 KB
+base64 plus envelope) fits under both the relay's 768 KiB small-request bound and its 1 MiB reply ceiling. `PersonDocSynced` carries `missing`: the sorted hashes of the files the
+kernel's live entries refer to that it does not hold, which a client uploads from its own cache or first reads from
+another kernel it is linked to.
+
+The kernel sweeps its files at start and every 6 hours: a file no live entry has referred to for 30 days is
+deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
+saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
+and error codes.

@@ -1,0 +1,3548 @@
+{
+  "description": "Person document merge vectors (Chariox UI plan B.5). Each merge case resolves to `expected` with sha256 `hash` in every arrival order, with duplicates, and its document refers to the files `assets` (sorted sha256 of the asset references); refused entries fail validation with `refusal`; clock steps give `expected` stamps; positions give `expected` or are refused when it is absent.",
+  "clock": [
+    {
+      "name": "next follows the wall clock and counts when it stands still or goes back",
+      "clock": {
+        "ms": 100,
+        "n": 3,
+        "r": "aaaaaaaaaaaaaaaa"
+      },
+      "steps": [
+        {
+          "now": 200
+        },
+        {
+          "now": 200
+        },
+        {
+          "now": 150
+        }
+      ],
+      "expected": [
+        {
+          "ms": 200,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        {
+          "ms": 200,
+          "n": 1,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        {
+          "ms": 200,
+          "n": 2,
+          "r": "aaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "observing a newer remote stamp moves past it; the next write follows",
+      "clock": {
+        "ms": 40,
+        "n": 0,
+        "r": "aaaaaaaaaaaaaaaa"
+      },
+      "steps": [
+        {
+          "now": 50,
+          "observe": {
+            "ms": 900,
+            "n": 4,
+            "r": "bbbbbbbbbbbbbbbb"
+          }
+        },
+        {
+          "now": 60
+        },
+        {
+          "now": 1000
+        }
+      ],
+      "expected": [
+        {
+          "ms": 900,
+          "n": 5,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        {
+          "ms": 900,
+          "n": 6,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        {
+          "ms": 1000,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "observing an older remote stamp keeps the clock and counts",
+      "clock": {
+        "ms": 500,
+        "n": 2,
+        "r": "aaaaaaaaaaaaaaaa"
+      },
+      "steps": [
+        {
+          "now": 100,
+          "observe": {
+            "ms": 300,
+            "n": 9,
+            "r": "bbbbbbbbbbbbbbbb"
+          }
+        }
+      ],
+      "expected": [
+        {
+          "ms": 500,
+          "n": 3,
+          "r": "aaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "observing a remote stamp at the same wall time takes the larger counter",
+      "clock": {
+        "ms": 500,
+        "n": 2,
+        "r": "aaaaaaaaaaaaaaaa"
+      },
+      "steps": [
+        {
+          "now": 400,
+          "observe": {
+            "ms": 500,
+            "n": 7,
+            "r": "bbbbbbbbbbbbbbbb"
+          }
+        }
+      ],
+      "expected": [
+        {
+          "ms": 500,
+          "n": 8,
+          "r": "aaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "observing when the wall clock is ahead of both restarts the counter",
+      "clock": {
+        "ms": 500,
+        "n": 2,
+        "r": "aaaaaaaaaaaaaaaa"
+      },
+      "steps": [
+        {
+          "now": 700,
+          "observe": {
+            "ms": 600,
+            "n": 1,
+            "r": "bbbbbbbbbbbbbbbb"
+          }
+        }
+      ],
+      "expected": [
+        {
+          "ms": 700,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  ],
+  "positions": [
+    {
+      "expected": "V"
+    },
+    {
+      "before": "V",
+      "expected": "k"
+    },
+    {
+      "after": "V",
+      "expected": "F"
+    },
+    {
+      "before": "V",
+      "after": "W",
+      "expected": "VV"
+    },
+    {
+      "before": "V",
+      "after": "V1",
+      "expected": "V0V"
+    },
+    {
+      "before": "z",
+      "expected": "zV"
+    },
+    {
+      "before": "A",
+      "after": "C",
+      "expected": "B"
+    },
+    {
+      "before": "Vk",
+      "after": "W",
+      "expected": "Vs"
+    },
+    {
+      "after": "1",
+      "expected": "0V"
+    },
+    {
+      "before": "V",
+      "after": "V"
+    },
+    {
+      "before": "W",
+      "after": "V"
+    },
+    {
+      "before": "V0"
+    },
+    {
+      "after": ""
+    },
+    {
+      "before": "V-"
+    }
+  ],
+  "refused": [
+    {
+      "name": "an unknown root",
+      "entry": {
+        "path": "settings.volume",
+        "op": "set",
+        "value": 3,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "set on a theme id",
+      "entry": {
+        "path": "themes.sea",
+        "op": "set",
+        "value": "Sea",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a token path without a token",
+      "entry": {
+        "path": "themes.sea.tokens.global",
+        "op": "set",
+        "value": "#000",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a service token without a service",
+      "entry": {
+        "path": "themes.sea.tokens.services.fg",
+        "op": "set",
+        "value": "#000",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "an empty segment",
+      "entry": {
+        "path": "themes..name",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a segment with a space",
+      "entry": {
+        "path": "themes.s ea.name",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "add on a newest-wins path",
+      "entry": {
+        "path": "appearance.active",
+        "op": "add",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "remove on a theme field",
+      "entry": {
+        "path": "themes.sea.name",
+        "op": "remove",
+        "seen": [],
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a layout field named dock",
+      "entry": {
+        "path": "layout.desktop.dock",
+        "op": "set",
+        "value": true,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a device kind other than desktop and phone",
+      "entry": {
+        "path": "layout.tablet.panelWidth",
+        "op": "set",
+        "value": 300,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a dock app field other than position",
+      "entry": {
+        "path": "layout.desktop.dock.apps.files.color",
+        "op": "set",
+        "value": "red",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "set on a dock app",
+      "entry": {
+        "path": "layout.desktop.dock.apps.files",
+        "op": "set",
+        "value": "V",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a path that is not a string",
+      "entry": {
+        "path": 7,
+        "op": "set",
+        "value": 1,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "set without a value",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "shape"
+    },
+    {
+      "name": "remove without seen",
+      "entry": {
+        "path": "themes.sea",
+        "op": "remove",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "shape"
+    },
+    {
+      "name": "add with a value",
+      "entry": {
+        "path": "themes.sea",
+        "op": "add",
+        "value": 1,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "shape"
+    },
+    {
+      "name": "an unknown field",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you",
+        "note": "hi"
+      },
+      "refusal": "shape"
+    },
+    {
+      "name": "an unknown op",
+      "entry": {
+        "path": "appearance.active",
+        "op": "replace",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "shape"
+    },
+    {
+      "name": "an entry that is not an object",
+      "entry": [
+        "appearance.active",
+        "x"
+      ],
+      "refusal": "shape"
+    },
+    {
+      "name": "an uppercase replica",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "AAAAAAAAAAAAAAAA"
+        },
+        "by": "you"
+      },
+      "refusal": "stamp"
+    },
+    {
+      "name": "a short replica",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "abc"
+        },
+        "by": "you"
+      },
+      "refusal": "stamp"
+    },
+    {
+      "name": "negative wall time",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": -1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "stamp"
+    },
+    {
+      "name": "a fractional counter",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0.5,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "stamp"
+    },
+    {
+      "name": "a stamp with an extra field",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa",
+          "z": 1
+        },
+        "by": "you"
+      },
+      "refusal": "stamp"
+    },
+    {
+      "name": "an empty author",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": "x",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": ""
+      },
+      "refusal": "by"
+    },
+    {
+      "name": "seen that is not a list of stamps",
+      "entry": {
+        "path": "themes.sea",
+        "op": "remove",
+        "seen": [
+          {
+            "ms": 1
+          }
+        ],
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "seen"
+    },
+    {
+      "name": "a position that is not a key",
+      "entry": {
+        "path": "layout.desktop.dock.apps.files.position",
+        "op": "set",
+        "value": "V0",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a position cleared with null",
+      "entry": {
+        "path": "layout.desktop.dock.apps.files.position",
+        "op": "set",
+        "value": null,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a theme name that is not a string",
+      "entry": {
+        "path": "themes.sea.name",
+        "op": "set",
+        "value": 5,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an active theme that is not a string",
+      "entry": {
+        "path": "appearance.active",
+        "op": "set",
+        "value": {
+          "id": "sea"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an asset kind other than fonts, cursors and tiles",
+      "entry": {
+        "path": "themes.t.assets.sounds.click",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "an asset path without a name",
+      "entry": {
+        "path": "themes.t.assets.tiles",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "add on a theme file",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "add",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a tile that is a file name, not a reference",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": "tiles/files.svg",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with an uppercase sha256",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75CC5B0E1FD86F1D6D137E87965ED64D067F6975926B33A3136575CD3A16B916",
+          "size": 2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a short sha256",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b91",
+          "size": 2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference of size zero",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 0,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a fractional size",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 1.5,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a negative size",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": -2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a size past 2^53",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 18014398509481984,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference whose type is not an image or a font",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210,
+          "type": "text/html"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference whose type has capitals",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/AVIF"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with an extra field",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210,
+          "type": "image/svg+xml",
+          "url": "https://example.com/files.svg"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference without a type",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor without a hotspot",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+            "size": 1543,
+            "type": "image/png"
+          }
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor hotspot with three numbers",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+            "size": 1543,
+            "type": "image/png"
+          },
+          "hotspot": [
+            6,
+            2,
+            0
+          ]
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor that is a bare reference",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+          "size": 1543,
+          "type": "image/png"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font without a family",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          }
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font with an empty weight",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          },
+          "weight": ""
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font whose file is a file name",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": "fonts/inter.woff2"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an image token that is an object but not a reference",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": {
+          "file": "background.avif",
+          "fit": "cover"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a service image token with a malformed reference",
+      "entry": {
+        "path": "themes.t.tokens.services.terminal.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+          "size": "4096",
+          "type": "image/webp"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an image override with a malformed reference",
+      "entry": {
+        "path": "appearance.overrides.t.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "linen",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a file past 64 MiB is a valid reference: the limits are checked where a file enters",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+          "size": 67108865,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "a font may name its weight",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          },
+          "weight": "400 700"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "a cleared cursor",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": null,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "an image token may still be a plain value",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": "builtin:linen",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    }
+  ],
+  "merges": [
+    {
+      "name": "newest wins by wall time",
+      "entries": [
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "dusk",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "dawn",
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "active": "dawn",
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "bf9db1010c9d2135011f9483fc1e29d45664d5340c0fd959701fef7e717a8b74",
+      "assets": []
+    },
+    {
+      "name": "newest wins by counter when the wall time is equal, before the replica",
+      "entries": [
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "z",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "y",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "x",
+          "stamp": {
+            "ms": 99,
+            "n": 9,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "active": "y",
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "5e7d1a8b03ff4068096cc2d9f6d5fda043e181323cfa2360e280c4108d46686a",
+      "assets": []
+    },
+    {
+      "name": "the replica breaks a tie of wall time and counter",
+      "entries": [
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "from-a",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "from-b",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "from-d",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "0123456789abcdef"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "active": "from-b",
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "2f5954b04760eaf40f85a717a4a3665266b30bcad1aebc000928d94808e457b5",
+      "assets": []
+    },
+    {
+      "name": "a write made after observing a newer remote stamp wins over it despite a slow wall clock",
+      "entries": [
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "old",
+          "stamp": {
+            "ms": 40,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "b-choice",
+          "stamp": {
+            "ms": 900,
+            "n": 4,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "designer"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "a-choice",
+          "stamp": {
+            "ms": 900,
+            "n": 6,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "active": "a-choice",
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "142b6c123ba9433227e9d37c2e1ac46024b0ae27bb1365e14ba8502701819015",
+      "assets": []
+    },
+    {
+      "name": "add wins over a concurrent remove that did not see it",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 250,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "sea": {
+            "name": "Sea",
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "cb5f393b3a565141962d22ba3545df9ddf0173a22b3f9ecc363328c2c17b6185",
+      "assets": []
+    },
+    {
+      "name": "a remove that saw every add deletes the theme and its fields",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.tokens.global.accent",
+          "op": "set",
+          "value": "#0af",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 2,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dune",
+          "op": "add",
+          "stamp": {
+            "ms": 110,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.ghost",
+          "op": "remove",
+          "seen": [],
+          "stamp": {
+            "ms": 120,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "dune": {
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "7410a2eef158823da4acdb3cd928dc64ddd2748d01abaf85f9c4cd359f8dc608",
+      "assets": []
+    },
+    {
+      "name": "an add after a delete brings the theme back with its last fields",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "sea": {
+            "name": "Sea",
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "083d7d7c6ae5eebf042c8c0704065d715ae7c28e729c6466e4dcf1928aa6bfb5",
+      "assets": []
+    },
+    {
+      "name": "an offline edit to a theme deleted elsewhere keeps the theme",
+      "entries": [
+        {
+          "path": "themes.dusk",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.name",
+          "op": "set",
+          "value": "Dusk",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.base",
+          "op": "set",
+          "value": "night",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.tokens.services.terminal.fg",
+          "op": "set",
+          "value": "#eee",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 2,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 3,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.tokens.global.accent",
+          "op": "set",
+          "value": "#f80",
+          "stamp": {
+            "ms": 250,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "painter"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "dusk": {
+            "name": "Dusk",
+            "base": "night",
+            "tokens": {
+              "global": {
+                "accent": "#f80"
+              },
+              "services": {
+                "terminal": {
+                  "fg": "#eee"
+                }
+              }
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "2ffe5743822381355373d8ff710e5aa0012172c89eec89f7d928d56f856d65d0",
+      "assets": []
+    },
+    {
+      "name": "an override cleared with null stays cleared against older writes",
+      "entries": [
+        {
+          "path": "appearance.overrides.dusk.accent",
+          "op": "set",
+          "value": "#111",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.dusk.accent",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.dusk.bg",
+          "op": "set",
+          "value": "#222",
+          "stamp": {
+            "ms": 150,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.sea.accent",
+          "op": "set",
+          "value": "#333",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.sea.accent",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 400,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.sea.accent",
+          "op": "set",
+          "value": "#444",
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {
+            "dusk": {
+              "bg": "#222"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "d6123b8d31abacc555c2dafdeee4c48b4102ba44c68a660446fefbedf5e9c80d",
+      "assets": []
+    },
+    {
+      "name": "a newer override replaces a clear",
+      "entries": [
+        {
+          "path": "appearance.overrides.light.fg",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.light.fg",
+          "op": "set",
+          "value": "#555",
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {
+            "light": {
+              "fg": "#555"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "ad4635d091e586c6a254537da900ff2bff98ca81b904a9fa7c9850f5495bee10",
+      "assets": []
+    },
+    {
+      "name": "two devices moving different dock apps both keep their moves",
+      "entries": [
+        {
+          "path": "layout.desktop.dock.apps.files",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.terminal",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.files.position",
+          "op": "set",
+          "value": "V",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.terminal.position",
+          "op": "set",
+          "value": "k",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.files.position",
+          "op": "set",
+          "value": "t",
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.terminal.position",
+          "op": "set",
+          "value": "F",
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {
+                "files": {
+                  "position": "t"
+                },
+                "terminal": {
+                  "position": "F"
+                }
+              }
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "d5894f2dcf9e60a6f75153e1399190e21eedf302531e56b5601a7e678dd18793",
+      "assets": []
+    },
+    {
+      "name": "dock apps: a seen remove drops an app, a position alone adds one, kinds are separate",
+      "entries": [
+        {
+          "path": "layout.phone.dock.apps.notes",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.dock.apps.notes.position",
+          "op": "set",
+          "value": "V",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.dock.apps.notes",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.dock.apps.mail.position",
+          "op": "set",
+          "value": "k",
+          "stamp": {
+            "ms": 150,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.dock.apps.camera",
+          "op": "add",
+          "stamp": {
+            "ms": 160,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.notes.position",
+          "op": "set",
+          "value": "F",
+          "stamp": {
+            "ms": 170,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {
+                "notes": {
+                  "position": "F"
+                }
+              }
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {
+                "mail": {
+                  "position": "k"
+                },
+                "camera": {}
+              }
+            }
+          }
+        }
+      },
+      "hash": "048d5ef59b900c12db50d52deb5bee3755c1c9b0de60f47f6f96dc4ea73e752e",
+      "assets": []
+    },
+    {
+      "name": "layout fields are newest wins each and null clears",
+      "entries": [
+        {
+          "path": "layout.desktop.dockHidden",
+          "op": "set",
+          "value": true,
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.panelWidth",
+          "op": "set",
+          "value": 320,
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.panelWidth",
+          "op": "set",
+          "value": 360,
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.pin",
+          "op": "set",
+          "value": "agents",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.pin",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.grouping",
+          "op": "set",
+          "value": "kind",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.filters",
+          "op": "set",
+          "value": {
+            "kinds": [
+              "agent",
+              "terminal"
+            ],
+            "unread": false
+          },
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dockHidden": true,
+            "panelWidth": 360,
+            "filters": {
+              "kinds": [
+                "agent",
+                "terminal"
+              ],
+              "unread": false
+            },
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "grouping": "kind",
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "88ae5ab18fd25708ee362f744dac4772c5b3e2b777bf737b71946dc6b329373a",
+      "assets": []
+    },
+    {
+      "name": "duplicate entries change nothing",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.panelWidth",
+          "op": "set",
+          "value": 300,
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "sea": {
+            "name": "Sea",
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "panelWidth": 300,
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "ae89e6a0cad02090d981476aeb78a78d35ddbf6ec447034a17dae91006a6adcc",
+      "assets": []
+    },
+    {
+      "name": "two different entries with one stamp: every copy keeps the greater canonical one",
+      "entries": [
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "alpha",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "beta",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "active": "beta",
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "44c60bd8260ee852938fb20f067564a4ba0ef51bc2cd0810fc265e4e2cf56660",
+      "assets": []
+    },
+    {
+      "name": "numbers hash the same in both implementations",
+      "entries": [
+        {
+          "path": "themes.num",
+          "op": "add",
+          "stamp": {
+            "ms": 1,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.num.tokens.global.opacity",
+          "op": "set",
+          "value": 0.85,
+          "stamp": {
+            "ms": 2,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.num.tokens.global.big",
+          "op": "set",
+          "value": 1e+21,
+          "stamp": {
+            "ms": 3,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.num.tokens.global.tiny",
+          "op": "set",
+          "value": 1.5e-07,
+          "stamp": {
+            "ms": 4,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.num.tokens.global.width",
+          "op": "set",
+          "value": 360.0,
+          "stamp": {
+            "ms": 5,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.num.tokens.global.zero",
+          "op": "set",
+          "value": -0.0,
+          "stamp": {
+            "ms": 6,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "num": {
+            "tokens": {
+              "global": {
+                "opacity": 0.85,
+                "big": 1e+21,
+                "tiny": 1.5e-07,
+                "width": 360.0,
+                "zero": -0.0
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "3d351e9f8d235abc7c63de45a0c09d41f8430ba69175ba3aa4e1a8467a55c9bf",
+      "assets": []
+    },
+    {
+      "name": "integers past 2^53, escapes and non-ASCII keys hash the same in both implementations",
+      "entries": [
+        {
+          "path": "layout.desktop.huge",
+          "op": "set",
+          "value": 123456789012345678901,
+          "stamp": {
+            "ms": 1,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.odd",
+          "op": "set",
+          "value": 9007199254740993,
+          "stamp": {
+            "ms": 2,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.text",
+          "op": "set",
+          "value": "é\u0001\n\"\\😀 ",
+          "stamp": {
+            "ms": 3,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.keys",
+          "op": "set",
+          "value": {
+            "z": 1,
+            "Z": 2,
+            "é": 3,
+            "😀": 4,
+            "ｚ": 5,
+            "a": {
+              "b": [
+                1,
+                {
+                  "y": null,
+                  "x": true
+                }
+              ]
+            }
+          },
+          "stamp": {
+            "ms": 4,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.negative",
+          "op": "set",
+          "value": -12,
+          "stamp": {
+            "ms": 5,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "étienne"
+        }
+      ],
+      "expected": {
+        "themes": {},
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "huge": 123456789012345678901,
+            "odd": 9007199254740993,
+            "text": "é\u0001\n\"\\😀 ",
+            "keys": {
+              "z": 1,
+              "Z": 2,
+              "é": 3,
+              "😀": 4,
+              "ｚ": 5,
+              "a": {
+                "b": [
+                  1,
+                  {
+                    "y": null,
+                    "x": true
+                  }
+                ]
+              }
+            },
+            "negative": -12,
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "6e90547cf409aeed64967b52bc60e0d4658bfdbc1dc42f8c44a5fc20715f83a9",
+      "assets": []
+    },
+    {
+      "name": "ids that are object prototype names stay plain data",
+      "entries": [
+        {
+          "path": "themes.__proto__",
+          "op": "add",
+          "stamp": {
+            "ms": 1,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.__proto__.tokens.global.__proto__",
+          "op": "set",
+          "value": "#000",
+          "stamp": {
+            "ms": 2,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.__proto__",
+          "op": "set",
+          "value": 1,
+          "stamp": {
+            "ms": 3,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.__proto__.constructor",
+          "op": "set",
+          "value": "x",
+          "stamp": {
+            "ms": 4,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "__proto__": {
+            "tokens": {
+              "global": {
+                "__proto__": "#000"
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {
+            "__proto__": {
+              "constructor": "x"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "__proto__": 1,
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "b928fed14a971d25ab101fccb1d891ea2842bb9579955539f2c0eebe2763a203",
+      "assets": []
+    },
+    {
+      "name": "theme name, base and the active theme clear with null",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 1,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 2,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 3,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.base",
+          "op": "set",
+          "value": "night",
+          "stamp": {
+            "ms": 4,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "sea",
+          "stamp": {
+            "ms": 5,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 6,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "sea": {
+            "base": "night",
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "15924900b9a6f9b474e44d56335424d09128715d77f163f6376b59c9787ffc11",
+      "assets": []
+    },
+    {
+      "name": "three devices editing everything at once",
+      "entries": [
+        {
+          "path": "themes.sea",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.name",
+          "op": "set",
+          "value": "Sea",
+          "stamp": {
+            "ms": 100,
+            "n": 1,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.tokens.global.bg",
+          "op": "set",
+          "value": "#012",
+          "stamp": {
+            "ms": 100,
+            "n": 2,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "sea",
+          "stamp": {
+            "ms": 100,
+            "n": 3,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.files",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 4,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.files.position",
+          "op": "set",
+          "value": "V",
+          "stamp": {
+            "ms": 100,
+            "n": 5,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 100,
+              "n": 0,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 1,
+              "r": "aaaaaaaaaaaaaaaa"
+            },
+            {
+              "ms": 100,
+              "n": 2,
+              "r": "aaaaaaaaaaaaaaaa"
+            }
+          ],
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.active",
+          "op": "set",
+          "value": "dusk",
+          "stamp": {
+            "ms": 200,
+            "n": 1,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.sea.tokens.services.terminal.fg",
+          "op": "set",
+          "value": "#fff",
+          "stamp": {
+            "ms": 150,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "themer"
+        },
+        {
+          "path": "appearance.overrides.dusk.accent",
+          "op": "set",
+          "value": "#f0f",
+          "stamp": {
+            "ms": 120,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.phone.panel",
+          "op": "set",
+          "value": "collapsed",
+          "stamp": {
+            "ms": 120,
+            "n": 1,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        },
+        {
+          "path": "layout.desktop.dock.apps.files.position",
+          "op": "set",
+          "value": "k",
+          "stamp": {
+            "ms": 130,
+            "n": 0,
+            "r": "cccccccccccccccc"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "sea": {
+            "name": "Sea",
+            "tokens": {
+              "global": {
+                "bg": "#012"
+              },
+              "services": {
+                "terminal": {
+                  "fg": "#fff"
+                }
+              }
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "active": "dusk",
+          "overrides": {
+            "dusk": {
+              "accent": "#f0f"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {
+                "files": {
+                  "position": "k"
+                }
+              }
+            }
+          },
+          "phone": {
+            "panel": "collapsed",
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "hash": "4b174f2565505539138f284458c26e3c3e0871d1ca45be4b25db939e39c97383",
+      "assets": []
+    },
+    {
+      "name": "a theme's image tokens and files hold asset references, newest wins per path",
+      "entries": [
+        {
+          "path": "themes.harbour",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+            "size": 812345,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 101,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+            "size": 23456789,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 102,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-dim",
+          "op": "set",
+          "value": "30%",
+          "stamp": {
+            "ms": 103,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.services.terminal.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+            "size": 4096,
+            "type": "image/webp"
+          },
+          "stamp": {
+            "ms": 104,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "designer"
+        },
+        {
+          "path": "themes.harbour.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+            "size": 2210,
+            "type": "image/svg+xml"
+          },
+          "stamp": {
+            "ms": 105,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.assets.cursors.action",
+          "op": "set",
+          "value": {
+            "file": {
+              "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+              "size": 1543,
+              "type": "image/png"
+            },
+            "hotspot": [
+              6,
+              2
+            ]
+          },
+          "stamp": {
+            "ms": 106,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.assets.fonts.inter",
+          "op": "set",
+          "value": {
+            "family": "Inter",
+            "file": {
+              "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+              "size": 345678,
+              "type": "font/woff2"
+            },
+            "weight": "400 700"
+          },
+          "stamp": {
+            "ms": 107,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "harbour": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+                  "size": 23456789,
+                  "type": "image/avif"
+                },
+                "background-dim": "30%"
+              },
+              "services": {
+                "terminal": {
+                  "background-image": {
+                    "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+                    "size": 4096,
+                    "type": "image/webp"
+                  }
+                }
+              }
+            },
+            "assets": {
+              "fonts": {
+                "inter": {
+                  "family": "Inter",
+                  "file": {
+                    "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+                    "size": 345678,
+                    "type": "font/woff2"
+                  },
+                  "weight": "400 700"
+                }
+              },
+              "cursors": {
+                "action": {
+                  "file": {
+                    "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+                    "size": 1543,
+                    "type": "image/png"
+                  },
+                  "hotspot": [
+                    6,
+                    2
+                  ]
+                }
+              },
+              "tiles": {
+                "files": {
+                  "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+                  "size": 2210,
+                  "type": "image/svg+xml"
+                }
+              }
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+        "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+        "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+        "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+        "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729"
+      ],
+      "hash": "c47387bddf27515caf8be0e384061b14ff661088409903c4d87c857acb1462e6"
+    },
+    {
+      "name": "a cleared file and a removed theme refer to nothing; an override still refers to its image",
+      "entries": [
+        {
+          "path": "themes.paper.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+            "size": 2210,
+            "type": "image/svg+xml"
+          },
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.paper.assets.tiles.files",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 201,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk",
+          "op": "add",
+          "stamp": {
+            "ms": 202,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 203,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 202,
+              "n": 0,
+              "r": "bbbbbbbbbbbbbbbb"
+            },
+            {
+              "ms": 203,
+              "n": 0,
+              "r": "bbbbbbbbbbbbbbbb"
+            }
+          ],
+          "stamp": {
+            "ms": 204,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.dusk.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+            "size": 5000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 205,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "paper": {
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {
+            "dusk": {
+              "background-image": {
+                "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+                "size": 5000000,
+                "type": "image/avif"
+              }
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285"
+      ],
+      "hash": "7b403922fcf96da7c28a2332211a45e763957d40efba5f48369463f5aa88249f"
+    },
+    {
+      "name": "one file used by two themes is referred to once; the replica breaks a tie between two references",
+      "entries": [
+        {
+          "path": "themes.a.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.b.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 301,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.a.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+            "size": 5000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 302,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.a.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c",
+            "size": 6000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 302,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.b.terminal-background-image",
+          "op": "set",
+          "value": "none",
+          "stamp": {
+            "ms": 303,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "a": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c",
+                  "size": 6000000,
+                  "type": "image/avif"
+                }
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {
+                "files": {
+                  "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+                  "size": 7000000,
+                  "type": "image/jpeg"
+                }
+              }
+            }
+          },
+          "b": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+                  "size": 7000000,
+                  "type": "image/jpeg"
+                }
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {
+            "b": {
+              "terminal-background-image": "none"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+        "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c"
+      ],
+      "hash": "0308333a17dcf32bb33efc36b97315c525c7ca4487fd0a08c4c6957a3548394f"
+    }
+  ]
+}

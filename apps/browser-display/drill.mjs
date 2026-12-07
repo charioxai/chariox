@@ -130,7 +130,7 @@ drill: try {
   if(process.env.MD_BINARY_LOADER){
    if(!path.isAbsolute(process.env.MD_BINARY_LOADER)||!path.isAbsolute(process.env.MD_BINARY_LIBS||''))throw Error('MP-10: absolute worker loader/library paths required');
    const selected=nativeLoader(executable,process.env.MD_BINARY_LOADER,process.env.MD_BINARY_LIBS);
-   nativeWorker=path.join(root,'native-worker');await writeFile(nativeWorker,`#!/bin/sh\nexec ${quote(selected.loader)} --library-path ${quote(selected.library_path)} ${quote(executable)} "$@"\n`,{mode:0o755});
+   nativeWorker=path.join(root,'native-worker');await writeFile(nativeWorker,`#!/bin/sh\nexport CHARIOX_BROWSER_DISPLAY_CODEC_DIR=${quote(process.env.MD_BINARY_LIBS)}\nexec ${quote(selected.loader)} --library-path ${quote(selected.library_path)} ${quote(executable)} "$@"\n`,{mode:0o755});
    Object.assign(receipt.native_worker,selected);
   }
   if(process.env.MD_NATIVE_LIBYUV){

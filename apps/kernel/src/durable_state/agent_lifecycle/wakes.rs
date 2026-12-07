@@ -471,6 +471,82 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
     Ok(())
 }
 
+/// Marks a `process_output_matched` event whose watched process was cancelled after the match was
+/// admitted to a turn.
+pub(super) const PROCESS_CANCELLED: &str = "process_cancelled";
+
+/// Marks a fire whose timer was cancelled after the fire was admitted to a turn.
+pub(super) const TIMER_CANCELLED: &str = "timer_cancelled";
+
+/// What an admitted inbox event becomes when a transition hands it back to the queue (refusal,
+/// restart recovery, or a steered turn that ended without reading it): a match whose watched
+/// process was cancelled (`retire_process_matches`) or a fire whose timer was cancelled
+/// (`retire_fires`) expires, so none starts a turn after the cancel. The decision lives on the
+/// event itself, not on the wake row that history retention may drop before the event's receipt
+/// arrives.
+pub(super) fn requeued_state(e: &InboxEvent) -> &'static str {
+    if e.is_retired_process_match() || e.is_retired_fire() {
+        "expired"
+    } else {
+        "pending"
+    }
+}
+
+/// A cancelled watched process retires its `process_output_matched` events the agent has not read:
+/// none of them starts a turn after the cancel. A queued match expires now; one already admitted
+/// to a turn keeps its attempt and carries the cancel, so whatever would hand it back to the queue
+/// retires it (`requeued_state`).
+fn retire_process_matches(tx: &Transaction<'_>, wake: &mut AgentWake) -> Result<(), DaemonError> {
+    if wake.kind != "process" {
+        return Ok(());
+    }
+    retire_wake_events(tx, wake, "process_output_matched", PROCESS_CANCELLED)
+}
+
+/// A cancelled timer retires its fires the agent has not read: none of them starts a turn after
+/// the cancel. A queued fire expires now; one already admitted to a turn keeps its attempt and
+/// carries the cancel, so whatever would hand it back to the queue retires it (`requeued_state`).
+fn retire_fires(tx: &Transaction<'_>, wake: &mut AgentWake) -> Result<(), DaemonError> {
+    if wake.kind != "timer" {
+        return Ok(());
+    }
+    retire_wake_events(tx, wake, "timer_fired", TIMER_CANCELLED)
+}
+
+fn retire_wake_events(
+    tx: &Transaction<'_>,
+    wake: &mut AgentWake,
+    event_kind: &str,
+    cancel_flag: &str,
+) -> Result<(), DaemonError> {
+    let open: Vec<i64> = tx
+        .prepare("SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.kind')=?4 AND json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')")
+        .and_then(|mut q| {
+            q.query_map(
+                params![wake.room_id, wake.agent_id, wake.id, event_kind],
+                |r| r.get(0),
+            )?
+            .collect()
+        })
+        .map_err(sql)?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    for sequence in open {
+        let mut e = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+        if e.state == "pending" {
+            e.state = "expired".into();
+            save_event(tx, &e)?;
+            record_delivery(tx, &e)?;
+        } else {
+            e.payload[cancel_flag] = true.into();
+            save_event(tx, &e)?;
+        }
+    }
+    *wake = load_wake(tx, &wake.id)?;
+    Ok(())
+}
+
 fn cancel_settle(tx: &Transaction<'_>, wake: &mut AgentWake, now: u64) -> Result<(), DaemonError> {
     cancel_settle_because(tx, wake, now, None)
 }
@@ -496,7 +572,9 @@ fn cancel_settle_because(
         answer,
         now,
         false,
-    )
+    )?;
+    retire_process_matches(tx, wake)?;
+    retire_fires(tx, wake)
 }
 
 fn fire_one(
@@ -506,8 +584,9 @@ fn fire_one(
     now: u64,
 ) -> Result<Option<AgentWake>, DaemonError> {
     let t = load(tx, &wake.task_id)?;
-    // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`): its firing
-    // is the one occurrence that wakes the agent, so a recurring one ends with it.
+    // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`) and wakes
+    // the agent. A recurring one is a schedule the agent made on itself (row 619): it keeps waking
+    // the agent until the agent or the person cancels it, or the agent ends.
     let outlived = t.state == ExecutionState::Done
         && t.obligations
             .iter()
@@ -523,14 +602,24 @@ fn fire_one(
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
         return Ok(Some(wake));
     }
-    if outlived {
-        wake.interval_ms = None;
-    }
     // An earlier fire the agent has seen (`acknowledged`, not yet `handled`) does not hold the next one: a handling that may come only
     // when its wait ends would stop the timer, silently and without a due time that moves (row 554).
-    if wake.interval_ms.is_some() {
-        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed'))", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
-        if pending {
+    if let Some(interval) = wake.interval_ms.map(|i| i.max(1)) {
+        let unseen: Option<i64> = tx.query_row("SELECT max(sequence) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed')", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
+        if let Some(sequence) = unseen {
+            // A fire due while the earlier one still waits for the agent (queued behind its turn)
+            // counts on that one: the agent gets one delivery, and the timer is never held past
+            // due to fire late the moment the queued one is read (row 619, 11-30 02:46Z / 02:51Z).
+            let skipped = (now - due) / interval + 1;
+            wake.missed_fires += skipped;
+            wake.next_due_ms = Some(due + skipped * interval);
+            let mut queued = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+            if queued.state == "pending" {
+                let missed = queued.payload["missed_fires"].as_u64().unwrap_or(0) + skipped;
+                queued.payload["missed_fires"] = missed.into();
+                save_event(tx, &queued)?;
+            }
+            save_wake(tx, &wake)?;
             return Ok(None);
         }
     }
@@ -546,6 +635,10 @@ fn fire_one(
     }
     wake.missed_fires += missed;
     if let Some(interval) = wake.interval_ms {
+        // The turn that armed it is over: the fire wakes the agent, not that turn.
+        if outlived {
+            payload["after_turn"] = true.into();
+        }
         wake.next_due_ms = Some(due + (missed + 1) * interval.max(1));
         let e = event(
             tx,
@@ -836,6 +929,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 save(tx, &t)?;
                 wake.exit_code = exit_code;
                 cancel_settle(tx, &mut wake, now)?;
+                // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
+                // yield still waits on it (that task must learn its source is gone).
+                if t.state != ExecutionState::Waiting {
+                    handle_cancel_receipt(tx, &wake)?;
+                }
                 return Ok(Outcome::Wakes(vec![wake]));
             }
             wake.state = if exit_code.is_some() {
@@ -889,6 +987,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     return Err(error("wake summary limit"));
                 }
                 wake.summary = crate::secret_redaction::redact_secrets(&summary).into_owned();
+            }
+            // Row 868: a driver's command end carries its exit code, read on the wake like a
+            // watched process's.
+            if let Some(code) = payload["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+            {
+                wake.exit_code = Some(code);
             }
             let mut payload = match payload {
                 serde_json::Value::Object(fields) => fields,
@@ -970,6 +1076,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     wake.kind, wake.state
                 )));
             }
+            // Row 868: the person ended the wait of a turn that already ended; the agent reads it as
+            // a notice at its next turn, and the cancellation starts none. A yield on it still gets
+            // the receipt: that task must learn its source is gone.
+            let notice = task.state != ExecutionState::Waiting;
             if !terminal(&wake) && wake.state != "cancelling" {
                 // A watched process or placed job settles once its supervisor confirms exit.
                 let physical = wake.state != "scheduled"
@@ -979,8 +1089,26 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 if physical {
                     wake.state = "cancelling".into();
                     save_wake(tx, &wake)?;
+                    retire_process_matches(tx, &mut wake)?;
                 } else {
+                    // Work the ended turn left running is the person's to stop without waking
+                    // the agent: the cancel is on the retained obligation before the source
+                    // settles, so the settlement tells no one.
+                    if task.state == ExecutionState::Done {
+                        if let Some(o) = task
+                            .obligations
+                            .iter_mut()
+                            .find(|o| o.id == id && o.outlives_turn())
+                        {
+                            o.dispatch_state = "cancel_requested".into();
+                            task.revision += 1;
+                            save(tx, &task)?;
+                        }
+                    }
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+                    if notice {
+                        handle_cancel_receipt(tx, &wake)?;
+                    }
                     task = load(tx, &wake.task_id)?;
                 }
                 if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
@@ -994,7 +1122,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 task.revision += 1;
                 save(tx, &task)?;
             }
-            Ok(Outcome::Wakes(vec![wake]))
+            Ok(Outcome::OwnerCancelled {
+                wakes: vec![wake],
+                notice,
+            })
         }
         Operation::CancelWake {
             id,
@@ -1051,6 +1182,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 t.revision += 1;
                 save(tx, &t)?;
                 save_wake(tx, &wake)?;
+                retire_process_matches(tx, &mut wake)?;
                 return Ok(Outcome::Wakes(vec![wake]));
             }
             wake.state = "cancelled".into();
@@ -1079,6 +1211,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
                 }
             }
+            Ok(Outcome::Wakes(vec![wake]))
+        }
+        Operation::SettleSupersededWake { id } => {
+            let mut wake = load_wake(tx, &id)?;
+            if terminal(&wake) {
+                return Ok(Outcome::Wakes(vec![wake]));
+            }
+            let mut t = load(tx, &wake.task_id)?;
+            if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
+                o.status = "cancelled".into();
+            }
+            t.revision += 1;
+            save(tx, &t)?;
+            cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+            handle_cancel_receipt(tx, &wake)?;
             Ok(Outcome::Wakes(vec![wake]))
         }
         Operation::CancelOwnerWait {
@@ -1156,12 +1303,17 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     // A watched process settles on its physical exit.
                     wake.state = "cancelling".into();
                     save_wake(tx, &wake)?;
+                    retire_process_matches(tx, &mut wake)?;
                 } else {
                     cancel_settle(tx, &mut wake, now)?;
                 }
                 stopped.push(wake);
             }
-            Ok(Outcome::Wakes(stopped))
+            // The wait itself ended and its registrations are dead: no yield hears the cancel.
+            Ok(Outcome::OwnerCancelled {
+                wakes: stopped,
+                notice: true,
+            })
         }
         Operation::WakeAlerted { id, sequence } => {
             let mut wake = load_wake(tx, &id)?;
@@ -1215,9 +1367,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 if wake.state == "scheduled" {
                     cancel_settle(tx, &mut wake, now)?;
-                } else if wake.state != "cancelling" {
-                    wake.state = "cancelling".into();
-                    save_wake(tx, &wake)?;
+                } else {
+                    if wake.state != "cancelling" {
+                        wake.state = "cancelling".into();
+                        save_wake(tx, &wake)?;
+                    }
+                    retire_process_matches(tx, &mut wake)?;
                 }
                 retired.push(wake);
             }

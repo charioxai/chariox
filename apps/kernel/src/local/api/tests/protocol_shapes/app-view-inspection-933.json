@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1023,
-  "peer_protocol": 460,
+  "local_protocol": 1024,
+  "peer_protocol": 461,
   "requests": [
     {
       "InspectAppView": {
@@ -21,13 +21,6 @@
       "generation": "9007199254740993",
       "development": true,
       "catalog_json": "{\"actions\":[],\"registrations\":[],\"state\":{\"ok\":true,\"value\":{\"count\":1}},\"warnings\":[{\"code\":\"undeclared_control\",\"message\":\"Visible control 'button#missing' has no matching declared action\"}]}"
-    }
-  },
-  "peer_command": {
-    "kind": "app_view",
-    "request": {
-      "op": "inspect",
-      "target_id": "controller-target"
     }
   }
 }

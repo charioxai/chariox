@@ -39,6 +39,8 @@ pub struct ClaudeRuntimeState {
     pub(super) last_usage_file_contents: Option<String>,
     pub(super) mcp_config_file: Option<ClaudeMcpConfigFile>,
     pub(super) child: ClaudeRuntimeProcess,
+    /// A replacement child starts through the same gate as the first one.
+    pub(super) spawn_gate: crate::provider::ProviderSpawnGate,
     pub(super) resources: Option<crate::runtime::process_resources::ProcessDomain>,
     // Shared with the actor registry while the runtime state is leased for I/O.
     pub(super) process_identity: crate::runtime::kernel_access::process::ProcessIdentitySlot,
@@ -131,6 +133,11 @@ impl std::fmt::Debug for ClaudeRuntimeState {
 }
 
 impl ClaudeRuntimeState {
+    /// A utility child of this run starts through the run's own gate.
+    pub(crate) fn spawn_gate(&self) -> &crate::provider::ProviderSpawnGate {
+        &self.spawn_gate
+    }
+
     pub(crate) fn metadata_discovery_credentials(
         &self,
     ) -> crate::provider::ProviderCredentialEnvironment {

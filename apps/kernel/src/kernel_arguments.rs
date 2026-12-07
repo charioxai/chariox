@@ -6,6 +6,7 @@ pub enum Command {
     Run,
     Help,
     Version,
+    SourceCommit,
     ProtocolVersion,
     HandoverFormat,
     CheckState(Option<PathBuf>),
@@ -16,12 +17,13 @@ pub enum Command {
     OwnerManagedDeviceEnroll,
 }
 
-pub const USAGE: &str = "usage: chariox-kernel [--help | --version | --print-local-daemon-protocol-version | --check-state [--home DIR] | --prepare-protected-slice-identity PORT]
+pub const USAGE: &str = "usage: chariox-kernel [--help | --version | --source-commit | --print-local-daemon-protocol-version | --check-state [--home DIR] | --prepare-protected-slice-identity PORT]
 
 With no arguments, run the kernel. Configure it through CHARIOX_HOME,
 CHARIOX_KERNEL_HOST, CHARIOX_KERNEL_PORT and the Chariox configuration.
   -h, --help                            Print usage and exit
   --version                             Print the package version and exit
+  --source-commit                       Print the commit this binary was built from and exit
   --print-local-daemon-protocol-version  Print the shared protocol version and exit
   --check-state [--home DIR]            Check startup state replay without starting the kernel
   --handover-format                     Print the hot-reload handover format and exit
@@ -39,6 +41,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     match (first, args.len()) {
         ("--help" | "-h", 1) => Ok(Command::Help),
         ("--version", 1) => Ok(Command::Version),
+        ("--source-commit", 1) => Ok(Command::SourceCommit),
         ("--print-local-daemon-protocol-version", 1) => Ok(Command::ProtocolVersion),
         ("--handover-format", 1) => Ok(Command::HandoverFormat),
         ("--check-state", 1) => Ok(Command::CheckState(None)),
@@ -65,6 +68,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             "--help"
             | "-h"
             | "--version"
+            | "--source-commit"
             | "--print-local-daemon-protocol-version"
             | "--handover-format",
             _,
@@ -103,6 +107,15 @@ mod tests {
             parse(vec!["--owner-managed-device-enroll-stdin".into()]),
             Ok(Command::OwnerManagedDeviceEnroll)
         ));
+    }
+
+    #[test]
+    fn source_commit_flag_is_admitted_alone() {
+        assert!(matches!(
+            parse(vec!["--source-commit".into()]),
+            Ok(Command::SourceCommit)
+        ));
+        assert!(parse(vec!["--source-commit".into(), "extra".into()]).is_err());
     }
 
     #[test]

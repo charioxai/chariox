@@ -12,7 +12,6 @@ mod batch;
 mod cleanup;
 mod computer_input;
 mod controller;
-mod controller_app_views;
 mod controller_cancellation;
 mod controller_compatibility;
 mod controller_configuration;
@@ -98,6 +97,24 @@ impl LiveWorker {
         Self::start_configured(private_relay, false).await
     }
 
+    /// Row 497: the worker kernel starts through its daemon lifecycle, like a real kernel; its controller is the
+    /// one the environment names.
+    #[cfg(all(feature = "native-display", target_os = "linux"))]
+    async fn start_through_daemon_lifecycle() -> Self {
+        Self::start_configured_with_home_vault_and_worker_id(
+            false,
+            true,
+            None,
+            false,
+            "environment-worker".to_string(),
+            true,
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
     async fn start_configured(private_relay: bool, browser_controller: bool) -> Self {
         Self::start_configured_with_home_vault(private_relay, browser_controller, None, false).await
     }
@@ -117,6 +134,7 @@ impl LiveWorker {
             true,
             false,
             None,
+            false,
         )
         .await
     }
@@ -132,6 +150,7 @@ impl LiveWorker {
             true,
             false,
             Some(passkey),
+            false,
         )
         .await
     }
@@ -151,6 +170,7 @@ impl LiveWorker {
             true,
             false,
             None,
+            false,
         )
         .await
     }
@@ -166,6 +186,7 @@ impl LiveWorker {
         isolate_home_persistence: bool,
         canonical_slice: bool,
         home_passkey: Option<&str>,
+        daemon_lifecycle_worker: bool,
     ) -> Self {
         const HOME_TOKEN: &str = "environment-worker-fixture";
         // This isolated fixture's first slice is slice-1, owned by environment-home.
@@ -331,20 +352,44 @@ impl LiveWorker {
                     slice_id: "slice-1".to_string(),
                 });
         }
-        let mut worker = CommandRouter::with_interactive_capacity(
-            Arc::new(Mutex::new(
-                DaemonApp::bootstrap(worker_state.config.clone()).unwrap(),
-            )),
-            2,
-        );
-        if browser_controller {
-            worker
-                .runtime_state
-                .set_browser_controller_process_store_for_test(controller::process_store(
-                    &worker_state.root,
-                ));
-        }
-        let worker = Arc::new(worker);
+        let mut lifecycle = None;
+        let worker = if daemon_lifecycle_worker {
+            // The worker runs as a kernel does: its daemon lifecycle starts the relay connector and the
+            // background work (row 497: the native codec probe). Its controller comes from the environment.
+            let (started, router) = tokio::sync::oneshot::channel();
+            let mut stop = receiver.clone();
+            let app = DaemonApp::bootstrap(worker_state.config.clone()).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            lifecycle = Some(tokio::spawn(async move {
+                app.run_until(
+                    Some(listener),
+                    async move {
+                        let _ = stop.changed().await;
+                    },
+                    move |router| {
+                        let _ = started.send(Arc::clone(router));
+                    },
+                )
+                .await
+                .expect("the worker's daemon lifecycle ends cleanly");
+            }));
+            router.await.expect("the worker's daemon lifecycle starts")
+        } else {
+            let mut worker = CommandRouter::with_interactive_capacity(
+                Arc::new(Mutex::new(
+                    DaemonApp::bootstrap(worker_state.config.clone()).unwrap(),
+                )),
+                2,
+            );
+            if browser_controller {
+                worker
+                    .runtime_state
+                    .set_browser_controller_process_store_for_test(controller::process_store(
+                        &worker_state.root,
+                    ));
+            }
+            Arc::new(worker)
+        };
         let mut fixture = Self {
             _working_directory: working_directory,
             _home_persistence_environment: home_persistence_environment,
@@ -381,7 +426,9 @@ impl LiveWorker {
             ));
         }
         let state = worker.app.lock().await.relay_client_state();
-        if managed_slice_worker {
+        if let Some(lifecycle) = lifecycle {
+            fixture.tasks.push(lifecycle);
+        } else if managed_slice_worker {
             fixture.tasks.push(tokio::spawn(
                 crate::transport::relay_client::run_daemon_relay_connector_with_router_and_static_relay(
                     worker,

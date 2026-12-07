@@ -172,7 +172,8 @@ fn run() -> wasmtime::Result<()> {
             let launch:Launch=serde_json::from_slice(&bounded_read(config,256*1024)?)?;
             launch.limits.validate()?;
             launch.manifest.validate(&chariox_app_package::Limits::default())?;
-            wasmtime::ensure!([chariox_app_wit::APP_WORLD,chariox_app_wit::APP_WORLD_1_1].contains(&launch.manifest.world.as_str()),"backend requires the App world");
+            let world = launch.manifest.world.as_deref().ok_or_else(|| wasmtime::Error::msg("backend requires the App world"))?;
+            wasmtime::ensure!([chariox_app_wit::APP_WORLD,chariox_app_wit::APP_WORLD_1_1].contains(&world),"backend requires the App world");
             let bytes=bounded_read(&launch.component,chariox_app_wit::MAX_COMPONENT_BYTES)?;
             // Union: R4's installation directories are opened with the other
             // native inputs, before R5 removes filesystem authority.
@@ -184,7 +185,7 @@ fn run() -> wasmtime::Result<()> {
             contain(&files)?;
             ready(&launch.generation, &launch.installation_id, &launch.release_digest)?;
             let engine=WorkerEngine::new()?;
-            let component=engine.compile(&bytes,&launch.manifest.world)?;
+            let component=engine.compile(&bytes,world)?;
             let mut worker=AppWorker::new(engine,component,launch.limits,RetryPolicy::from_manifest(&launch.manifest))?;
             if let Some(directories)=directories {
                 worker=worker.with_directories(directories);

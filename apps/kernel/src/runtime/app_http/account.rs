@@ -122,13 +122,13 @@ mod tests {
                 .app_account_command(AccountCommand::Bind {
                     owner: "alice".into(),
                     installation: "github".into(),
-                    binding: AccountBinding {
-                        account: account.into(),
-                        credential: credential.into(),
-                        vault_credential_id: format!("entry-{account}"),
+                    binding: AccountBinding::http(
+                        account.into(),
+                        credential.into(),
+                        format!("entry-{account}"),
                         allow,
-                        bound_at_ms: 1,
-                    },
+                        1,
+                    ),
                 })
                 .unwrap()
         };

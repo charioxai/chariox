@@ -8,6 +8,7 @@ export type PendingKernelRequest = {
   timeout: NodeJS.Timeout | null
   relayDecryptResponse: ((payload: EncryptedRelayPayload) => string) | null
   lane: KernelSocketLane
+  socket?: object | undefined
   stallTimeoutMs: number
   deadlineMs: number
 }
@@ -28,6 +29,7 @@ export class KernelPendingRequestRegistry {
     lane: KernelSocketLane,
     timeoutMs = this.timeoutMs,
     maximumWaitMs = timeoutMs,
+    socket?: object,
   ): RegisteredKernelRequest<TResponse> {
     const promise = new Promise<TResponse>((resolve, reject) => {
       // Zero disables the response timer for kernel-owned authorization waits.
@@ -37,6 +39,7 @@ export class KernelPendingRequestRegistry {
         timeout: null,
         relayDecryptResponse: null,
         lane,
+        socket,
         stallTimeoutMs: timeoutMs,
         deadlineMs: Date.now() + Math.max(timeoutMs, maximumWaitMs),
       }
@@ -62,11 +65,16 @@ export class KernelPendingRequestRegistry {
   }
 
   // MP-08 / MP-10 / MP-11: chunks precede encrypted request correlation.
-  // Validated progress refreshes only this socket lane's stall timers, never
-  // the absolute request deadline or kernel-owned authorization waits.
-  noteTransportProgress(lane: KernelSocketLane): void {
+  // Validated progress refreshes only this socket's stall timers (never
+  // another concurrent/draining carrier's), never the absolute request
+  // deadline or kernel-owned authorization waits.
+  noteTransportProgress(lane: KernelSocketLane, socket?: object): void {
     for (const [requestId, pending] of this.pending) {
-      if (pending.lane === lane && pending.stallTimeoutMs !== 0) {
+      if (
+        pending.lane === lane
+        && pending.stallTimeoutMs !== 0
+        && (!socket || !pending.socket || pending.socket === socket)
+      ) {
         if (pending.timeout) clearTimeout(pending.timeout)
         this.armTimeout(requestId, pending)
       }
@@ -82,9 +90,12 @@ export class KernelPendingRequestRegistry {
     }, Math.min(pending.stallTimeoutMs, remainingMs))
   }
 
-  take(requestId: string): PendingKernelRequest | null {
+  take(requestId: string, socket?: object): PendingKernelRequest | null {
     const pending = this.pending.get(requestId)
     if (!pending) {
+      return null
+    }
+    if (socket !== undefined && pending.socket !== undefined && pending.socket !== socket) {
       return null
     }
     if (pending.timeout) clearTimeout(pending.timeout)
@@ -92,9 +103,35 @@ export class KernelPendingRequestRegistry {
     return pending
   }
 
-  rejectMatching(message: string, lane?: KernelSocketLane): void {
+  hasPending(lane: KernelSocketLane): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.lane === lane) return true
+    }
+    return false
+  }
+
+  hasPendingForSocket(socket: object): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.socket === socket) return true
+    }
+    return false
+  }
+
+  rejectForSocket(socket: object, message: string, code = "connection_closed"): void {
     const pendingEntries = Array.from(this.pending.entries())
-      .filter(([, pending]) => !lane || pending.lane === lane)
+      .filter(([, pending]) => pending.socket === socket)
+    for (const [requestId] of pendingEntries) {
+      this.pending.delete(requestId)
+    }
+    for (const [, pending] of pendingEntries) {
+      if (pending.timeout) clearTimeout(pending.timeout)
+      pending.reject(new LocalIpcError("kernel websocket", message, code, true))
+    }
+  }
+
+  rejectMatching(message: string, lane?: KernelSocketLane, socket?: object): void {
+    const pendingEntries = Array.from(this.pending.entries())
+      .filter(([, pending]) => (!lane || pending.lane === lane) && (!socket || pending.socket === socket))
     for (const [requestId] of pendingEntries) {
       this.pending.delete(requestId)
     }

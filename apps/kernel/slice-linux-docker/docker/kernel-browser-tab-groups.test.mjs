@@ -425,3 +425,27 @@ test('a group the person collapsed stays collapsed while an agent spinner advanc
     assert.equal(groups.get(42).collapsed, true, 'the idle agent\'s group the person collapsed is not expanded again');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('openingInput skips extension evaluate for person input unless an agent recently acted on that target', async () => {
+  const evals = [];
+  const groups = new ChromeTabGroups({
+    send: async (method, params) => {
+      if (method === 'Target.getTargets') return { targetInfos: [{ type: 'service_worker', targetId: 'w1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
+      if (method === 'Target.attachToTarget') return { sessionId: 's1' };
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'charioxTabs.revision === 10') return { result: { value: true } };
+        evals.push(params.expression);
+        return { result: { value: undefined } };
+      }
+      return {};
+    },
+  });
+  await groups.openingInput('t1', false);
+  assert.deepEqual(evals, [], 'person input with no prior agent opener must skip extension evaluate');
+  await groups.openingInput('t1', true);
+  assert.deepEqual(evals, ['charioxTabs.openingInput("t1",true)']);
+  await groups.openingInput('t1', false);
+  assert.deepEqual(evals, ['charioxTabs.openingInput("t1",true)', 'charioxTabs.openingInput("t1",false)']);
+  await groups.openingInput('t1', false);
+  assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
+});

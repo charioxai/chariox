@@ -35,23 +35,33 @@ export const SCHEMA = 'chariox.release-bundle.v1';
 const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
 // Release kernels look for this beside their bin/ (apps/kernel/src/slice/local_docker.rs).
 export const SLICE_CONTEXT = 'share/chariox/slice-build-context';
+// Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
+export const BUILTIN_APPS = 'share/chariox/apps';
 const SLICE_ROOTS = 'apps/kernel/slice-linux-docker/runtime-source-roots.txt';
 export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
 // Preserve the complete browser-import helper tree shipped by earlier releases.
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// A release kernel opens its WASM App worker only beside itself (WasmRuntime::beside_kernel).
-const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'];
+// A release kernel opens its App workers only beside itself (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel).
+const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'];
+const linuxDisplayCodecs = [
+  'chariox/display-codecs/libavcodec.so.61',
+  'chariox/display-codecs/libavutil.so.59',
+  'chariox/display-codecs/COPYING.LGPLv2.1',
+  'chariox/display-codecs/FFMPEG-NOTICE.txt',
+];
 export const PLATFORMS = {
   'linux-x64': {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
+    lib: linuxDisplayCodecs,
     linuxInstaller: true,
   },
   'darwin-arm64': {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
+    lib: [],
     linuxInstaller: false,
   },
 };
@@ -148,10 +158,11 @@ function verifyMacosReceipt(receipt, digests) {
 }
 
 function modeOf(path, sourceMode) {
-  // Setup preserves signed modes; a user-owned WASM worker must be immutable
-  // to the kernel user before WasmRuntime::open will execute it.
-  if (path === 'bin/chariox-app-wasm-worker') return 0o555;
+  // Setup preserves signed modes; user-owned App workers must be immutable
+  // to the kernel user before WasmRuntime::open / NodeRuntime::open will execute them.
+  if (path === 'bin/chariox-app-wasm-worker' || path === 'bin/chariox-app-node-worker') return 0o555;
   if (path.startsWith('bin/') || path.startsWith('libexec/') || path === 'install.sh') return 0o755;
+  if (path.startsWith('lib/')) return 0o644;
   return sourceMode & 0o111 ? 0o755 : 0o644;
 }
 
@@ -188,14 +199,19 @@ export async function assemble(options) {
   if (await lstat(output).then(() => true, () => false)) fail(`${output} already exists`);
   const sourceRoot = resolve(options.sourceRoot ?? repositoryRoot);
 
-  // --executables has the bundle's bin/ and libexec/ layout, the layout the macOS
+  // --executables has the bundle's bin/, libexec/ and lib/ layout, the layout the macOS
   // signing tool keeps, so its receipt names the same paths.
   const executables = resolve(options.executables ?? fail('--executables is required'));
   const setup = await lstat(join(executables, "bin/chariox-setup")).then(() => ["bin/chariox-setup"], error => error.code === "ENOENT" ? [] : Promise.reject(error));
-  const inputs = [...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
+  const executableInputs = [...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
     .map(path => [join(executables, path), path]);
-  for (const [source, path] of inputs) {
+  const libraryInputs = platform.lib.map(name => `lib/${name}`).map(path => [join(executables, path), path]);
+  const inputs = [...executableInputs, ...libraryInputs];
+  for (const [source, path] of executableInputs) {
     if (!((await regularFile(source, path)).mode & 0o100)) fail(`${path} is not executable: ${source}`);
+  }
+  for (const [source, path] of libraryInputs) {
+    await regularFile(source, path);
   }
   const unexpected = (await files(executables)).filter(path => !inputs.some(([, expected]) => expected === path));
   if (unexpected.length) fail(`--executables has files a ${options.platform} bundle does not ship: ${unexpected.join(', ')}`);
@@ -229,6 +245,28 @@ export async function assemble(options) {
     }
     for (const path of await files(sliceContext)) await place(join(sliceContext, path), output, `${SLICE_CONTEXT}/${path}`);
     await validateSliceBuildContext(join(output, SLICE_CONTEXT));
+    if (options.builtinAppsDir) {
+      const builtinDir = resolve(options.builtinAppsDir);
+      const builtinEntries = await files(builtinDir);
+      const archives = new Set();
+      const pins = new Set();
+      for (const entry of builtinEntries) {
+        if (entry.includes('/')) fail(`--builtin-apps-dir must be flat; unexpected nested path ${entry}`);
+        if (entry.endsWith('.chariox-app')) archives.add(entry.slice(0, -'.chariox-app'.length));
+        else if (entry.endsWith('.publisher.json')) pins.add(entry.slice(0, -'.publisher.json'.length));
+        else fail(`--builtin-apps-dir contains unsupported file ${entry}`);
+      }
+      if (archives.size === 0) fail('--builtin-apps-dir has no *.chariox-app archives');
+      for (const appId of archives) {
+        if (!pins.has(appId)) fail(`--builtin-apps-dir is missing ${appId}.publisher.json for ${appId}.chariox-app`);
+      }
+      for (const appId of pins) {
+        if (!archives.has(appId)) fail(`--builtin-apps-dir has stray ${appId}.publisher.json without ${appId}.chariox-app`);
+      }
+      for (const entry of builtinEntries) {
+        await place(join(builtinDir, entry), output, `${BUILTIN_APPS}/${entry}`);
+      }
+    }
     const manifest = await writeManifest(output, {
       name: 'chariox', version: options.version, platform: options.platform, sourceCommit: options.sourceCommit,
       kernelProtocol: await kernelProtocolOf(sourceRoot),
@@ -285,7 +323,7 @@ export async function signBundle(bundle, signingKey) {
 
 const COMMANDS = {
   'slice-context': ['source-root', 'source-commit', 'output'],
-  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'macos-signing-receipt', 'source-root', 'output'],
+  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'builtin-apps-dir', 'macos-signing-receipt', 'source-root', 'output'],
   sign: ['bundle', 'signing-key'],
   verify: ['bundle', 'public-key'],
 };

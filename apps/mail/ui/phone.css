@@ -1,0 +1,176 @@
+/* Chariox Mail — M4 Phone Layout & Touch Interaction Stylesheet
+ *
+ * Extends M3 design tokens (`--page`, `--surface`, `--surface-raised`, `--text`, `--muted`,
+ * `--line`, `--space-*`, `--radius-*`, `--color-*`) for viewports < 768px:
+ *   - Single-pane navigation stack: drawer -> list -> reader (composer opens as full-screen modal)
+ *   - >= 44px touch targets on all interactive controls
+ *   - Row swipe translation feedback on touch
+ *   - Pull-to-refresh indicator (`.ptr-indicator`)
+ *   - Dedicated offline / outbox status bar (`.phone-offline-bar`)
+ *   - Compose FAB (`.mobile-fab`) with safe-area inset handling
+ */
+
+.ptr-indicator {
+  display: none;
+}
+
+.phone-offline-bar {
+  display: none;
+}
+
+.msg-row {
+  touch-action: pan-y;
+  transition: transform var(--motion-fast) ease-out;
+}
+.msg-row[data-swiping="true"] {
+  transition: none;
+  will-change: transform;
+}
+
+/* ========== PHONE BREAKPOINT (< 768px) ========== */
+@media (max-width: 767px) {
+  .phone-offline-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid var(--color-warning-border);
+    background: var(--color-warning-bg);
+    color: var(--text);
+    font-size: var(--text-xs);
+  }
+  .phone-offline-bar[data-tone="danger"] {
+    border-bottom-color: var(--color-danger-border);
+    background: var(--color-danger-bg);
+  }
+  .phone-offline-bar[data-tone="info"] {
+    border-bottom-color: var(--color-done-border);
+    background: var(--color-done-bg);
+  }
+  .phone-offline-bar.hidden {
+    display: none;
+  }
+  :root {
+    --control-height-sm: 44px;
+    --control-height: 44px;
+    --control-height-lg: 48px;
+    --phone-touch-min: 44px;
+  }
+
+  /* Single-pane navigation stack: drawer | list | reader */
+  .mail-shell {
+    grid-template-columns: minmax(0, 1fr);
+    position: relative;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .mail-rail,
+  .mail-list-pane,
+  .mail-reader-pane {
+    display: none;
+    width: 100%;
+    height: 100%;
+    border-right: 0;
+  }
+
+  .mail-shell[data-mobile-pane="drawer"] .mail-rail,
+  .mail-shell[data-mobile-pane="rail"] .mail-rail {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mail-shell[data-mobile-pane="list"] .mail-list-pane {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mail-shell[data-mobile-pane="reader"] .mail-reader-pane {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Enforce >= 44px touch targets on every phone interactive element */
+  button,
+  .btn-primary,
+  .btn-secondary,
+  .btn-ghost,
+  .btn-danger,
+  .btn-icon,
+  .mobile-header-btn,
+  .rail-item,
+  .pill-btn,
+  .star-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .msg-row {
+    min-height: 68px;
+    padding: var(--space-3);
+  }
+
+  /* Pull-to-refresh indicator */
+  .ptr-indicator {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    height: var(--ptr-pull, 0px);
+    overflow: hidden;
+    color: var(--muted);
+    font-family: var(--font-display);
+    font-size: var(--text-xs);
+    background: var(--page-soft);
+    border-bottom: 1px solid transparent;
+    transition: height var(--motion-fast) ease-out;
+  }
+
+  .ptr-indicator[data-state="ready"] {
+    color: var(--text);
+    border-bottom-color: var(--line);
+  }
+
+  .ptr-indicator[data-state="refreshing"] {
+    height: 44px;
+    color: var(--color-done);
+    border-bottom-color: var(--line);
+  }
+
+  /* Full-screen composer modal on phone */
+  #compose-modal > .modal-card.wide {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Compose FAB safe-area positioning & hidden outside list pane */
+  .mobile-fab {
+    bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+    min-height: 52px;
+  }
+
+  .mail-shell[data-mobile-pane="drawer"] .mobile-fab,
+  .mail-shell[data-mobile-pane="rail"] .mobile-fab,
+  .mail-shell[data-mobile-pane="reader"] .mobile-fab {
+    display: none;
+  }
+
+  /* Safe-area bottom padding on toast bar */
+  .toast-bar {
+    bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - var(--space-5));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-row,
+  .ptr-indicator {
+    transition: none;
+  }
+}

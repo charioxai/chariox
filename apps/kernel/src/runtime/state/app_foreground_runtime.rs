@@ -12,6 +12,7 @@ impl KernelRuntimeState {
     /// Binds the App of the view just opened on `target` to the focus agent.
     /// A direct user action, like an explicit grant: no separate approval,
     /// and it binds again a pair the user revoked.
+    #[cfg(test)]
     pub(crate) async fn foreground_app(&self, session_id: &str, target: &str) -> Option<String> {
         let view = self
             .app_control()

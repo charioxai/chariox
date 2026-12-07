@@ -2,9 +2,27 @@
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS ca-bundle
 RUN echo 'a3413a37a8e09cc21b2c11c9ffb23d92d2fc9d1933c9e7617f5c4fba4f72d37d  /etc/ssl/certs/ca-certificates.crt' | sha256sum --check --strict
 
+FROM rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS ffmpeg-builder
+WORKDIR /opt/chariox-ffmpeg
+COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20260701T000000Z bookworm main' > /etc/apt/sources.list \
+  && rm -f /etc/apt/sources.list.d/debian.sources \
+  && apt-get -o Acquire::Check-Valid-Until=false update \
+  && apt-get install -y --no-install-recommends \
+    binutils \
+    curl \
+    nasm \
+    python3 \
+    xz-utils \
+  && rm -rf /var/lib/apt/lists/*
+COPY apps/kernel/slice-linux-docker/display-codecs /opt/chariox-ffmpeg/display-codecs
+COPY apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-ffmpeg/docker/check-prebuilt-glibc.sh
+RUN CHARIOX_GLIBC_FLOOR=2.36 bash /opt/chariox-ffmpeg/display-codecs/build-ffmpeg.sh --output /opt/chariox-display-codecs
+
 FROM rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS rust-builder
 WORKDIR /opt/chariox-source
 COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs /opt/chariox-display-codecs
 RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20260701T000000Z bookworm main' > /etc/apt/sources.list \
   && rm -f /etc/apt/sources.list.d/debian.sources \
   && apt-get -o Acquire::Check-Valid-Until=false update \
@@ -12,8 +30,6 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     cmake \
     libclang-dev \
     libdbus-1-dev \
-    libavcodec-dev \
-    libavutil-dev \
     libssl-dev \
     libwebp-dev \
     libx11-dev \
@@ -44,6 +60,7 @@ COPY packages/app-package packages/app-package
 COPY packages/app-runtime packages/app-runtime
 COPY packages/app-wit packages/app-wit
 COPY packages/app-wasm-worker packages/app-wasm-worker
+COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
 COPY apps/kernel/slice-linux-docker/prebuilt /opt/chariox-prebuilt
@@ -52,7 +69,7 @@ ARG CHARIOX_PREBUILT_RUNTIME=0
 ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 ARG CHARIOX_RUNTIME_BUILD_PROFILE=release
 ARG CHARIOX_CARGO_BUILD_JOBS=1
-RUN mkdir -p /opt/chariox-runtime-bin \
+RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-codecs \
   && case "$CHARIOX_CARGO_BUILD_JOBS" in 1|2) ;; *) echo "Cargo jobs must be 1 or 2" >&2; exit 2 ;; esac \
   && if [ "$CHARIOX_PREBUILT_RUNTIME" = "1" ]; then \
       test -x /opt/chariox-prebuilt/chariox-kernel \
@@ -62,25 +79,44 @@ RUN mkdir -p /opt/chariox-runtime-bin \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
         install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
+      fi \
+      && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
+        bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 \
+        && test -f /opt/chariox-prebuilt/COPYING.LGPLv2.1 \
+        && test -f /opt/chariox-prebuilt/FFMPEG-NOTICE.txt \
+        && install -m 0644 /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
+        && install -m 0644 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-prebuilt/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-prebuilt/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
+      else \
+        install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
       fi; \
     else \
       case "$CHARIOX_RUNTIME_BUILD_PROFILE" in \
         release) \
-          CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --features native-display --release --package chariox-kernel --bin chariox-kernel --bin chariox-managed-bootstrap \
+          CHARIOX_NATIVE_DISPLAY_INCLUDE=/opt/chariox-display-codecs/include CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --features native-display --release --package chariox-kernel --bin chariox-kernel --bin chariox-managed-bootstrap \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-relay --bin chariox-relay \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-package --bin chariox-app-package \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-wasm-worker --bin chariox-app-wasm-worker \
+          && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-node-worker --bin chariox-app-node-worker \
           && profile_dir="release" \
           ;; \
         dev) \
-          CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --features native-display --package chariox-kernel --bin chariox-kernel --bin chariox-managed-bootstrap \
+          CHARIOX_NATIVE_DISPLAY_INCLUDE=/opt/chariox-display-codecs/include CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --features native-display --package chariox-kernel --bin chariox-kernel --bin chariox-managed-bootstrap \
           && CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --package chariox-relay --bin chariox-relay \
           && profile_dir="debug" \
           ;; \
         *) echo "unsupported runtime build profile: $CHARIOX_RUNTIME_BUILD_PROFILE" >&2; exit 2 ;; \
       esac \
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
-      && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay; \
+      && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
     fi
 
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS cli-builder
@@ -103,6 +139,11 @@ COPY --from=rust-builder /opt/chariox-source/target/release/chariox-managed-boot
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-wasm-worker /chariox-app-wasm-worker
+COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-node-worker /chariox-app-node-worker
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt
 
 FROM node:26-bookworm-slim@sha256:367679cf9792759492a486e4aa4b421764d71a9546a6dae8aab81a99eb797b3e AS selkies-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
@@ -143,8 +184,6 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     git \
     jq \
     libdbus-1-dev \
-    libavcodec59 \
-    libavutil57 \
     libdrm2 \
     libegl1 \
     libgbm1 \
@@ -257,6 +296,7 @@ RUN groupadd --gid 1001 slice \
   && chown -R slice:slice /opt/chariox-slice
 
 COPY --from=rust-builder --chown=slice:slice /opt/chariox-runtime-bin/ /opt/chariox-slice/bin/
+COPY --from=rust-builder --chown=slice:slice /opt/chariox-runtime-lib/ /opt/chariox-slice/lib/
 COPY --chmod=0555 apps/kernel/slice-linux-docker/docker/check-runtime.sh /opt/chariox-slice/check-runtime.sh
 RUN /opt/chariox-slice/check-runtime.sh
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-cdp.mjs /opt/chariox-slice/browser-cdp.mjs
@@ -284,14 +324,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-capture-p
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-cookie-fence.mjs /opt/chariox-slice/browser-controller-cookie-fence.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-dialogs.mjs /opt/chariox-slice/browser-controller-dialogs.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs /opt/chariox-slice/browser-controller-compatibility.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-apps.mjs /opt/chariox-slice/browser-controller-apps.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-app-idle.mjs /opt/chariox-slice/browser-controller-app-idle.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs /opt/chariox-slice/browser-controller-bar.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-restore.mjs /opt/chariox-slice/browser-app-restore.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-drafts.mjs /opt/chariox-slice/browser-app-drafts.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-input-callers.mjs /opt/chariox-slice/browser-app-input-callers.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-view-actions.mjs /opt/chariox-slice/browser-app-view-actions.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-confirmation-views.mjs /opt/chariox-slice/browser-app-confirmation-views.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs /opt/chariox-slice/browser-controller-events.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-page-permissions.mjs \
      apps/kernel/slice-linux-docker/docker/browser-page-permission-shim.mjs \
@@ -364,8 +397,6 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/browser-controller-cookie-fence.mjs \
     /opt/chariox-slice/browser-controller-dialogs.mjs \
     /opt/chariox-slice/browser-controller-compatibility.mjs \
-    /opt/chariox-slice/browser-controller-apps.mjs \
-    /opt/chariox-slice/browser-controller-app-idle.mjs \
     /opt/chariox-slice/browser-controller-bar.mjs \
     /opt/chariox-slice/browser-controller-events.mjs \
     /opt/chariox-slice/browser-controller-files.mjs \

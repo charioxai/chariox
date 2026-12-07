@@ -107,10 +107,14 @@ pub enum LocalDaemonResponse {
     UserAppViewClosed { view_id: String },
     UserAppViewFrontend { view: UserAppView, frontend: AppFrontendBundle },
     UserAppViewCallResult { result: Option<serde_json::Value>, error: Option<AppViewChannelError> },
-    UserAppViewsChanged { cursor: u64, views: Vec<UserAppView>, interactions: Vec<crate::session::RuntimeInteraction> },
+    UserAppViewsChanged { cursor: u64, views: Vec<UserAppView>, interactions: Vec<crate::session::RuntimeInteraction>, #[serde(default, skip_serializing_if = "Vec::is_empty")] handoffs: Vec<AppViewHandoffNotice> },
+    AppViewPrepareReadyAck { handoff_id: String, remaining_views: u32, prepare_saves_closed: bool },
+    AppViewOperation { receipt: Option<serde_json::Value> },
     UserDomainInteractionAnswered { interaction_id: String },
     /// `target_id` is the logical Room Tab ID, for subsequent inspection reads.
     AppViewInspected { installation_id: String, target_id: String, generation: String, development: bool, catalog_json: String },
+    AppConfirmationInputChunk { interaction_id: String, offset: u64, total_bytes: u64, chunk: String, next_offset: Option<u64> },
+    AppOAuthFlow(AppOAuthFlowSummary),
     AppViewOpened { installation_id: String, target_id: String, origin: String, bound_agent_id: Option<String>, },
     /// The user's panel choice for the App's views in this session.
     AppViewPanelSet { installation_id: String, placement: Option<crate::session::AppPanelPlacement>, minimized: bool, },
@@ -244,6 +248,10 @@ pub enum LocalDaemonResponse {
     ClientCatalogRevisions { revisions: ClientCatalogRevisions, },
     ClientCatalogSnapshot { snapshot: ClientCatalogSnapshot, },
     KernelResourcesWatched { refused: Vec<KernelResourceRefusal>, },
+    UiSurfaceRegistered { surface_id: String, },
+    UiStateUpdated { revision: u64, },
+    UiActionAnswered { call_id: String, },
+    UiSurfaceUnregistered { surface_id: String, },
     ProviderCommandCatalogs { catalogs: BTreeMap<String, ProviderCommandCatalog>, },
     McpServerInstalled { mcp: CharioxMcpServerConfig, path: PathBuf, },
     McpServerUpdated { mcp: CharioxMcpServerConfig, path: PathBuf, },
@@ -355,6 +363,30 @@ pub enum LocalDaemonResponse {
     PersonInbox {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
+    },
+    /// The kernel's person document entries after the request's `after`, less the ones it brought, and
+    /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
+    /// sha256 of each file the kernel's document refers to that it does not hold; a client uploads those
+    /// it has (`WritePersonAsset`).
+    PersonDocSynced {
+        entries: Vec<serde_json::Value>,
+        sequence: u64,
+        missing: Vec<String>,
+    },
+    /// Local 1031: `ReadPersonAsset`'s chunk; `size` is the whole file's and `eof` is set on its last chunk.
+    PersonAssetChunk {
+        sha256: String,
+        offset: u64,
+        data_base64: String,
+        size: u64,
+        eof: bool,
+    },
+    /// Local 1031: the bytes this kernel has of the upload; the next chunk starts at `received`.
+    /// `complete` once the file is kept (its hash checked), also when it already was.
+    PersonAssetWritten {
+        sha256: String,
+        received: u64,
+        complete: bool,
     },
     NotificationSubscriptions {
         subscriptions: Vec<NotificationSubscriptionRow>,
@@ -498,6 +530,15 @@ pub enum LocalDaemonResponse {
     PromptCompleted { completion: PromptCompletion<PromptReceipt>, },
     PromptCancelled { cancellation: PromptCancellation<PromptReceipt>, },
     NothingToStop { session_id: String, agent_id: String, },
+    /// Row 868: a Stop whose approved scope is no longer the agent's; nothing was cancelled.
+    /// `active_prompt_id` names a turn that is running now.
+    StopScopeChanged {
+        session_id: String,
+        agent_id: String,
+        stop_ends: Vec<crate::runtime::projection::AgentStopTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_prompt_id: Option<String>,
+    },
     ActivePromptSteered {
         session_id: String,
         agent_id: String,

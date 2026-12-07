@@ -45,6 +45,10 @@ pub(super) enum WatchCommand {
     },
     /// Admission changed one of its commands: apply it now.
     Apply,
+    /// The owner took its result before its run's end was over: the watch
+    /// takes the registered end further on its ticks
+    /// (`ProcessDomain::finish_end_later`).
+    FinishEnd(Arc<super::PendingEnd>),
     /// Memory exhaustion holds (`freeze`) or lets go of the workload's own
     /// process: a job is its own domain, so its whole cgroup freezes. `message`
     /// is what its stream, its agent and its pane are told.
@@ -78,6 +82,83 @@ pub(crate) fn pause_sampling_for_key(key: &str) -> mpsc::Sender<()> {
 #[cfg(test)]
 pub(crate) fn hold_registry_for_test() -> Box<dyn std::any::Any> {
     Box::new(registry().lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+pub(crate) struct RegisteredObservationForTest {
+    key: String,
+    state: Arc<Mutex<Observation>>,
+}
+
+#[cfg(test)]
+pub(crate) struct ObservationHoldForTest<'a>(
+    #[allow(dead_code)] std::sync::MutexGuard<'a, Observation>,
+);
+
+#[cfg(test)]
+impl RegisteredObservationForTest {
+    pub(crate) fn hold_state_for_test(&self) -> ObservationHoldForTest<'_> {
+        ObservationHoldForTest(self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn clear_wait_for_test(&self) {
+        let mut observation = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        observation.frozen.clear();
+        observation.admission.clear();
+    }
+}
+
+#[cfg(test)]
+impl Drop for RegisteredObservationForTest {
+    fn drop(&mut self) {
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, state| !(key == &self.key && state.ptr_eq(&Arc::downgrade(&self.state))));
+    }
+}
+
+/// Registers an observation with a paused process sample under `key` for lock-contention tests.
+#[cfg(test)]
+pub(crate) fn register_paused_process_for_test(
+    key: &str,
+    listed: Option<(&str, SessionProcessOwner)>,
+    pid: u32,
+    command: &str,
+) -> RegisteredObservationForTest {
+    let now_ms = crate::session::unix_epoch_ms();
+    let observation = Observation {
+        listed: listed.map(|(session_id, owner)| projection::Listing {
+            session_id: session_id.to_owned(),
+            owner,
+            opened_by: None,
+        }),
+        samples: vec![ProcessSample {
+            process_id: format!("process-test-{pid}"),
+            pid,
+            command: command.to_owned(),
+            resident_set_bytes: 0,
+            cpu_millis: 0,
+            disk_io_bytes: None,
+            disk_written_bytes: None,
+            deleted_open_bytes: 0,
+            outlived: false,
+            sampled_at_ms: now_ms,
+            age_ms: 0,
+        }],
+        frozen: std::collections::BTreeMap::from([(pid, (now_ms, command.to_owned()))]),
+        ..Observation::default()
+    };
+    let state = Arc::new(Mutex::new(observation));
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|_, entry| entry.strong_count() > 0);
+        reg.insert(key.to_owned(), Arc::downgrade(&state));
+    }
+    RegisteredObservationForTest {
+        key: key.to_owned(),
+        state,
+    }
 }
 
 pub(crate) fn stop_for_key(key: &str, process_id: Option<String>) -> Result<Vec<String>, String> {
@@ -212,12 +293,16 @@ pub(crate) fn end_owner(session_id: Option<&str>, owner: Option<&SessionProcessO
 /// gone, through `end_owner`): those processes end too. An agent's work
 /// includes its Room terminals' jobs, even once the terminals are closed.
 pub(crate) fn stop_released(session_id: Option<&str>, owner: Option<&SessionProcessOwner>) {
-    let keys = projection::released_keys(|released| {
+    let select = |released: &projection::Listing| {
         session_id.is_none_or(|id| id == released.session_id)
             && owner.is_none_or(|ended| {
                 belongs_to(ended, &released.owner, released.opened_by.as_deref())
             })
-    });
+    };
+    // A run whose end its owner left pending ends with its owner too,
+    // whether or not its watch is still there.
+    end_pending_of(|listing| listing.map_or(session_id.is_none() && owner.is_none(), select));
+    let keys = projection::released_keys(select);
     for (_, key) in keys {
         if let Err(error) = stop_for_key(&key, None) {
             crate::logging::error_with_fields(

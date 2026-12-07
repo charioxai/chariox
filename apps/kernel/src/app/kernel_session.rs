@@ -366,11 +366,10 @@ impl<'a> KernelSessionService<'a> {
                             error,
                         )
                     })?;
-                crate::runtime::room_dispatch_registration::receipt(
+                crate::runtime::room_dispatch_registration::spawn_receipt(
                     &self.app.durable_state_store(),
                     obligation.as_deref(),
-                    true,
-                    Some(agent.id()),
+                    &agent,
                 )?;
                 return Ok(agent);
             }
@@ -418,11 +417,10 @@ impl<'a> KernelSessionService<'a> {
                     error,
                 )
             })?;
-        crate::runtime::room_dispatch_registration::receipt(
+        crate::runtime::room_dispatch_registration::spawn_receipt(
             &self.app.durable_state_store(),
             obligation.as_deref(),
-            true,
-            Some(agent.id()),
+            &agent,
         )?;
         Ok(agent)
     }

@@ -42,6 +42,7 @@ impl CommandRouter {
                     Ok(response) => result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),

@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use super::{
     display,
-    manifest::ManifestV2,
+    manifest::{
+        ManifestV2, RuntimeV2, BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2,
+    },
     ui_actions::{read_ui_actions, UiActionDeclaration},
     world::{check_world, SupportedWorld, WorldId},
     RequiredFeature, APP_CONTRACT_VERSION_V2, INTEGRITY_SCHEMA_V2, SIGNATURE_SCHEMA_V2,
@@ -63,6 +65,7 @@ pub struct PackageDigests {
 pub struct PolicyV2 {
     pub kernel_features: BTreeSet<RequiredFeature>,
     pub worlds: Vec<SupportedWorld>,
+    pub broker_contracts: Vec<String>,
     pub resource_policies: Vec<String>,
     pub trusted_publishers: Vec<TrustedPublisher>,
     pub limits: Limits,
@@ -77,6 +80,11 @@ impl PolicyV2 {
         Self {
             kernel_features,
             worlds,
+            broker_contracts: vec![
+                BROKER_CONTRACT_1_0.to_owned(),
+                BROKER_CONTRACT_1_1.to_owned(),
+                BROKER_CONTRACT_1_2.to_owned(),
+            ],
             resource_policies: vec![RESOURCE_POLICY.to_owned()],
             trusted_publishers,
             limits: Limits::default(),
@@ -329,41 +337,78 @@ pub fn verify<'a>(bytes: &'a [u8], policy: &PolicyV2) -> Result<VerifiedPackageV
         &files,
         limits,
     )?;
-    // Component parsing happens only after signature, inventory and policy
-    // checks: a trusted signature cannot grant an unlisted host import.
-    let check_component = |entry: &str, world: &str| {
-        chariox_app_wit::check_component(files[entry], world).map_err(|error| {
-            // A forbidden import and an unreadable file need different fixes.
-            let code = match error {
-                chariox_app_wit::ComponentError::ImportNotAllowed { .. } => {
-                    ErrorCode::ImportNotAllowed
-                }
-                chariox_app_wit::ComponentError::InvalidComponent { .. } => {
-                    ErrorCode::InvalidComponent
-                }
-                _ => ErrorCode::IncompatibleContract,
+    // Component / runtime payload checks happen only after signature, inventory
+    // and policy checks: a trusted signature cannot grant an unlisted host import.
+    match &manifest.runtime {
+        RuntimeV2::Wasm { component } => {
+            let check_component = |entry: &str, world: &str| {
+                chariox_app_wit::check_component(files[entry], world).map_err(|error| {
+                    // A forbidden import and an unreadable file need different fixes.
+                    let code = match error {
+                        chariox_app_wit::ComponentError::ImportNotAllowed { .. } => {
+                            ErrorCode::ImportNotAllowed
+                        }
+                        chariox_app_wit::ComponentError::InvalidComponent { .. } => {
+                            ErrorCode::InvalidComponent
+                        }
+                        _ => ErrorCode::IncompatibleContract,
+                    };
+                    PackageError::new(code, format!("component `{entry}`: {error}"))
+                })
             };
-            PackageError::new(code, format!("component `{entry}`: {error}"))
-        })
-    };
-    if ![super::APP_WORLD, super::APP_WORLD_1_1].contains(&manifest.world.as_str()) {
-        return Err(PackageError::new(
-            ErrorCode::IncompatibleContract,
-            format!(
-                "component `{}` requires supported App world `{}` or `{}`, got `{}`",
-                manifest.runtime.component,
-                super::APP_WORLD,
-                super::APP_WORLD_1_1,
-                manifest.world,
-            ),
-        ));
-    }
-    check_component(&manifest.runtime.component, &manifest.world)?;
-    if let Some(migrations) = &manifest.migrations {
-        let world = WorldId::parse(super::MIGRATION_WORLD)?;
-        check_world(&world, &policy.worlds).map_err(|refusal| refusal.into_error(&world))?;
-        for step in &migrations.steps {
-            check_component(&step.entry, super::MIGRATION_WORLD)?;
+            let world = manifest.world.as_deref().ok_or_else(|| {
+                PackageError::new(ErrorCode::InvalidManifest, "wasm runtime requires world")
+            })?;
+            if ![super::APP_WORLD, super::APP_WORLD_1_1].contains(&world) {
+                return Err(PackageError::new(
+                    ErrorCode::IncompatibleContract,
+                    format!(
+                        "component `{}` requires supported App world `{}` or `{}`, got `{}`",
+                        component,
+                        super::APP_WORLD,
+                        super::APP_WORLD_1_1,
+                        world,
+                    ),
+                ));
+            }
+            check_component(component, world)?;
+            if let Some(migrations) = &manifest.migrations {
+                let migration_world = WorldId::parse(super::MIGRATION_WORLD)?;
+                check_world(&migration_world, &policy.worlds)
+                    .map_err(|refusal| refusal.into_error(&migration_world))?;
+                for step in &migrations.steps {
+                    check_component(&step.entry, super::MIGRATION_WORLD)?;
+                }
+            }
+        }
+        RuntimeV2::Node { entry } => {
+            for path in files.keys() {
+                if path.ends_with(".node") {
+                    return Err(PackageError::new(
+                        ErrorCode::ImportNotAllowed,
+                        format!("native Node addon `{path}` is not allowed in a portable App"),
+                    ));
+                }
+            }
+            let check_js_module = |path: &str| {
+                let bytes = files[path];
+                if bytes.is_empty()
+                    || bytes.len() > chariox_app_wit::MAX_COMPONENT_BYTES
+                    || std::str::from_utf8(bytes).is_err()
+                {
+                    return Err(PackageError::new(
+                        ErrorCode::InvalidComponent,
+                        format!("Node runtime module `{path}` must be non-empty UTF-8 JavaScript"),
+                    ));
+                }
+                Ok(())
+            };
+            check_js_module(entry)?;
+            if let Some(migrations) = &manifest.migrations {
+                for step in &migrations.steps {
+                    check_js_module(&step.entry)?;
+                }
+            }
         }
     }
     let (declarations, ui_actions) = read_documents(&manifest, &files, limits)?;
@@ -448,8 +493,32 @@ fn check_compatibility(manifest: &ManifestV2, policy: &PolicyV2) -> Result<()> {
             "unsupported resource policy",
         ));
     }
-    let world = WorldId::parse(&manifest.world)?;
-    check_world(&world, &policy.worlds).map_err(|refusal| refusal.into_error(&world))?;
+    match &manifest.runtime {
+        RuntimeV2::Wasm { .. } => {
+            let world = WorldId::parse(manifest.world.as_deref().ok_or_else(|| {
+                PackageError::new(ErrorCode::InvalidManifest, "wasm runtime requires world")
+            })?)?;
+            check_world(&world, &policy.worlds).map_err(|refusal| refusal.into_error(&world))?;
+        }
+        RuntimeV2::Node { .. } => {
+            let contract = manifest.broker_contract.as_deref().ok_or_else(|| {
+                PackageError::new(
+                    ErrorCode::InvalidManifest,
+                    "node runtime requires brokerContract",
+                )
+            })?;
+            if !policy
+                .broker_contracts
+                .iter()
+                .any(|supported| supported == contract)
+            {
+                return Err(PackageError::new(
+                    ErrorCode::IncompatibleContract,
+                    format!("brokerContract `{contract}` is not supported by this kernel"),
+                ));
+            }
+        }
+    }
     let missing: Vec<_> = manifest
         .required_features
         .iter()

@@ -679,6 +679,21 @@ impl CommandRouter {
         .await
     }
 
+    pub(crate) async fn relay_reconcile_leased_prompt_receipt(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+        execution_lease_id: &str,
+    ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
+        relay_peer_runtime::reconcile_relay_leased_prompt_receipt(
+            &self.runtime_state,
+            leased_agent_id,
+            home_prompt_id,
+            execution_lease_id,
+        )
+        .await
+    }
+
     pub(crate) async fn relay_reconcile_leased_prompt_steer_receipt(
         &self,
         leased_agent_id: &str,

@@ -361,6 +361,43 @@ impl AgentServiceStore {
         Ok(updated)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_agent_model_selection_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        expected_provider: &str,
+        expected_account_profile: &str,
+        expected_model: Option<&str>,
+        expected_effort: Option<&str>,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agents = self.write();
+        let previous = agents.get_agent(agent_id)?;
+        if previous.provider() != expected_provider
+            || previous.provider_account_profile() != expected_account_profile
+            || previous.model() != expected_model
+            || previous.effort() != expected_effort
+        {
+            return Ok(previous);
+        }
+        let updated = agents.set_agent_model_selection(agent_id, model, effort, service_tier)?;
+        if updated == previous {
+            return Ok(updated);
+        }
+        if let Err(error) = durable_state_store.append_event(
+            "agent.runtime_profile_updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({ "agent": &updated }),
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
     /// MP-08 / MP-10 / MP-11: native identity confirmation does not change
     /// the selected provider, model, effort or account, including on workers.
     /// A process launched under another provider or account than the agent now selects (the
@@ -622,6 +659,14 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
+    pub(crate) fn apply_committed_agent_fields(
+        &self,
+        agent_id: &str,
+        fields: &crate::durable_prompt_state::CommittedAgentFields,
+    ) -> Result<(), DaemonError> {
+        self.write().apply_committed_agent_fields(agent_id, fields)
+    }
+
     pub fn clear_remote_execution(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         self.write().clear_remote_execution(agent_id)
     }
@@ -711,5 +756,36 @@ impl AgentServiceStore {
 
     pub fn remove_session_agents(&self, session_id: &str) -> Vec<AgentInstance> {
         self.write().remove_session_agents(session_id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod agent_write_hook {
+    //! A test runs one step between an owner update's change of the agent and its durable write.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(crate) fn before_next_write(agent_id: &str, step: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((agent_id.to_string(), Box::new(step)));
+    }
+
+    pub(crate) fn run(agent_id: &str) {
+        let step = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == agent_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
     }
 }

@@ -197,6 +197,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::UpdateLeasedSudo { .. } => "update_leased_sudo",
         RelayPeerRequest::GetLeasedTurnAccounting { .. } => "get_leased_turn_accounting",
         RelayPeerRequest::GetLeasedPromptReceipt { .. } => "get_leased_prompt_receipt",
+        RelayPeerRequest::ReconcileLeasedPromptReceipt { .. } => "reconcile_leased_prompt_receipt",
         RelayPeerRequest::ReconcileLeasedPromptSteerReceipt { .. } => {
             "reconcile_leased_prompt_steer_receipt"
         }
@@ -263,6 +264,8 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::GetManagedContextImportStatus { .. } => {
             "get_managed_context_import_status"
         }
+        RelayPeerRequest::PeerDirectConnect { .. } => "peer_direct_connect",
+        RelayPeerRequest::PeerDirectRenew { .. } => "peer_direct_renew",
     }
 }
 
@@ -291,7 +294,6 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
         RoomBrowserControllerCommand::RecoverUpload { .. } => "recover_upload",
         RoomBrowserControllerCommand::Permission { .. } => "permission",
         RoomBrowserControllerCommand::RecoverPermission { .. } => "recover_permission",
-        RoomBrowserControllerCommand::AppView { .. } => "app_view",
         RoomBrowserControllerCommand::PollEvents { .. } => "poll_events",
         RoomBrowserControllerCommand::Action { .. } => "action",
         RoomBrowserControllerCommand::RecoverAction { .. } => "recover_action",

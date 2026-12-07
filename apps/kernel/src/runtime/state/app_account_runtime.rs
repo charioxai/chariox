@@ -1,14 +1,17 @@
-//! The owner binds one of their Vault entries to a credentialed destination an
-//! installation's signed manifest declares. Only the owner can: there is no
-//! agent tool for it, and the App sees an account's label, never its value.
+//! The owner binds one of their Vault entries to a credentialed destination or
+//! TCP/TLS endpoints an installation's signed manifest declares. Only the owner
+//! can: there is no agent tool for it, and the App sees an account's label,
+//! never its secret value.
 use super::KernelRuntimeState;
-use crate::durable_state::app_accounts::{AccountBinding, AccountCommand};
+use crate::durable_state::app_accounts::{
+    AccountAuthKind, AccountBinding, AccountCommand, AccountEndpoint,
+};
 use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::local::{
-    AppAccountSummary, AppCredentialSummary, AppRequestErrorCode, LocalDaemonRequest,
-    LocalDaemonResponse,
+    AppAccountAuthKind, AppAccountEndpoint, AppAccountSummary, AppCredentialSummary,
+    AppRequestErrorCode, LocalDaemonRequest, LocalDaemonResponse,
 };
-use chariox_app_package::NetworkDestination;
+use chariox_app_package::Capabilities;
 
 fn account_name(name: &str) -> bool {
     !name.is_empty()
@@ -18,6 +21,30 @@ fn account_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn map_auth_kind_in(kind: AppAccountAuthKind) -> AccountAuthKind {
+    match kind {
+        AppAccountAuthKind::HttpBearer => AccountAuthKind::HttpBearer,
+        AppAccountAuthKind::Secret => AccountAuthKind::Secret,
+        AppAccountAuthKind::Oauth2 => AccountAuthKind::Oauth2,
+    }
+}
+
+fn map_auth_kind_out(kind: AccountAuthKind) -> AppAccountAuthKind {
+    match kind {
+        AccountAuthKind::HttpBearer => AppAccountAuthKind::HttpBearer,
+        AccountAuthKind::Secret => AppAccountAuthKind::Secret,
+        AccountAuthKind::Oauth2 => AppAccountAuthKind::Oauth2,
+    }
+}
+
+fn valid_endpoint(ep: &AppAccountEndpoint, allowed_ports: &[u16]) -> bool {
+    let host = ep.host.trim();
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && allowed_ports.contains(&ep.port)
+}
+
 impl KernelRuntimeState {
     pub(super) async fn app_account_request(
         &self,
@@ -25,42 +52,105 @@ impl KernelRuntimeState {
         installation: String,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
-        // An owner can still list and revoke while the release cannot be read.
-        let destinations = self
-            .app_credential_destinations(&owner, &installation)
-            .await;
+        let capabilities = self.app_account_capabilities(&owner, &installation).await;
+        let destinations = capabilities.as_ref().map(|caps| {
+            caps.network
+                .iter()
+                .filter(|destination| destination.credential.is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         let command = match request {
             LocalDaemonRequest::GrantAppAccount(request) => {
-                let destination = destinations
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .iter()
-                    .find(|destination| {
-                        destination.credential.as_deref() == Some(request.credential.as_str())
-                    })
-                    .ok_or(AppRequestErrorCode::InvalidRequest)?;
                 if !account_name(&request.account) {
                     return Err(AppRequestErrorCode::InvalidRequest);
                 }
-                // Refuses an entry that was not made for HTTP use at this
-                // origin; the value is neither read nor unlocked here.
-                self.home_runtime_secret_service()
-                    .and_then(|service| {
-                        service
-                            .validate_app_account(&request.vault_credential_id, &destination.origin)
-                            .map(|_| ())
-                    })
-                    .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+                let auth_kind = request
+                    .auth_kind
+                    .map(map_auth_kind_in)
+                    .unwrap_or(AccountAuthKind::HttpBearer);
+                let binding = match auth_kind {
+                    AccountAuthKind::HttpBearer => {
+                        let destination = destinations
+                            .as_ref()
+                            .map_err(|err| (*err).clone())?
+                            .iter()
+                            .find(|destination| {
+                                destination.credential.as_deref()
+                                    == Some(request.credential.as_str())
+                            })
+                            .ok_or(AppRequestErrorCode::InvalidRequest)?;
+                        self.home_runtime_secret_service()
+                            .and_then(|service| {
+                                service
+                                    .validate_app_account(
+                                        &request.vault_credential_id,
+                                        &destination.origin,
+                                    )
+                                    .map(|_| ())
+                            })
+                            .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+                        AccountBinding::http(
+                            request.account.clone(),
+                            request.credential,
+                            request.vault_credential_id,
+                            request.allow,
+                            crate::session::unix_epoch_ms(),
+                        )
+                    }
+                    AccountAuthKind::Secret | AccountAuthKind::Oauth2 => {
+                        let caps = capabilities.as_ref().map_err(Clone::clone)?;
+                        let tcp = caps
+                            .tcp
+                            .as_ref()
+                            .ok_or(AppRequestErrorCode::InvalidRequest)?;
+                        if request.tcp_endpoints.is_empty()
+                            || !request
+                                .tcp_endpoints
+                                .iter()
+                                .all(|ep| valid_endpoint(ep, &tcp.allowed_ports))
+                        {
+                            return Err(AppRequestErrorCode::InvalidRequest);
+                        }
+                        let all_endpoints: Vec<(String, u16)> = request
+                            .tcp_endpoints
+                            .iter()
+                            .map(|ep| (ep.host.trim().to_ascii_lowercase(), ep.port))
+                            .collect();
+                        self.home_runtime_secret_service()
+                            .and_then(|service| {
+                                service
+                                    .validate_app_tcp_account(
+                                        &request.vault_credential_id,
+                                        &all_endpoints,
+                                    )
+                                    .map(|_| ())
+                            })
+                            .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+                        AccountBinding {
+                            account: request.account.clone(),
+                            credential: request.credential,
+                            vault_credential_id: request.vault_credential_id,
+                            vault_binding_id: format!("vb-{:016x}", rand::random::<u64>()),
+                            allow: request.allow,
+                            auth_kind,
+                            tcp_endpoints: request
+                                .tcp_endpoints
+                                .into_iter()
+                                .map(|ep| AccountEndpoint {
+                                    host: ep.host.trim().to_ascii_lowercase(),
+                                    port: ep.port,
+                                    starttls: ep.starttls,
+                                })
+                                .collect(),
+                            bound_at_ms: crate::session::unix_epoch_ms(),
+                        }
+                    }
+                };
                 Some(AccountCommand::Bind {
                     owner: owner.clone(),
                     installation: installation.clone(),
-                    binding: AccountBinding {
-                        account: request.account,
-                        credential: request.credential,
-                        vault_credential_id: request.vault_credential_id,
-                        allow: request.allow,
-                        bound_at_ms: crate::session::unix_epoch_ms(),
-                    },
+                    binding,
                 })
             }
             LocalDaemonRequest::RevokeAppAccount(request) => Some(AccountCommand::Revoke {
@@ -70,6 +160,19 @@ impl KernelRuntimeState {
             }),
             LocalDaemonRequest::ListAppAccounts(_) => None,
             _ => return Err(AppRequestErrorCode::InvalidRequest),
+        };
+        let fence_target = match &command {
+            Some(AccountCommand::Revoke {
+                owner,
+                installation,
+                account,
+            }) => Some((owner.clone(), installation.clone(), account.clone())),
+            Some(AccountCommand::Bind {
+                owner,
+                installation,
+                binding,
+            }) => Some((owner.clone(), installation.clone(), binding.account.clone())),
+            None => None,
         };
         let store = self.owned.durable_state_store.clone();
         let permit = self.app_control().try_admit()?;
@@ -88,6 +191,13 @@ impl KernelRuntimeState {
             "LIMIT_EXCEEDED" => AppRequestErrorCode::LimitExceeded,
             _ => AppRequestErrorCode::StorageUnavailable,
         })?;
+        if let Some((fence_owner, fence_installation, fence_account)) = fence_target {
+            crate::runtime::app_tcp::fence_account_streams(
+                &fence_owner,
+                &fence_installation,
+                &fence_account,
+            );
+        }
         Ok(LocalDaemonResponse::AppAccounts {
             installation_id: installation,
             credentials: destinations
@@ -110,22 +220,35 @@ impl KernelRuntimeState {
                     vault_credential_id: binding.vault_credential_id,
                     allow: binding.allow,
                     bound_at_ms: binding.bound_at_ms,
+                    vault_binding_id: (!binding.vault_binding_id.is_empty())
+                        .then_some(binding.vault_binding_id),
+                    auth_kind: (binding.auth_kind != AccountAuthKind::HttpBearer)
+                        .then_some(map_auth_kind_out(binding.auth_kind)),
+                    tcp_endpoints: binding
+                        .tcp_endpoints
+                        .into_iter()
+                        .map(|ep| AppAccountEndpoint {
+                            host: ep.host,
+                            port: ep.port,
+                            starttls: ep.starttls,
+                        })
+                        .collect(),
                 })
                 .collect(),
         })
     }
 
-    async fn app_credential_destinations(
+    pub(super) async fn app_account_capabilities(
         &self,
         owner: &str,
         installation: &str,
-    ) -> Result<Vec<NetworkDestination>, AppRequestErrorCode> {
+    ) -> Result<Capabilities, AppRequestErrorCode> {
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (owner.to_owned(), installation.to_owned());
         let permit = self.app_control().try_admit()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            store.active_app_credentials(&owner, &installation)
+            store.active_app_connection_capabilities(&owner, &installation)
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?

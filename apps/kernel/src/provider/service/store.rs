@@ -427,7 +427,8 @@ impl ProviderProcessServiceStore {
         self.write().mark_run_running(outcome.run().id())
     }
 
-    pub(crate) fn park_run_provider_only(
+    #[doc(hidden)]
+    pub fn park_run_provider_only(
         &self,
         session_id: &str,
         run_id: &str,
@@ -436,7 +437,8 @@ impl ProviderProcessServiceStore {
         self.write().park_run_provider_only(session_id, run_id)
     }
 
-    pub(crate) fn resume_run_provider_only(
+    #[doc(hidden)]
+    pub fn resume_run_provider_only(
         &self,
         session_id: &str,
         run_id: &str,
@@ -522,6 +524,31 @@ impl ProviderProcessServiceStore {
                 Some((run.agent_instance_id()?.to_owned(), key.clone()))
             })
             .collect()
+    }
+
+    /// Non-blocking run-owner lookup for wake-scheduler projections: returns `None`
+    /// while a slow provider operation holds the authority mutex.
+    pub(crate) fn try_observed_run_owners_for_session(
+        &self,
+        session_id: &str,
+        observed_keys: &[String],
+    ) -> Option<Vec<(String, String)>> {
+        match self.inner.try_lock() {
+            Ok(service) => Some(
+                observed_keys
+                    .iter()
+                    .filter_map(|key| {
+                        let run = service.runs.get(key)?;
+                        if run.session_id() != session_id {
+                            return None;
+                        }
+                        Some((run.agent_instance_id()?.to_owned(), key.clone()))
+                    })
+                    .collect(),
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("provider service mutex poisoned"),
+        }
     }
 
     pub fn list_runs(&self) -> Vec<RuntimeProviderRun> {
@@ -686,6 +713,10 @@ impl ProviderProcessServiceStore {
         self.write().enable_workflow_tools(run_id)
     }
 
+    pub(crate) fn clear_pty_target(&self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
+        self.write().clear_pty_target(run_id)
+    }
+
     pub(crate) fn mark_workflow_fresh_context(
         &self,
         run_id: &str,
@@ -704,6 +735,19 @@ impl ProviderProcessServiceStore {
         let _spawn = self.acquire_spawn_permit(run_id)?;
         self.write()
             .reconcile_run_liveness_provider_only(session_id, run_id, process_running)
+    }
+
+    /// From here on no provider run or process starts, so the stop's own
+    /// termination of the committed runs, or its deadline exit, ends every
+    /// provider process this kernel launched. Waits for a start in progress.
+    pub(crate) fn stop_launches_for_shutdown(&self) {
+        let gate = self.spawn_gate();
+        gate.close();
+    }
+
+    /// Every provider process start of this kernel goes through it.
+    pub(crate) fn spawn_gate(&self) -> crate::provider::ProviderSpawnGate {
+        self.read().spawn_gate.clone()
     }
 
     pub(crate) fn terminate_session_runs_provider_only(
@@ -729,13 +773,35 @@ impl ProviderProcessServiceStore {
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
-        let binding = ProviderProcessService::initialize_runtime_binding(run)?;
-        if let Some(binding) = binding {
+        self.initialize_runtime_with_credentials(
+            run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+        )
+    }
+
+    pub(crate) fn initialize_runtime_with_credentials(
+        &self,
+        run: &RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<(), DaemonError> {
+        if let Some(binding) = self.initialize_runtime_binding_with_credentials(run, credentials)? {
             self.write().apply_runtime_binding(run.id(), binding)?;
         }
         Ok(())
     }
 
+    /// A structured provider's child (Claude's `-p` process) starts here, outside
+    /// the run's retirement, which never sees it: it starts only through the
+    /// spawn gate, so none starts once the kernel stops.
+    pub(crate) fn initialize_runtime_binding_with_credentials(
+        &self,
+        run: &RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
+        let gate = self.spawn_gate();
+        gate.refuse_if_closed()?;
+        ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials, &gate)
+    }
     pub(crate) fn apply_runtime_binding(
         &self,
         run_id: &str,
@@ -1067,6 +1133,11 @@ impl ProviderProcessServiceStore {
             .bind_opencode_runtime_for_test(run_id, endpoint, session_id);
     }
 
+    /// Records the skills a provider-accepted prompt delivered. Only a retryable
+    /// durable write fails here, so the delivery settlement retries it. Any other
+    /// failure, such as a leased worker's home refusing or not answering the
+    /// receipt, costs only the skills' Loaded mark: the prompt still becomes
+    /// Delivered, so its output is read and its turn ends (row 787).
     pub(crate) fn acknowledge_skill_prompt_delivery(
         &self,
         session_id: &str,
@@ -1079,11 +1150,30 @@ impl ProviderProcessServiceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(bridge) = bridge {
-            let run = self.get_run(provider_run_id)?;
-            bridge.acknowledge_prompt(&run, session_id, agent_id, prompt_id)?;
+        let Some(bridge) = bridge else {
+            return Ok(());
+        };
+        let run = self.get_run(provider_run_id)?;
+        match bridge.acknowledge_prompt(&run, session_id, agent_id, prompt_id) {
+            Err(error) if crate::durable_state::is_retryable_durable_write_error(&error) => {
+                Err(error)
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "skill delivery receipt was not recorded; the prompt is delivered",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                        "provider_run_id": provider_run_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn acknowledge_skill_hook_delivery(

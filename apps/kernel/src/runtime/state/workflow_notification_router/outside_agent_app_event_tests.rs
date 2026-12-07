@@ -73,16 +73,16 @@ async fn an_installed_apps_route_is_listed_followed_and_delivers_the_event_text(
     let store = kernel.owned.durable_state_store.clone();
     crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "local");
     let grant = kernel.insert_access_grant_for_test(&f.session);
-    // An installed App with no route has no event to follow.
+    // An installed App with no route has no route-backed AppEvent source (declared outgoing events use empty workflow_id).
     assert!(listed(&router, &grant)
         .await
         .iter()
-        .all(|s| s.kind != NotificationSourceKind::AppEvent));
+        .all(|s| !(s.kind == NotificationSourceKind::AppEvent && !s.workflow_id.is_empty())));
     create_route(&store);
     let sources: Vec<_> = listed(&router, &grant)
         .await
         .into_iter()
-        .filter(|s| s.kind == NotificationSourceKind::AppEvent)
+        .filter(|s| s.kind == NotificationSourceKind::AppEvent && !s.workflow_id.is_empty())
         .collect();
     assert_eq!(sources.len(), 1, "{sources:?}");
     assert_eq!(
@@ -144,7 +144,7 @@ async fn an_installed_apps_route_is_listed_followed_and_delivers_the_event_text(
     assert!(listed(&router, &grant)
         .await
         .iter()
-        .all(|s| s.kind != NotificationSourceKind::AppEvent));
+        .all(|s| !(s.kind == NotificationSourceKind::AppEvent && !s.workflow_id.is_empty())));
     drop((router, kernel));
     cleanup(f);
 }

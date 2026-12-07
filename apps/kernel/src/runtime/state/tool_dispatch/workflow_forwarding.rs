@@ -16,6 +16,7 @@ impl KernelRuntimeState {
             .to_string();
         let is_final_submission = canonical_tool_name
             == crate::transport::runtime_tools::VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL;
+        let context_session_id = context.home_session_id.clone();
         let operation = || {
             self.authorize_current_forwarded_binding()?;
             let owned = &self.owned;
@@ -55,9 +56,11 @@ impl KernelRuntimeState {
             // through release and settlement, including publication workflows.
             let response = release_response(result)?;
             self.spawn_workflow_prompt_dispatches(dispatches);
+            let mut ended = None;
             if complete_prompt {
                 if let Some((prompt_id, binding)) = receipt {
-                    let completion = owned.complete_remote_prompt_owner_for_receipt(
+                    // Its workflow node completes with the rest of the ending, from its record.
+                    if let Err(error) = owned.complete_remote_prompt_owner_for_receipt(
                         &home_session_id,
                         &home_agent_id,
                         binding
@@ -67,25 +70,47 @@ impl KernelRuntimeState {
                         None,
                         None,
                         None,
+                        None,
                         Some((&prompt_id, &binding)),
-                    )?;
-                    if completion.completed.workflow_run_id().is_some() {
-                        let dispatches = owned.workflow_complete_prompt(
-                            &home_session_id,
-                            &completion.completed,
-                            Some("remote-provider-run-completed"),
-                        )?;
-                        self.spawn_workflow_prompt_dispatches(dispatches);
+                    ) {
+                        // Once the ending committed, the submission is answered as taken.
+                        if !owned
+                            .durable_state_store
+                            .remote_prompt_ending_pending(&home_session_id, &prompt_id)
+                        {
+                            return Err(error);
+                        }
                     }
+                    ended = Some(prompt_id);
                 }
             }
-            Ok(response)
+            Ok((response, ended))
         };
-        if is_final_submission {
+        let (response, ended) = if is_final_submission {
             self.with_app_side_effect(|_| operation()).await
         } else {
             operation()
+        }?;
+        // The turn's task, workflow node and the record of its ending follow outside the
+        // mutation lane.
+        if let Some(ended) = ended {
+            if let Err(error) = self
+                .resume_remote_prompt_settlement(&context_session_id, &ended)
+                .await
+            {
+                self.retry_remote_prompt_settlement(&context_session_id, &ended);
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "a forwarded workflow turn ended but its settlement is not finished yet; it is retried",
+                    serde_json::json!({
+                        "session_id": context_session_id,
+                        "prompt_id": ended,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
+        Ok(response)
     }
 }
 

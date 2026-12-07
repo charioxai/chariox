@@ -9,6 +9,7 @@ const LONGEST_RETRY_MS: u64 = 8 * 60_000;
 const ERROR_CHARS: usize = 240;
 
 /// What one failed start left behind.
+#[derive(Debug)]
 pub(crate) struct StartFailure {
     pub(crate) attempts: u64,
     pub(crate) error: String,

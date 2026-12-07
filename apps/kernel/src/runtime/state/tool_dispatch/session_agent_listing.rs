@@ -71,7 +71,12 @@ impl KernelRuntimeState {
             let page = list_page::page_with_budget(
                 agents.iter().filter_map(|agent| {
                     let key = CreationKey(agent.created_at_ms(), agent.id().into());
-                    if agent_cursor.as_ref().is_some_and(|before| &key >= before) {
+                    // Only idle hidden agents (no active or queued prompt) are left out by default;
+                    // a hidden agent that is still working stays listed with `hidden: true`.
+                    let omit_hidden = agent.hidden()
+                        && !include_history
+                        && !session.has_prompt_work_for_agent(agent.id());
+                    if agent_cursor.as_ref().is_some_and(|before| &key >= before) || omit_hidden {
                         return None;
                     }
                     match self.session_agent_description(
@@ -80,7 +85,13 @@ impl KernelRuntimeState {
                         agent,
                         activity.get(agent.id()),
                     ) {
-                        Ok(description) => Some((key, agent_listing_row(&description))),
+                        Ok(description) => {
+                            let mut row = agent_listing_row(&description);
+                            if agent.hidden() {
+                                row["hidden"] = Value::Bool(true);
+                            }
+                            Some((key, row))
+                        }
                         Err(error) => {
                             failure.get_or_insert(error);
                             None

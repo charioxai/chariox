@@ -150,6 +150,10 @@ export class BrowserCdpClient {
     this.pageFramesByTarget = new Map();
     // Records that loading start retired until a same-document navigation proves the document unchanged.
     this.suspendedPageFrames = new Map();
+    // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
+    this.pendingNavigationByTarget = new Map();
+    // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
+    this.deferredOpenOptionsByTarget = new Map();
     this.focusWorldsByTarget = new Map();
     this.snapshotStateByTarget = new Map();
     this.protectedValues = new Set();
@@ -186,18 +190,18 @@ export class BrowserCdpClient {
     return { promise, cancel: () => { waiters?.delete(wake); if (waiters?.size === 0 && this.commitWaiters.get(targetId) === waiters) this.commitWaiters.delete(targetId); } };
   }
 
-  canReconcileConcurrently(rawViewport, { browserBarVisible, appPanelCssWidth } = {}) {
+  canReconcileConcurrently(rawViewport, { browserBarVisible } = {}) {
     try {
       return this.connection?.isOpen() === true
-        && this.appliedViewport === appliedReconcileKey(canonicalViewport(rawViewport), browserBarVisible, appPanelCssWidth);
+        && this.appliedViewport === appliedReconcileKey(canonicalViewport(rawViewport), browserBarVisible);
     } catch { return false; }
   }
 
-  async reconcile(rawViewport, { browserBarVisible, appPanelCssWidth, visibleTargetId } = {}) {
+  async reconcile(rawViewport, { browserBarVisible, visibleTargetId } = {}) {
     const viewport = canonicalViewport(rawViewport);
     this.canonical = viewport;
     // A changed or failed viewport is never an observational preflight.
-    if (this.appliedViewport !== appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth)) {
+    if (this.appliedViewport !== appliedReconcileKey(viewport, browserBarVisible)) {
       this.appliedViewport = null;
     }
     try {
@@ -206,14 +210,13 @@ export class BrowserCdpClient {
       this.appliedViewport = null;
       throw error;
     }
-    // A kernel before the automatic App panel sends no width: App pages then
-    // get the whole viewport and no panel is drawn beside them.
-    this.appViewport = Number.isSafeInteger(appPanelCssWidth) && appPanelCssWidth > 0
-      && appPanelCssWidth < viewport.css_width
-      ? { viewport, panelCssWidth: appPanelCssWidth }
-      : null;
     const connection = await this.ensureConnection();
     try {
+      // Snapshot active sessions and deferred Opens before Target.getTargets so a concurrent Open
+      // that creates/attaches a target while Target.getTargets or retired-target frame cleanup is
+      // awaited is never visited by retirement or swept as missing.
+      const sessionsBeforeTargets = new Map(this.sessionsByTarget);
+      const deferredBeforeTargets = new Map(this.deferredOpenOptionsByTarget);
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       const pages = targetInfos.filter(
         (target) => target?.type === "page" && typeof target.targetId === "string",
@@ -225,23 +228,30 @@ export class BrowserCdpClient {
       const persistentTargetIds = new Set(
         [...pages, ...writerTargets].map((target) => target.targetId),
       );
-      for (const targetId of this.sessionsByTarget.keys()) {
-        if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId);
+      for (const [targetId, sessionId] of sessionsBeforeTargets) {
+        if (!persistentTargetIds.has(targetId) && this.sessionsByTarget.get(targetId) === sessionId) {
+          await this.forgetTarget(targetId, {
+            deleteDeferredOpen: deferredBeforeTargets.has(targetId),
+            expectedSessionId: sessionId,
+          });
+        }
       }
-      // A Tab can close while it is inspected (App Tabs are swept when the
-      // browser connection is re-established): it drops out of this
+      for (const [targetId, entry] of deferredBeforeTargets) {
+        if (!persistentTargetIds.has(targetId) && this.deferredOpenOptionsByTarget.get(targetId) === entry) {
+          this.deferredOpenOptionsByTarget.delete(targetId);
+        }
+      }
+      // A Tab can close while it is inspected: it drops out of this
       // reconcile; a live Tab whose session went stale is attached again.
-      const appTargets = new Map([...(this.appTabs?.apps?.values() ?? [])].map((app) => [app.targetId, app]));
       const metricsFor = (target) => this.targetMetrics(target.targetId, viewport);
-      const projectedPages = pages.filter(target => !appTargets.get(target.targetId)?.background);
       // Window mode changes the available content area. Measure only after
       // Chromium has applied it, and retire page metrics when that mode changes.
       if (typeof browserBarVisible === "boolean") {
         const before = JSON.stringify([...this.browserBarApplied]);
-        await applyBrowserBar(connection, projectedPages, appTargets, browserBarVisible, this.browserBarApplied);
+        await applyBrowserBar(connection, pages, new Set(), browserBarVisible, this.browserBarApplied);
         if (before !== JSON.stringify([...this.browserBarApplied])) this.viewportByTarget.clear();
       }
-      const inspected = (await Promise.all(projectedPages.map(async (target) => {
+      const inspected = (await Promise.all(pages.map(async (target) => {
         try {
           const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
           this.wedgedTargets.delete(target.targetId);
@@ -258,7 +268,10 @@ export class BrowserCdpClient {
           if (!targetGone(error)) throw error;
           await this.forgetTarget(target.targetId);
           const { targetInfos: now = [] } = await connection.send("Target.getTargets");
-          if (!now.some((candidate) => candidate.targetId === target.targetId)) return null;
+          if (!now.some((candidate) => candidate.targetId === target.targetId)) {
+            this.deferredOpenOptionsByTarget.delete(target.targetId);
+            return null;
+          }
           try {
             return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
           } catch (again) {
@@ -277,7 +290,7 @@ export class BrowserCdpClient {
       );
       // A home kernel before protocol 379 sends no flag; a 379 worker behind it
       // defaults it to hidden (fullscreen), the new default.
-      this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth);
+      this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible);
       const focused = inspected.find((tab) => tab.focused)?.target_id ?? null;
       return {
         browser_generation: this.browserGeneration,
@@ -293,6 +306,8 @@ export class BrowserCdpClient {
   }
 
   async close() {
+    this.closed = true;
+    this.deferredOpenOptionsByTarget.clear();
     await this.webBotAuth.clearAll();
     this.webBotAuthTargets.clear();
     this.memory.close();
@@ -417,7 +432,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -532,16 +547,31 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId) {
-    const results = await Promise.allSettled([
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null) {
+    let layoutOp = null;
+    if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
+      this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
+      const metrics = this.layoutMetrics(targetId, this.canonical);
+      const key = JSON.stringify(metrics);
+      if (this.viewportByTarget.get(targetId)?.key !== key) {
+        layoutOp = this.setPageMetrics(connection, sessionId, metrics).then(applied => {
+          this.viewportByTarget.set(targetId, { key, metrics: applied });
+        }, () => {});
+      }
+    }
+    const setupCalls = [
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: true,
+        source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
       }, sessionId)] : []),
       connection.send("Page.enable", {}, sessionId),
       connection.send("Page.setLifecycleEventsEnabled", { enabled: true }, sessionId),
       connection.send("Runtime.enable", {}, sessionId),
       connection.send("Network.enable", responseBufferLimits, sessionId),
       connection.send("Inspector.enable", {}, sessionId),
+      ...(layoutOp ? [layoutOp] : []),
+      ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
+        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})]
+        : []),
       // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
       // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
       // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
@@ -550,11 +580,28 @@ export class BrowserCdpClient {
       // scrollbars also keep a later session's native content measurement at the emulated size.
       ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
       this.frameSessions.start(connection, sessionId),
-    ]);
+      ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
+      this.pageFonts.install(connection, sessionId),
+    ];
+    // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
+    // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
+    if (preholdFocus && this.inputCapture) {
+      const held = this.inputCapture.hold(connection, sessionId, { knownVisible: true });
+      held.catch(() => {});
+      preholdFocus.promise = held;
+    }
+    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
+    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
+      this.deferredOpenOptionsByTarget.delete(targetId);
+      connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+    }
+    const results = await Promise.allSettled(setupCalls);
     const failed = results.find((result) => result.status === "rejected");
-    if (failed) throw failed.reason;
-    await this.pagePermissions?.install(connection, sessionId);
-    await this.pageFonts.install(connection, sessionId);
+    if (failed) {
+      void preholdFocus?.promise?.then(release => release?.().catch(() => {}), () => {});
+      throw failed.reason;
+    }
   }
 
   async configureWriterTargetSession(connection, sessionId) {
@@ -669,16 +716,19 @@ export class BrowserCdpClient {
     return this.beginTargetSessionAttempt(connection, targetId, configure);
   }
 
-  async forgetTarget(targetId) {
+  async forgetTarget(targetId, { deleteDeferredOpen = false, expectedSessionId = null } = {}) {
+    const sessionId = this.sessionsByTarget.get(targetId);
+    if (expectedSessionId != null && sessionId !== expectedSessionId) return;
     this.rendererRecovery.forget(targetId);
     this.invalidateTargetSession(targetId);
-    const sessionId = this.sessionsByTarget.get(targetId);
     this.targetsBySession.delete(sessionId);
     this.networkRequestsBySession.delete(sessionId);
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
+    this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
     this.pagePermissions?.dropTarget(targetId);
@@ -688,29 +738,14 @@ export class BrowserCdpClient {
     await this.frameSessions.removeTarget(targetId);
   }
 
-  // App pages are narrower than the canonical viewport: the trusted
-  // conversation panel takes the right of the desktop. Null without a panel.
-  appMetrics(page) {
-    if (!this.appViewport) return null;
-    const { viewport, panelCssWidth } = this.appViewport;
-    // The kernel sizes each App page beside its panel; before it does, the
-    // default panel takes the right of the page.
-    const size = validPage(page, viewport) ?? { width: viewport.css_width - panelCssWidth, height: viewport.css_height };
-    return { ...deviceMetricsFor(viewport, !!this.applyCanonicalDisplay), ...size };
-  }
-
-
   // The person's display sets the layout size of the Tab they view (a phone is narrower than the canonical desktop).
   layoutViewport(targetId, viewport) {
     const layout = this.viewportByTarget.get(targetId)?.metrics ?? this.layoutByTarget.get(targetId);
     return layout ? { ...viewport, css_width: layout.width, css_height: layout.height } : viewport;
   }
 
-  // What the Tab's page is configured with: beside the panel for an App Tab,
-  // the viewer layout for any other.
   targetMetrics(targetId, viewport) {
-    const app = [...(this.appTabs?.apps?.values() ?? [])].find((open) => open.targetId === targetId);
-    return (app && this.appMetrics(app.page)) || this.layoutMetrics(targetId, viewport);
+    return this.layoutMetrics(targetId, viewport);
   }
 
   layoutMetrics(targetId, viewport) {
@@ -752,8 +787,6 @@ export class BrowserCdpClient {
   async applyLayout(targetId) {
     const connection = this.connection;
     if (!this.canonical || !connection) return;
-    // Room Apps keep their panel-sized page; tabbed user-domain Apps use the viewer layout.
-    if (this.appViewport && [...(this.appTabs?.apps?.values() ?? [])].some((app) => app.targetId === targetId)) return;
     const sessionId = await this.ensureTargetSession(connection, targetId);
     const metrics = this.layoutMetrics(targetId, this.canonical);
     const key = JSON.stringify(metrics);
@@ -1006,12 +1039,6 @@ export class BrowserCdpClient {
   }
 
   async configureWebBotAuth(tabId, signer, targetId = this.webBotAuthTargets.get(tabId)) {
-    const appOwnsFetch = typeof targetId === "string"
-      && [...(this.appTabs?.apps?.values() ?? [])].some((app) => app.targetId === targetId);
-    if (appOwnsFetch) {
-      this.webBotAuthTargets.delete(tabId);
-      return this.webBotAuth.configureIgnoredTab(tabId, signer);
-    }
     const result = await this.webBotAuth.configureTab(tabId, signer);
     if (signer === null) {
       this.webBotAuthTargets.delete(tabId);
@@ -1200,10 +1227,7 @@ export class BrowserCdpClient {
           ...result,
         };
       };
-      const app = this.appTabs && [...this.appTabs.apps.values()].find(app => app.targetId === targetId);
-      return app && rawRequest.agent_id
-        ? await this.appTabs.input(app, rawRequest.agent_id, dispatch)
-        : await dispatch();
+      return await dispatch();
     } catch (error) {
       throw normalizeControllerError(error);
     }
@@ -1250,6 +1274,11 @@ export class BrowserCdpClient {
         signal,
       });
       this.documentIdsByTarget.set(targetId, result.document_id);
+      if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
+        this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
+      }
       this.snapshotStateByTarget.delete(targetId);
       return {
         browser_generation: this.browserGeneration,
@@ -1275,6 +1304,11 @@ export class BrowserCdpClient {
         signal,
       });
       this.documentIdsByTarget.set(targetId, result.document_id);
+      if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
+        this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
+      }
       this.snapshotStateByTarget.delete(targetId);
       return {
         browser_generation: this.browserGeneration,
@@ -1560,6 +1594,11 @@ export class BrowserCdpClient {
       && entry.sessionId === this.sessionsByTarget.get(targetId)
       && entry.frame.loaderId === this.documentIdsByTarget.get(targetId) ? entry : null;
   }
+  seedPageFrame(targetId, connection, sessionId, frame) {
+    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || this.pageFramesByTarget.has(targetId) || !frame?.loaderId) return;
+    this.documentIdsByTarget.set(targetId, frame.loaderId);
+    this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+  }
   // MP-08/MP-10/MP-11 (P1): the committed document of this target on the live connection/session. Unlike
   // currentPageFrame it stays while a navigation is under way: the page shows that document until the next commit.
   committedPageDocument(targetId) {
@@ -1590,8 +1629,20 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId) {
-    return this.ensureTargetSessionFor(connection, targetId, this.configurePageTargetSession.bind(this));
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null } = {}) {
+    if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
+      this.deferredOpenOptionsByTarget.set(targetId, { seedFrame, initialLayout, runObserverImmediately, navigateUrl });
+    }
+    const deferred = !navigateUrl ? this.deferredOpenOptionsByTarget.get(targetId) : null;
+    const effectiveSeedFrame = deferred ? (seedFrame || deferred.seedFrame) : seedFrame;
+    const effectiveInitialLayout = initialLayout ?? deferred?.initialLayout ?? null;
+    const effectiveRunObserver = deferred ? deferred.runObserverImmediately : runObserverImmediately;
+    const effectiveNavigateUrl = navigateUrl ?? deferred?.navigateUrl ?? null;
+    return this.ensureTargetSessionFor(
+      connection,
+      targetId,
+      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus),
+    );
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.
@@ -1674,6 +1725,8 @@ export class BrowserCdpClient {
         this.sessionsByTarget.delete(targetId);
         this.viewportByTarget.delete(targetId);
         this.focusWorldsByTarget.delete(targetId);
+        this.navigationHistoryByTarget?.delete(targetId);
+        this.historyRevisionByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
@@ -1693,8 +1746,20 @@ export class BrowserCdpClient {
     }
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
-      const targetId = this.targetsBySession.get(message.sessionId), entry = this.suspendedPageFrames.get(targetId);
-      if (entry?.frame.id === message.params?.frameId) { this.suspendedPageFrames.delete(targetId); this.pageFramesByTarget.set(targetId, entry); }
+      const targetId = this.targetsBySession.get(message.sessionId);
+      if (targetId) {
+        this.navigationHistoryByTarget?.delete(targetId);
+        (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
+      }
+      const entry = this.suspendedPageFrames.get(targetId) ?? this.pageFramesByTarget.get(targetId);
+      if (entry?.frame.id === message.params?.frameId) {
+        this.suspendedPageFrames.delete(targetId);
+        this.pendingNavigationByTarget.delete(targetId);
+        const url = typeof message.params?.url === "string" && message.params.url ? message.params.url : entry.frame.url;
+        // Update the cached frame's URL in place so in-flight document-owner checks preserve entry identity.
+        if (url !== entry.frame.url) entry.frame = { ...entry.frame, url };
+        this.pageFramesByTarget.set(targetId, entry);
+      }
     }
     if (message?.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
       const targetId = this.targetsBySession.get(message.sessionId);
@@ -1702,10 +1767,13 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
-        const waiters = this.commitWaiters.get(targetId);
-        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
+        this.pendingNavigationByTarget.delete(targetId);
+        this.navigationHistoryByTarget?.delete(targetId);
+        (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
         const navigatedAt = performance.timeOrigin + performance.now();
         this.pageFramesByTarget.set(targetId, { connection: this.connection, sessionId: message.sessionId, frame: message.params.frame, navigatedAt });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         this.pageTiming?.("page_commit", navigatedAt, navigatedAt);
         for(const [key,target] of this.fillTargets)if(target.target_id===targetId&&target.document_id!==documentId)this.fillTargets.delete(key);
       }
@@ -2063,15 +2131,8 @@ function utf8ByteLengthAtMost(value, limit) {
   return true;
 }
 
-function validPage(page, viewport) {
-  const fits = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
-  return fits(page?.width, viewport.css_width) && fits(page?.height, viewport.css_height)
-    ? { width: page.width, height: page.height }
-    : null;
-}
-
-function appliedReconcileKey(viewport, browserBarVisible, appPanelCssWidth) {
-  return JSON.stringify({ viewport, browserBarVisible, appPanelCssWidth });
+function appliedReconcileKey(viewport, browserBarVisible) {
+  return JSON.stringify({ viewport, browserBarVisible });
 }
 
 function deviceMetricsFor(viewport, physicalDisplay = false) {

@@ -140,8 +140,10 @@ impl KernelRuntimeState {
         };
         let receipt = match query_remote_prompt_worker_receipt(self, dispatch).await {
             Ok(receipt) => receipt,
+            // A relay error is not the worker's answer: the relay reports it before the worker's
+            // key is checked. Only the worker's encrypted receipt settles the prompt.
             Err(error) => {
-                let detail = format!("read-only worker receipt query failed: {error}");
+                let detail = format!("worker receipt reconciliation failed: {error}");
                 return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
             }
         };
@@ -588,9 +590,12 @@ impl KernelRuntimeState {
             .finish_remote_prompt_dispatch(dispatch.clone(), Err(rejection))
             .await;
         // The ordinary failure finalizer returns the original provider error even after
-        // durably settling it. Only retry when this exact prompt remains active.
+        // durably settling it. Retry when this exact prompt remains active, or its committed
+        // ending could not finish.
         if !self.remote_prompt_receipt_prompt_is_current(dispatch)? {
-            return Ok(());
+            return self
+                .resume_remote_prompt_settlement(&dispatch.session_id, &dispatch.prompt_id)
+                .await;
         }
         Err(result.err().unwrap_or_else(|| DaemonError::LocalTransport {
             operation: "settle remote prompt worker rejection",

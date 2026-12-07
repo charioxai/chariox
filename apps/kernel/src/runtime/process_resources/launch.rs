@@ -165,11 +165,7 @@ impl LaunchPermit {
                 .ok()
                 .as_deref(),
         )?;
-        Ok(super::PreparedDomain::in_pool(
-            &self.id,
-            cap,
-            self.admission.0.clone(),
-        ))
+        super::PreparedDomain::in_pool(&self.id, cap, self.admission.0.clone())
     }
 
     pub(crate) fn observe(&mut self) {
@@ -481,13 +477,19 @@ impl LaunchAdmission {
                 crate::logging::info_with_fields(
                     "process_resources.admission",
                     format!(
-                        "admission started (Memory): {}: the room it waited for is free",
-                        admission::display(argv)
+                        "admission started (Memory): {}: {}",
+                        admission::display(argv),
+                        if force {
+                            "the person started it now, whatever the room"
+                        } else {
+                            "the room it waited for is free"
+                        }
                     ),
                     serde_json::json!({
                         "decision": "started", "reason": "memory", "launch": id,
                         "command": admission::display(argv).chars().take(200).collect::<String>(),
                         "need_bytes": memory, "free_bytes": free,
+                        "forced": force,
                     }),
                 );
             }

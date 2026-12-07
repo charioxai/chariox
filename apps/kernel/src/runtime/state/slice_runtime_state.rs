@@ -531,7 +531,11 @@ impl KernelRuntimeState {
             // that chain in debug builds, so match the normal kernel runtime.
             let task = std::thread::Builder::new()
                 .name("chariox-slice-private-relay-home".to_string())
-                .stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .stack_size(if cfg!(debug_assertions) {
+                    crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE * 2
+                } else {
+                    crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE
+                })
                 .spawn(move || {
                     crate::logging::info_with_fields(
                         "daemon.slice_private_relay",

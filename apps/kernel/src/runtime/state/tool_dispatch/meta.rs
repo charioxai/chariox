@@ -75,6 +75,10 @@ impl KernelRuntimeState {
         Ok((provider_run.clone(), session, agent))
     }
 
+    pub(crate) fn project_prompt_state(&self, session: &mut crate::session::RuntimeSession) {
+        self.owned.prompt_state_owner.project_into_session(session);
+    }
+
     pub(super) fn meta_runtime_tool_specs_enabled_for_auth_token(&self, auth_token: &str) -> bool {
         let provider_runs = self
             .owned

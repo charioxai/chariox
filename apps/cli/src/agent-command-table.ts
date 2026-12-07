@@ -135,6 +135,12 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "events watch", brief: "Stream pending events", flags: [{ name: "--since", value: "CURSOR" }, SOCKET], summary: "print one JSON line per record until interrupted or the subscription ends" },
   { name: "events ack", brief: "Acknowledge events through a cursor", flags: [SOCKET], args: ["CURSOR"], summary: "acknowledge all records through CURSOR" },
   { name: "events mcp", brief: "Answer Chariox questions from a compatible harness", flags: [SOCKET], summary: "MCP server over stdio for a harness that supports elicitation: its tool chariox_next_choice shows the next pending question in the harness's own chooser and sends the answer" },
+  {
+    name: "usage", brief: "Read account or per-agent usage and burn rate",
+    flags: [KERNEL, SESSION, { name: "--agent", value: "AGENT" }, { name: "--accounts" }, SOCKET],
+    args: ["[self|AGENT]"],
+    summary: "read aggregated account usage and burn rate (default or --accounts), or one agent's context window, total usage and rate in its account's account unit plus tokens and tokens/h (`chariox usage self` or `chariox usage AGENT [--session ROOM]`)",
+  },
 
 ]
 
@@ -161,7 +167,7 @@ const CLI_COMMANDS = [
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Run commands", ["exec", "terminal"]],
   ["Files", ["files"]],
-  ["Agent events", ["agent", "events", "interaction", "watch"]],
+  ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
   ["Terminal client", ["claude", "codex", "logs", "opencode"]],

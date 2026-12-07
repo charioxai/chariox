@@ -596,6 +596,60 @@ fn starts(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// A kernel restart gives the kernel another PID and with it another cgroup.
+/// A watcher whose run the earlier life left running starts again only once
+/// that run, which its record names, has ended.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_watcher_run_an_earlier_kernel_pid_left_running_ends_before_the_next_starts() {
+    let rig = rig().await;
+    let dir = crate::test_support::TestTempDir::new("watcher-earlier-pid");
+    let (watcher_id, _) = rig
+        .create_in_mode(
+            &stream_script(
+                dir.path(),
+                "echo $$ >> starts
+while :; do sleep 0.1; done",
+            ),
+            json!("stream"),
+        )
+        .await;
+    rig.tool("chariox.watcher.dry_run", json!({"watcher_id": watcher_id}))
+        .await
+        .unwrap();
+    let mut command = std::process::Command::new("sleep");
+    command
+        .arg("306")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let earlier = crate::runtime::process_resources::OtherKernelRun::spawn(
+        &format!("chariox-{}", rand::random::<u32>()),
+        command,
+    );
+    std::fs::write(
+        super::watchers::run_record(&rig.runtime.owned.durable_state_store, &watcher_id),
+        earlier.path.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    rig.tool(
+        "chariox.watcher.activate",
+        json!({"watcher_id": watcher_id}),
+    )
+    .await
+    .unwrap();
+    rig.record_until(&watcher_id, |_| !starts(dir.path()).is_empty())
+        .await;
+    let earlier_runs = earlier.populated();
+    rig.tool("chariox.watcher.remove", json!({"watcher_id": watcher_id}))
+        .await
+        .unwrap();
+    assert!(
+        !earlier_runs,
+        "the watcher started again while the run an earlier kernel life left still ran"
+    );
+}
+
 #[tokio::test]
 async fn pausing_a_stream_that_closed_its_output_ends_it() {
     let rig = rig().await;

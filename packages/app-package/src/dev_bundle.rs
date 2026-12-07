@@ -192,6 +192,7 @@ mod tests {
             v2::RequiredFeature::CredentialedHttp,
             v2::RequiredFeature::EventRouting,
             v2::RequiredFeature::Workspace,
+            v2::RequiredFeature::TcpTls,
         ]);
         assert_eq!(
             v2::verify(&signed, &policy)

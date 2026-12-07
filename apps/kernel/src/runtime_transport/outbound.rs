@@ -63,7 +63,7 @@ impl OutboundBoundary {
                     .lock()
                     .await
                     .outside_wait_requests
-                    .contains(request)
+                    .contains_key(request)
             } else {
                 false
             };
@@ -248,6 +248,8 @@ macro_rules! public_events {
                 KernelEvent::HomeExtensionAuditLagged { .. } => {},
                 // MP-11: browser display frames stay off external streams.
                 KernelEvent::KernelBrowserFrame { .. } => {},
+                // Protocol 1025: only the surface's own relay `ui_surface` subscription carries them.
+                KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => {},
             }
         }
         fn public_event(name: &str) -> bool { matches!(name, $($wire)|*) }

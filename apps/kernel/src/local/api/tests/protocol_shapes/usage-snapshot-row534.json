@@ -1,0 +1,76 @@
+{
+  "local_protocol": 1024,
+  "peer_protocol": 460,
+  "requests": [
+    {
+      "GetProviderUsageSnapshot": {}
+    },
+    {
+      "GetAgentUsageSnapshot": {
+        "session_id": "room",
+        "agent_id": "reviewer"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "ProviderUsageSnapshot": {
+        "accounts": [
+          {
+            "account_id": "opaque-account-id",
+            "auth_state": "authenticated",
+            "services": [],
+            "provider": "claude",
+            "profile_id": "work",
+            "label": "Work",
+            "identity_summary": "work@example.test",
+            "usage": {
+              "profile_id": "work",
+              "provider": "claude",
+              "availability": "available",
+              "source": "claude.native_usage"
+            },
+            "summary": {
+              "unit_kind": "subscription",
+              "meter_id": "session_5h",
+              "meter_label": "5-hour window",
+              "used_percent": 24.5,
+              "percent_per_hour": 6.25,
+              "total_tokens": 42000,
+              "tokens_per_hour": 84000,
+              "rate_window_secs": 3600
+            }
+          }
+        ]
+      }
+    },
+    {
+      "AgentUsageSnapshot": {
+        "snapshot": {
+          "session_id": "room",
+          "agent_id": "reviewer",
+          "context": {
+            "used_tokens": 500,
+            "limit_tokens": 2000
+          },
+          "route": {
+            "target": "home",
+            "target_kernel_id": "home-kernel"
+          },
+          "models": [],
+          "consumption": {
+            "unit_kind": "credit",
+            "account_profile": "api-key",
+            "account_label": "API Key",
+            "currency": "USD",
+            "cost_nanodollars": "250000000",
+            "cost_nanodollars_per_hour": "500000000",
+            "total_tokens": 18000,
+            "tokens_per_hour": 36000,
+            "rate_window_secs": 3600
+          }
+        }
+      }
+    }
+  ]
+}

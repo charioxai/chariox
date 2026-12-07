@@ -68,6 +68,7 @@ mod app_event_delivery_owned_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_runtime;
 mod app_standing_runtime;
+pub(crate) mod appearance_tools;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) use app_event_routing_runtime::{
     Acting, ConnectionView, RouteSpec, RouteView, RoutingError, RoutingScope, TargetView,
@@ -98,14 +99,11 @@ mod app_file_pick_runtime;
 mod app_foreground_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_host_runtime;
+mod app_oauth_presentation;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_pump_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod app_view_host;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_view_inspection;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod app_view_poll;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_view_runtime;
 mod computer_secret_input_runtime_state;
@@ -116,7 +114,7 @@ pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
 mod outside_events;
 use outside_events::InteractionPhase;
-pub(crate) use outside_events::{is_outside_event_request, source_not_available};
+pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};
 mod environment_tools;
 mod file_copy_tool;
 mod file_watch_runtime;
@@ -138,10 +136,6 @@ pub(super) use slice_home_pin::provisioned_slice_home;
 mod provider_login_vault;
 mod remote_jobs;
 mod sudo;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod user_app_view_browser;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-mod user_app_view_restore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
 mod vault_command;
@@ -173,6 +167,7 @@ mod metadata_utility_scratch;
 mod native_catalog_refresh;
 mod owner_context_review;
 mod owner_view;
+mod person_doc;
 mod project_environment;
 mod project_environment_check;
 mod project_environment_draft;
@@ -287,6 +282,8 @@ pub(crate) struct KernelRuntimeState {
     file_transfers: Arc<crate::machine_files::TransferJobs>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
+    /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
+    ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
@@ -320,7 +317,7 @@ pub(crate) struct KernelRuntimeState {
     /// so dropping the runtime frees the kernel instead of leaving a cycle.
     terminal_wake_driver: Option<Arc<terminal_wake::TerminalWakeDriver>>,
     /// Keeps the driver of adopted background commands alive; the registry holds it weakly.
-    adopted_process_wake_driver: Option<Arc<dyn wake_driver::WakeDriver>>,
+    adopted_process_wake_driver: Option<Arc<adopted_process_wake::AdoptedProcessDriver>>,
     interaction_wake_driver: Option<Arc<interaction_wake::InteractionWakeDriver>>,
     job_wake_driver: Option<Arc<jobs::JobDriver>>,
     /// MP-08 / MP-09 / MP-10 / MP-11: work services retain this callback weakly
@@ -356,9 +353,11 @@ struct KernelRuntimeOwnedState {
     deadline_work_found: DeadlineWorkFound,
     app_control: crate::runtime::app_control::AppControlService,
     dev_app_bindings: Arc<app_dev_runtime::DevAppBindings>,
+    pending_app_inbox_settlements: Arc<app_inbox_runtime::PendingInboxSettlements>,
     critical_approval_passkeys: critical_approval_passkey::CriticalApprovalPasskeys,
     passkey_prompts: Arc<passkey_prompts::PasskeyPromptBoard>,
     kernel_access: crate::runtime::kernel_access::AccessStore,
+    outside_waits: outside_events::OutsideWaitTracker,
     sudo_turns: sudo::SudoStore,
     agent_auth_registrations: agent_auth::RegistrationClaims,
     /// Window timer proof of life: entry -> (armed revision, alerted revision).
@@ -495,6 +494,7 @@ struct KernelRuntimeOwnedState {
     settled_worker_runs: Arc<skills_settled_worker_runs::SettledWorkerRuns>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
+    person_doc: Arc<person_doc::PersonDocLive>,
     workflow_design_events: WorkflowDesignEventStore,
     workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
     workspace_live_sync_coordinator: Arc<Mutex<crate::io::ArtifactEditCoordinator>>,
@@ -559,6 +559,11 @@ struct KernelRuntimeOwnedState {
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
+    /// The committed leased endings (session, prompt) one finisher is writing right now.
+    remote_prompt_settlement_finishers: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
+    /// Committed leased endings whose end this kernel run already showed (git turn, completion
+    /// message); each leaves when its record is finished.
+    remote_prompt_endings_shown: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
     agent_trigger_gateways: agent_trigger_gateway::AgentTriggerGatewayStore,
     workflow_publication_runtimes:
         crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore,
@@ -770,6 +775,7 @@ mod remote_prompt_claim_runtime;
 mod remote_prompt_dispatch_execution_runtime;
 mod remote_prompt_dispatch_runtime;
 mod remote_prompt_dispatch_settlement_runtime;
+mod remote_prompt_ending_runtime;
 mod remote_prompt_lifecycle_runtime;
 mod remote_prompt_owned_state;
 mod remote_prompt_projection_drain_runtime;
@@ -1078,6 +1084,7 @@ impl KernelRuntimeState {
             agent_moves,
             room_setup,
             provider_catalog_projection,
+            ui_surfaces,
         ) = {
             let started = Instant::now();
             loop {
@@ -1104,6 +1111,7 @@ impl KernelRuntimeState {
                         app.agent_moves.clone(),
                         app.room_setup.clone(),
                         app.provider_catalog_projection_store(),
+                        app.ui_surfaces(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1316,6 +1324,7 @@ impl KernelRuntimeState {
             file_transfers: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
+            ui_surfaces,
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             unlinked_kernels: Default::default(),
@@ -1358,6 +1367,7 @@ impl KernelRuntimeState {
                     ),
                 app_control,
                 dev_app_bindings: Default::default(),
+                pending_app_inbox_settlements: Default::default(),
                 critical_approval_passkeys:
                     critical_approval_passkey::CriticalApprovalPasskeys::new(
                         &config_projection.snapshot().user_config.credential_vault,
@@ -1371,6 +1381,7 @@ impl KernelRuntimeState {
                         ..Default::default()
                     },
                 )),
+                outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
@@ -1483,6 +1494,9 @@ impl KernelRuntimeState {
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
+                person_doc: Arc::new(person_doc::PersonDocLive::new(
+                    crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
+                )),
                 workflow_design_events,
                 workspace_coordinator,
                 workspace_live_sync_coordinator: Arc::new(Mutex::new(
@@ -1543,6 +1557,8 @@ impl KernelRuntimeState {
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),
                 )),
+                remote_prompt_settlement_finishers: Arc::default(),
+                remote_prompt_endings_shown: Arc::default(),
                 slice_private_relay_connectors,
                 agent_trigger_gateways: Default::default(),
                 workflow_publication_runtimes:
@@ -1569,6 +1585,24 @@ impl KernelRuntimeState {
             .set_skill_prompt_bridge(skills_dispatch::bridge(&runtime));
         runtime.owned.record_managed_activity_transition();
         runtime.recover_sudo_notices();
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let builtin_store = runtime.owned.durable_state_store.clone();
+                let builtin_control = runtime.app_control().clone();
+                let builtin_owner = runtime.owned.config_projection.local_owner_user_id();
+                let builtin_rt = handle.clone();
+                handle.spawn(async move {
+                    crate::runtime::builtin_apps::ensure_builtin_apps_installed(
+                        builtin_store,
+                        builtin_control,
+                        builtin_owner,
+                        builtin_rt,
+                    )
+                    .await;
+                });
+            }
+        }
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();
         runtime
@@ -1655,6 +1689,36 @@ impl KernelRuntimeState {
         &self.owned.provider_account_profiles
     }
 
+    pub(crate) fn operational_history_store(&self) -> &crate::history::OperationalHistoryStore {
+        &self.owned.operational_history_store
+    }
+
+    pub(crate) fn usage_agent_and_session_labels(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let session_alias = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| session.alias().map(str::to_string));
+        let agent_label = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .map(|agent| {
+                agent
+                    .alias()
+                    .filter(|alias| !alias.trim().is_empty())
+                    .unwrap_or_else(|| agent.agent_ref())
+                    .to_string()
+            });
+        (session_alias, agent_label)
+    }
+
     pub(crate) fn provider_account_authority_owner_user_id(
         &self,
         runtime_owner_user_id: &str,
@@ -1728,6 +1792,8 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         capability_name: Option<&str>,
     ) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        crate::agent::agent_write_hook::run(agent.id());
         self.owned.durable_state_store.append_event(
             kind,
             Some(agent.id().to_string()),
@@ -1877,6 +1943,7 @@ impl KernelRuntimeState {
         remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
             self, dispatch, dispatch.prompt.clone(), Vec::new(),
         ).await
+        .map(|run| run.expect("the prompt was relayed"))
     }
 }
 
@@ -1968,6 +2035,8 @@ mod agent_wake_scheduler;
 mod agent_workflow_tasks;
 mod agent_workspace_loss;
 mod card_action_state;
+#[cfg(test)]
+mod idle_agent_load_tests;
 mod interaction_wake;
 mod leased_background_hold;
 mod leased_task_connectivity;
@@ -1988,6 +2057,7 @@ mod supervision_step;
 mod task_work_flight;
 mod terminal_wake;
 mod terminal_wake_worker;
+mod turn_start_waits;
 #[cfg(test)]
 mod workflow_blocked_claim_retry_tests;
 // MD-3: typed internal seam for display integration; public protocol remains coordinator-owned.

@@ -154,7 +154,7 @@ async fn assert_native_confirmation_survives(change: &str) {
         );
         drop(runtime);
         drop(app);
-        let restored = DaemonApp::bootstrap(config).unwrap();
+        let restored = crate::test_support::bootstrap_after_test_owner_exit(config).await;
         let restored_agent = restored.agents().get_agent(&agent).unwrap();
         assert_eq!(
             restored_agent.provider_resume_state(),

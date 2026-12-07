@@ -419,6 +419,7 @@ fn remote_cancel_reconciles_a_prompt_the_worker_never_started() {
                     attachment_id: fixture.attachment_id.clone(),
                     target_agent_id: Some(fixture.agent_id.clone()),
                     expected_prompt_id: None,
+                    expected_stop_ends: None,
                 }),
             )
             .await

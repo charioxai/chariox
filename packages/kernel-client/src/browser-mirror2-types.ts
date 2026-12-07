@@ -36,6 +36,8 @@ export type Mirror2Packet = {
   /** SHA-256 descriptors whose matching native faces have all failed. Unreleased539 extension. */
   font_failures?: string[]
   wire: 2; subscription_id: string; tab_id: string; generation: number; document_id: string
+  /** Protocol 1023: committed document URL paired with document_id on reset and navigation_preview packets. */
+  url?: string
   sequence: number; base_sequence: number | null; reset: boolean; fallback?: string
   root?: string; nodes?: Mirror2Record[]; ops?: Mirror2Op[]; sheets?: Record<string, string>
   scroll: [number, number]; focused: string | null; selection: Mirror2Selection | null; fragment?: string | null

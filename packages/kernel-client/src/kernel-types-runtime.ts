@@ -50,9 +50,16 @@ export type AgentLiveness = {
   /** Every event the waiting task would wake on, oldest first; `waiting_on` names only the oldest. */
   waiting_events?: AgentWaitEvent[]
   stalled?: boolean
+  /** What the person's Stop of this agent ends besides its turn; absent when nothing. Every client confirms a Stop with it. */
+  stop_ends?: AgentStopTarget[]
 }
 
-export type AgentWaitKind = "provider" | "background_command" | "timer" | "source" | "command_paused" | "command_held" | "card" | "tool"
+export type AgentStopTarget = {
+  kind: "sub_agent" | "command" | "terminal" | "job" | "timer" | "declared" | "source"
+  label: string
+}
+
+export type AgentWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "command_paused" | "command_held" | "card" | "tool"
 
 export type AgentWaitingOn = {
   kind: AgentWaitKind

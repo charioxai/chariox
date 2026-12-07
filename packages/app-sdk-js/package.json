@@ -8,6 +8,10 @@
       "types": "./src/index.d.ts",
       "default": "./src/index.js"
     },
+    "./node": {
+      "types": "./src/node.d.ts",
+      "default": "./src/node.js"
+    },
     "./event-routing": {
       "types": "./src/event-routing.d.ts",
       "default": "./src/event-routing.js"

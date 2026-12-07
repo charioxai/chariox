@@ -6,9 +6,11 @@ mod run_lifecycle;
 mod runtime_io;
 mod store;
 pub(crate) use outcomes::{
-    ProviderRunEndedOutcome, ProviderRunLivenessReconciliation, ProviderRunParkedOutcome,
-    ProviderRunResumedOutcome, ProviderRunStartedOutcome, ProviderSessionRunsTerminatedOutcome,
+    ProviderRunEndedOutcome, ProviderRunLivenessReconciliation, ProviderRunStartedOutcome,
+    ProviderSessionRunsTerminatedOutcome,
 };
+#[doc(hidden)]
+pub use outcomes::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
 pub(crate) use runtime_io::ProviderRuntimeBinding;
 pub use store::ProviderProcessServiceStore;
 
@@ -25,6 +27,9 @@ pub struct ProviderProcessService {
     next_run_number: u64,
     launching: std::collections::BTreeSet<(String, String)>,
     session_retirement_epochs: BTreeMap<String, u64>,
+    /// Closed by the kernel's stop: it ends the runs committed and the provider
+    /// processes started before it, so none may start after it.
+    spawn_gate: super::ProviderSpawnGate,
 }
 
 impl ProviderProcessService {
@@ -61,6 +66,7 @@ impl ProviderProcessService {
             next_run_number: 0,
             launching: Default::default(),
             session_retirement_epochs: Default::default(),
+            spawn_gate: Default::default(),
         }
     }
 

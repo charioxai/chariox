@@ -56,6 +56,16 @@ pub(crate) struct WaitEvent {
 
 static EVENTS: Mutex<VecDeque<WaitEvent>> = Mutex::new(VecDeque::new());
 
+#[cfg(test)]
+static TEST_TAPS: Mutex<Vec<std::sync::mpsc::Sender<WaitEvent>>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn tap_wait_events() -> std::sync::mpsc::Receiver<WaitEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    TEST_TAPS.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+    rx
+}
+
 /// The memory controller killed a process in the unit of the workload with
 /// `keys`, whoever started it: the owner is told even when nothing the kernel
 /// itself watches was the victim. `total` kills of the unit have happened.
@@ -91,6 +101,11 @@ pub(crate) fn push_for_tests(event: WaitEvent) {
 }
 
 pub(super) fn push(event: WaitEvent) {
+    #[cfg(test)]
+    {
+        let mut taps = TEST_TAPS.lock().unwrap_or_else(|e| e.into_inner());
+        taps.retain(|tx| tx.send(event.clone()).is_ok());
+    }
     let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     if events.len() >= KEPT {
         events.pop_front();

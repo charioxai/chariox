@@ -24,6 +24,9 @@ impl KernelRuntimeOwnedState {
                 continue;
             };
             for interaction in session.active_interactions() {
+                if !interaction.is_card() {
+                    continue;
+                }
                 // Only decisions the kernel still waits on can be answered.
                 let Some(pending) = self
                     .pending_interactions

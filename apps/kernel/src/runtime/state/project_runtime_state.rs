@@ -179,7 +179,7 @@ impl KernelRuntimeState {
             let archived = if session.status() == crate::session::SessionStatus::Ended {
                 session
             } else {
-                self.end_session(session.id()).await?
+                self.end_session_for_project_archive(session.id()).await?
             };
             let archived = self.owned.session_snapshot(archived.id())?;
             self.owned.terminal_stream.remove_session(archived.id());
@@ -253,9 +253,8 @@ impl KernelRuntimeState {
         let ended_session_ids = self
             .owned
             .session_store
-            .sessions_in_project(project_id)?
+            .sessions_ended_by_project_archive(project_id)?
             .into_iter()
-            .filter(|session| session.status() == crate::session::SessionStatus::Ended)
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
         let mut restored_sessions = Vec::with_capacity(ended_session_ids.len());

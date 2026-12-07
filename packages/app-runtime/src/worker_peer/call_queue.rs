@@ -10,7 +10,12 @@ impl Actor {
             if call.reply.is_closed() {
                 continue;
             }
-            if now >= call.deadline {
+            if let Some(dispatch_deadline) = call.dispatch_deadline {
+                if now >= dispatch_deadline {
+                    let _ = call.reply.send(Err(PeerError::DispatchExpired));
+                    continue;
+                }
+            } else if now >= call.deadline {
                 let _ = call.reply.send(Err(PeerError::Deadline));
                 continue;
             }
@@ -28,16 +33,36 @@ impl Actor {
         if call.reply.is_closed() {
             return Ok(());
         }
-        if Instant::now() >= call.deadline {
-            let _ = call.reply.send(Err(PeerError::Deadline));
-            return Ok(());
-        }
+        let now = Instant::now();
+        let execution_timeout = if let Some(dispatch_deadline) = call.dispatch_deadline {
+            if now >= dispatch_deadline {
+                let _ = call.reply.send(Err(PeerError::DispatchExpired));
+                return Ok(());
+            }
+            Some(call.timeout)
+        } else {
+            if now >= call.deadline {
+                let _ = call.reply.send(Err(PeerError::Deadline));
+                return Ok(());
+            }
+            None
+        };
+        let mut message = call.message;
+        let deadline = if let Some(timeout) = execution_timeout {
+            let fresh_deadline_ms = deadline_ms_from_now(timeout)?;
+            if let Message::Request { deadline_ms, .. } = &mut message {
+                *deadline_ms = fresh_deadline_ms;
+            }
+            now + timeout
+        } else {
+            call.deadline
+        };
         let Message::Request {
             id,
             method,
             context,
             ..
-        } = &call.message
+        } = &message
         else {
             return Err(PeerError::Invalid);
         };
@@ -55,13 +80,21 @@ impl Actor {
             return Err(PeerError::Protocol);
         }
         let live = Arc::new(FrameState::new());
-        self.send(call.message, Some(live.clone()))?;
+        self.send_call(
+            id.clone(),
+            message,
+            live.clone(),
+            call.dispatch_deadline,
+            execution_timeout,
+        )?;
         self.pending.insert(
             id,
             Pending {
                 method,
                 reply: call.reply,
-                deadline: call.deadline,
+                deadline,
+                execution_timeout,
+                dispatch_deadline: call.dispatch_deadline,
                 live,
                 actor,
                 _permit: call.permit,

@@ -38,10 +38,12 @@ pub(super) fn sources_settled(
     Ok(!unread_outcome(tx, task, wait)?)
 }
 
+/// `closing_turn` is the turn whose handling or end makes this call, if any.
 pub(super) fn finish(
     tx: &Transaction<'_>,
     task: &mut AgentTaskExecution,
     now: u64,
+    closing_turn: Option<&str>,
 ) -> Result<bool, DaemonError> {
     if !is_settled(tx, task)? {
         return Ok(false);
@@ -61,6 +63,14 @@ pub(super) fn finish(
         }
     }
     close(tx, task, RESOLVED_WAIT_REASON.into())?;
+    // The turn that handled the newest outcome answers for the wait only when its own handling or
+    // end closes it. A sweep, or another turn's end, closes it later: the wait answers for itself.
+    tx.execute(
+        "UPDATE agent_tasks SET outcome_turn_prompt_id=NULL \
+         WHERE task_id=?1 AND outcome_turn_prompt_id IS NOT ?2",
+        params![task.task_id, closing_turn],
+    )
+    .map_err(sql)?;
     Ok(true)
 }
 
@@ -109,11 +119,12 @@ pub(super) fn finish_agent_waits(
     room: &str,
     agent: &str,
     now: u64,
+    ended_turn: &str,
 ) -> Result<(), DaemonError> {
     loop {
         let mut finished = false;
         for mut task in live_tasks(tx, room, agent)? {
-            if finish(tx, &mut task, now)? {
+            if finish(tx, &mut task, now, Some(ended_turn))? {
                 task.revision += 1;
                 save(tx, &task)?;
                 finished = true;

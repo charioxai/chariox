@@ -70,17 +70,19 @@ impl DurableKernelStateStore {
     /// Both records use the existing replay formats and one SQLite transaction.
     pub(crate) fn persist_workflow_prompt_transition(
         &self,
+        prompts: &crate::runtime::prompt_state::PromptStateOwner,
         session: &RuntimeSession,
         agent_id: &str,
         reason: &str,
     ) -> Result<u64, DaemonError> {
-        self.persist_workflow_prompt_transitions(session, &[agent_id.to_string()], reason)
+        self.persist_workflow_prompt_transitions(prompts, session, &[agent_id.to_string()], reason)
     }
 
     /// Commit a workflow transition and each affected agent's prompt ownership together.
     /// The prompt records retain the existing replay payload and event kind.
     pub(crate) fn persist_workflow_prompt_transitions(
         &self,
+        prompts: &crate::runtime::prompt_state::PromptStateOwner,
         session: &RuntimeSession,
         agent_ids: &[String],
         reason: &str,
@@ -90,7 +92,7 @@ impl DurableKernelStateStore {
             .map(|agent_id| {
                 serde_json::to_string(
                     &crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
-                        session, agent_id,
+                        session, agent_id, prompts,
                     ),
                 )
                 .map_err(|error| DaemonError::LocalTransport {
@@ -414,6 +416,28 @@ impl DurableKernelStateStore {
             workflow_runs: decoded.into_iter().map(|(_, _, run)| run).collect(),
             next_cursor,
         })
+    }
+
+    /// The run a queue item became, including one no longer among the Room's live runs.
+    pub(crate) fn workflow_run_of_queue_item(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        queue_item_id: &str,
+    ) -> Result<Option<WorkflowRun>, DaemonError> {
+        let connection = self.lock_connection("durable_state.workflow_run_of_queue_item")?;
+        connection
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND json_extract(payload_json, '$.queue_item_id') = ?3",
+                params![owner_id, session_id, queue_item_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| storage_error("resolve workflow run of queue item", error))?
+            .map(|payload_json| decode_workflow_run(&payload_json))
+            .transpose()
     }
 
     pub(crate) fn resolve_workflow_run(

@@ -94,7 +94,7 @@ test("row 524 rows and panels carry the wait status; an idle node is idle, a nee
     node("a4", null, "running", { liveness: { stalled: true, last_activity_at_ms: now - 15 * 60_000 } }),
   ])
   const flat = (rows: readonly { id: string; status: string }[]) => rows.map(r => `${r.id}:${r.status}`)
-  assert.ok(subAgentRows(t, now)[0]!.status.startsWith("waiting: timer 'check' (due "))
+  assert.ok(subAgentRows(t, now)[0]!.status.startsWith("Waiting on: timer 'check' (due "))
   assert.deepEqual(flat(subAgentRows(t, now)).slice(1), ["a2:needs you", "a3:idle", "a4:stalled: no provider activity for 15 min"])
   assert.deepEqual(flat(subAgentPanels(t, now)).slice(1), ["a2:waiting", "a3:idle", "a4:stalled: no provider activity for 15 min"])
 })

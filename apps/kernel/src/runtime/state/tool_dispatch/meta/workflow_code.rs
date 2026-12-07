@@ -1057,6 +1057,7 @@ fn workflow_code_run_result(
             ..
         } => serde_json::json!({
             "kind": "enqueued",
+            "workflow_run_id": queued_prompt.workflow_run_id(),
             "queued_prompt_id": queued_prompt.id(),
             "queue_id": queued_prompt.queue_id(),
             "endpoint_id": endpoint.id(),
@@ -1098,6 +1099,7 @@ fn meta_workflow_code_run_audit_payload(
             "apply": &result.apply.apply,
             "workflow_id": workflow.id(),
             "endpoint_id": endpoint.id(),
+            "workflow_run_id": queued_prompt.workflow_run_id(),
             "queued_prompt_id": queued_prompt.id(),
             "queue_id": queued_prompt.queue_id(),
         }),

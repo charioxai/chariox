@@ -197,6 +197,12 @@ pub struct AppReleaseSummary {
     /// The signed manifest's icon as a PNG or SVG `data:` URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Signed window mode (`single` | `multiple`) from `manifest.ui.windowMode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<chariox_app_package::WindowMode>,
+    /// Signed deep-link patterns (`chariox-app://` and optional HTTPS matchers) from `manifest.ui.links`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<chariox_app_package::UiLinkPattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +219,11 @@ pub struct AppInstallationSummary {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Signed `window_mode` and `links` of the active release, for desktop/Room launch & link matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<chariox_app_package::WindowMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<chariox_app_package::UiLinkPattern>,
     pub pending_generation: Option<String>,
     pub admission_paused: bool,
     /// Protocol 363: an uninstalled installation that still holds its data; an
@@ -434,10 +445,28 @@ pub struct RevokeAppConnectionRequest {
     pub connection_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAccountAuthKind {
+    HttpBearer,
+    Secret,
+    Oauth2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAccountEndpoint {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starttls: bool,
+}
+
 /// Lets one installation call a credentialed destination of its signed
 /// manifest as the owner's account: `credential` is the manifest's label, the
-/// Vault entry must be bound to that destination's origin, and `allow` bounds
-/// the routes the App may use (a route needing more is refused).
+/// Vault entry must be bound to that destination's origin (or, for TCP/TLS
+/// accounts, its bound endpoints), and `allow` bounds the routes the App may
+/// use (a route needing more is refused).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantAppAccountRequest {
@@ -447,6 +476,10 @@ pub struct GrantAppAccountRequest {
     pub credential: String,
     pub vault_credential_id: String,
     pub allow: chariox_app_package::RouteSafety,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AppAccountAuthKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -464,6 +497,117 @@ pub struct AppAccountSummary {
     pub vault_credential_id: String,
     pub allow: chariox_app_package::RouteSafety,
     pub bound_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AppAccountAuthKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
+}
+
+/// Read-only paginated inspection of the exact kernel-held confirmed input JSON
+/// for a live `app_view_confirmation` interaction whose inline summary was
+/// truncated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectAppConfirmationInputRequest {
+    pub interaction_id: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Optional owner-approved `GrantAppAccount` handoff run once an interactive
+/// OAuth flow finishes storing tokens in Chariox Vault.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppOAuthBindOnComplete {
+    pub account: String,
+    pub credential: String,
+    pub allow: chariox_app_package::RouteSafety,
+}
+
+/// Starts a generic kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow
+/// for an App installation and stores the exchanged refresh/access tokens
+/// directly into Chariox Vault under `vault_credential_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAppOAuthRequest {
+    pub installation_id: String,
+    pub provider_id: String,
+    pub vault_credential_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    /// When set, the kernel opens `authorization_url` in its browser and raises a
+    /// live Cancel-only `popup_browser_region` card in this session (`""` = kernel
+    /// Notification Center), closing both the card and temporary tab on settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub present_in_session_id: Option<String>,
+    /// When set alongside `present_in_session_id`, completion raises an
+    /// `app_binding_permission` card (`Allow` / `Deny`) to bind the new Vault
+    /// credential via `GrantAppAccount` (`auth_kind: oauth2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_on_complete: Option<AppOAuthBindOnComplete>,
+}
+
+/// Polls the sanitized status of an interactive kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAppOAuthStatusRequest {
+    pub flow_id: String,
+}
+
+/// Cancels an active kernel-owned OAuth 2.0 PKCE flow, aborting the loopback
+/// listener and closing any presented browser card and temporary consent tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelAppOAuthRequest {
+    pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppOAuthFlowStatus {
+    AwaitingCallback,
+    Exchanging,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppOAuthBindingStatus {
+    NotRequested,
+    AwaitingApproval,
+    Bound,
+    Denied,
+    Failed,
+}
+
+/// Sanitized, secret-free summary of a kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppOAuthFlowSummary {
+    pub flow_id: String,
+    pub installation_id: String,
+    pub provider_id: String,
+    pub status: AppOAuthFlowStatus,
+    pub authorization_url: String,
+    pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_status: Option<AppOAuthBindingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_account: Option<AppAccountSummary>,
 }
 
 /// Lets one action class run without its card in one repository, for an account the owner
@@ -596,6 +740,12 @@ pub struct AppInboxRouteSummary {
     pub delivered: u64,
     pub failed: u64,
     pub expired: u64,
+    /// Protocol 1024: delivery attempts refused with retryable backpressure because the inbox was
+    /// full (each retry attempted while full increments this counter).
+    #[serde(default)]
+    pub overflow_rejected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_overflow_at_ms: Option<u64>,
 }
 
 /// Protocol 354: the owner's answer to an App's file request (`host.pick_file`):
@@ -824,8 +974,7 @@ pub struct RestoreAppDataSnapshotRequest {
 #[serde(deny_unknown_fields)]
 pub struct OpenUserAppViewRequest {
     pub installation_id: String,
-    /// Native is the default; use the kernel browser only when native rendering
-    /// is unavailable. No caller-selected controller, owner or Room.
+    /// Native rendering in the client. No caller-selected controller, owner or Room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<UserAppViewHost>,
 }
@@ -834,14 +983,6 @@ pub struct OpenUserAppViewRequest {
 #[serde(rename_all = "snake_case")]
 pub enum UserAppViewHost {
     ClientNative,
-    KernelBrowser,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UserAppViewBrowser {
-    pub tab_id: String,
-    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,12 +1003,77 @@ pub struct SubscribeUserAppViewsRequest {
     pub wait_ms: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewDraftRef {
+    pub ref_id: String,
+    pub total_bytes: u64,
+    pub sha256: String,
+    pub entity_id: String,
+    pub base_revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewPrepareReadyRequest {
+    pub installation_id: String,
+    pub handoff_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_ref: Option<AppViewDraftRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAppViewOperationRequest {
+    pub installation_id: String,
+    pub scope_id: String,
+    pub generation: u64,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppViewHandoffNoticeKind {
+    PrepareUpdate,
+    GenerationChanged,
+    UpdateAborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewHandoffNotice {
+    pub kind: AppViewHandoffNoticeKind,
+    pub installation_id: String,
+    pub handoff_id: String,
+    pub from_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallUserAppViewRequest {
     pub view_id: String,
     pub method: String,
     pub input: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_ref: Option<AppViewDraftRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -887,9 +1093,6 @@ pub struct UserAppView {
     /// Exact generation, safe across JavaScript transports.
     pub generation: String,
     pub origin: String,
-    /// Transport-neutral tab reference, never a raw CDP target or endpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser: Option<UserAppViewBrowser>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -918,7 +1121,18 @@ pub struct AppViewChannelError {
     pub message: String,
 }
 
-/// MP-08/09/10/11: worker-free client delivery over the authenticated transport.
+/// Kind of sensitive input registered by a trusted Desktop App view host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAppViewVaultFieldKind {
+    Password,
+    ApiToken,
+    PaymentSecret,
+    GenericSecret,
+}
+
+/// MP-08/09/10/11: worker-free client delivery and owner-authenticated Desktop Vault fill over
+/// the authenticated transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ClientAppViewRequest {
@@ -935,6 +1149,18 @@ pub enum ClientAppViewRequest {
     },
     Close {
         view_id: String,
+    },
+    RegisterVaultField {
+        view_id: String,
+        field_name: String,
+        field_kind: ClientAppViewVaultFieldKind,
+    },
+    FillVaultField {
+        view_id: String,
+        field_handle: String,
+        vault_credential_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filling_agent_id: Option<String>,
     },
 }
 
@@ -974,5 +1200,24 @@ pub enum ClientAppViewResponse {
     },
     Closed {
         view_id: String,
+    },
+    VaultFieldRegistered {
+        view_id: String,
+        installation_id: String,
+        generation: String,
+        field_handle: String,
+        field_name: String,
+        field_kind: ClientAppViewVaultFieldKind,
+    },
+    VaultFieldFilled {
+        view_id: String,
+        installation_id: String,
+        generation: String,
+        field_handle: String,
+        field_name: String,
+        secret_value: VaultPassphrase,
+        claimed_agent_input: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filling_agent_id: Option<String>,
     },
 }

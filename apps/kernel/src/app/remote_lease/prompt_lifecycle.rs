@@ -299,6 +299,144 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|run| run.id().to_string()))
     }
 
+    /// The exact prompt's receipt under the home's execution lease; one the worker never received
+    /// is recorded now as `AdmissionRejected(NotReceived)`, so its submit, should it still arrive,
+    /// is not admitted. The relay handler has authorized the caller, through its retained binding
+    /// when the leased agent is gone.
+    pub(crate) fn reconcile_leased_prompt_receipt(
+        &mut self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+        execution_lease_id: &str,
+    ) -> Result<LeasedPromptReceipt, DaemonError> {
+        if home_prompt_id.trim().is_empty() || execution_lease_id.trim().is_empty() {
+            return Err(DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "a receipt names an exact home prompt and execution lease".to_string(),
+            });
+        }
+        let held_lease = self
+            .app
+            .leased_agents
+            .get(leased_agent_id)
+            .map(|leased_agent| leased_agent.lease_id.as_str());
+        // A leased agent has one lease. Once the agent is gone, the lease retained with its caller
+        // binding and its retained receipts still name it.
+        let retained_lease = match held_lease {
+            Some(_) => None,
+            None => self
+                .retained_leased_agent_caller(leased_agent_id)?
+                .map(|retained| retained.execution_lease_id),
+        };
+        if held_lease
+            .into_iter()
+            .chain(retained_lease.as_deref())
+            .chain(
+                self.app
+                    .worker_prompt_receipts
+                    .execution_lease_ids_for_leased_agent(leased_agent_id),
+            )
+            .any(|lease_id| lease_id != execution_lease_id)
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "the leased agent belongs to a different execution lease".to_string(),
+            });
+        }
+        if held_lease.is_none()
+            && !self.leased_prompt_receipt_recorded(leased_agent_id, home_prompt_id)
+            && self
+                .app
+                .worker_steer_receipts
+                .get(leased_agent_id, home_prompt_id)
+                .is_none()
+        {
+            // The worker no longer holds the leased agent (a restart or a dropped lease) and kept
+            // no receipt of this prompt. Leased agent ids are never reused, so no submit of it can
+            // be admitted here any more: it was not received, under the lease the worker retained.
+            if retained_lease.is_none() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "reconcile leased prompt receipt",
+                    message: "the worker retained no execution lease of the leased agent it lost"
+                        .to_string(),
+                });
+            }
+            return Ok(LeasedPromptReceipt {
+                home_prompt_id: home_prompt_id.to_string(),
+                worker_provider_run_id: String::new(),
+                phase: LeasedPromptReceiptPhase::AdmissionRejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+                ),
+                target_home_prompt_id: None,
+                execution_lease_id: Some(execution_lease_id.to_string()),
+            });
+        }
+        if held_lease.is_none() {
+            self.settle_interrupted_leased_prompt_admission(leased_agent_id, home_prompt_id)?;
+        }
+        if let Some(receipt) = self.leased_prompt_receipt(leased_agent_id, home_prompt_id)? {
+            return Ok(receipt);
+        }
+        if self.leased_prompt_receipt_recorded(leased_agent_id, home_prompt_id) {
+            // A recorded receipt that reads as none (a completion of a later run) stays as it is.
+            return Err(DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "the worker receipt of this prompt is not settled yet".to_string(),
+            });
+        }
+        self.start_leased_prompt_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            WorkerPromptReceiptPhase::Rejected(
+                crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            ),
+        )?;
+        self.leased_prompt_receipt(leased_agent_id, home_prompt_id)?
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "the not-received receipt was not recorded".to_string(),
+            })
+    }
+
+    /// An admission whose leased agent the worker no longer holds was interrupted: the
+    /// reconciliation holds the admission lock, so none is still running, and none can start.
+    /// Its receipt tells how far it got. Before the provider run was bound the prompt never
+    /// reached the provider; after, the turn may have started and nothing will finish it.
+    fn settle_interrupted_leased_prompt_admission(
+        &mut self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> Result<(), DaemonError> {
+        let Some(record) = self
+            .app
+            .worker_prompt_receipts
+            .get(leased_agent_id, home_prompt_id)
+        else {
+            return Ok(());
+        };
+        let rejection = match record.receipt.phase {
+            WorkerPromptReceiptPhase::Accepted | WorkerPromptReceiptPhase::Rejected(_) => {
+                return Ok(())
+            }
+            WorkerPromptReceiptPhase::WaitingForMemory => {
+                crate::transport::relay_peer::LeasedPromptRejection::NotReceived
+            }
+            WorkerPromptReceiptPhase::Dispatching => {
+                if record.receipt.worker_provider_run_id.is_some() {
+                    crate::transport::relay_peer::LeasedPromptRejection::Interrupted
+                } else {
+                    crate::transport::relay_peer::LeasedPromptRejection::NotReceived
+                }
+            }
+        };
+        self.update_leased_prompt_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            WorkerPromptReceiptPhase::Rejected(rejection),
+            None,
+        )
+    }
+
     pub(crate) fn leased_prompt_receipt(
         &mut self,
         leased_agent_id: &str,

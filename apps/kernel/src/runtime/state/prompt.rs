@@ -153,68 +153,43 @@ impl KernelRuntimeOwnedState {
         if active_prompt.id() != prompt_id {
             return Ok(None);
         }
-        self.block_failed_prompt_task(
+        // The step and the turn settle even when the task's block cannot be written: the task
+        // is not part of either, and holding them would leave the turn with nothing to end it.
+        if let Err(error) = self.block_failed_prompt_task(
             session_id,
             agent_id,
             prompt_id,
             Some(provider_run_id),
             message,
-        )?;
-        let workflow_prompt_settled = if active_prompt.workflow_run_id().is_some() {
-            match self.workflow_fail_provider_prompt_without_queue_advance(
-                session_id,
-                &active_prompt,
-                Some(provider_run_id),
-                message,
-            ) {
-                Ok(released_claim) => {
-                    if let Err(error) =
-                        self.end_blocked_task_of_failed_step(session_id, agent_id, prompt_id)
-                    {
-                        tracing::warn!(%error, "blocked task of a failed workflow step was not ended");
-                    }
-                    released_claim
-                }
-                Err(error) => {
-                    crate::logging::warn_with_fields(
-                        "daemon.prompt_delivery",
-                        "failed to settle workflow after prompt dispatch failure",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": agent_id,
-                            "prompt_id": active_prompt.id(),
-                            "provider_run_id": provider_run_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        ) {
+            tracing::warn!(%error, "the task of a failed delivery was not blocked");
+        }
         // MP-08 / MP-10 / MP-11: cancellation owns completion fan-out even
         // before dispatch creates prompt activity. Preserve this dispatch's
         // run identity if the failed provider was already retired.
-        match failure {
-            Some(failure) => {
-                self.fail_local_prompt_without_advance_with_termination_if_matches(
-                    session_id,
-                    agent_id,
-                    Some(provider_run_id),
-                    Some(prompt_id),
-                    None,
-                    failure,
-                )?;
-            }
-            None => {
-                self.cancel_active_prompt_only_for_provider_run(
-                    session_id,
-                    agent_id,
-                    Some(provider_run_id),
-                )?;
-            }
-        }
+        // The turn's removal carries its step's end: stopped when the owner's cancellation
+        // reached this delivery before its failure was marked, else failed with `message`. A
+        // delivery that failed while clearing its stale provider thread is already Cancelling
+        // under this settlement and ends here: failed with the provider's reason, or cancelled
+        // when the owner's cancellation reached it first and the caller passes no failure.
+        let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
+        let stopped_by_person = active_prompt.status() == crate::session::PromptStatus::Cancelling
+            && !active_prompt.cancelling_for_delivery_failure();
+        self.end_turn(
+            session_id,
+            agent_id,
+            Some(prompt_id),
+            crate::runtime::prompt_state::TurnTake::Any,
+            super::prompt_cancellation_owned_state::TurnEnding {
+                provider_run_id: Some(provider_run_id.to_string()),
+                // A person's Stop that reached the turn first owns its end.
+                failure: failure.filter(|_| !stopped_by_person),
+                step_failure: Some(message.to_string()),
+                ..Default::default()
+            },
+        )?;
+        let workflow_prompt_settled =
+            active_prompt.workflow_run_id().is_some() && !owner_cancelled_first;
         self.agent_store
             .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
         let released_claim = self.clear_prompt_activity(provider_run_id);
@@ -355,9 +330,7 @@ impl KernelRuntimeOwnedState {
             self.agent_store
                 .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let completion_record_key = provider_run_id.unwrap_or(agent_id);
         if !self.prompt_completion_recorded(completion_record_key) {
             let provider_run_id = completion_provider_run_id
@@ -483,9 +456,16 @@ impl KernelRuntimeOwnedState {
                 },
             );
         }
-        // MP-08/MP-10/MP-11: Project inputs require normal activation after the
-        // old turn settles. Never dispatch this queue head to an unvalidated process.
-        if self.project_prompt_provider_requires_resolution(&session, &provider_run) {
+        // MP-08/MP-10/MP-11: Project inputs or pending/stale settings require normal activation
+        // after the old turn settles. Never dispatch this queue head to a stale process.
+        let provider_run_stale = self
+            .provider_store
+            .get_run(&provider_run_id)
+            .is_ok_and(|run| run.settings_stale() && run.client_interface().is_chariox());
+        if self.agent_store.has_pending_profile(agent_id)
+            || provider_run_stale
+            || self.project_prompt_provider_requires_resolution(&session, &provider_run)
+        {
             return self.finalize_local_completion_without_queued_advance(
                 session_id,
                 agent_id,
@@ -494,7 +474,11 @@ impl KernelRuntimeOwnedState {
                 released_workflow_claim,
                 QueueHeadHeld {
                     next_prompt_id: next_queued_prompt.id(),
-                    cause: "the project's provider settings must be resolved first",
+                    cause: if provider_run_stale || self.agent_store.has_pending_profile(agent_id) {
+                        "the agent's provider settings must be resolved first"
+                    } else {
+                        "the project's provider settings must be resolved first"
+                    },
                 },
             );
         }
@@ -598,14 +582,7 @@ impl KernelRuntimeOwnedState {
                         .unwrap_or_default(),
                 );
             }
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.mirror_prompt_owner_agent_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
-            )?;
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             let released_claim =
                 self.clear_prompt_activity(&provider_run_id) || released_workflow_claim;
             let _ = self.session_snapshot(session_id)?;
@@ -621,13 +598,9 @@ impl KernelRuntimeOwnedState {
         let started_next =
             self.add_pending_wakes_to_notification(&session, agent_id, started_next)?;
         let waiting = self.waits_before_promotion(session_id, agent_id, &started_next);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )?;
         self.close_waits_after_promotion(session_id, agent_id, &started_next, &waiting)?;
@@ -806,10 +779,7 @@ impl KernelRuntimeOwnedState {
                 "cause": held.cause,
             }),
         );
-        let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let released_claim = self.clear_prompt_activity(provider_run_id) || released_workflow_claim;
         let _ = self.session_snapshot(session_id)?;
         Ok(Some(OwnedPromptCompletion {
@@ -900,4 +870,10 @@ fn join_hidden_context(first: &str, second: &str) -> String {
 struct QueueHeadHeld<'a> {
     next_prompt_id: &'a str,
     cause: &'static str,
+}
+
+fn owner_cancelled_before_delivery_failure(prompt: &crate::session::PromptQueueItem) -> bool {
+    prompt.status() == crate::session::PromptStatus::Cancelling
+        && prompt.durable_delivery_failure_pending()
+        && prompt.durable_delivery_failure_owner_cancelled()
 }

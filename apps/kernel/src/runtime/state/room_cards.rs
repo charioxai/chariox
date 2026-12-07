@@ -125,6 +125,9 @@ impl KernelRuntimeState {
                     .open_kernel_decision(&id, &pending, now, &|room| {
                         self.owned.session_store.get_session(room).ok()
                     })?;
+                if !card.is_card() {
+                    return None;
+                }
                 let kind = if let Some(prompt) = &pending.passkey_prompt {
                     serde_json::json!(prompt.kind)
                 } else if id.starts_with("machine-acquisition-") {
@@ -175,6 +178,7 @@ impl KernelRuntimeState {
         let mut open = target
             .active_interactions()
             .iter()
+            .filter(|card| card.is_card())
             .filter(|card| after.is_none_or(|after| card.id() > after))
             .filter_map(|card| {
                 let p = pending
@@ -248,7 +252,7 @@ impl KernelRuntimeState {
         let interaction = target
             .active_interactions()
             .iter()
-            .find(|interaction| interaction.id() == card_id)
+            .find(|interaction| interaction.id() == card_id && interaction.is_card())
             .ok_or_else(|| {
                 denied("no pending card with that id in the room; list them with `room cards`")
             })?;

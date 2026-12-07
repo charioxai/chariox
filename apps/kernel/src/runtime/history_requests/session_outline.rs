@@ -41,7 +41,8 @@ const MAX_LATEST_PROMPT_COUNT: usize = 20;
 const EXTERNAL_OPEN_OBSERVATION_GRACE_MS: u64 = 5 * 60 * 1_000;
 const MAX_BLOB_CONTENTS_PER_REQUEST: usize = 64;
 
-pub(crate) async fn execute_session_history_outline_request(
+#[doc(hidden)]
+pub async fn execute_session_history_outline_request(
     operational_history: OperationalHistoryStore,
     request: GetSessionHistoryOutlineRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -102,7 +103,8 @@ pub(crate) async fn execute_scoped_session_history_outline_request(
     })?
 }
 
-pub(crate) async fn execute_session_history_blob_content_request(
+#[doc(hidden)]
+pub async fn execute_session_history_blob_content_request(
     operational_history: OperationalHistoryStore,
     request: GetSessionHistoryBlobContentRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {

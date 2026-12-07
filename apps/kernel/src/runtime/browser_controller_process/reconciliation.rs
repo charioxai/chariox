@@ -163,7 +163,7 @@ impl BrowserControllerProcessStore {
                     supervisor
                         .backend
                         .begin_reconciliation_read(viewport, browser_bar_visible)?,
-                    supervisor.snapshot.clone(),
+                    super::with_current_native_codec_verdict(supervisor.snapshot.clone()),
                     supervisor.backend.timeout,
                 ))
             } else {

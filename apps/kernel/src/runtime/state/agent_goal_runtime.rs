@@ -608,17 +608,19 @@ impl KernelRuntimeState {
             self.ensure_goal_resume_ready(&session, &task)?;
         }
         let looked_up = std::time::Instant::now();
-        let Outcome::Task(next) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::ControlGoal {
-                    task: task.task_id.clone(),
-                    owner: owner.into(),
-                    revision,
-                    action: action.into(),
-                    value,
-                    now: crate::session::unix_epoch_ms(),
-                })?
+        // A goal's cancel ends its task as any cancellation does, decided with queued activation.
+        let Outcome::Task(next) = self.owned.commit_task_cancellation(
+            session.id(),
+            &task.agent_id,
+            Operation::ControlGoal {
+                task: task.task_id.clone(),
+                owner: owner.into(),
+                revision,
+                action: action.into(),
+                value,
+                now: crate::session::unix_epoch_ms(),
+            },
+        )?
         else {
             unreachable!()
         };

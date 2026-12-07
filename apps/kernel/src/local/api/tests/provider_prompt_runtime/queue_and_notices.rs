@@ -318,6 +318,7 @@ fn local_request_api_can_cancel_an_active_prompt() {
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: None,
                 expected_prompt_id: None,
+                expected_stop_ends: None,
             },
         ))
         .expect("cancel should succeed");

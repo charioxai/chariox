@@ -31,7 +31,7 @@ fn retire(root: &Dir) -> Result<(), WorkerError> {
     discard(root, ".retired")
 }
 
-pub(super) fn prepare(
+pub(in crate::worker_process) fn prepare(
     root: &Dir,
     data: &PrivateData,
     committed: Option<u64>,

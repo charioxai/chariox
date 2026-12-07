@@ -443,7 +443,7 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .agent(&request.agent_id)
         }
         LocalDaemonRequest::GetAgentSettings(request) => {
-            let mut metadata = LocalRequestMetadata::new("agent.settings.read", Normal);
+            let mut metadata = LocalRequestMetadata::new("agent.settings.read", Interactive);
             if let Some(session_id) = &request.session_id {
                 metadata = metadata.session(session_id);
             }
@@ -759,6 +759,10 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ConfigureAppAutomation(_) => "app.automation.configure",
         LocalDaemonRequest::DisableAppAutomation(_) => "app.automation.disable",
         LocalDaemonRequest::InspectAppView(_) => "app.view.inspect",
+        LocalDaemonRequest::InspectAppConfirmationInput(_) => "app.confirmation.inspect_input",
+        LocalDaemonRequest::StartAppOAuth(_) => "app.oauth.start",
+        LocalDaemonRequest::GetAppOAuthStatus(_) => "app.oauth.status",
+        LocalDaemonRequest::CancelAppOAuth(_) => "app.oauth.cancel",
         LocalDaemonRequest::OpenAppView(_) => "app.view.open",
         LocalDaemonRequest::OpenUserAppView(_) => "app.user_view.open",
         LocalDaemonRequest::ListUserAppViews(_) => "app.user_view.list",
@@ -767,6 +771,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetUserAppViewFrontend(_) => "app.user_view.frontend",
         LocalDaemonRequest::CallUserAppView(_) => "app.user_view.call",
         LocalDaemonRequest::SubscribeUserAppViews(_) => "app.user_view.subscribe",
+        LocalDaemonRequest::AppViewPrepareReady(_) => "app.user_view.prepare_ready",
+        LocalDaemonRequest::GetAppViewOperation(_) => "app.user_view.operation.get",
         LocalDaemonRequest::AnswerUserDomainInteraction(_) => "app.user_view.answer",
 
         LocalDaemonRequest::SetAppViewPanel(_) => "app.view.panel",
@@ -887,6 +893,10 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetProviderCatalog(_) => "provider.catalog.get",
         LocalDaemonRequest::GetClientCatalogSnapshot(_) => "client.catalog_snapshot.get",
         LocalDaemonRequest::WatchKernelResources(_) => "kernel_resources.watch",
+        LocalDaemonRequest::RegisterUiSurface(_) => "ui_surface.register",
+        LocalDaemonRequest::UpdateUiState(_) => "ui_surface.update_state",
+        LocalDaemonRequest::AnswerUiAction(_) => "ui_surface.answer",
+        LocalDaemonRequest::UnregisterUiSurface(_) => "ui_surface.unregister",
         LocalDaemonRequest::GetClientCatalogRevisions(_) => "client.catalog_revisions.get",
         LocalDaemonRequest::GetProviderCommandCatalogs(_) => "provider.command_catalogs.get",
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => "provider_account.usage_snapshot.get",
@@ -998,6 +1008,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetPersonInbox(_) => "person_inbox.get",
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
+        LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
+        LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
+        LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",
         LocalDaemonRequest::ListNotificationSubscriptions(_) => "notification_subscriptions.list",
         LocalDaemonRequest::UpdateNotificationSubscription(_) => {
             "notification_subscriptions.update"

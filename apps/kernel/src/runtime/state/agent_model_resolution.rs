@@ -32,11 +32,194 @@ impl KernelRuntimeState {
         service_tier: Option<String>,
         service_tier_source: Source,
     ) -> Result<(Option<String>, Option<String>, Option<String>), DaemonError> {
+        let (model, effort, service_tier, pending_go_verify) = self
+            .resolve_catalog_agent_selection(
+                owner_user_id,
+                provider,
+                account_profile,
+                model,
+                model_source,
+                effort,
+                service_tier,
+                service_tier_source,
+                true,
+            )
+            .await?;
+        if let Some((account_owner, profile)) = pending_go_verify {
+            self.verify_opencode_go_account(&account_owner, &profile)
+                .await?;
+        }
+        Ok((model, effort, service_tier))
+    }
+
+    /// Lazily resolves a missing concrete model/variant (and OpenCode Go verification when the
+    /// catalog default is an `opencode-go/*` model) when an agent created without explicit
+    /// `agent_defaults` is first started for a prompt.
+    pub(super) async fn resolve_prompt_agent_selection(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if agent.session_id() != session_id {
+            return Err(DaemonError::AgentNotInSession {
+                session_id: session_id.to_string(),
+                agent_id: agent_id.to_string(),
+            });
+        }
+        if agent.remote_execution().is_some() {
+            return Ok(());
+        }
+        let Some(family) = crate::provider::canonical_provider_family(agent.provider()) else {
+            return Ok(());
+        };
+        let stored_model = agent
+            .model()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "default")
+            .map(str::to_string);
+        let stored_effort = agent
+            .effort()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let has_prior_run = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .is_some()
+            || self
+                .owned
+                .provider_store
+                .get_latest_run_for_agent(session_id, agent_id)
+                .is_some();
+        if stored_model.is_some() && (stored_effort.is_some() || has_prior_run) {
+            return Ok(());
+        }
+        // When authentication does not depend on discovering the catalog default model, enforce
+        // account admission first so unauthenticated accounts return a named refusal rather than
+        // failing inside provider catalog startup.
+        if family != "opencode"
+            || crate::account_profile::is_opencode_go_model(stored_model.as_deref())
+        {
+            match self
+                .owned
+                .admit_agent_account(&agent, None, "submit prompt")
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let model_source = if stored_model.is_some() {
+            Source::Kept
+        } else {
+            Source::Inherited
+        };
+        let service_tier_source = if agent.service_tier().is_some() {
+            Source::Kept
+        } else {
+            Source::Inherited
+        };
+        let (resolved_model, resolved_effort, resolved_tier, pending_go_verify) = self
+            .resolve_catalog_agent_selection(
+                agent.owner_user_id(),
+                agent.provider(),
+                Some(agent.provider_account_profile()),
+                stored_model,
+                model_source,
+                stored_effort,
+                agent.service_tier().map(str::to_string),
+                service_tier_source,
+                false,
+            )
+            .await?;
+        if let Some((account_owner, profile)) = pending_go_verify {
+            match self
+                .verify_opencode_go_account(&account_owner, &profile)
+                .await
+            {
+                Ok(()) => {}
+                Err(refusal)
+                    if crate::substitute_admission::substitute_can_answer(&refusal)
+                        && self.owned.has_usable_substitute(&agent)? => {}
+                Err(error) => {
+                    return Err(error.for_provider_profile_requester(
+                        crate::error::provider_profile_refusal::agent_requester(&agent),
+                    ));
+                }
+            }
+        }
+        self.owned
+            .agent_store
+            .resolve_agent_model_selection_durably(
+                &self.owned.durable_state_store,
+                agent.id(),
+                agent.provider(),
+                agent.provider_account_profile(),
+                agent.model(),
+                agent.effort(),
+                resolved_model,
+                resolved_effort,
+                resolved_tier,
+            )?;
+        let _ = self.owned.session_snapshot(session_id)?;
+        Ok(())
+    }
+
+    /// Lazily resolves any unresolved default-agent model/variant (and OpenCode Go verification)
+    /// across a workflow's node agents before starting or resuming a workflow run.
+    pub(super) async fn resolve_workflow_agent_selections(
+        &self,
+        session_id: &str,
+        workflow_ref: &str,
+    ) -> Result<(), DaemonError> {
+        let agent_ids = {
+            let sessions = self.owned.session_store.read();
+            let workflow = sessions.resolve_workflow_ref(session_id, workflow_ref)?;
+            let mut seen = std::collections::HashSet::new();
+            workflow
+                .nodes()
+                .iter()
+                .filter_map(|node| {
+                    let id = node.agent_id().to_string();
+                    seen.insert(id.clone()).then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        for agent_id in agent_ids {
+            self.resolve_prompt_agent_selection(session_id, &agent_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    async fn resolve_catalog_agent_selection(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        model: Option<String>,
+        model_source: Source,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        service_tier_source: Source,
+        verify_explicit_go: bool,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<(String, String)>,
+        ),
+        DaemonError,
+    > {
         let normalized_tier = service_tier
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty() && value != "default");
         let Some(family) = crate::provider::canonical_provider_family(provider) else {
-            return Ok((model, effort, normalized_tier));
+            return Ok((model, effort, normalized_tier, None));
         };
         let registry = self.provider_account_profile_registry();
         let account_selection = account_profile.unwrap_or("default");
@@ -49,7 +232,7 @@ impl KernelRuntimeState {
         )?;
         let is_explicit_go =
             family == "opencode" && crate::account_profile::is_opencode_go_model(model.as_deref());
-        if is_explicit_go {
+        if verify_explicit_go && is_explicit_go {
             self.verify_opencode_go_account(&account_owner, account_selection)
                 .await?;
         }
@@ -61,12 +244,12 @@ impl KernelRuntimeState {
             && model_source != Source::Named
             && !tier_needs_catalog
         {
-            return Ok((model, effort, normalized_tier));
+            return Ok((model, effort, normalized_tier, None));
         }
         // An account the owner does not have is refused by the launch admission that follows, with
         // the action to take; this step only chooses among the models of an account that exists.
         let Ok(profile) = registry.get(&account_owner, provider, account_selection) else {
-            return Ok((model, effort, normalized_tier));
+            return Ok((model, effort, normalized_tier, None));
         };
         let profile = profile.profile_id;
         let model_source = if model.is_some() {
@@ -87,7 +270,7 @@ impl KernelRuntimeState {
             Ok(catalog) => catalog,
             // A model already in use stays; its variant can wait for a readable catalog.
             Err(_) if model_source == Source::Kept && !tier_needs_catalog => {
-                return Ok((model, effort, normalized_tier))
+                return Ok((model, effort, normalized_tier, None))
             }
             Err(error) => return Err(error),
         };
@@ -112,14 +295,16 @@ impl KernelRuntimeState {
             },
         )
         .map_err(|refusal| model_refused(provider, &profile, refusal))?;
-        if !is_explicit_go
+        let pending_go_verify = (!is_explicit_go
             && family == "opencode"
-            && crate::account_profile::is_opencode_go_model(Some(&choice.model))
-        {
-            self.verify_opencode_go_account(&account_owner, &profile)
-                .await?;
-        }
-        Ok((Some(choice.model), choice.effort, choice.service_tier))
+            && crate::account_profile::is_opencode_go_model(Some(&choice.model)))
+        .then_some((account_owner, profile));
+        Ok((
+            Some(choice.model),
+            choice.effort,
+            choice.service_tier,
+            pending_go_verify,
+        ))
     }
 
     /// The defaults a new Room's first agent starts from, with the model and variant explicit.
@@ -151,7 +336,15 @@ impl KernelRuntimeState {
                 defaults.service_tier.take(),
                 tier_source,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                error.for_provider_profile_requester(
+                    crate::error::provider_profile_refusal::room_default_requester(
+                        &defaults.provider,
+                        defaults.account_profile.as_deref(),
+                    ),
+                )
+            })?;
         defaults.model = model;
         defaults.effort = effort;
         defaults.service_tier = service_tier;

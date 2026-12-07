@@ -44,6 +44,14 @@ test("publication image copies compile-time workflow examples before building th
   assert.ok(examplesCopy < kernelBuild, "compile-time workflow examples must be copied before the kernel build")
 })
 
+test("publication image copies the appearance registry the kernel compiles in before building it", () => {
+  const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
+  const rustStage = dockerfile.slice(rustStageStart, dockerfile.indexOf("\nFROM ", rustStageStart + 1))
+  const registryCopy = rustStage.indexOf("COPY fixtures/appearance fixtures/appearance")
+  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/src/appearance/registry.rs)")
+  assert.ok(registryCopy < rustStage.indexOf("cargo build --locked --manifest-path apps/kernel/Cargo.toml"))
+})
+
 test("publication Rust build consumes the workspace lock and every kernel path dependency", () => {
   const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
   const nextStageStart = dockerfile.indexOf("\nFROM ", rustStageStart + 1)
@@ -61,6 +69,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     "COPY packages/app-runtime packages/app-runtime",
     "COPY packages/app-wit packages/app-wit",
     "COPY packages/app-wasm-worker packages/app-wasm-worker",
+    "COPY packages/app-node-worker packages/app-node-worker",
     "COPY packages/app-sdk-rust packages/app-sdk-rust",
     "COPY packages/app-sdk-tools packages/app-sdk-tools",
   ]) {
@@ -74,7 +83,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     [...kernelCargo.matchAll(/^\s*[\w-]+\s*=\s*\{[^\n}]*path\s*=\s*"([^"]+)"/gm)].map((match) => match[1]),
   )]
   assert.deepEqual(kernelPathDependencies.sort(), [
-    "../../packages/aegs-sdk", "../../packages/app-package", "../../packages/app-runtime", "../../packages/app-wasm-worker", "../../packages/event-protocol", "../relay",
+    "../../packages/aegs-sdk", "../../packages/app-package", "../../packages/app-runtime", "../../packages/app-wasm-worker", "../../packages/event-protocol", "../relay", "display",
   ])
   assert.match(
     rustStage,

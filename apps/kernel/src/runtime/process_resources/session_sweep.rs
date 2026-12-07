@@ -5,6 +5,7 @@
 
 #[cfg(any(test, not(target_os = "linux")))]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
+#[cfg(any(test, target_os = "linux"))]
 use std::collections::BTreeSet;
 
 const DETACH_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -24,32 +25,6 @@ impl SessionSweep {
 
     pub(crate) fn stop(&self) {
         for pid in self.live_members() {
-            // SAFETY: a positive PID selected moments ago; never a group.
-            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-
-    /// Ends the session and the leader's live process tree, which may hold
-    /// commands in sessions of their own (a provider's tool commands). A job
-    /// whose parent already exited has left both and keeps running.
-    pub(crate) fn stop_with_descendants(&self) {
-        Self::stop_many_with_descendants(BTreeSet::from([self.leader]));
-    }
-
-    /// Share the process-table reads across the provider PTYs being shut down.
-    pub(crate) fn stop_many_with_descendants(mut leaders: BTreeSet<i32>) {
-        leaders.retain(|&pid| pid > 1);
-        if leaders.is_empty() {
-            return;
-        }
-        let mut members = descendants_of(&leaders);
-        #[cfg(target_os = "linux")]
-        members.extend(proc_members_in_sessions(&leaders));
-        #[cfg(not(target_os = "linux"))]
-        for leader in leaders {
-            members.extend(ps_session_members(leader));
-        }
-        for pid in members {
             // SAFETY: a positive PID selected moments ago; never a group.
             let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
         }
@@ -88,6 +63,7 @@ pub(super) fn descendants(leader: i32) -> Vec<i32> {
     descendants_of(&BTreeSet::from([leader]))
 }
 
+#[cfg(test)]
 fn descendants_of(leaders: &BTreeSet<i32>) -> Vec<i32> {
     let parents = parent_links();
     let mut found = leaders.clone();
@@ -106,7 +82,7 @@ fn descendants_of(leaders: &BTreeSet<i32>) -> Vec<i32> {
     found.into_iter().filter(|pid| *pid > 1).collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn parent_links() -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -123,7 +99,7 @@ fn parent_links() -> Vec<(i32, i32)> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, not(target_os = "linux")))]
 fn parent_links() -> Vec<(i32, i32)> {
     let Ok(output) = crate::process_spawn::command("ps")
         .args(["-A", "-o", "pid=,ppid="])

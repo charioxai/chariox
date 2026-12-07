@@ -1,4 +1,3 @@
-use crate::runtime::bounded_process::AsyncChildOwner as _;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -10,9 +9,9 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use super::buffer::PIPE_READ_BYTES;
+use super::output_end::{self, Settled};
 use super::{error, CancelReason, CommandExit, ExecOutcome, ExecStream, Record, RoomExecService};
 use crate::error::DaemonError;
-use crate::runtime::owned_process_signals::OwnedProcessSignals;
 
 #[cfg(test)]
 mod tests;
@@ -20,15 +19,50 @@ mod tests;
 pub(super) struct Process {
     pub(super) stdin_file: Option<std::fs::File>,
     pub(super) child: Child,
-    pub(super) signals: OwnedProcessSignals,
     pub(super) domain: crate::runtime::process_resources::ProcessDomain,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // The witness checks each current member and its birth before signalling.
-        let _ = self.signals.kill_group();
-        let _ = self.signals.kill_owned_processes();
+        // Whatever the command started, in any session, ends with its run.
+        self.domain.end_processes();
+    }
+}
+
+impl Process {
+    /// The leader's exit status, read without reaping it: the run's record
+    /// decides when it is reaped (`settle`).
+    pub(super) async fn exit_status(&mut self) -> io::Result<std::process::ExitStatus> {
+        drop(self.child.stdin.take());
+        let pid = self
+            .child
+            .id()
+            .ok_or_else(|| io::Error::other("invalid owned child PID"))?;
+        loop {
+            if let Some(status) = observed_exit(pid)? {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// After the command's result: the leader is reaped here once its run's
+    /// record allows. An end not over yet stays registered with the unreaped
+    /// leader, which keeps the session's witness until the end is over
+    /// (`ProcessDomain::finish_end_later`).
+    pub(super) fn settle(mut self) {
+        if self.domain.may_reap() {
+            let _ = self.child.try_wait();
+            return;
+        }
+        let (Some(handover), Some(leader)) = (self.domain.finish_end_later(), self.child.id())
+        else {
+            return;
+        };
+        handover.give(
+            leader,
+            Box::new(move || !matches!(self.child.try_wait(), Ok(None))),
+        );
     }
 }
 
@@ -112,6 +146,12 @@ fn spawn_with_environment(
             format!("cannot prepare command resource domain: {failure}"),
         )
     })?;
+    let run = prepared.run().map_err(|failure| {
+        error(
+            "exec_spawn_failed",
+            format!("cannot prepare command resource domain: {failure}"),
+        )
+    })?;
     let (program, args) = prepared.command(argv[0].clone(), argv[1..].to_vec());
     let mut command = crate::process_spawn::async_command(program);
     command
@@ -139,13 +179,6 @@ fn spawn_with_environment(
     if let Some(project_environment) = project_environment {
         command.envs(project_environment.iter());
     }
-    // Everything the command starts inherits this claim, so cleanup owns a job that detached
-    // before anything looked at the command's tree.
-    let claim = format!("room-exec-{:032x}", rand::random::<u128>());
-    command.env(
-        crate::runtime::owned_process_signals::CLAIM_VARIABLE,
-        &claim,
-    );
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
@@ -155,27 +188,20 @@ fn spawn_with_environment(
             Ok(())
         });
     }
+    // Before exec: whatever the command starts, in any session, is in its run.
+    #[cfg(unix)]
+    run.join_async(&mut command);
     let mut child = command.spawn().map_err(|failure| {
         error(
             "exec_spawn_failed",
             format!("cannot start command: {failure}; check the program and working directory"),
         )
     })?;
-    let mut signals = match OwnedProcessSignals::for_claimed_tokio_session_child(&child, &claim) {
-        Ok(signals) => signals,
-        Err(failure) => {
-            let _ = child.start_kill();
-            return Err(error(
-                "exec_spawn_failed",
-                format!("cannot retain command ownership: {failure}; retry the command"),
-            ));
-        }
-    };
+    run.started(child.id().expect("owned child"));
     let domain = match prepared.start(child.id().expect("owned child")) {
         Ok(domain) => domain,
         Err(failure) => {
-            let _ = signals.kill_group();
-            let _ = signals.kill_owned_processes();
+            // Its run ends with `prepared`.
             let _ = child.start_kill();
             return Err(error(
                 "exec_spawn_failed",
@@ -190,7 +216,6 @@ fn spawn_with_environment(
     Ok(Process {
         stdin_file: None,
         child,
-        signals,
         domain,
     })
 }
@@ -204,22 +229,47 @@ pub(super) async fn cancelled(cancel: &mut watch::Receiver<Option<CancelReason>>
 }
 
 enum OutputEnd {
-    Eof,
+    Settled(Settled),
     Canceled(CancelReason),
 }
 
+/// Reads one output pipe until EOF, or, once `ended` says the run has ended,
+/// until its ending's grace has passed (`output_end`). `run_group` is the
+/// group the leader led.
 async fn output(
-    mut pipe: impl AsyncRead + Unpin,
+    mut pipe: impl AsyncRead + Unpin + output_end::Pipe,
     record: Arc<Record>,
     stream: ExecStream,
     mut cancel: watch::Receiver<Option<CancelReason>>,
+    mut ended: watch::Receiver<bool>,
+    run_group: u32,
 ) -> io::Result<OutputEnd> {
     let mut bytes = vec![0; PIPE_READ_BYTES];
+    let mut ending: Option<output_end::Ending> = None;
+    let mut settling = true;
     loop {
+        let until = ending.as_ref().map(|ending| ending.until);
         let length = tokio::select! {
             biased;
-            read = pipe.read(&mut bytes) => read,
+            _ = ended.wait_for(|ended| *ended), if settling => None,
+            _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => {
+                let ending = ending.take().expect("an ending to wait for");
+                return Ok(OutputEnd::Settled(ending.finish(&pipe, &record, stream)?));
+            }
+            read = pipe.read(&mut bytes) => Some(read),
             reason = cancelled(&mut cancel) => return Ok(OutputEnd::Canceled(reason)),
+        };
+        let Some(length) = length else {
+            // A canceled or expired run ended by that: its output stops there.
+            if let Some(reason) = *cancel.borrow() {
+                return Ok(OutputEnd::Canceled(reason));
+            }
+            settling = false;
+            match output_end::begin(&pipe, &record, stream, Some(run_group))? {
+                Some(begun) => ending = Some(begun),
+                None => return Ok(OutputEnd::Settled(Settled::Eof)),
+            }
+            continue;
         };
         let length = match length {
             Ok(length) => length,
@@ -229,7 +279,7 @@ async fn output(
             }
         };
         if length == 0 {
-            return Ok(OutputEnd::Eof);
+            return Ok(OutputEnd::Settled(Settled::Eof));
         }
         record
             .output
@@ -290,17 +340,24 @@ pub(super) fn run(
     let stdin = process.child.stdin.take().expect("piped stdin");
     let stdout = process.child.stdout.take().expect("piped stdout");
     let stderr = process.child.stderr.take().expect("piped stderr");
+    // The leader started a session of its own, so its PID names its group.
+    let run_group = process.child.id().expect("owned child");
+    let (end_run, ended) = watch::channel(false);
     let out = tokio::spawn(output(
         stdout,
         record.clone(),
         ExecStream::Stdout,
         cancel.clone(),
+        ended.clone(),
+        run_group,
     ));
     let err = tokio::spawn(output(
         stderr,
         record.clone(),
         ExecStream::Stderr,
         cancel.clone(),
+        ended,
+        run_group,
     ));
     let (writer, file_input_result) = if let Some(file) = process.stdin_file.take() {
         let (sent, result) = tokio::sync::oneshot::channel();
@@ -329,6 +386,9 @@ pub(super) fn run(
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
         let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
+        // The run's processes are gone or killed and its leader has exited:
+        // its output ends at EOF or after the grace (`output_end`).
+        end_run.send_replace(true);
         writer.abort();
         let _ = writer.await;
         let (out, err) = tokio::join!(out, err);
@@ -339,7 +399,10 @@ pub(super) fn run(
             (Some(failure), _, _) => ExecOutcome::Failed {
                 message: format!("stdin file could not be read: {failure}"),
             },
-            (None, Ok(Ok(OutputEnd::Eof)), Ok(Ok(OutputEnd::Eof))) => outcome,
+            (None, Ok(Ok(OutputEnd::Settled(out))), Ok(Ok(OutputEnd::Settled(err)))) => {
+                output_end::report(&record, &[out, err]);
+                outcome
+            }
             (None, Ok(Err(failure)), _) | (None, _, Ok(Err(failure))) => ExecOutcome::Failed {
                 message: format!("command output pipe failed: {failure}; the stream is incomplete"),
             },
@@ -361,10 +424,11 @@ pub(super) fn run(
             Some(limit_bytes) => ExecOutcome::MemoryLimit { limit_bytes },
             None => name_the_kill(&record, outcome, process.domain.oom_kill()),
         };
-        // Only the reaped process and settled pipes publish the final outcome.
-        // Stop the resource watch outside the async executor: its Drop joins a thread.
+        // Only the exited process and settled pipes publish the final
+        // outcome. Settle the leader outside the async executor: a watch that
+        // stops joins its thread.
         let _ = tokio::task::spawn_blocking(move || {
-            drop(process);
+            process.settle();
             drop(permit);
         })
         .await;
@@ -445,16 +509,18 @@ async fn supervise(
             Err(failure) => break Some(failure.to_string()),
         }
     };
-    let cleanup = process
-        .signals
-        .kill_group()
-        .and_then(|_| process.signals.kill_owned_processes());
+    // Whatever the command started, in any session, ends with its run.
+    let cleanup = if process.domain.end_processes() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the command's processes have not exited"))
+    };
     if cleanup.is_err() {
         // The handle still owns the unreaped child even when group inspection
         // fails; cancel its root rather than wait forever for a live command.
         let _ = process.child.start_kill();
     }
-    let status = process.child.supervised_wait().await;
+    let status = process.exit_status().await;
     if let Some(message) = failure.or_else(|| cleanup.err().map(|error| error.to_string())) {
         return ExecOutcome::Failed {
             message: format!("command cleanup failed: {message}"),
@@ -506,6 +572,14 @@ fn exited(child: &Child) -> io::Result<bool> {
 
 #[cfg(unix)]
 pub(super) fn exited_pid(pid: u32) -> io::Result<bool> {
+    observed_exit(pid).map(|status| status.is_some())
+}
+
+/// The owned child's exit status once it has exited, read without reaping
+/// it (WNOWAIT).
+#[cfg(unix)]
+pub(super) fn observed_exit(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(io::Error::other("invalid owned child PID"));
     }
@@ -521,7 +595,20 @@ pub(super) fn exited_pid(pid: u32) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { info.assume_init().si_pid() } != 0)
+    // SAFETY: waitid filled it in, or left it zeroed (si_pid 0) when the
+    // child has not exited.
+    let info = unsafe { info.assume_init() };
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    // The wait status a reap would report.
+    let raw = match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => status,
+    };
+    Ok(Some(std::process::ExitStatus::from_raw(raw)))
 }
 
 #[cfg(not(unix))]

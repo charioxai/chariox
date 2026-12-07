@@ -24,7 +24,7 @@ export class RoomNativeAccessibility {
       this.runtime=process.env.CHARIOX_SLICE_PRIVATE_ROOT ? `${process.env.CHARIOX_SLICE_PRIVATE_ROOT}/runtime` : `${process.env.CHARIOX_SLICE_ROOT??'/opt/chariox-slice'}/private`;
       const environment={};
       // MP-11: capture helpers inherit display/runtime settings, never provider or relay credentials.
-      for(const key of ['PATH','HOME','USER','LOGNAME','LANG','LC_ALL','XAUTHORITY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','TMPDIR','NO_AT_BRIDGE','GTK_A11Y','ACCESSIBILITY_ENABLED','CHARIOX_HOME','CHARIOX_SLICE_ID','CHARIOX_SLICE_ROOT','CHARIOX_SLICE_PRIVATE_ROOT','CHARIOX_BROWSER_DISPLAY_SOFTWARE','CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER','CHARIOX_BROWSER_DISPLAY_OPENH264','CHARIOX_BROWSER_DISPLAY_LIBYUV','LIBVA_DRIVER_NAME'])if(process.env[key]!==undefined)environment[key]=process.env[key];
+      for(const key of ['PATH','HOME','USER','LOGNAME','LANG','LC_ALL','XAUTHORITY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','TMPDIR','NO_AT_BRIDGE','GTK_A11Y','ACCESSIBILITY_ENABLED','CHARIOX_HOME','CHARIOX_SLICE_ID','CHARIOX_SLICE_ROOT','CHARIOX_SLICE_PRIVATE_ROOT','CHARIOX_BROWSER_DISPLAY_SOFTWARE','CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER','CHARIOX_BROWSER_DISPLAY_OPENH264','CHARIOX_BROWSER_DISPLAY_CODEC_DIR','CHARIOX_BROWSER_DISPLAY_LIBYUV','LIBVA_DRIVER_NAME'])if(process.env[key]!==undefined)environment[key]=process.env[key];
       environment.DISPLAY=process.env.CHARIOX_SLICE_DISPLAY??':99';
       this.surface={surface_id:`slice:${process.env.CHARIOX_SLICE_ID}`,generation:randomUUID(),environment,ownedProcesses:sliceProcesses};
       if(!/^:[0-9]{1,4}$/.test(this.surface.environment.DISPLAY))throw new Error('MP-11: invalid Room display');

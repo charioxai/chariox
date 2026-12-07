@@ -115,3 +115,43 @@ fn a_staged_release_keeps_its_presentation_in_the_store() {
     );
     assert!(journal[0].release.icon.is_some());
 }
+
+#[test]
+fn the_release_carries_signed_window_mode_and_ui_links() {
+    let fixture = Package::new();
+    let verified = wasm_package(
+        &fixture,
+        json!({
+            "ui": {
+                "entry": "ui/index.html",
+                "windowMode": "multiple",
+                "links": [
+                    {
+                        "route": "/docs/{id}",
+                        "external": "https://docs.example.test/docs/{id}",
+                        "title": "Document"
+                    }
+                ]
+            }
+        }),
+    );
+    let (mut connection, trust) = database(&fixture);
+    let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+    let release = candidate.release_metadata();
+    assert_eq!(
+        release.window_mode,
+        Some(chariox_app_package::WindowMode::Multiple)
+    );
+    assert_eq!(release.links.len(), 1);
+    assert_eq!(release.links[0].route, "/docs/{id}");
+    assert_eq!(
+        release.links[0].external.as_deref(),
+        Some("https://docs.example.test/docs/{id}")
+    );
+    let mut registry = InstallationRegistry::new(&mut connection);
+    registry
+        .create_and_stage_verified("docs", "owner", &candidate, 1)
+        .unwrap();
+    let journal = registry.journal("docs").unwrap();
+    assert_eq!(&journal[0].release, release);
+}

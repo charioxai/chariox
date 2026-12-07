@@ -25,6 +25,7 @@ use crate::local::{
     GetCredentialVaultStatusRequest, GetMachineRoomResourcesRequest, GetPaneFeedRequest,
     GetPersonInboxRequest, KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
     ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
+    SyncPersonDocRequest,
 };
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
@@ -135,6 +136,9 @@ enum FeedResource {
     OwnerView,
     /// Changes with the Rooms' pending interactions, which no request signals.
     PersonInbox,
+    /// The owner's person document: the kernel's sequence, so a client syncs when it moves,
+    /// and the appearance preview an agent shows on this kernel's open clients.
+    PersonDoc,
     MachineRoomResources {
         session_id: String,
     },
@@ -166,6 +170,7 @@ impl FeedResource {
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
 
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
+            "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -414,6 +419,20 @@ impl Feed {
                 self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
                     .await
             }
+            FeedResource::PersonDoc => {
+                // Nothing is after the greatest sequence: a read that brings and returns no entry.
+                let synced = self
+                    .read_request(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
+                        after: u64::MAX,
+                        entries: Vec::new(),
+                    }))
+                    .await?;
+                // Read after the owner check the sync made: nobody else sees a preview.
+                Ok(serde_json::json!({
+                    "sequence": synced["sequence"],
+                    "preview": self.router.person_doc_preview(),
+                }))
+            }
             FeedResource::MachineRoomResources { session_id } => {
                 self.read_request(LocalDaemonRequest::GetMachineRoomResources(
                     GetMachineRoomResourcesRequest {
@@ -538,7 +557,14 @@ fn revision_of(data: &Value) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// When the data stops being true by itself: the Vault locks again, or an appearance preview ends.
 fn lease_end(data: &Value) -> Option<u64> {
+    if let Some(ends_at_ms) = data
+        .get("preview")
+        .and_then(|preview| preview.get("ends_at_ms"))
+    {
+        return ends_at_ms.as_u64();
+    }
     let status = data.get("status")?;
     if status.get("unlocked")?.as_bool()? {
         status.get("expires_at_ms")?.as_u64()
@@ -569,6 +595,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let owner_view = owner_view_runtime.owner_view_changes();
     let mut owner_view_seen = owner_view.sequence();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
+    let mut person_doc_seen = sessions.person_doc_change_sequence();
     let mut feed = Feed {
         router,
         source,
@@ -611,6 +638,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = sessions.wait_for_person_inbox_change_after(inbox_seen), if !feed.session_followers().is_empty() => {
                 inbox_seen = sessions.person_inbox_change_sequence();
                 feed.refresh_resources(feed.session_followers()).await
+            }
+            () = sessions.wait_for_person_doc_change_after(person_doc_seen), if feed.watched.contains_key(&FeedResource::PersonDoc) => {
+                person_doc_seen = sessions.person_doc_change_sequence();
+                feed.refresh_resources(vec![FeedResource::PersonDoc]).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();

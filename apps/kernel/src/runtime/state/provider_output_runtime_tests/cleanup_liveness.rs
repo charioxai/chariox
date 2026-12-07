@@ -1810,7 +1810,18 @@ async fn assert_structured_abort_receipt_ownership(cancelling: bool, stale: bool
         .session_store
         .get_session(session.id())
         .unwrap();
-    let current_run = snapshot.workflow_run(workflow_run.id()).unwrap();
+    // A stopped run with no turn left moves to the stored archive.
+    let current_run = snapshot
+        .workflow_run(workflow_run.id())
+        .cloned()
+        .unwrap_or_else(|| {
+            runtime
+                .owned
+                .durable_state_store
+                .resolve_workflow_run(session.host_daemon_id(), session.id(), workflow_run.id())
+                .unwrap()
+                .expect("the stopped run is archived")
+        });
     if stale {
         assert_eq!(
             current_run.status(),
@@ -2848,4 +2859,117 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
             "reconnect/reload must preserve timer parity"
         );
     }
+}
+
+/// Row 816: a provider killed from outside, as a person stops a stuck one, ends its turn within
+/// seconds through the running output pump, and the kernel reaps it: no zombie is left and the
+/// agent is no longer working.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_killed_provider_ends_its_turn_and_is_reaped() {
+    let worktree = crate::test_support::TestWorktree::new("killed-provider");
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests())
+            .expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-killed-provider",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "dev-stub",
+        "default",
+        "default",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-killed",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "test-killed-provider".to_string(),
+            pty_target: Some("test-killed-provider".to_string()),
+            pty_program: Some("/bin/sh".to_string()),
+            pty_args: vec!["-c".to_string(), "exec sleep 600".to_string()],
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    run.mark_running();
+    app.pty_mut()
+        .spawn_for_run(&run)
+        .expect("test provider PTY should start");
+    app.providers_mut().insert_run_for_test(run.clone());
+    crate::app::ProviderProcessTracker::new(&mut app)
+        .register_managed_run(&run)
+        .expect("the provider registers its managed process");
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    app.update_provider_run_projection(run.clone());
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "work until stopped",
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .expect("prompt should start");
+    let pid = app
+        .pty()
+        .process_id(run.id())
+        .unwrap()
+        .expect("the provider process runs");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let pump_runtime = runtime.clone();
+    let pump = tokio::spawn(async move { pump_runtime.run_provider_output_pump().await });
+    // SAFETY: an exact pid this test started; no process group is signalled.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while runtime
+            .owned
+            .session_snapshot(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    pump.abort();
+    let _ = pump.await;
+    assert!(
+        ended.is_ok(),
+        "a killed provider must end its turn within seconds"
+    );
+    let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| {
+            stat.split_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        });
+    assert!(!zombie, "the kernel must reap the killed provider");
+    assert_ne!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(agent.id())
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Working,
+        "the agent of a killed provider is no longer working"
+    );
 }

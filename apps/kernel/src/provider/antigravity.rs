@@ -24,6 +24,8 @@ pub(crate) const ANTIGRAVITY_STRUCTURED_ENDPOINT: &str = "stdio://antigravity";
 const ANTIGRAVITY_ENV_OVERRIDE: &str = "CHARIOX_ANTIGRAVITY_BIN";
 pub(crate) const ANTIGRAVITY_GEMINI_DIR_ENV: &str = "CHARIOX_ANTIGRAVITY_GEMINI_DIR";
 pub(crate) const ANTIGRAVITY_APP_DATA_DIR_NAME: &str = "antigravity-acp";
+const ANTIGRAVITY_OAUTH_TOKEN_FILENAME: &str = "antigravity-oauth-token";
+const ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 const ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 static ANTIGRAVITY_EXECUTABLE_RESOLUTION: ExecutableResolutionState =
@@ -169,9 +171,48 @@ pub(crate) fn antigravity_acp_profile_env(
         .filter(|dir| !dir.is_empty())
     {
         env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
-        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
+        if should_force_file_token_storage(Path::new(gemini_dir)) {
+            env.insert(
+                ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
     }
     env
+}
+
+fn is_ambient_default_gemini_dir(gemini_dir: &Path) -> bool {
+    let Some(home) = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return false;
+    };
+    let default_dir = home.join(".gemini");
+    if gemini_dir == default_dir {
+        return true;
+    }
+    matches!(
+        (gemini_dir.canonicalize(), default_dir.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+/// Force per-profile file token storage for isolated/copied profiles (and any
+/// default profile already storing its token on disk) so an OS keyring cannot
+/// mask or cross-contaminate profiles, while preserving ambient `Default`
+/// `~/.gemini` logins that live only in the OS keyring.
+fn should_force_file_token_storage(gemini_dir: &Path) -> bool {
+    if crate::provider::managed_provider_isolation_required() {
+        return true;
+    }
+    if !is_ambient_default_gemini_dir(gemini_dir) {
+        return true;
+    }
+    gemini_dir
+        .join(ANTIGRAVITY_APP_DATA_DIR_NAME)
+        .join(ANTIGRAVITY_OAUTH_TOKEN_FILENAME)
+        .is_file()
 }
 
 pub(crate) fn antigravity_acp_login_args(account_env: &BTreeMap<String, String>) -> Vec<String> {
@@ -309,6 +350,13 @@ mod tests {
         assert_eq!(
             launch
                 .pty_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            launch
+                .pty_env
                 .get("AGY_CLI_DISABLE_AUTO_UPDATE")
                 .map(String::as_str),
             Some("true")
@@ -344,8 +392,75 @@ mod tests {
             Some("/tmp/ag-named-profile")
         );
         assert_eq!(
-            env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
+            env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn ambient_default_gemini_dir_preserves_keyring_unless_token_file_exists() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let previous_home = std::env::var_os("HOME");
+        let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+        let root = crate::test_support::TestWorktree::new("agy-default-keyring-env");
+        let home = root.path().join("home");
+        let default_gemini = home.join(".gemini");
+        let isolated_gemini = root.path().join("isolated-gemini");
+        fs::create_dir_all(&default_gemini).unwrap();
+        fs::create_dir_all(&isolated_gemini).unwrap();
+
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+        let default_account_env = BTreeMap::from([(
+            ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            default_gemini.display().to_string(),
+        )]);
+        let default_without_file = super::antigravity_acp_profile_env(&default_account_env);
+        assert_eq!(
+            default_without_file.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            None,
+            "ambient default ~/.gemini without a file token must preserve OS keyring logins"
+        );
+
+        let isolated_account_env = BTreeMap::from([(
+            ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            isolated_gemini.display().to_string(),
+        )]);
+        let isolated_without_file = super::antigravity_acp_profile_env(&isolated_account_env);
+        assert_eq!(
+            isolated_without_file
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1"),
+            "isolated Antigravity profiles must force file token storage even before login"
+        );
+
+        let token_dir = default_gemini.join("antigravity-acp");
+        fs::create_dir_all(&token_dir).unwrap();
+        fs::write(
+            token_dir.join("antigravity-oauth-token"),
+            br#"{"refresh_token":"default-file"}"#,
+        )
+        .unwrap();
+        let default_with_file = super::antigravity_acp_profile_env(&default_account_env);
+        assert_eq!(
+            default_with_file
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1"),
+            "ambient default ~/.gemini with an on-disk token file must use file token storage"
+        );
+
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match previous_isolation {
+            Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+            None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+        }
     }
 }

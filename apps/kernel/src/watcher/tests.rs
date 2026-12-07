@@ -114,7 +114,7 @@ async fn run_script(
                 dry_run: false,
                 since_ms: None,
             },
-            claim: format!("watcher:test-{}", std::process::id()),
+            run_record: None,
             limit: Some(limit),
         },
         stop,
@@ -206,4 +206,118 @@ async fn a_run_over_its_time_is_ended_with_its_whole_process_tree() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What an earlier kernel life left of a watcher's run (a hot reload keeps the
+/// process, its run keeps all it started) ends by the run's recorded path
+/// before the watcher runs again: a job in a session of its own too.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
+    use std::io::BufRead;
+    let earlier = crate::runtime::process_resources::Run::new("watcher").unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "python3 -c 'import os, time; os.setsid(); print(os.getpid(), flush=True); time.sleep(301)' & wait",
+        ])
+        .stdout(std::process::Stdio::piped());
+    let mut script = crate::process_spawn::spawn_command(command, &earlier).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(script.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let job: i32 = line.trim().parse().unwrap();
+    let dir = crate::test_support::TestTempDir::new("watcher-earlier-life");
+    let record = dir.path().join("watcher.run");
+    std::fs::write(&record, earlier.path().as_os_str().as_encoded_bytes()).unwrap();
+    // The earlier life ends without its destructors.
+    std::mem::forget(earlier);
+    super::run::end_run_left_by_an_earlier_life(&record);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while crate::test_support::process_alive(job) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let survived = crate::test_support::process_alive(job);
+    // SAFETY: the positive PID of the job this test started; never a group.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    script.wait().unwrap();
+    assert!(
+        !survived,
+        "the earlier life's job outlived the next run's start"
+    );
+    assert!(!record.exists(), "the record of an ended run stayed");
+}
+
+/// A recorded run in a cgroup this kernel cannot take is not ended by the
+/// record: the record stays, and the watcher does not run again, until
+/// nothing runs there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recorded_run_this_kernel_cannot_take_keeps_its_record_until_it_is_empty() {
+    let mut command = std::process::Command::new("sleep");
+    command
+        .arg("305")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut foreign = crate::runtime::process_resources::OtherKernelRun::spawn(
+        &format!("elsewhere-{:x}", rand::random::<u64>()),
+        command,
+    );
+    let dir = crate::test_support::TestTempDir::new("watcher-foreign-run");
+    let record = dir.path().join("watcher.run");
+    std::fs::write(&record, foreign.path.as_os_str().as_encoded_bytes()).unwrap();
+    let ended_while_running = super::run::end_run_left_by_an_earlier_life(&record);
+    let kept = record.exists();
+    // Only this test's own child.
+    foreign.child.kill().unwrap();
+    foreign.child.wait().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while foreign.populated() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !ended_while_running,
+        "a run that still runs was taken for ended"
+    );
+    assert!(kept, "the record of a run that still runs was dropped");
+    assert!(super::run::end_run_left_by_an_earlier_life(&record));
+    assert!(!record.exists(), "the record of an ended run stayed");
+}
+
+/// A later kernel life ends what an earlier one left only by the run's
+/// record, so a script whose run cannot be recorded never starts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_script_whose_run_cannot_be_recorded_never_starts() {
+    let dir = crate::test_support::TestTempDir::new("watcher-unrecorded");
+    std::fs::write(dir.join("watch.sh"), "touch ran\n").unwrap();
+    let (_stop, stop) = tokio::sync::watch::channel(false);
+    let end = run(
+        RunSpec {
+            dir: dir.to_path_buf(),
+            manifest: manifest(&["sh", "watch.sh"]),
+            input: Input {
+                cursor: None,
+                now_ms: 1_000,
+                dry_run: false,
+                since_ms: None,
+            },
+            run_record: Some(dir.join("missing").join("run")),
+            limit: Some(Duration::from_secs(30)),
+        },
+        stop,
+        |_| Ok(()),
+    )
+    .await;
+    assert!(
+        matches!(&end, RunEnd::Failed { reason, .. } if reason.contains("could not be recorded")),
+        "{end:?}"
+    );
+    assert!(
+        !dir.join("ran").exists(),
+        "the script must not have started"
+    );
 }

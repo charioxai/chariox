@@ -111,9 +111,10 @@ and per terminal (an integer of at least 16 MiB; invalid values refuse the launc
 with an explanation). Over its cap, one command of that owner is stopped the same
 way. Unset, no cap applies.
 
-On Linux, when the existing cgroup-v2 hierarchy permits delegation, the kernel
-creates an accounting cgroup `chariox-<pid>-<id>` beside its own, an owner
-`unit-*` below it, and a `process-*` leaf per workload. Miguel's 2026-11-21 decision disables
+On Linux every workload runs in a cgroup of its run (docs/ARCHITECTURE.md,
+Process containment): `runs/` beside the kernel's own `kernel` leaf in its
+delegated cgroup, an owner `unit-*` below it, and a `process-*` leaf per
+workload, which the workload's child joins before it execs. Miguel's 2026-11-21 decision disables
 swap for this workload cgroup (`memory.swap.max=0`). The budget leaves
 `memory.max` and `memory.high` unset. Ancestor limits and OS OOM handling
 remain authoritative. Explicit
@@ -121,7 +122,9 @@ owner caps use the same monitor as the portable watchdog. Workload children clea
 inherited OOM protection; the kernel stays outside workload cgroups. Empty owned
 cgroups are removed after their workloads end.
 
-A resident-memory watchdog covers Linux without delegation and macOS with the
+Where the memory controller does not reach `runs/` (a delegated cgroup that
+still holds a launcher's processes), memory is sampled per process. A
+resident-memory watchdog covers macOS with the
 same physical-pressure prerequisite and command selection from resident memory.
 It samples owned roots and descendants every 250 ms and can overshoot between samples. It retains process
 start identities across exec and checks them before signalling, so a recycled

@@ -186,7 +186,7 @@ impl KernelRuntimeState {
                 &snapshot,
                 crate::session::DEFAULT_LOCAL_USER_ID,
             ),
-            processes: self.room_agent_processes(&snapshot),
+            processes: self.session_agent_processes(&snapshot),
             session: snapshot,
             agent_activity: self.agent_activity_for_session(&session),
             agent_activity_revision: self.owned.session_projection.change_sequence(),

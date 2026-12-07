@@ -203,6 +203,7 @@ async fn cancel_asking_prompt(f: &Fixture) {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: f.request.target_agent_id.clone(),
             expected_prompt_id: Some("action-asking-prompt".into()),
+            expected_stop_ends: None,
         },
     );
     let command = crate::runtime::command::KernelCommand::from_local_request(

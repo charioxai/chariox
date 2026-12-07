@@ -145,6 +145,8 @@ enum StartKind {
     First {
         request_id: String,
         replace: bool,
+        base_generation: u64,
+        generation: u64,
     },
 }
 type Result<T> = std::result::Result<T, LifecycleError>;
@@ -177,9 +179,13 @@ struct Inner {
     #[cfg(test)]
     fixture: Mutex<Option<start::FixturePlatform>>,
     #[cfg(test)]
+    node_runtime: Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
+    #[cfg(test)]
     claim_checkpoint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     start_checkpoint: Mutex<Option<StartObserver>>,
+    #[cfg(test)]
+    prepare_update_checkpoint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,9 +299,13 @@ impl AppLifecycleService {
             #[cfg(test)]
             fixture: Mutex::new(None),
             #[cfg(test)]
+            node_runtime: Mutex::new(None),
+            #[cfg(test)]
             claim_checkpoint: Mutex::new(None),
             #[cfg(test)]
             start_checkpoint: Mutex::new(None),
+            #[cfg(test)]
+            prepare_update_checkpoint: Mutex::new(None),
         }))
     }
 }

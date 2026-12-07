@@ -190,6 +190,20 @@ pub(super) fn meta_agent_request(
                 agent_id: agent.id().to_string(),
             }))
         }
+        Some(verb @ ("hide" | "show" | "unhide")) => {
+            let [_, reference] = args else {
+                return Err(meta_command_error(format!(
+                    "usage: agent {verb} <owned-agent-ref>"
+                )));
+            };
+            let agent = room_command_agent(agents, metaagent, reference, room_tools)?;
+            // The owner's own hide, as in the web app: the kernel checks the agent is the caller's owner's.
+            Ok(LocalDaemonRequest::HideAgent(crate::local::HideAgentRequest {
+                session_id: session.id().to_string(),
+                agent_id: agent.id().to_string(),
+                hidden: verb == "hide",
+            }))
+        }
         Some("parent") => {
             let usage = || meta_command_error(PARENT_USAGE);
             let [_, reference, parent] = args else {
@@ -240,7 +254,7 @@ pub(super) fn meta_agent_request(
             crate::local::ListProviderAccountProfilesRequest { provider: None },
         )),
         _ => Err(meta_command_error(
-            "usage: agent <list|spawn|focus|alias|delete|destroy|cancel|deadline|children|revoke|parent|usage|profiles|settings|resume> ...",
+            "usage: agent <list|spawn|focus|alias|delete|destroy|hide|show|cancel|deadline|children|revoke|parent|usage|profiles|settings|resume> ...",
         )),
     }
 }

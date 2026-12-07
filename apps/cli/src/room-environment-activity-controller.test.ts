@@ -508,6 +508,24 @@ test("a Room whose controller has no native frame channel says video is slower",
   }
 })
 
+// Row 497: a controller whose native video codec does not load shows stills only; after a restart the notice keeps the
+// instruction to retry interrupted actions as well.
+test("a Room whose controller has no native video codec says video shows as stills", async () => {
+  for (const [code, expected] of [
+    ["native_codec_unavailable", /browser_controller ready \(video shows only as still pictures: the native video codec does not load on the kernel's host\)/],
+    ["controller_recovered_native_codec_unavailable", /controller recovered; retry interrupted browser actions; video shows only as still pictures/],
+  ] as const) {
+    const environment = roomEnvironment()
+    environment.health = [{ component: "browser_controller", state: "ready", diagnostic_code: code }]
+    const harness = activityHarness([{ RoomEnvironmentState: { environment } }])
+    await harness.controller.synchronize()
+    const notice = harness.notices[0]
+    assert.ok(notice)
+    assert.match(notice, expected)
+    assert.doesNotMatch(notice, /native_codec_unavailable/)
+  }
+})
+
 // MP-08 / MP-10: current-state and replay projections attribute controller recovery.
 test("MP-08 MP-10 controller recovery is actionable when a TUI attaches after the fault", async () => {
   const environment = roomEnvironment()

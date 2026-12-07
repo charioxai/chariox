@@ -12,7 +12,7 @@ fn cancel(f: &Fixture, owner: &str) -> Result<Vec<AgentWake>, DaemonError> {
             started_at_ms,
         })
         .map(|outcome| match outcome {
-            Outcome::Wakes(wakes) => wakes,
+            Outcome::OwnerCancelled { wakes, .. } => wakes,
             other => panic!("unexpected {other:?}"),
         })
 }

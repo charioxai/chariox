@@ -32,7 +32,9 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
         "packages/kernel-client/src/kernel-types-provider.ts",
         &[
             "ProviderUsageAccount",
+            "AccountUsageSummary",
             "AgentUsageSnapshot",
+            "AgentConsumptionSummary",
             "used_tokens",
             "target_kernel_id",
         ],

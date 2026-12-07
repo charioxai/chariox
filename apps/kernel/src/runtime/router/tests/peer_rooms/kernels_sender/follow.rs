@@ -8,6 +8,7 @@ use crate::transport::relay_peer::{
 };
 use crate::transport::relay_peer_agents::PeerEventKind;
 
+mod creator;
 pub(super) mod offline;
 mod pre_enrollment;
 
@@ -185,6 +186,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source_id, source_of(&b));
         assert_eq!(events[0].payload["event"], "turn_ended", "{:?}", events[0]);
+        // A follower that did not create the peer gets what happened, not the peer's text.
         assert!(events[0].payload.get("public_answer").is_none());
         assert!(
             b.outbox_drained().await,
@@ -214,6 +216,219 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
                 .contains(&format!("{}/{}", b.id, b.agent.id())),
             "{view}"
         );
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Runs a turn of `peer` on `b` that answers, and ends it as a provider settlement does.
+async fn end_peer_turn_with_answer(b: &Kernel, peer: &str) {
+    end_turn_with_answer(&b.app, &b.router, &b.room, peer).await;
+}
+
+/// Runs a turn of `peer` in `room` that answers, and ends it as a provider settlement does.
+async fn end_turn_with_answer(
+    app: &Arc<Mutex<DaemonApp>>,
+    router: &CommandRouter,
+    room: &str,
+    peer: &str,
+) {
+    let (_, prompt_id) = running_turn(&mut *app.lock().await, room, peer);
+    let run = router
+        .runtime_state
+        .agent_turn_run_for_tests(room, peer)
+        .unwrap();
+    let mut prompt =
+        crate::history::SessionHistoryEntry::user_prompt(room, &prompt_id, peer, "install Chrome");
+    prompt.merge_key = Some(format!("prompt:{prompt_id}"));
+    let output = crate::history::SessionHistoryEntry::provider_output(
+        room,
+        &run,
+        Some(peer),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "Installed google-chrome-stable 158; the installer exited 0.",
+    );
+    for entry in [prompt, output] {
+        router
+            .operational_history_store
+            .append_transcript(&entry, Default::default())
+            .unwrap();
+    }
+    router
+        .runtime_state
+        .end_agent_turn_for_tests(room, peer, false)
+        .await
+        .unwrap();
+}
+
+fn carries_the_answer(event: &InboxEvent) -> bool {
+    event.payload["public_answer"]["excerpt"]
+        .as_str()
+        .is_some_and(|excerpt| excerpt.contains("the installer exited 0"))
+}
+
+/// Row 812: an agent that created a peer on another kernel hears its turn end with the peer's
+/// final answer, the same one the peer's kernel records, as a parent hears its child's.
+#[test]
+fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
+    run_peer_test("peer-follow-answer", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-answer",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        end_peer_turn_with_answer(&b, &peer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let answer = &events[0].payload["public_answer"];
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        let store = b.app.lock().await;
+        let task = store
+            .durable_state_store()
+            .agent_tasks(Some(&b.room), Some(&peer))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let own = store
+            .durable_state_store()
+            .agent_source_occurrence_answer(
+                &b.room,
+                &task.task_id,
+                &format!("task-terminal-{}", task.task_id),
+            )
+            .unwrap();
+        assert_eq!(Some(answer), own.as_ref(), "the same answer as on B");
+        drop(store);
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Review 1869: the creator follows its peer again from a later turn while the spawn's follow
+/// still holds. Both of its tasks hear the same end in one receipt, with the answer.
+#[test]
+fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_with_the_answer() {
+    run_peer_test("peer-follow-creator-again", || async {
+        let (mut a, b) = two_kernels(
+            "peer-follow-creator-again",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let first_task = with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let spawn_follow = spawned["follow_registration_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.end_turn(false).await;
+
+        (a.token, a.prompt) = running_turn(&mut *a.app.lock().await, &a.room, a.agent.id());
+        let later_task = with_task(&a).await;
+        a.subscribe(
+            &later_task,
+            serde_json::json!({"source_id": peer, "room": b.room, "kernel": b.name}),
+        )
+        .await
+        .expect("the later turn follows the same peer");
+        let held = a
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_registration(&spawn_follow)
+            .unwrap()
+            .unwrap();
+        assert!(held.live, "the spawn's follow still holds: {held:?}");
+
+        end_peer_turn_with_answer(&b, &peer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        let tasks = events[0].payload["task_ids"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for task in [&first_task, &later_task] {
+            assert!(
+                tasks.iter().any(|id| id == task.as_str()),
+                "{task} heard it: {:?}",
+                events[0]
+            );
+        }
+        assert!(b.outbox_drained().await, "A took both deliveries");
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Review 1869: the answer goes only where the peer was created. A follower on a kernel outside
+/// that spawn is owed the turn end without the peer's text, in B's outbox and on the wire.
+#[test]
+fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer() {
+    run_peer_test("peer-follow-answer-scope", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-answer-scope",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let other = "peer-follow-answer-scope-c";
+        let mut subscribe = subscribe_request("follow-c", 1, &b.room);
+        if let RelayPeerRequest::SubscribePeerAgent { target, .. } = &mut subscribe {
+            target.agent = peer.clone();
+        }
+        let subscribed = b
+            .router
+            .relay_peer_agent(other, OWNER, subscribe)
+            .await
+            .expect("the other kernel follows the peer");
+        assert!(
+            matches!(subscribed, RelayPeerResponse::PeerAgentSubscribed { .. }),
+            "{subscribed:?}"
+        );
+
+        end_peer_turn_with_answer(&b, &peer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        let owed = b.outbox().await;
+        let ordinary: Vec<_> = owed
+            .iter()
+            .filter(|row| row.subscriber_kernel_id == other)
+            .collect();
+        assert_eq!(ordinary.len(), 1, "{owed:?}");
+        assert_eq!(ordinary[0].public_answer, None, "{:?}", ordinary[0]);
         unlink(&[&a, &b]);
     });
 }
@@ -281,6 +496,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
                 },
                 occurrence_id: owed[0].occurrence_id.clone(),
                 event: PeerEventKind::TurnEnded,
+                public_answer: None,
             },
         };
         let first = a.peer_request(&b.id, deliver.clone()).await;

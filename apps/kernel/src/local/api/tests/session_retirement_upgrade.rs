@@ -26,9 +26,7 @@ fn retirement_rollback_reconciles_restores_and_deletes_of_indexed_rooms() {
     let worktree = crate::test_support::TestWorktree::new("retirement-rollback");
     let ended = {
         let harness = LocalRouterTestHarness::with_config(config.clone());
-        (0..3)
-            .map(|_| create_ended_upgrade_session(&harness, &worktree))
-            .collect::<Vec<_>>()
+        create_ended_upgrade_sessions(&harness, &worktree)
     };
     {
         // Verify the prefix containing all three ended Rooms before rollback.
@@ -96,9 +94,7 @@ fn check_old_retirement_database(checkpoint: bool, retain_receipt: bool) {
     let mut old_checkpoint = None;
     {
         let harness = LocalRouterTestHarness::with_config(config.clone());
-        for _ in 0..3 {
-            ended.push(create_ended_upgrade_session(&harness, &worktree));
-        }
+        ended.extend(create_ended_upgrade_sessions(&harness, &worktree));
         if checkpoint {
             harness.with_app(|app| {
                 app.save_durable_state_snapshot().unwrap();
@@ -261,11 +257,48 @@ fn check_old_retirement_database(checkpoint: bool, retain_receipt: bool) {
     );
 }
 
+/// Two Rooms ended by hand and a third its project's archive ended, so a project restore reopens it.
+fn create_ended_upgrade_sessions(
+    harness: &LocalRouterTestHarness,
+    worktree: &crate::test_support::TestWorktree,
+) -> Vec<crate::session::RuntimeSession> {
+    let mut ended = (0..2)
+        .map(|_| create_ended_upgrade_session(harness, worktree))
+        .collect::<Vec<_>>();
+    let archived = create_upgrade_session(harness, worktree);
+    match harness
+        .dispatch(LocalDaemonRequest::ArchiveProject(ArchiveProjectRequest {
+            project_id: archived.project_id().to_string(),
+        }))
+        .unwrap()
+    {
+        LocalDaemonResponse::ProjectArchived { mut sessions, .. } => ended.push(sessions.remove(0)),
+        other => panic!("unexpected archive: {other:?}"),
+    }
+    ended
+}
+
 fn create_ended_upgrade_session(
     harness: &LocalRouterTestHarness,
     worktree: &crate::test_support::TestWorktree,
 ) -> crate::session::RuntimeSession {
-    let session = match harness
+    let session = create_upgrade_session(harness, worktree);
+    match harness
+        .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+            session_id: session.id().to_string(),
+        }))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionEnded { session } => session,
+        other => panic!("unexpected end: {other:?}"),
+    }
+}
+
+fn create_upgrade_session(
+    harness: &LocalRouterTestHarness,
+    worktree: &crate::test_support::TestWorktree,
+) -> crate::session::RuntimeSession {
+    match harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree
                 .session_request()
@@ -275,14 +308,5 @@ fn create_ended_upgrade_session(
     {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected create: {other:?}"),
-    };
-    match harness
-        .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
-            session_id: session.id().to_string(),
-        }))
-        .unwrap()
-    {
-        LocalDaemonResponse::SessionEnded { session } => session,
-        other => panic!("unexpected end: {other:?}"),
     }
 }

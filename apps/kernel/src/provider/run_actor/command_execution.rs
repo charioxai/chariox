@@ -257,6 +257,7 @@ pub(super) fn execute_utility_command(
                 crate::provider::claude_runtime::initialize_claude_runtime_with_credentials(
                     &run,
                     &credentials,
+                    state.spawn_gate(),
                 )?
                 .state;
             let result = run_claude_utility_prompt_on_runtime(
@@ -292,6 +293,7 @@ pub(super) fn execute_utility_command(
 pub(crate) fn run_room_commands_on_fresh_claude(
     run: &RuntimeProviderRun,
     credentials: &crate::provider::ProviderCredentialEnvironment,
+    spawn_gate: &crate::provider::ProviderSpawnGate,
     visible_user_prompt: &str,
     hidden_system_context: &str,
     timeout: Duration,
@@ -300,6 +302,7 @@ pub(crate) fn run_room_commands_on_fresh_claude(
     let mut state = crate::provider::claude_runtime::initialize_claude_runtime_with_credentials(
         &clone,
         credentials,
+        spawn_gate,
     )?
     .state;
     let envelope = PromptEnvelope::new(
@@ -765,7 +768,7 @@ pub(super) fn execute_output_poll_command(
         resolved_variant: drain.resolved_variant,
         resolved_usage_tokens_total: drain.resolved_usage_tokens_total,
         resolved_usage: None,
-        model_usage: Vec::new(),
+        model_usage: drain.model_usage,
         account_usage: None,
         resolved_resume_state: None,
         thinking_tokens: None,

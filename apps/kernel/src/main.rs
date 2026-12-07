@@ -18,13 +18,31 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // process, and signal-handling work all need a shared async execution model.
 fn main() -> Result<(), chariox_kernel::DaemonError> {
     allocator::configure();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--rtc-dial")
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rtc-dial tokio runtime");
+        if let Err(error) = rt.block_on(chariox_kernel::run_cli_rtc_dial()) {
+            eprintln!("rtc-dial error: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(all(feature = "native-display", target_os = "linux"))]
     if let Some(arg) = std::env::args_os().nth(1).filter(|arg| {
         arg == "--display-native-worker"
             || arg == "--display-native-codec-probe"
+            || arg == "--display-native-codec-load"
             || arg == "--display-native-windows"
     }) {
-        let result = if arg == "--display-native-codec-probe" {
+        if arg == "--display-native-codec-probe" {
+            std::process::exit(chariox_kernel::probe_native_display_codec_bounded());
+        }
+        let result = if arg == "--display-native-codec-load" {
             chariox_kernel::display_native::probe_codec()
         } else if arg == "--display-native-windows" {
             chariox_kernel::display_native::inventory()
@@ -52,10 +70,10 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             eprintln!("MD-DISPLAY: native stage {stage}");
             std::process::exit(1);
         }
-        if arg == "--display-native-codec-probe" {
+        if arg == "--display-native-codec-load" {
             println!(
-                "MP-08/MP-10: native decoder {}",
-                chariox_kernel::display_native::codec_decoder_library()
+                "MP-08/MP-10: native codec {}",
+                chariox_kernel::display_native::codec_probe_report()
             );
         }
         return Ok(());
@@ -75,6 +93,19 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             let version =
                 option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
             println!("chariox-kernel {version}");
+            return Ok(());
+        }
+        kernel_arguments::Command::SourceCommit => {
+            // Set by the farm's cargo-slot builds and the release bundle build; a live-drill record checks it against the PR head.
+            match option_env!("CHARIOX_SOURCE_COMMIT")
+                .or_else(|| option_env!("CHARIOX_BUILD_SOURCE_COMMIT").filter(|s| *s != "unknown"))
+            {
+                Some(commit) => println!("{commit}"),
+                None => {
+                    eprintln!("error: this binary has no recorded source commit; build it with CHARIOX_SOURCE_COMMIT=<commit>");
+                    std::process::exit(1);
+                }
+            }
             return Ok(());
         }
         kernel_arguments::Command::ProtocolVersion => {
@@ -162,6 +193,14 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         std::env::remove_var(name);
     }
     let config_load_ms = config_started.elapsed().as_millis();
+    // Before any child: the kernel's own cgroup contains every provider process.
+    #[cfg(target_os = "linux")]
+    if let Err(cause) = chariox_kernel::runtime::containment::establish() {
+        eprintln!(
+            "{} ({cause})",
+            chariox_kernel::runtime::containment::REFUSAL
+        );
+    }
     let shutdown = chariox_kernel::shutdown::ShutdownWatchdog::install().map_err(|error| {
         chariox_kernel::DaemonError::LocalTransport {
             operation: "shutdown watchdog",
@@ -188,6 +227,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     chariox_kernel::shutdown::stage("process log writer");
     drop(_process_logs);
     shutdown.finish(runtime_abandoned);
+    // A provider start queued when the stop began has no Room left to end it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    chariox_kernel::runtime::containment::end_runs();
     result
 }
 

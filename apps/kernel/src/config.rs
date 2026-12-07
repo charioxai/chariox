@@ -678,8 +678,6 @@ impl UserWebBotAuthConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserUiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent_response_layout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_agents_per_screen: Option<u32>,

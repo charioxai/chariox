@@ -147,6 +147,18 @@ mod region_tests {
             auto.job(10, 50.).is_some(),
             "an older retire keeps a newer record"
         );
+        assert!(auto.take_auto_job(11, 50.).is_some());
+        assert!(
+            auto.take_auto_job(12, 50.).is_none(),
+            "one-shot non-leased auto-encode waits for Node to re-arm"
+        );
+        assert_eq!(
+            auto.current(50.),
+            Some(4),
+            "current generation stays live for a direct lease grant"
+        );
+        auto.arm(state(4, 1e15)).unwrap();
+        assert!(auto.take_auto_job(13, 50.).is_some());
         for bad in [
             json!({"generation":5,"encoder":"../x","bitrate":8000000,"reduced":false,"until_ms":1}),
             json!({"generation":5,"encoder":"motion","bitrate":1,"reduced":false,"until_ms":1}),
@@ -354,6 +366,7 @@ pub(super) struct AutoState {
 pub(super) struct Auto {
     state: Option<AutoState>,
     retired: u64,
+    speculated: bool,
 }
 impl Auto {
     pub(super) fn arm(&mut self, state: AutoState) -> Result<(), String> {
@@ -373,6 +386,7 @@ impl Auto {
             return Ok(());
         }
         self.state = Some(state);
+        self.speculated = false;
         Ok(())
     }
     pub(super) fn retire(&mut self, generation: u64) {
@@ -383,6 +397,7 @@ impl Auto {
             .is_some_and(|s| s.generation <= self.retired)
         {
             self.state = None;
+            self.speculated = false;
         }
     }
     /// The current, unexpired record generation.
@@ -412,6 +427,16 @@ impl Auto {
             },
             s.generation,
         ))
+    }
+    /// One-shot speculative auto-encode for non-leased readbacks: prevents
+    /// stacking multiple unconsumed P-frames ahead of Node and triggering chain_gap IDRs.
+    pub(super) fn take_auto_job(&mut self, serial: u64, now: f64) -> Option<(Encode, u64)> {
+        if self.speculated {
+            return None;
+        }
+        let job = self.job(serial, now)?;
+        self.speculated = true;
+        Some(job)
     }
 }
 fn admit_default() -> bool {
@@ -771,8 +796,14 @@ pub(super) fn run() -> Result<(), String> {
             if let Some(slot) = slots.iter_mut().find(|s| s.available()) {
                 let at = epoch();
                 last = Instant::now();
-                let changed =
-                    unsafe { ffi::cx_capture_read(capture.0, slot.pixels, bounds.as_mut_ptr()) };
+                let fast_leased = !refresh && locked_direct(&direct).leased(at).is_some();
+                let changed = if fast_leased {
+                    unsafe {
+                        ffi::cx_capture_read_fast(capture.0, slot.pixels, bounds.as_mut_ptr())
+                    }
+                } else {
+                    unsafe { ffi::cx_capture_read(capture.0, slot.pixels, bounds.as_mut_ptr()) }
+                };
                 if changed < 0 {
                     return Err("MP-11: native window retired".into());
                 }
@@ -791,49 +822,71 @@ pub(super) fn run() -> Result<(), String> {
                         .ok_or("MP-11: native serial overflow")?;
                     slot.serial = Some(serial);
                     slot.bounds = bounds;
-                    let mut tile_bounds = [0i32; 512];
-                    let count =
-                        unsafe { ffi::cx_capture_tiles(capture.0, tile_bounds.as_mut_ptr()) };
-                    slot.tiles = if changed > 0 && (1..=128).contains(&count) {
-                        Some(
-                            tile_bounds[..count as usize * 4]
-                                .chunks_exact(4)
-                                .map(|r| [r[0], r[1], r[2], r[3]])
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let tile_headers = slot.tiles.clone();
-                    let adjacent_count = unsafe {
-                        ffi::cx_capture_adjacent_tiles(capture.0, tile_bounds.as_mut_ptr())
-                    };
-                    slot.adjacent = if changed > 0 && (1..=128).contains(&adjacent_count) {
-                        Some(
-                            tile_bounds[..adjacent_count as usize * 4]
-                                .chunks_exact(4)
-                                .map(|r| [r[0], r[1], r[2], r[3]])
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let adjacent_headers = slot.adjacent.clone();
-                    slot.shift = raster::Shift::read(capture.0);
-                    slot.base = admitted;
-                    let shift_header = slot.shift.clone();
-                    let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                    let (tile_headers, adjacent_headers, shift_header, motion_height, cpu) =
+                        if fast_leased {
+                            slot.tiles = None;
+                            slot.adjacent = None;
+                            slot.shift = None;
+                            slot.base = admitted;
+                            (None, None, None, h, [0f64; 3])
+                        } else {
+                            let mut tile_bounds = [0i32; 512];
+                            let count = unsafe {
+                                ffi::cx_capture_tiles(capture.0, tile_bounds.as_mut_ptr())
+                            };
+                            slot.tiles = if changed > 0 && (1..=128).contains(&count) {
+                                Some(
+                                    tile_bounds[..count as usize * 4]
+                                        .chunks_exact(4)
+                                        .map(|r| [r[0], r[1], r[2], r[3]])
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            let tile_headers = slot.tiles.clone();
+                            let adjacent_count = unsafe {
+                                ffi::cx_capture_adjacent_tiles(capture.0, tile_bounds.as_mut_ptr())
+                            };
+                            slot.adjacent = if changed > 0 && (1..=128).contains(&adjacent_count) {
+                                Some(
+                                    tile_bounds[..adjacent_count as usize * 4]
+                                        .chunks_exact(4)
+                                        .map(|r| [r[0], r[1], r[2], r[3]])
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            let adjacent_headers = slot.adjacent.clone();
+                            slot.shift = raster::Shift::read(capture.0);
+                            slot.base = admitted;
+                            let shift_header = slot.shift.clone();
+                            let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                            let mut cpu = [0f64; 3];
+                            unsafe {
+                                ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());
+                            }
+                            (
+                                tile_headers,
+                                adjacent_headers,
+                                shift_header,
+                                motion_height,
+                                cpu,
+                            )
+                        };
                     let index = slots.iter().position(|s| s.serial == Some(serial)).unwrap();
-                    let mut cpu = [0f64; 3];
-                    unsafe {
-                        ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());
-                    }
                     // A full codec queue leaves this readback to Node's request.
                     let (job, leased) = {
                         let mut d = locked_direct(&direct);
                         d.drain();
                         let leased = d.leased(epoch());
-                        (d.auto.job(serial, epoch()), leased)
+                        let job = if leased.is_some() {
+                            d.auto.job(serial, epoch())
+                        } else {
+                            d.auto.take_auto_job(serial, epoch())
+                        };
+                        (job, leased)
                     };
                     let auto_generation = match job {
                         Some((q, generation)) => {

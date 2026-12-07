@@ -11,4 +11,6 @@ class IsolatedCodec(unittest.TestCase):
    probes=[call for call in run.call_args_list if '--display-native-codec-probe' in call.args[0]]
    self.assertEqual(len(probes),1,'MP-10: isolated check must open native encoder and decoder')
    self.assertIn('/runtime/native-worker',probes[0].args[0]);self.assertTrue(probes[0].kwargs['check'])
+   self.assertEqual(probes[0].kwargs['env']['CHARIOX_BROWSER_DISPLAY_CODEC_DIR'],'/runtime/lib')
+   self.assertEqual(probes[0].kwargs['env']['CHARIOX_BROWSER_DISPLAY_OPENH264'],'/runtime/lib/libopenh264.so.8')
 if __name__=='__main__':unittest.main()

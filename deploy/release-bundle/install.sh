@@ -126,6 +126,23 @@ else
   rm -rf -- "$context.chariox-old"
 fi
 
+if [[ -d "$stage/share/chariox/apps" ]]; then
+  builtin_apps=/usr/local/share/chariox/apps
+  if [[ ${#dry_run[@]} -gt 0 ]]; then
+    say "would install $builtin_apps"
+  elif [[ -d "$builtin_apps" && ! -L "$builtin_apps" ]] && diff -rq -- "$stage/share/chariox/apps" "$builtin_apps" > /dev/null 2>&1; then
+    say "unchanged $builtin_apps"
+  else
+    say "install $builtin_apps"
+    install -d -m 0755 -o 0 -g 0 /usr/local/share/chariox
+    rm -rf -- "$builtin_apps.chariox-new" "$builtin_apps.chariox-old"
+    cp -R -- "$stage/share/chariox/apps" "$builtin_apps.chariox-new"
+    if [[ -e "$builtin_apps" || -L "$builtin_apps" ]]; then mv -- "$builtin_apps" "$builtin_apps.chariox-old"; fi
+    mv -- "$builtin_apps.chariox-new" "$builtin_apps"
+    rm -rf -- "$builtin_apps.chariox-old"
+  fi
+fi
+
 for name in chariox chariox-app-package; do
   if [[ ${#dry_run[@]} -gt 0 ]]; then
     say "would install /usr/local/bin/$name"

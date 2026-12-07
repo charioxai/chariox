@@ -230,6 +230,24 @@ pub(crate) async fn execute_connect_cloud_relay_request(
     runtime_state
         .connect_cloud_relay(expected, profile.clone(), issued.token)
         .await?;
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let builtin_store = runtime_state.durable_state_store().clone();
+            let builtin_control = runtime_state.app_control().clone();
+            let builtin_owner = runtime_state.kernel_owner_user_id();
+            let builtin_rt = handle.clone();
+            handle.spawn(async move {
+                crate::runtime::builtin_apps::ensure_builtin_apps_installed(
+                    builtin_store,
+                    builtin_control,
+                    builtin_owner,
+                    builtin_rt,
+                )
+                .await;
+            });
+        }
+    }
     provider_catalog_projection.invalidate();
     Ok(LocalDaemonResponse::CloudRelayConnected {
         status: projected_relay_status(

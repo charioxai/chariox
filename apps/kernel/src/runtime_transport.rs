@@ -445,7 +445,8 @@ struct ConnectionState {
     >,
     subscription: Option<KernelSubscription>,
     watch_task: Option<JoinHandle<()>>,
-    outside_wait_requests: std::collections::BTreeSet<String>,
+    outside_wait_requests:
+        std::collections::BTreeMap<String, crate::runtime::state::OutsideWaitGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -790,6 +791,10 @@ where
         let runtime = router.runtime_state().clone();
         tokio::spawn(async move { runtime.run_app_wake_scheduler().await })
     };
+    let finished_task_publisher = {
+        let runtime = router.runtime_state().clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     let mut durable_snapshot_task = durable_snapshot_scheduler.map(|scheduler| {
         tokio::spawn(scheduler.run(Duration::from_millis(DURABLE_SNAPSHOT_POLL_INTERVAL_MS)))
     });
@@ -892,6 +897,7 @@ where
                 }
                 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
                 app_wake_task.abort();
+                finished_task_publisher.abort();
                 if let Some(task) = durable_snapshot_task.take() {
                     task.abort();
                 }
@@ -1659,11 +1665,10 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             }
             if peer.is_some() && matches!(&request, crate::local::LocalDaemonRequest::WaitEvents(_))
             {
-                connection_state
-                    .lock()
-                    .await
-                    .outside_wait_requests
-                    .insert(request_id.clone());
+                connection_state.lock().await.outside_wait_requests.insert(
+                    request_id.clone(),
+                    router.runtime_state().track_outside_wait(),
+                );
             }
             if let Ok(context) = router
                 .runtime_state()
@@ -2022,6 +2027,16 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     None,
                     None,
                 );
+                return;
+            }
+            if subscription_scope.as_deref()
+                == Some(crate::runtime::ui_surface::UI_SURFACE_SUBSCRIPTION_SCOPE)
+            {
+                refuse(KernelTransportError {
+                    code: "ui_surface_relay_only".into(),
+                    message: "ui_surface subscriptions are served over the relay; a shell tab registers its UI on its relay link".into(),
+                    retryable: false,
+                });
                 return;
             }
             if scope == KernelSubscriptionScope::KernelResources {

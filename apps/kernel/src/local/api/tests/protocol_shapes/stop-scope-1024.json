@@ -1,0 +1,25 @@
+{
+  "local_protocol": 1024,
+  "request": {
+    "CancelActivePrompt": {
+      "session_id": "room",
+      "attachment_id": "terminal",
+      "target_agent_id": "agent",
+      "expected_stop_ends": [
+        { "kind": "command", "label": "cargo build" },
+        { "kind": "declared", "label": "review from Bob" }
+      ]
+    }
+  },
+  "response": {
+    "StopScopeChanged": {
+      "session_id": "room",
+      "agent_id": "agent",
+      "stop_ends": [
+        { "kind": "command", "label": "cargo build" },
+        { "kind": "sub_agent", "label": "tester" }
+      ],
+      "active_prompt_id": "prompt-2"
+    }
+  }
+}

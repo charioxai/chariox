@@ -2,9 +2,8 @@
 use crate::{
     agent::{AgentInstance, AgentService, AgentServiceStore},
     extension::ExtensionKind,
-    runtime::{
-        browser_controller_app_view::BrowserAppViewError, kernel_browser_host::AgentRunFence,
-    },
+    local::AppViewChannelError,
+    runtime::kernel_browser_host::AgentRunFence,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -60,15 +59,15 @@ impl AppViewAuthority {
             installation: retained_epoch,
         }
     }
-    pub(crate) fn check(&self) -> Result<(), BrowserAppViewError> {
+    pub(crate) fn check(&self) -> Result<(), AppViewChannelError> {
         self.commit(|| Ok(()))
     }
     /// Both authority locks remain held through the enqueue/reply commit. The
     /// durable queue budget reads only the retained atomic epoch and deadline.
     pub(crate) fn commit<T>(
         &self,
-        call: impl FnOnce() -> Result<T, BrowserAppViewError>,
-    ) -> Result<T, BrowserAppViewError> {
+        call: impl FnOnce() -> Result<T, AppViewChannelError>,
+    ) -> Result<T, AppViewChannelError> {
         if self.is_cancelled() {
             return Err(not_granted());
         }
@@ -81,8 +80,8 @@ impl AppViewAuthority {
     /// inside the retained operation budget at its actual enqueue boundary.
     pub(crate) fn enqueue<T>(
         &self,
-        call: impl FnOnce() -> Result<T, BrowserAppViewError>,
-    ) -> Result<T, BrowserAppViewError> {
+        call: impl FnOnce() -> Result<T, AppViewChannelError>,
+    ) -> Result<T, AppViewChannelError> {
         if self.is_cancelled() {
             return Err(not_granted());
         }
@@ -90,8 +89,8 @@ impl AppViewAuthority {
     }
     fn with_agent<T>(
         &self,
-        call: impl FnOnce() -> Result<T, BrowserAppViewError>,
-    ) -> Result<T, BrowserAppViewError> {
+        call: impl FnOnce() -> Result<T, AppViewChannelError>,
+    ) -> Result<T, AppViewChannelError> {
         let agents = self.agent.as_ref().map(|(store, _)| store.read());
         if self.is_cancelled() {
             return Err(not_granted());
@@ -117,8 +116,8 @@ impl AppViewAuthority {
         }
     }
 }
-pub(crate) fn not_granted() -> BrowserAppViewError {
-    BrowserAppViewError {
+pub(crate) fn not_granted() -> AppViewChannelError {
+    AppViewChannelError {
         code: "AGENT_APP_NOT_GRANTED".into(),
         message: "This agent has no grant for this App; the owner can grant it the App".into(),
     }

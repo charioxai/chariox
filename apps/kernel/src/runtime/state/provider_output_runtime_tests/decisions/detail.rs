@@ -265,3 +265,53 @@ async fn an_event_stored_without_detail_still_reads() {
     assert_eq!(payload["question"], "Allow command?");
     assert!(payload.get("detail").is_none(), "{payload}");
 }
+
+#[tokio::test]
+async fn a_generic_question_title_uses_redacted_message_as_question_and_keeps_long_detail() {
+    let t = tree(
+        "decision-detail-generic-question",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+    let long = format!("Pick red or blue with {token} {}", "y".repeat(300));
+    let card = RuntimeInteraction::new(
+        "ask-generic-long",
+        &t.c,
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Info,
+        Some("Question".into()),
+        long,
+        vec![RuntimeInteractionChoice::new(
+            "cancel", "Dismiss", "cancel", None,
+        )],
+        Some(RuntimeInteractionCustomChoice::new(
+            "reply",
+            "",
+            None,
+            Some(1),
+            None,
+        )),
+        None,
+        None,
+    );
+    t.raise(card).await;
+    let payload = read_payload(&t, &t.p);
+    assert_ne!(payload["question"], "Question");
+    assert!(
+        payload["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("Pick red or blue with "),
+        "{payload}"
+    );
+    assert!(!payload.to_string().contains(&token), "{payload}");
+    assert!(
+        payload["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&"y".repeat(100)),
+        "long message keeps full text in detail: {payload}"
+    );
+}
