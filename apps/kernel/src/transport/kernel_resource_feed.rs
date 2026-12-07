@@ -587,6 +587,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
 {
     let (file_events, mut file_changes) = mpsc::channel(1);
     let mut file_watch = None;
+    let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
     let sessions = Arc::clone(&router);
@@ -607,17 +608,38 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut next_unsignalled = Instant::now() + UNSIGNALLED_CHANGE_INTERVAL;
     loop {
         let lease_end = feed.next_lease_end();
-        let wake = [Some(next_heartbeat), Some(next_unsignalled), lease_end]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(next_heartbeat);
+        let owner_view_reconfirm = feed
+            .watched
+            .contains_key(&FeedResource::OwnerView)
+            .then(|| {
+                owner_view_runtime
+                    .next_owner_view_reconfirm_deadline()
+                    .map(Instant::from_std)
+            })
+            .flatten();
+        let wake = [
+            Some(next_heartbeat),
+            Some(next_unsignalled),
+            lease_end,
+            owner_view_reconfirm,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(next_heartbeat);
         let events = tokio::select! {
             update = updates.recv() => {
                 let Some(update) = update else { return };
                 let (files, resources): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
                 file_watch = None;
                 let (mut refused, mut events) = feed.replace(resources, update.caller.clone()).await;
+                if feed.watched.contains_key(&FeedResource::OwnerView) {
+                    if owner_view_guard.is_none() {
+                        owner_view_guard = owner_view_runtime.register_owner_view_feed();
+                    }
+                } else {
+                    owner_view_guard = None;
+                }
                 if files.len() > 1 {
                     refused.extend(files.into_iter().map(|watch| refusal(watch, "file_watch_limit".into(), "send one file_changes watch set per client".into())));
                 } else if let Some(watch) = files.into_iter().next() {
@@ -656,6 +678,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = tokio::time::sleep_until(wake) => {
                 let now = Instant::now();
                 let mut events = Vec::new();
+                if owner_view_reconfirm.is_some_and(|end| now >= end) {
+                    let _ = owner_view_runtime.expire_unconfirmed_owner_view_tab();
+                }
                 if now >= next_heartbeat {
                     next_heartbeat = now + heartbeat_interval;
                     events.push(KernelEvent::Heartbeat {
