@@ -125,6 +125,7 @@ impl BrowserTabActivity {
         if self.openers.insert(tab.into(), actor.clone()).as_ref() != Some(&actor) {
             self.save();
         }
+        self.touch_agent_use(&actor, tab, Instant::now());
         self.acted(&actor, tab);
     }
     pub(super) fn acted(&mut self, actor: &EnvironmentActor, tab: &str) {
