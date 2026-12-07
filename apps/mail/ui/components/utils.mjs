@@ -282,15 +282,28 @@ function imageAttribute(attrs, name) {
   return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
 }
 
+/** A width/height attribute as a CSS length: pixels or a percentage. */
+function imageLength(attrs, name) {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(%|px)?\s*$/i.exec(imageAttribute(attrs, name));
+  if (!match) return null;
+  const percent = match[2] === '%';
+  return { value: Math.min(Number(match[1]), percent ? 100 : 2000), unit: percent ? '%' : 'px' };
+}
+
 function blockedImagePlaceholder(attrs, notice = '') {
-  const size = (name) => {
-    const value = Number.parseInt(imageAttribute(attrs, name), 10);
-    return Number.isFinite(value) && value > 0 ? `${name}:${Math.min(value, 2000)}px;` : '';
-  };
-  const alt = notice || imageAttribute(attrs, 'alt');
+  const width = imageLength(attrs, 'width');
+  const height = imageLength(attrs, 'height');
+  // A hidden image or a 0-2px tracking pixel or spacer painted nothing before it was blocked,
+  // so it stays invisible instead of turning into a box.
+  const hidden = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(imageAttribute(attrs, 'style'));
+  const tiny = [width, height].some((length) => length?.unit === 'px' && length.value <= 2);
+  if (!notice && (hidden || tiny)) return '';
+  const css = [width && `width:${width.value}${width.unit};`, height && `height:${height.value}${height.unit};`].filter(Boolean).join('');
+  const sized = width || height ? '' : ' chx-blocked-img-unsized';
+  const alt = notice || decodeHtmlEntities(imageAttribute(attrs, 'alt'));
   const label = alt ? ` role="img" aria-label="${escapeHtml(alt)}" title="${escapeHtml(alt)}"` : ' aria-hidden="true"';
   const text = notice ? `<span class="chx-blocked-img-note">${escapeHtml(notice)}</span>` : '';
-  return `<span class="chx-blocked-img"${label} style="${size('width')}${size('height')}">${text}</span>`;
+  return `<span class="chx-blocked-img${sized}"${label} style="${css}">${text}</span>`;
 }
 
 export function buildReaderIframeSpec(rawHtml, {
@@ -319,7 +332,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '<style>',
     `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
-    `.chx-blocked-img{display:inline-block;min-width:16px;min-height:16px;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
+    `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
     '</style></head>',

@@ -44,11 +44,13 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.ok(!spec.srcdoc.includes('<script>'));
     assert.ok(!spec.srcdoc.includes('onerror='));
     assert.ok(!spec.srcdoc.includes('javascript:alert'));
-    assert.ok(spec.srcdoc.includes('class="chx-blocked-img"'));
+    assert.ok(spec.srcdoc.includes('class="chx-blocked-img chx-blocked-img-unsized"'));
     assert.ok(!spec.srcdoc.includes('tracker.test'), 'a blocked image URL never reaches the frame');
-    // Re-sanitizing already-blocked HTML must stay idempotent (never double-prefix)
-    const again = buildReaderIframeSpec(spec.srcdoc, {});
-    assert.ok(!again.srcdoc.includes('data-blocked-data-blocked-src'));
+    // HTML the runtime already blocked (data-blocked-src) is blocked once, never double-prefixed.
+    const again = buildReaderIframeSpec('<img data-blocked-src="https://tracker.test/pixel.png" width="10" height="10">', {});
+    assert.equal(again.blockedCount, 1);
+    assert.equal((again.srcdoc.match(/class="chx-blocked-img"/g) ?? []).length, 1);
+    assert.ok(!again.srcdoc.includes('data-blocked-data-blocked'));
   });
 
   it('shows only kernel-loaded images, as data: URLs, and never widens img-src', () => {
@@ -100,6 +102,28 @@ describe('Blocked remote images (row 961)', () => {
     assert.equal(loaded.blockedCount, 0);
     assert.ok(loaded.srcdoc.includes('<img src="data:image/png;base64,iVBORw0KGgo=" width="74" height="24" alt="Google">'));
     assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img"'));
+  });
+});
+
+describe('Blocked images that painted nothing stay invisible (row 961 review)', () => {
+  it('drops tracking pixels, spacers and hidden images, sizes the rest as the mail asked', () => {
+    const html = [
+      '<img src="https://t.example/o.gif" width="1" height="1" alt="">',
+      '<img data-blocked-src="https://t.example/zero.gif" width="0" alt="">',
+      '<img data-blocked-src="https://t.example/pre.png" style="display:none" alt="preheader">',
+      '<img data-blocked-src="https://t.example/spacer.gif" width="2" height="40">',
+      '<img data-blocked-src="https://cdn.example/hero.jpg" width="100%" alt="Q&amp;A night">',
+      '<img data-blocked-src="https://cdn.example/nosize.png" alt="logo">',
+    ].join('');
+    const spec = buildReaderIframeSpec(html, {});
+    const boxes = spec.srcdoc.match(/<span class="chx-blocked-img[^"]*"[^>]*>/g) ?? [];
+    assert.equal(boxes.length, 2, `only the hero and the unsized logo show a box: ${boxes.join(' | ')}`);
+    assert.ok(boxes[0].includes('style="width:100%;"'), 'a percentage stays a percentage');
+    assert.ok(boxes[0].includes('aria-label="Q&amp;A night"'), 'alt text is escaped once');
+    assert.ok(!spec.srcdoc.includes('&amp;amp;'));
+    assert.ok(boxes[1].startsWith('<span class="chx-blocked-img chx-blocked-img-unsized"'), 'the 16px minimum applies only without a size');
+    assert.ok(spec.srcdoc.includes('.chx-blocked-img-unsized{min-width:16px;min-height:16px;}'));
+    assert.ok(!/<img\b/i.test(spec.srcdoc));
   });
 });
 
