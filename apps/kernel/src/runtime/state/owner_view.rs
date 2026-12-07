@@ -91,9 +91,11 @@ impl State {
         self.presentation = None;
         self.browser = None;
         self.snapshot = None;
-        self.reconfirm_deadline = None;
+        // A closed bound tab must still expire while other watchers remain; a live one
+        // clears the deadline when it re-publishes for the new generation.
         if self.watchers.is_empty() {
             self.tab_id = None;
+            self.reconfirm_deadline = None;
         }
     }
 
@@ -1179,5 +1181,122 @@ mod tests {
                 t0 + Duration::from_secs(10),
             )
             .is_err());
+    }
+
+    #[test]
+    fn watcher_change_during_reconfirm_window_still_releases_closed_bound_tab() {
+        let view = Arc::new(OwnerView::with_reconfirm_window(Duration::from_secs(5)));
+        let temp = crate::test_temp_dir::TestTempDir::new("owner-view-reconfirm-watchers");
+        let store = DurableKernelStateStore::open(temp.join("kernel.db")).unwrap();
+        let owner = OwnerAccount {
+            realm_id: "hosted".into(),
+            user_id: "owner".into(),
+        };
+        let t0 = Instant::now();
+        for agent in ["agent", "helper"] {
+            view.viewer_request_at(
+                &store,
+                &owner,
+                agent,
+                agent,
+                json!({"operation": "watch"}),
+                t0,
+            )
+            .unwrap();
+        }
+
+        let feed_a = view.register_feed(owner.clone());
+        let _feed_b = view.register_feed(owner.clone());
+        let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90".to_owned();
+        let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91".to_owned();
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen0, ..
+        } = view
+            .terminal_request_at(&store, &owner, OwnerViewRequest::Status {}, t0)
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen0,
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0,
+        )
+        .unwrap();
+
+        // Tab A closes while Tab B stays open, then one of two watchers leaves inside the window.
+        view.unregister_feed(&owner, t0);
+        std::mem::forget(feed_a);
+        view.viewer_request_at(
+            &store,
+            &owner,
+            "helper",
+            "helper",
+            json!({"operation": "leave"}),
+            t0 + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(
+            view.next_reconfirm_deadline(),
+            Some(t0 + Duration::from_secs(5))
+        );
+
+        // The closed Tab A still expires on schedule and Tab B takes over for the remaining agent.
+        assert!(view.expire_reconfirm_if_due(t0 + Duration::from_secs(5)));
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen_released,
+            tab_id,
+            watchers,
+            ..
+        } = view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Status {},
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        assert_eq!(tab_id, None);
+        assert_eq!(watchers.len(), 1);
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_released,
+                tab_id: tab_b,
+                rows: OwnerViewRows {
+                    navigator: vec!["Room B".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0 + Duration::from_secs(5),
+        )
+        .unwrap();
+        let read = view
+            .viewer_request_at(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"}),
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(read.payload["rows"]["navigator"][0], "Room B");
     }
 }
