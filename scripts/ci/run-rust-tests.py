@@ -63,7 +63,31 @@ def with_watchdog(command, seconds):
         return 124
 
 
-def kernel_lib_shard(shard, count, seconds, record_inventory=False):
+DEFAULT_KERNEL_BATCH_SIZE = 250
+
+
+def host_memory_summary():
+    """Return compact Linux MemAvailable/SwapFree headroom for batch logs, or None."""
+    try:
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("MemAvailable:", "SwapFree:"):
+                info[parts[0][:-1]] = int(parts[1]) // 1024
+        if info:
+            return ", ".join(f"{k}={v} MiB" for k, v in sorted(info.items()))
+    except OSError:
+        return None
+    return None
+
+
+def chunk_names(names, batch_size):
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    return [names[offset:offset + batch_size] for offset in range(0, len(names), batch_size)]
+
+
+def kernel_lib_shard(shard, count, seconds, record_inventory=False, batch_size=DEFAULT_KERNEL_BATCH_SIZE):
     # node_v2 kernel library tests execute the sibling worker binary from target/debug.
     subprocess.run(["cargo", "build", "--locked", "-p", "chariox-app-node-worker"], check=True)
     command = [*KERNEL, "--lib"]
@@ -73,13 +97,31 @@ def kernel_lib_shard(shard, count, seconds, record_inventory=False):
     if len(set(tests)) != len(tests) or len(tests) < count:
         raise ValueError("Kernel library test listing is incomplete or has duplicate names")
     names = tests[shard::count]
+    batches = chunk_names(names, batch_size)
     if record_inventory:
         print("KERNEL_LIB_INVENTORY " + json.dumps({
             "source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-            "shard": shard, "shards": count, "tests": tests, "selected": names,
+            "shard": shard, "shards": count, "batch_size": batch_size, "tests": tests, "selected": names,
         }), flush=True)
-    print(f"Kernel library shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests", flush=True)
-    return with_watchdog([*command, "--", "--exact", *names], seconds)
+    print(
+        f"Kernel library shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests "
+        f"in {len(batches)} process batches (batch_size={batch_size})",
+        flush=True,
+    )
+    # Run each shard in bounded subprocesses so the OS reclaims glibc malloc arenas
+    # (the libtest counting allocator forwards to std::alloc::System), 16 MiB thread
+    # stacks, Wasmtime arenas, and SQLite caches between batches instead of growing
+    # RSS monotonically across ~4,900 tests inside one 45-minute process.
+    exit_code = 0
+    for index, batch in enumerate(batches, start=1):
+        print(f"Kernel library shard {shard + 1}/{count} batch {index}/{len(batches)} ({len(batch)} tests)", flush=True)
+        status = with_watchdog([*command, "--", "--exact", *batch], seconds)
+        if status and exit_code == 0:
+            exit_code = status
+        memory = host_memory_summary()
+        if memory:
+            print(f"Kernel library shard {shard + 1}/{count} batch {index}/{len(batches)} done (status={status}, {memory})", flush=True)
+    return exit_code
 
 
 def protocol_snapshots():
@@ -146,15 +188,16 @@ def main():
     parser.add_argument("suite", choices=["kernel", "workspace", "protocol"])
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_KERNEL_BATCH_SIZE)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--record-inventory", action="store_true")
     parser.add_argument("--workspace-command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not 0 <= args.shard < args.shards or args.timeout < 1:
-        parser.error("require 0 <= shard < shards and a positive timeout")
+    if not 0 <= args.shard < args.shards or args.timeout < 1 or args.batch_size < 1:
+        parser.error("require 0 <= shard < shards and positive timeout and batch-size")
     os.environ.update(RUST_TEST_THREADS="1", CARGO_TERM_COLOR="never")
     if args.suite == "kernel":
-        return kernel_lib_shard(args.shard, args.shards, args.timeout, args.record_inventory)
+        return kernel_lib_shard(args.shard, args.shards, args.timeout, args.record_inventory, args.batch_size)
     if args.suite == "protocol":
         return protocol_snapshots()
     if not args.workspace_command:

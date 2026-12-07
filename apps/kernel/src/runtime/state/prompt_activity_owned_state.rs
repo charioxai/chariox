@@ -19,7 +19,7 @@ fn ceiling_delay_ms(delay: std::time::Duration) -> u64 {
     // `Instant::elapsed() >= delay`.
     let ceil_ms = delay
         .as_millis()
-        .saturating_add(u128::from(delay.subsec_nanos() % 1_000_000 != 0))
+        .saturating_add(u128::from(!delay.subsec_nanos().is_multiple_of(1_000_000)))
         .saturating_add(1);
     ceil_ms.min(u128::from(u64::MAX)) as u64
 }
