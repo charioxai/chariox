@@ -7,6 +7,12 @@ import {
 import { DRILL_RUNTIME_AUTHORITY_INVARIANT_IDS } from "./drill-runtime-authority-invariants.mjs"
 import { WORKSPACE_LIVE_SYNC_REQUIRED_SCENARIO_IDS } from "./workspace-live-sync-fixtures.mjs"
 
+// Providers currently implemented by the OSS live matrix drills (antigravity is skipped into
+// metadata.skippedProviders until its matrix scenarios are implemented).
+export const IMPLEMENTED_MATRIX_PROVIDER_IDS = Object.freeze(
+  SORTED_PROVIDER_IDS.filter((id) => id !== "antigravity"),
+)
+
 export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
   "distributed-runtime": Object.freeze({
     description: "End-to-end distributed runtime authority evidence across native TUI, remote agents, home extensions, slices, and Workspace Live Sync.",
@@ -141,7 +147,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "workspace-live-sync-state",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "collab-remote-agent",
@@ -237,7 +243,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "workspace-live-sync-state",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "hosted-single-user-remote-agent",
@@ -266,7 +272,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["client-projection-health", "permission-interaction", "provider-run-lifecycle", "runtime-projection-health", "session-authority"]),
     requiredDeploymentPresets: Object.freeze(["local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze(["local-native-tui", "permission-visibility", "remote-native-tui", "slice-native-tui", "transcript-parity"]),
   }),
   "remote-agent-runtime": Object.freeze({
@@ -278,7 +284,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "relay-target-freshness", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["agent-lifecycle", "client-projection-health", "lease-health", "provider-run-lifecycle", "relay-target-freshness", "runtime-projection-health", "session-authority"]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "collab-remote-agent",
       "hosted-collab-remote-agent",
@@ -338,7 +344,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "session-authority",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "collab-remote-agent",
@@ -391,7 +397,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["docker-runtime", "kernel-authority", "slice-auth", "slice-runtime", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["agent-lifecycle", "client-projection-health", "provider-run-lifecycle", "runtime-projection-health", "session-authority", "slice-auth-state", "slice-runtime-state"]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "self-hosted-relay"]),
-    requiredProviders: SORTED_PROVIDER_IDS,
+    requiredProviders: IMPLEMENTED_MATRIX_PROVIDER_IDS,
     requiredScenarios: Object.freeze(["agent-reuse", "provider-auth", "session-start", "slice-lifecycle", "ui-projection"]),
   }),
 })

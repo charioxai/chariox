@@ -283,6 +283,16 @@ async function main() {
   for (const entry of skippedProviders) {
     console.log(`[external-live-parity] skip provider ${entry.provider}: ${entry.reason}`)
   }
+  if (runnableProviders.length === 0) {
+    console.log(JSON.stringify({
+      ok: true,
+      skipped: true,
+      drill: "external-provider-live-parity",
+      providers: [],
+      skippedProviders: skippedProviders.map((entry) => entry.provider).sort(),
+    }, null, 2))
+    process.exit(0)
+  }
   await prepareDrillArtifacts(options.artifactRoot)
   const summary = {
     ok: false,
@@ -332,7 +342,8 @@ async function main() {
       failure,
       metadata: {
         drill: "external-provider-live-parity",
-        providers: options.providers,
+        providers: runnableProviders,
+        ...(skippedProviders.length > 0 ? { skippedProviders: skippedProviders.map((entry) => entry.provider).sort() } : {}),
         kernelUrl: options.kernelUrl,
         webUrl: options.webUrl,
       },

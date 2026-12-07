@@ -1,4 +1,4 @@
-import { SORTED_PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../lib/drill-validation-gate-preset-data.mjs"
 import {
   assert,
   DISTRIBUTED_RUNTIME_ARTIFACT_SIGNALS,
@@ -165,7 +165,7 @@ test("distributed runtime gate passes with complete OSS and Cloud matrix evidenc
     assert.equal(report.checks.matrices.aggregate.matrixNames["cloud-slice-runtime-matrix"], 1)
     assert.deepEqual(
       report.checks.matrices.aggregate.reports.find((entry) => entry.matrix === "cloud-slice-runtime-matrix").providers,
-      [...SORTED_PROVIDER_IDS],
+      [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
     )
     assert.equal(report.checks.matrices.aggregate.deploymentPresets["hosted-cloud"], 4)
     assert.equal(artifactIndex.metadata.drill, "distributed-runtime-gate")
