@@ -300,12 +300,13 @@ async fn ensure_agent_account_on_worker_reuses_explicit_worker_copy_without_dupl
     app.lock()
         .await
         .agents_mut()
-        .update_agent_profile(
+        .set_agent_runtime_profile_with_account_profile(
             &agent_id,
-            Some("claude".to_string()),
-            Some(home_profile_id.clone()),
+            "claude",
             Some("claude-sonnet-4-6".to_string()),
             None,
+            Some(home_profile_id.clone()),
+            crate::agent::ProviderResumeState::default(),
         )
         .expect("local agent profile should switch to claude");
 
