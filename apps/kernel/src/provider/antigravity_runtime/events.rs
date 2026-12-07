@@ -764,6 +764,10 @@ fn emit_tool_update(
     });
     if background {
         payload["background"] = Value::Bool(true);
+        // Antigravity ACP never sends a subsequent tool_call_update with `finished_at_ms` when
+        // background subagents/commands/timers end; mark it ephemeral so resuming turn progress
+        // clears it instead of masking later stalls for the rest of the turn.
+        payload["ephemeral_background"] = Value::Bool(true);
         payload["finished_at_ms"] = if succeeded
             || matches!(
                 normalized_status.as_str(),
@@ -772,7 +776,9 @@ fn emit_tool_update(
                     | "started"
                     | "running"
                     | "in_progress"
+                    | "in-progress"
                     | "inprogress"
+                    | "executing"
                     | "waiting"
             ) {
             Value::Null

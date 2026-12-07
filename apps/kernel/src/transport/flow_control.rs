@@ -3,18 +3,6 @@ use std::time::{Duration, Instant};
 use crate::app::{ActivePromptState, ActiveTurnPhase, ActiveTurnState, DaemonApp};
 
 pub(crate) fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
-    app.prompt_activity.write().insert(
-        provider_run_id.to_string(),
-        ActivePromptState {
-            last_output_at: None,
-            saw_response_content: false,
-            completion_recorded: false,
-            settlement_requested: false,
-            active_tools: Default::default(),
-            active_tool_started_at_ms: Default::default(),
-            active_background_tools: Default::default(),
-        },
-    );
     let active_turn = app
         .providers()
         .get_run(provider_run_id)
@@ -34,6 +22,52 @@ pub(crate) fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
                     .with_phase(ActiveTurnPhase::AwaitingFirstOutput),
             )
         });
+    let incoming_prompt_id = active_turn.as_ref().map(|turn| turn.prompt_id.as_str());
+    let same_active_turn = active_turn.as_ref().is_some_and(|incoming| {
+        app.active_turns
+            .get(provider_run_id)
+            .is_some_and(|existing| {
+                existing.session_id == incoming.session_id
+                    && existing.agent_id == incoming.agent_id
+                    && existing.prompt_id == incoming.prompt_id
+            })
+    });
+    {
+        let mut prompt_activity = app.prompt_activity.write();
+        let same_turn = same_active_turn
+            || incoming_prompt_id.is_some()
+                && prompt_activity
+                    .get(provider_run_id)
+                    .and_then(|existing| existing.prompt_id.as_deref())
+                    == incoming_prompt_id;
+        let (active_tools, active_tool_started_at_ms, active_background_tools) = if same_turn {
+            prompt_activity
+                .get(provider_run_id)
+                .map(|existing| {
+                    (
+                        existing.active_tools.clone(),
+                        existing.active_tool_started_at_ms.clone(),
+                        existing.active_background_tools.clone(),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        prompt_activity.insert(
+            provider_run_id.to_string(),
+            ActivePromptState {
+                prompt_id: incoming_prompt_id.map(str::to_owned),
+                last_output_at: None,
+                saw_response_content: false,
+                completion_recorded: false,
+                settlement_requested: false,
+                active_tools,
+                active_tool_started_at_ms,
+                active_background_tools,
+            },
+        );
+    }
     if let Some(turn) = active_turn {
         app.active_turns.start(turn);
         app.active_turns.mark_awaiting_first_output(provider_run_id);
@@ -67,6 +101,7 @@ pub(crate) fn note_prompt_settlement_requested(app: &mut DaemonApp, provider_run
             state.request_settlement();
         })
         .or_insert(ActivePromptState {
+            prompt_id: None,
             last_output_at: Some(Instant::now()),
             saw_response_content: true,
             completion_recorded: false,
@@ -90,6 +125,7 @@ pub(crate) fn note_projected_prompt_tool_output(
         .write()
         .entry(projected_provider_run_id.to_string())
         .or_insert_with(|| ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,
@@ -114,24 +150,27 @@ pub(crate) fn note_prompt_tool_output(
             return;
         }
     }
-    let has_active_turn = app.active_turns.get(provider_run_id).is_some()
-        || app
-            .providers()
-            .get_run(provider_run_id)
-            .ok()
-            .and_then(|run| {
-                let agent_id = run.agent_instance_id()?;
-                app.prompt_owner_active_prompt_for_agent(run.session_id(), agent_id)
-                    .ok()
-                    .flatten()
-            })
-            .is_some();
-    if has_active_turn {
-        app.prompt_activity
-            .write()
+    let active_prompt_id = app
+        .active_turns
+        .get(provider_run_id)
+        .map(|turn| turn.prompt_id)
+        .or_else(|| {
+            let run = app.providers().get_run(provider_run_id).ok()?;
+            let agent_id = run.agent_instance_id()?;
+            app.prompt_owner_active_prompt_for_agent(run.session_id(), agent_id)
+                .ok()
+                .flatten()
+                .map(|prompt| prompt.id().to_owned())
+        });
+    if let Some(prompt_id) = active_prompt_id {
+        let mut prompt_activity = app.prompt_activity.write();
+        let entry = prompt_activity
             .entry(provider_run_id.to_string())
-            .or_default()
-            .observe_provider_tool(merge_key, bytes);
+            .or_default();
+        if entry.prompt_id.is_none() {
+            entry.prompt_id = Some(prompt_id);
+        }
+        entry.observe_provider_tool(merge_key, bytes);
     }
 }
 
@@ -139,6 +178,7 @@ pub(crate) fn note_prompt_output(app: &mut DaemonApp, provider_run_id: &str) {
     let _ = app.providers().record_run_output(provider_run_id);
     if let Some(state) = app.prompt_activity.write().get_mut(provider_run_id) {
         state.last_output_at = Some(Instant::now());
+        state.clear_ephemeral_background_tools();
     }
     app.active_turns.mark_streaming(provider_run_id);
 }
@@ -148,6 +188,7 @@ pub(crate) fn note_prompt_response_content(app: &mut DaemonApp, provider_run_id:
     let first_response_content = {
         let mut prompt_activity = app.prompt_activity.write();
         if let Some(state) = prompt_activity.get_mut(provider_run_id) {
+            state.clear_ephemeral_background_tools();
             let first_response_content = !state.saw_response_content;
             state.last_output_at = Some(Instant::now());
             state.saw_response_content = true;

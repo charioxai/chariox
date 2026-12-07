@@ -863,6 +863,7 @@ mod tests {
         .with_trace_id("trace-1");
         turn.started_at_ms = 2_000;
         let activity = ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: true,
             completion_recorded: true,

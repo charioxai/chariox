@@ -59,6 +59,7 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     activity.write().insert(
         heavy_run.id().into(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,

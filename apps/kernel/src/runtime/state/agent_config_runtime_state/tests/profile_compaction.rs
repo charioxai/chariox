@@ -693,6 +693,7 @@ async fn a_leased_turn_finishes_on_its_account_when_the_worker_holds_no_credenti
         .write()
         .entry(run.id().to_string())
         .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,

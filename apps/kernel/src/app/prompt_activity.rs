@@ -5,8 +5,18 @@ use std::time::Instant;
 use crate::runtime::workspace_coordinator::{WorkspaceClaimGuard, WorkspaceOperationClaimSnapshot};
 use crate::session::{PromptOrigin, PromptQueueItem};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundToolActivity {
+    pub(crate) name: String,
+    pub(crate) started_at_ms: u64,
+    /// True for providers (Antigravity ACP) that emit no later completion update for background
+    /// launches; cleared as soon as the provider resumes turn progress.
+    pub(crate) ephemeral: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActivePromptState {
+    pub(crate) prompt_id: Option<String>,
     pub(crate) last_output_at: Option<Instant>,
     pub(crate) saw_response_content: bool,
     pub(crate) completion_recorded: bool,
@@ -18,10 +28,14 @@ pub(crate) struct ActivePromptState {
     pub(crate) active_tool_started_at_ms: BTreeMap<String, u64>,
     /// Background tools/subagents launched inside this open turn (`background: true, finished_at_ms: null`)
     /// until their end arrives or the turn settles.
-    pub(crate) active_background_tools: BTreeMap<String, (String, u64)>,
+    pub(crate) active_background_tools: BTreeMap<String, BackgroundToolActivity>,
 }
 
 impl ActivePromptState {
+    pub(crate) fn clear_ephemeral_background_tools(&mut self) {
+        self.active_background_tools
+            .retain(|_, tool| !tool.ephemeral);
+    }
     pub(crate) fn request_settlement(&mut self) {
         if self.settlement_requested {
             return;
@@ -51,6 +65,9 @@ impl ActivePromptState {
         };
         match provider_tool_phase(&status) {
             Some(ProviderToolPhase::Open) => {
+                // Any new foreground tool step means the provider resumed turn progress, so
+                // synthetic ephemeral background entries from earlier steps no longer hold open.
+                self.clear_ephemeral_background_tools();
                 self.active_tool_started_at_ms
                     .entry(id.to_string())
                     .or_insert_with(crate::session::unix_epoch_ms);
@@ -83,14 +100,21 @@ impl ActivePromptState {
                     .get("started_at_ms")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or_else(crate::session::unix_epoch_ms);
+                let ephemeral =
+                    record.get("ephemeral_background") == Some(&serde_json::Value::Bool(true));
                 self.active_background_tools
                     .entry(id.to_string())
-                    .and_modify(|(existing_name, _)| {
-                        if existing_name == "a tool" && name != "a tool" {
-                            *existing_name = name.clone();
+                    .and_modify(|existing| {
+                        if existing.name == "a tool" && name != "a tool" {
+                            existing.name = name.clone();
                         }
+                        existing.ephemeral = ephemeral;
                     })
-                    .or_insert((name, started_at_ms));
+                    .or_insert(BackgroundToolActivity {
+                        name,
+                        started_at_ms,
+                        ephemeral,
+                    });
             } else {
                 self.active_background_tools.remove(id);
             }
@@ -143,8 +167,8 @@ impl ActivePromptState {
         }
         self.active_background_tools
             .iter()
-            .min_by_key(|(id, (_, started))| (*started, (*id).clone()))
-            .map(|(_, (name, started_at_ms))| (name.clone(), *started_at_ms))
+            .min_by_key(|(id, tool)| (tool.started_at_ms, (*id).clone()))
+            .map(|(_, tool)| (tool.name.clone(), tool.started_at_ms))
     }
 
     #[cfg(test)]
@@ -716,6 +740,7 @@ mod tests {
     #[test]
     fn repeated_settlement_requests_preserve_the_quiet_window() {
         let mut activity = ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: true,
@@ -740,6 +765,7 @@ mod tests {
     #[test]
     fn provider_tool_activity_tracks_running_calls_until_their_terminal_update() {
         let mut activity = ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: true,
             completion_recorded: false,
@@ -1132,5 +1158,74 @@ mod tests {
 
         assert_eq!(turn.prompt_id, "prompt-1");
         assert!(store.snapshot().contains_key("run-1"));
+    }
+
+    #[test]
+    fn ephemeral_background_tools_clear_on_progress_while_explicit_background_stays_open() {
+        let mut activity = ActivePromptState::default();
+        // Antigravity ACP background launch: ephemeral_background=true, finished_at_ms=null.
+        let agy_bg = serde_json::to_vec(&serde_json::json!({
+            "id": "call-agy-1",
+            "tool": "invoke_subagent",
+            "status": "completed",
+            "background": true,
+            "ephemeral_background": true,
+            "started_at_ms": 1_000,
+            "finished_at_ms": null,
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("antigravity-tool:call-agy-1"), &agy_bg);
+        assert_eq!(
+            activity.running_tool(),
+            Some(("invoke_subagent".to_string(), 1_000)),
+            "ephemeral background tool suppresses stall while provider waits silently"
+        );
+
+        // Resuming turn progress clears ephemeral Antigravity background tools.
+        activity.clear_ephemeral_background_tools();
+        assert_eq!(
+            activity.running_tool(),
+            None,
+            "resuming turn progress must clear ephemeral background tools so later stalls are detected"
+        );
+
+        // Re-add an ephemeral background tool plus a Claude-style explicit background tool
+        // (ephemeral_background absent) that will report a real finished_at_ms on completion.
+        activity.observe_provider_tool(Some("antigravity-tool:call-agy-1"), &agy_bg);
+        let claude_bg = serde_json::to_vec(&serde_json::json!({
+            "id": "call-claude-1",
+            "tool": "Bash",
+            "status": "completed",
+            "background": true,
+            "started_at_ms": 2_000,
+            "finished_at_ms": null,
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("claude-tool:call-claude-1"), &claude_bg);
+
+        // Opening a new foreground tool clears only the ephemeral entry.
+        let fg_open = serde_json::to_vec(&serde_json::json!({
+            "id": "call-fg-1",
+            "tool": "read_file",
+            "status": "in-progress",
+            "started_at_ms": 3_000,
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-fg-1"), &fg_open);
+        assert!(!activity.active_background_tools.contains_key("call-agy-1"));
+        assert!(activity
+            .active_background_tools
+            .contains_key("call-claude-1"));
+
+        // Completing the foreground tool falls back to the still-open Claude background task.
+        let fg_done = serde_json::to_vec(&serde_json::json!({
+            "id": "call-fg-1",
+            "tool": "read_file",
+            "status": "completed",
+            "started_at_ms": 3_000,
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-fg-1"), &fg_done);
+        assert_eq!(activity.running_tool(), Some(("Bash".to_string(), 2_000)));
     }
 }

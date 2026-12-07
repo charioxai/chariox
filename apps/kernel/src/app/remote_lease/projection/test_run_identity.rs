@@ -141,6 +141,7 @@ fn assert_home_run_identity(native: bool) {
         app.prompt_activity.write().insert(
             projected_id.clone(),
             ActivePromptState {
+                prompt_id: None,
                 last_output_at: None,
                 saw_response_content: false,
                 completion_recorded: false,

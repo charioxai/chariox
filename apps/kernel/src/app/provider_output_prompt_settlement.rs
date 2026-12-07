@@ -364,6 +364,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 state.request_settlement();
             })
             .or_insert(ActivePromptState {
+                prompt_id: None,
                 last_output_at: Some(Instant::now()),
                 saw_response_content: true,
                 completion_recorded: false,

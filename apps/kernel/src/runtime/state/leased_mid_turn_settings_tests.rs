@@ -112,6 +112,7 @@ async fn running_leased_turn() -> RunningLeasedTurn {
         .write()
         .entry(run_id.clone())
         .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,

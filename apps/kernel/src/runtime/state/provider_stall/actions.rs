@@ -127,6 +127,7 @@ impl KernelRuntimeState {
             if crate::runtime::process_resources::running_command_for_key(
                 run_id,
                 turn_started_at_ms,
+                crate::session::unix_epoch_ms(),
             )
             .is_some()
             {

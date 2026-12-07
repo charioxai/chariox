@@ -160,6 +160,7 @@ fn shutdown_cleanup_preserves_sessions_and_clears_runtime_state() {
     app.prompt_activity_store().write().insert(
         run.id().to_string(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,

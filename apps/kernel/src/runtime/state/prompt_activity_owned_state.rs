@@ -1026,7 +1026,10 @@ impl KernelRuntimeOwnedState {
             });
         // Preserve already-observed tools if note_prompt_started runs after the provider
         // already began emitting tool updates for this exact same prompt (e.g. PTY/native hook ack).
-        let same_turn = active_turn.as_ref().is_some_and(|incoming| {
+        let incoming_prompt_id = active_turn
+            .as_ref()
+            .map(|incoming| incoming.prompt_id.as_str());
+        let same_active_turn = active_turn.as_ref().is_some_and(|incoming| {
             self.active_turns
                 .get(provider_run_id)
                 .is_some_and(|existing| {
@@ -1037,6 +1040,12 @@ impl KernelRuntimeOwnedState {
         });
         {
             let mut prompt_activity = self.prompt_activity.write();
+            let same_turn = same_active_turn
+                || incoming_prompt_id.is_some()
+                    && prompt_activity
+                        .get(provider_run_id)
+                        .and_then(|existing| existing.prompt_id.as_deref())
+                        == incoming_prompt_id;
             let preserved = if same_turn {
                 prompt_activity.get(provider_run_id).map(|existing| {
                     (
@@ -1053,6 +1062,7 @@ impl KernelRuntimeOwnedState {
             prompt_activity.insert(
                 provider_run_id.to_string(),
                 crate::app::ActivePromptState {
+                    prompt_id: incoming_prompt_id.map(str::to_owned),
                     last_output_at: None,
                     saw_response_content: false,
                     completion_recorded: false,
@@ -1087,6 +1097,7 @@ impl KernelRuntimeOwnedState {
         let _ = self.provider_store.record_run_output(provider_run_id);
         let tracked = if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
             state.last_output_at = Some(Instant::now());
+            state.clear_ephemeral_background_tools();
             true
         } else {
             false
@@ -1100,6 +1111,7 @@ impl KernelRuntimeOwnedState {
         let _ = self.provider_store.record_run_output(provider_run_id);
         let tracked = if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
             state.last_output_at = Some(Instant::now());
+            state.clear_ephemeral_background_tools();
             true
         } else {
             false
@@ -1118,6 +1130,7 @@ impl KernelRuntimeOwnedState {
                 let first_response_content = !state.saw_response_content;
                 state.last_output_at = Some(Instant::now());
                 state.saw_response_content = true;
+                state.clear_ephemeral_background_tools();
                 first_response_content
             } else {
                 false
@@ -1144,27 +1157,37 @@ impl KernelRuntimeOwnedState {
         merge_key: Option<&str>,
         bytes: &[u8],
     ) {
-        let mut prompt_activity = self.prompt_activity.write();
-        if let Some(state) = prompt_activity.get_mut(provider_run_id) {
-            state.observe_provider_tool(merge_key, bytes);
-            return;
+        {
+            let mut prompt_activity = self.prompt_activity.write();
+            if let Some(state) = prompt_activity.get_mut(provider_run_id) {
+                state.observe_provider_tool(merge_key, bytes);
+                return;
+            }
         }
-        // After a hot reload or before a native-bridge hook ack, an active turn may emit
-        // tool updates before `note_prompt_started` populates `prompt_activity`.
-        let has_active_turn = self.active_turns.get(provider_run_id).is_some()
-            || self
-                .provider_store
-                .get_run(provider_run_id)
-                .ok()
-                .is_some_and(|run| {
-                    self.provider_run_has_active_prompt(run.session_id(), &run)
-                        .unwrap_or(false)
-                });
-        if has_active_turn {
-            prompt_activity
+        // After a hot reload or before a native-bridge/PTY hook ack, an active turn may emit
+        // tool updates before `note_prompt_started` populates `prompt_activity`. Release the
+        // `prompt_activity` write guard before touching `provider_store` / `session_store`.
+        let active_prompt_id = self
+            .active_turns
+            .get(provider_run_id)
+            .map(|turn| turn.prompt_id)
+            .or_else(|| {
+                let run = self.provider_store.get_run(provider_run_id).ok()?;
+                let agent_id = run.agent_instance_id()?;
+                let session = self.session_store.get_session(run.session_id()).ok()?;
+                self.prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+                    .map(|prompt| prompt.id().to_owned())
+            });
+        if let Some(prompt_id) = active_prompt_id {
+            let mut prompt_activity = self.prompt_activity.write();
+            let entry = prompt_activity
                 .entry(provider_run_id.to_string())
-                .or_default()
-                .observe_provider_tool(merge_key, bytes);
+                .or_default();
+            if entry.prompt_id.is_none() {
+                entry.prompt_id = Some(prompt_id);
+            }
+            entry.observe_provider_tool(merge_key, bytes);
         }
     }
 
@@ -1181,6 +1204,7 @@ impl KernelRuntimeOwnedState {
                 state.request_settlement();
             })
             .or_insert(crate::app::ActivePromptState {
+                prompt_id: None,
                 last_output_at: Some(Instant::now()),
                 saw_response_content: true,
                 completion_recorded: true,
@@ -1201,6 +1225,7 @@ impl KernelRuntimeOwnedState {
                 state.request_settlement();
             })
             .or_insert(crate::app::ActivePromptState {
+                prompt_id: None,
                 last_output_at: Some(Instant::now()),
                 saw_response_content: true,
                 completion_recorded: false,
