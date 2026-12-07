@@ -212,6 +212,31 @@ for(const stage of ['resolve','resolve-tab-retired','layout','layout-error','cur
  }finally{if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY=previous;}
 });
 
+// Row 533 (live drill r17): the tab closes while its whole-page video starts. The source opened, then the binding retired;
+// releasing the renderer wake on the closed page session fails in Chrome ("Session with given id not found"). That is a
+// navigation race: the cleanup failure must not replace the stale-reference refusal. A live binding keeps its own error.
+for(const retire of ['window','tab','none'])test(`Row 533: renderer release failing after the binding retired (${retire}) still refuses as a stale reference`,async()=>{
+ const {subscribeVisiblePage}=await import('./kernel-browser-page-display.mjs');
+ let current=true,released=0;
+ const tab={tab_id:'t',target_id:'target',document_id:'d'},tabs=new Map([['t',tab]]);
+ const window={...binding(),window_generation:2,browser_generation:1,pid:42,isCurrent:()=>current,isPageCurrent:async()=>current};
+ const cdpGone=()=>Object.assign(Error('Emulation.setFocusEmulationEnabled: Session with given id not found.'),{code:'browser_cdp_command_failed'});
+ const host={generation:1,protection:{unknown:false},tabs,displays:new Map(),displayTarget:async()=>tab,
+  chromium:{display:{},scale:1,browserPid:42},chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
+  browser:{inputCapture:{hold:async()=>async()=>{released++;if(retire!=='none')throw cdpGone();}},resolvePageTarget:async()=>({connection:{send:async()=>({cssLayoutViewport:{clientWidth:1280,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}})},sessionId:'s'})},
+  timing:Object.assign(()=>{},{event:()=>{}}),armDisplayExpiry:()=>{}};
+ class Closing {constructor(options){this.options=options;this.region=visiblePageGeometry(options.window,options.viewport);}
+  async start(){if(retire==='window')current=false;if(retire==='tab')tabs.delete('t');if(retire==='none')throw Object.assign(Error('capture_failed'),{code:'capture_failed'});return this;}
+  async close(){}}
+ const command={op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:8_000_000,device_scale_factor:1};
+ const error=await subscribeVisiblePage(host,command,'terminal:a',undefined,{Capture:Closing}).then(()=>null,e=>e);
+ assert(error,'a failed start must reject');
+ if(retire==='none')assert.equal(error.code,'capture_failed','a live binding keeps the capture error');
+ else assert.equal(error.code,'user_domain_stale_reference',`retired binding (${retire}) must refuse as a stale reference, got ${error.code} ${error.message}`);
+ assert.equal(released,1,'the renderer wake is still released');
+ assert.equal(host.displays.size,0);
+});
+
 test('Row 533: cold-binding current() failure sets closed so pending layout retry stops',async()=>{
  const {subscribeVisiblePage}=await import('./kernel-browser-page-display.mjs');
  const tab={tab_id:'t',target_id:'target',document_id:'d'};

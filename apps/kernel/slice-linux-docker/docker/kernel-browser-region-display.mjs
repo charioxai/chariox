@@ -106,10 +106,13 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
   host.armDisplayExpiry(stream);return result;
  }catch(error){
   // Startup may fail after its admitted display retires; check before cleanup closes the lease.
-  let current;
+  // Row 533: a retired binding refuses even when its cleanup fails (a closed tab's page session is gone, so releasing
+  // its renderer wake fails too); a live binding keeps the cleanup failure, then the startup error.
+  let current,cleanupError=null;
   try{current=await bindingCurrent(window,lease);}
-  finally{if(stream)await stream.close();else if(opened){try{await opened.source.close();}finally{try{await opened.releaseRender?.();}finally{await lease.close();}}}else await lease.close();}
+  finally{try{if(stream)await stream.close();else if(opened){try{await opened.source.close();}finally{try{await opened.releaseRender?.();}finally{await lease.close();}}}else await lease.close();}catch(cleanup){cleanupError=cleanup;}}
   if(!current)refuse();
+  if(cleanupError)throw cleanupError;
   throw error;
  }
 }
