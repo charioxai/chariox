@@ -471,9 +471,13 @@ export class KernelBrowserHost {
     } catch (error) { await this.stopNow({ recovering: true, preserveDesktop }); throw error; }
   }
   // MP-08/MP-10/MP-11: native binding changes stay on the host mutation lane.
-  async rebindWindows() {
+  async rebindWindows({ rethrow = false } = {}) {
     if (!this.chromium.display) return;
-    try { await this.chromeWindows.resolve(); } catch { this.chromeWindows.retire('window_changed'); }
+    try { await this.chromeWindows.resolve(); }
+    catch (error) {
+      this.chromeWindows.retire('window_changed');
+      if (rethrow) throw error;
+    }
   }
   async syncTabGroups(groups,{restore=false}={}) {
     this.savedGroups = groups.slice(0, TAB_LIMIT).filter(group => typeof group?.tab_id === 'string' && typeof group.label === 'string' && group.label)

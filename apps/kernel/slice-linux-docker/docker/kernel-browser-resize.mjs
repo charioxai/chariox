@@ -97,7 +97,7 @@ export async function resizeBrowserPage(host,tab,command,signal){
   for(let attempt=0;attempt<=WINDOW_LEASE_RETRY_DELAYS_MS.length;attempt++){
    current();
    try{
-    await host.rebindWindows();current();
+    await host.rebindWindows({rethrow:true});current();
     if(!checkBound||host.chromeWindows.bound?.tabbed?.isCurrent?.())return;
     if(attempt<WINDOW_LEASE_RETRY_DELAYS_MS.length)await waitRetry(WINDOW_LEASE_RETRY_DELAYS_MS[attempt],signal);
    }catch(error){
@@ -105,9 +105,9 @@ export async function resizeBrowserPage(host,tab,command,signal){
     if(!isWindowLeaseError(error))throw error;
     lastError=error;
     if(attempt<WINDOW_LEASE_RETRY_DELAYS_MS.length)await waitRetry(WINDOW_LEASE_RETRY_DELAYS_MS[attempt],signal);
-    else throw new ResizeRefusal('window_lease_retired',lastError);
    }
   }
+  throw new ResizeRefusal('window_lease_retired',lastError);
  };
  const hasActiveDisplay=[...(host.displays?.values()??[])].some(stream=>!stream.parked);
  if(hasActiveDisplay){await rebindAfterResize();current();}

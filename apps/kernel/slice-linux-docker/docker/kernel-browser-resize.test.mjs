@@ -235,6 +235,102 @@ test('row 634: persistent lease retirement in rebindWindows reports a plain refu
  assert.equal(host.resizeSettled,undefined);
 });
 
+for(const failure of [
+ ['inventory_lease',()=>Error('MP-11: native window inventory lease')],
+ ['stale_reference',()=>new UserDomainRefusal('stale_reference')],
+])test(`row 634: persistent ${failure[0]} through real KernelBrowserHost.prototype.rebindWindows refuses instead of succeeding with bound === null`,async()=>{
+ const {host,tab,stream}=fixture();
+ let measureDone=false,rebindAttempts=0,rebindSourceCalls=0;
+ const retires=[];
+ host.chromium.display={owned:true};
+ host.chromeWindows.bound={tabbed:{isCurrent:()=>true}};
+ host.chromeWindows.retire=reason=>{retires.push(reason);host.chromeWindows.bound=null;};
+ host.chromeWindows.resolve=async()=>{
+  if(!measureDone){measureDone=true;return;}
+  rebindAttempts++;
+  throw failure[1]();
+ };
+ host.rebindWindows=KernelBrowserHost.prototype.rebindWindows;
+ stream.rebinding={settle(){}};
+ stream.rebindSource=async()=>{rebindSourceCalls++;};
+ Object.assign(host,{
+  timing:()=>{},
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async(params,{signal})=>resizeBrowserPage(host,tab,params,signal),
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:637,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert.match(reply.error.message,/native window lease retired/i);
+ assert(!reply.error.message.includes('MP-11:'),reply.error.message);
+ assert(!reply.error.message.includes('MD-2: host browser operation failed'),reply.error.message);
+ assert.equal(rebindAttempts,4,'initial rebind plus bounded retries');
+ assert.equal(host.chromeWindows.bound,null);
+ assert.equal(host.resizeSettled,undefined);
+ assert.equal(rebindSourceCalls,0,'must not rebind displays while chromeWindows.bound is null');
+ assert(retires.includes('viewport_resize'));
+ assert(retires.includes('window_changed'));
+});
+
+test('row 634: persistent bound === null after non-throwing rebindWindows exhausts retries and refuses',async()=>{
+ const {host,tab,stream}=fixture();
+ let rebinds=0,rebindSourceCalls=0;
+ host.chromeWindows.bound=null;
+ host.rebindWindows=async()=>{rebinds++;};
+ stream.rebinding={settle(){}};
+ stream.rebindSource=async()=>{rebindSourceCalls++;};
+ Object.assign(host,{
+  timing:()=>{},
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async(params,{signal})=>resizeBrowserPage(host,tab,params,signal),
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:638,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert.match(reply.error.message,/native window lease retired/i);
+ assert.equal(rebinds,4);
+ assert.equal(host.resizeSettled,undefined);
+ assert.equal(rebindSourceCalls,0);
+});
+
+test('row 634: non-lease chromeWindows.resolve error through real KernelBrowserHost.prototype.rebindWindows fails immediately without silent success',async()=>{
+ const {host,tab,stream}=fixture();
+ let measureDone=false,rebindAttempts=0,rebindSourceCalls=0;
+ const retires=[];
+ host.chromium.display={owned:true};
+ host.chromeWindows.bound={tabbed:{isCurrent:()=>true}};
+ host.chromeWindows.retire=reason=>{retires.push(reason);host.chromeWindows.bound=null;};
+ host.chromeWindows.resolve=async()=>{
+  if(!measureDone){measureDone=true;return;}
+  rebindAttempts++;
+  throw Object.assign(Error('browser CDP method Browser.getWindowForTarget timed out after 5000ms'),{code:'browser_cdp_timeout'});
+ };
+ host.rebindWindows=KernelBrowserHost.prototype.rebindWindows;
+ stream.rebinding={settle(){}};
+ stream.rebindSource=async()=>{rebindSourceCalls++;};
+ Object.assign(host,{
+  timing:()=>{},
+  wakeShown:()=>{},
+  nativeComputer:{held:new Set()},
+  protection:{unknown:false,values:[]},
+  request:async(params,{signal})=>resizeBrowserPage(host,tab,params,signal),
+ });
+ const reply=await KernelBrowserHost.prototype.handleNow.call(host,{id:639,method:'host.browser',params:command});
+ assert.equal(reply.ok,false);
+ assert.equal(reply.error.code,'kernel_browser_failed');
+ assert(!/native window lease retired/i.test(reply.error.message),reply.error.message);
+ assert.match(reply.error.message,/browser_cdp_timeout/);
+ assert.equal(rebindAttempts,1,'non-lease errors must not retry as lease retirement');
+ assert.equal(host.chromeWindows.bound,null);
+ assert.equal(host.resizeSettled,undefined);
+ assert.equal(rebindSourceCalls,0);
+ assert(retires.includes('window_changed'));
+});
+
 test('row 634: cancellation and generation retirement abort lease retries immediately',async()=>{
  {
   const {host,tab}=fixture(),abort=new AbortController();
