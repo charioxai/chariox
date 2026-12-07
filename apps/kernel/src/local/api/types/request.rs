@@ -48,6 +48,8 @@ pub enum LocalDaemonRequest {
     KernelBrowser(KernelBrowserRequest),
     Notes(NotesRequest),
     Dictation(DictationRequest),
+    Voice(VoiceRequest),
+    Call(CallRequest),
     CaptureVisibleRegion(CaptureVisibleRegionRequest),
     BeginAppPublisherEnrollment(BeginAppPublisherEnrollmentRequest),
     GetAppPublisherEnrollment(AppPublisherEnrollmentRequest),

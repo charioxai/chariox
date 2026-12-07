@@ -101,6 +101,7 @@ mod tab_display;
 mod user_app_views;
 mod user_domain_access;
 mod viewer_density;
+mod voice;
 mod web_bot_auth;
 mod workflow_code;
 mod workflow_gate;

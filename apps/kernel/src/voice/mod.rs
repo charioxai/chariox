@@ -267,6 +267,7 @@ pub struct VoiceService {
     inner: Mutex<Inner>,
     synthesizing: tokio::sync::Semaphore,
     model_use: Arc<AtomicU64>,
+    app_bindings: Arc<crate::voice_capabilities::AppVoiceBindings>,
 }
 
 pub(crate) fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -298,6 +299,7 @@ impl VoiceService {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let app_bindings = crate::voice_capabilities::AppVoiceBindings::new(dir.clone());
         Arc::new(Self {
             dir,
             catalog,
@@ -311,6 +313,7 @@ impl VoiceService {
             }),
             synthesizing: tokio::sync::Semaphore::new(1),
             model_use: Arc::new(AtomicU64::new(0)),
+            app_bindings,
         })
     }
 
@@ -322,6 +325,17 @@ impl VoiceService {
 
     pub fn selected_service(&self) -> VoiceProvider {
         self.lock().settings.service
+    }
+
+    pub fn local_model_ready(&self, owner: &str) -> bool {
+        matches!(
+            self.status_without_vault(owner).model,
+            VoiceModelState::Ready
+        )
+    }
+
+    pub fn app_bindings(&self) -> &Arc<crate::voice_capabilities::AppVoiceBindings> {
+        &self.app_bindings
     }
 
     pub fn voice_for(&self, owner: &str, provider: VoiceProvider) -> Option<String> {

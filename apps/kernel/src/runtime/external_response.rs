@@ -193,6 +193,8 @@ response_policies! {
         KernelBrowser,
         Notes,
         Dictation,
+        Voice,
+        Call,
         VisibleRegionCaptured,
     ],
     Public => [

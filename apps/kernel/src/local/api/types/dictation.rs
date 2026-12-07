@@ -28,6 +28,12 @@ pub enum DictationCommand {
         offset: u64,
         pcm_base64: String,
     },
+    /// Transcribes a bounded partial window without consuming the upload.
+    TranscribePartial {
+        upload_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<DictationContext>,
+    },
     /// Transcribes and discards the upload.
     Transcribe {
         upload_id: String,
@@ -105,6 +111,12 @@ pub enum DictationResult {
     AudioAccepted {
         upload_id: String,
         received_bytes: u64,
+    },
+    PartialTranscript {
+        text: String,
+        stable_prefix: String,
+        language: String,
+        processed_bytes: u64,
     },
     Transcript {
         text: String,
