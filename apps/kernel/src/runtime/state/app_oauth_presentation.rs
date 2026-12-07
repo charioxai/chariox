@@ -9,13 +9,43 @@ use crate::local::{
     AppAccountAuthKind, AppAccountEndpoint, AppOAuthBindOnComplete, AppOAuthBindingStatus,
     GrantAppAccountRequest, LocalDaemonRequest, LocalDaemonResponse,
 };
-use crate::runtime::app_oauth::{OAuthFlowState, OAuthVaultFlowStore};
+use crate::runtime::app_oauth::{
+    OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState, OAuthVaultFlowStore,
+};
 use crate::session::{
     RuntimeInteraction, RuntimeInteractionBrowserRegion, RuntimeInteractionChoice,
     RuntimeInteractionChoiceStyle, RuntimeInteractionView,
 };
 use std::sync::Arc;
 use std::time::Duration;
+
+type FlowReceiver = tokio::sync::watch::Receiver<OAuthFlowSnapshot>;
+
+/// How long the sign-in page may take to show a region before the flow ends as `browser_unavailable`.
+const OAUTH_CONSENT_PAGE_WAIT: Duration = Duration::from_secs(30);
+
+async fn wait_for_oauth_flow_end(flow_rx: &mut FlowReceiver) -> OAuthFlowState {
+    loop {
+        let state = flow_rx.borrow().state;
+        if matches!(state, OAuthFlowState::Completed | OAuthFlowState::Failed)
+            || flow_rx.changed().await.is_err()
+        {
+            return flow_rx.borrow().state;
+        }
+    }
+}
+
+/// Resolves once the flow's binding was denied from outside the binding card (`cancel_flow`).
+async fn oauth_binding_cancelled(flow_rx: &mut FlowReceiver) {
+    loop {
+        if flow_rx.borrow_and_update().binding_status == Some(AppOAuthBindingStatus::Denied) {
+            return;
+        }
+        if flow_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -105,49 +135,102 @@ impl KernelRuntimeState {
         };
 
         let card_id = format!("app-oauth-consent-{}", spec.flow_id);
-        let opened_tab_id = self
+        let Some(tab_id) = self
             .open_oauth_browser_tab(&spec.owner, &spec.authorization_url)
-            .await;
-
-        let initial_region = match opened_tab_id.as_deref() {
-            Some(tab_id) => {
-                let mut found = None;
-                for attempt in 0..3 {
-                    if let Some(region) = self
-                        .rebind_oauth_browser_region(&spec.owner, &card_id, tab_id)
-                        .await
-                    {
-                        found = Some(region);
-                        break;
-                    }
-                    if matches!(
-                        flow_rx.borrow().state,
-                        OAuthFlowState::Completed | OAuthFlowState::Failed
-                    ) {
-                        break;
-                    }
-                    if attempt < 2 {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                            _ = flow_rx.changed() => {
-                                if matches!(
-                                    flow_rx.borrow().state,
-                                    OAuthFlowState::Completed | OAuthFlowState::Failed
-                                ) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                found
-            }
-            None => None,
+            .await
+        else {
+            self.fail_oauth_flow_browser(
+                &spec,
+                "The Chariox browser could not open the sign-in page",
+            );
+            return;
         };
 
+        let final_state = match self
+            .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
+            .await
+        {
+            Ok(region) => {
+                self.present_oauth_consent_card(&spec, &card_id, &tab_id, region, &mut flow_rx)
+                    .await
+            }
+            Err(state) => state,
+        };
+        self.cleanup_oauth_browser_tab(&spec.owner, &card_id, &tab_id)
+            .await;
+
+        if final_state == OAuthFlowState::Completed {
+            if let Some(bind) = spec.bind_on_complete.clone() {
+                self.run_oauth_binding_handoff(&spec, bind, &mut flow_rx)
+                    .await;
+            }
+        }
+    }
+
+    fn fail_oauth_flow_browser(&self, spec: &AppOAuthPresentationSpec, message: &str) {
+        self.app_control().oauth_flows().fail_flow(
+            &spec.owner,
+            &spec.flow_id,
+            OAuthError::new(
+                OAuthErrorCode::BrowserUnavailable,
+                Some(&spec.provider_id),
+                message,
+                true,
+            ),
+        );
+    }
+
+    /// The consent card shows the provider's page, so it waits until that page has a region to
+    /// show. A page that never shows one within `OAUTH_CONSENT_PAGE_WAIT` ends the flow instead
+    /// of leaving a card with nothing to sign in on.
+    async fn await_oauth_consent_region(
+        &self,
+        spec: &AppOAuthPresentationSpec,
+        card_id: &str,
+        tab_id: &str,
+        flow_rx: &mut FlowReceiver,
+    ) -> Result<RuntimeInteractionBrowserRegion, OAuthFlowState> {
+        let deadline = tokio::time::Instant::now() + OAUTH_CONSENT_PAGE_WAIT;
+        loop {
+            let state = flow_rx.borrow().state;
+            if matches!(state, OAuthFlowState::Completed | OAuthFlowState::Failed) {
+                return Err(state);
+            }
+            if let Some(region) = self
+                .rebind_oauth_browser_region(&spec.owner, card_id, tab_id)
+                .await
+            {
+                return Ok(region);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.fail_oauth_flow_browser(
+                    spec,
+                    "The sign-in page did not load in the Chariox browser",
+                );
+                return Err(flow_rx.borrow().state);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                changed = flow_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(flow_rx.borrow().state);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn present_oauth_consent_card(
+        &self,
+        spec: &AppOAuthPresentationSpec,
+        card_id: &str,
+        tab_id: &str,
+        region: RuntimeInteractionBrowserRegion,
+        flow_rx: &mut FlowReceiver,
+    ) -> OAuthFlowState {
         let provider_label = provider_display_name(&spec.provider_id);
-        let mut interaction = RuntimeInteraction::for_kernel_operation(
-            card_id.clone(),
+        let interaction = RuntimeInteraction::for_kernel_operation(
+            card_id.to_owned(),
             format!("app_oauth:{}", spec.flow_id),
             format!("Sign in with {provider_label}"),
             format!(
@@ -160,15 +243,11 @@ impl KernelRuntimeState {
                 Some(RuntimeInteractionChoiceStyle::Secondary),
             )],
         )
-        .with_card_type("popup_browser_region");
-
-        let mut current_region = initial_region;
-        if let Some(region) = current_region.clone() {
-            interaction = interaction.with_view(RuntimeInteractionView {
-                room_browser: None,
-                browser_region: region,
-            });
-        }
+        .with_card_type("popup_browser_region")
+        .with_view(RuntimeInteractionView {
+            room_browser: None,
+            browser_region: region.clone(),
+        });
 
         let card_rx = match self
             .create_kernel_operation_interaction(
@@ -179,55 +258,33 @@ impl KernelRuntimeState {
             )
             .await
         {
-            Ok(rx) => Some(rx),
+            Ok(rx) => rx,
             Err(error) => {
                 tracing::warn!(
                     flow_id = %spec.flow_id,
                     %error,
                     "failed to register OAuth popup_browser_region card"
                 );
-                None
+                return wait_for_oauth_flow_end(flow_rx).await;
             }
         };
-
-        let close_consent_card = card_rx.as_ref().map(|_| CloseInteractionOnDrop {
+        let _close_consent_card = CloseInteractionOnDrop {
             state: self.clone(),
             session_id: spec.session_id.clone(),
-            interaction_id: card_id.clone(),
-        });
-
-        let final_state = self
-            .drive_oauth_consent_card(
-                &spec,
-                &card_id,
-                opened_tab_id.as_deref(),
-                &mut current_region,
-                &mut flow_rx,
-                card_rx,
-            )
-            .await;
-
-        drop(close_consent_card);
-        if let Some(tab_id) = opened_tab_id.as_deref() {
-            self.cleanup_oauth_browser_tab(&spec.owner, &card_id, tab_id)
-                .await;
-        }
-
-        if final_state == OAuthFlowState::Completed {
-            if let Some(bind) = spec.bind_on_complete.clone() {
-                self.run_oauth_binding_handoff(&spec, bind).await;
-            }
-        }
+            interaction_id: card_id.to_owned(),
+        };
+        self.drive_oauth_consent_card(spec, card_id, tab_id, region, flow_rx, card_rx)
+            .await
     }
 
     async fn drive_oauth_consent_card(
         &self,
         spec: &AppOAuthPresentationSpec,
         card_id: &str,
-        opened_tab_id: Option<&str>,
-        current_region: &mut Option<RuntimeInteractionBrowserRegion>,
-        flow_rx: &mut tokio::sync::watch::Receiver<crate::runtime::app_oauth::OAuthFlowSnapshot>,
-        mut card_rx: Option<tokio::sync::oneshot::Receiver<super::PendingInteractionResolution>>,
+        tab_id: &str,
+        mut current_region: RuntimeInteractionBrowserRegion,
+        flow_rx: &mut FlowReceiver,
+        mut card_rx: tokio::sync::oneshot::Receiver<super::PendingInteractionResolution>,
     ) -> OAuthFlowState {
         let mut rebind_tick = tokio::time::interval(Duration::from_millis(750));
         rebind_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -238,42 +295,30 @@ impl KernelRuntimeState {
             if matches!(state, OAuthFlowState::Completed | OAuthFlowState::Failed) {
                 return state;
             }
-
-            if let Some(rx) = card_rx.as_mut() {
-                tokio::select! {
-                    changed = flow_rx.changed() => {
-                        if changed.is_err() {
-                            return flow_rx.borrow().state;
-                        }
-                    }
-                    resolution = rx => {
-                        let _ = resolution;
-                        if let Some(snap) = self
-                            .app_control()
-                            .oauth_flows()
-                            .cancel_flow(&spec.owner, &spec.flow_id)
-                        {
-                            return snap.state;
-                        }
+            tokio::select! {
+                changed = flow_rx.changed() => {
+                    if changed.is_err() {
                         return flow_rx.borrow().state;
                     }
-                    _ = rebind_tick.tick() => {
-                        if let Some(tab_id) = opened_tab_id {
-                            if !spec.session_id.is_empty() {
-                                self.refresh_oauth_card_region(
-                                    &spec.owner,
-                                    &spec.session_id,
-                                    card_id,
-                                    tab_id,
-                                    current_region,
-                                ).await;
-                            }
-                        }
-                    }
                 }
-            } else {
-                if flow_rx.changed().await.is_err() {
+                _ = &mut card_rx => {
+                    if let Some(snap) = self
+                        .app_control()
+                        .oauth_flows()
+                        .cancel_flow(&spec.owner, &spec.flow_id)
+                    {
+                        return snap.state;
+                    }
                     return flow_rx.borrow().state;
+                }
+                _ = rebind_tick.tick() => {
+                    self.refresh_oauth_card_region(
+                        &spec.owner,
+                        &spec.session_id,
+                        card_id,
+                        tab_id,
+                        &mut current_region,
+                    ).await;
                 }
             }
         }
@@ -283,6 +328,7 @@ impl KernelRuntimeState {
         &self,
         spec: &AppOAuthPresentationSpec,
         bind: AppOAuthBindOnComplete,
+        flow_rx: &mut FlowReceiver,
     ) {
         self.app_control().oauth_flows().set_binding_outcome(
             &spec.owner,
@@ -352,9 +398,14 @@ impl KernelRuntimeState {
             interaction_id: bind_card_id,
         };
 
+        // `None`: the owner cancelled the sign-in from the App before answering the card.
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(Duration::from_secs(300), receiver) => Some(answer),
+            () = oauth_binding_cancelled(flow_rx) => None,
+        };
         let approved = matches!(
-            tokio::time::timeout(Duration::from_secs(300), receiver).await,
-            Ok(Ok(answer)) if answer.status == "answered" && answer.choice_id.as_deref() == Some("allow")
+            answer,
+            Some(Ok(Ok(answer))) if answer.status == "answered" && answer.choice_id.as_deref() == Some("allow")
         );
 
         if !approved {
@@ -478,11 +529,9 @@ impl KernelRuntimeState {
         session_id: &str,
         card_id: &str,
         tab_id: &str,
-        current_region: &mut Option<RuntimeInteractionBrowserRegion>,
+        current_region: &mut RuntimeInteractionBrowserRegion,
     ) {
-        let Some(previous) = current_region.clone() else {
-            return;
-        };
+        let previous = current_region.clone();
         let user = self.provider_account_authority_owner_user_id(owner);
         let params = serde_json::json!({
             "op": "popup_region",
@@ -513,7 +562,7 @@ impl KernelRuntimeState {
                     .update_browser_region_card(session_id, card_id, &previous, *region.clone())
                     .is_ok()
                 {
-                    *current_region = Some(*region);
+                    *current_region = *region;
                 }
             }
             OAuthRegionObservation::ConditionMet { reason }
@@ -538,7 +587,7 @@ impl KernelRuntimeState {
                             )
                             .is_ok()
                         {
-                            *current_region = Some(rebound);
+                            *current_region = rebound;
                         }
                     }
                 }
@@ -572,5 +621,37 @@ impl KernelRuntimeState {
                 }),
             )
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row 951: the binding wait ends when the owner cancels from the App, so the binding card
+    /// closes and the unbound credential is removed.
+    #[tokio::test]
+    async fn the_binding_wait_ends_when_the_flow_binding_is_denied() {
+        let (notify, mut rx) = tokio::sync::watch::channel(OAuthFlowSnapshot {
+            flow_id: "oauth-1".into(),
+            installation_id: "inst-mail".into(),
+            provider_id: "google".into(),
+            state: OAuthFlowState::Completed,
+            authorization_url: String::new(),
+            redirect_uri: String::new(),
+            vault_credential_id: Some("mail-google".into()),
+            error_code: None,
+            error_message: None,
+            binding_status: Some(AppOAuthBindingStatus::AwaitingApproval),
+            bound_account: None,
+        });
+        let waiting = tokio::spawn(async move { oauth_binding_cancelled(&mut rx).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        notify.send_modify(|snap| snap.binding_status = Some(AppOAuthBindingStatus::Denied));
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the binding wait ends")
+            .unwrap();
     }
 }
