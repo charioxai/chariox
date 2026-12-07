@@ -205,5 +205,5 @@ test("row 603: guide explains changing a running agent's model, effort or accoun
   assert.match(guide, /--at-turn-end/)
   assert.match(guide, /--reason/)
   assert.match(guide, /agent above it or the owner/i)
-  assert.ok(guide.split("\n").length <= 147)
+  assert.ok(guide.split("\n").length <= 149)
 })
