@@ -3149,9 +3149,13 @@ The authenticated owner terminal watches the `owner_view` kernel resource to sho
 the names of agents who are watching. The browser publishes the visible Navigator
 and Settings labels over its encrypted kernel connection after drawing the
 indicator. The kernel accepts publications for the current viewer generation
-from one tab, which the browser can resume after a reload. Its status projection
-carries watcher names and the tab identity. The presentation itself is kept in
-memory.
+from one tab, which the browser can resume after a reload. When the watched tab
+closes (its `owner_view` resource feed disconnects, either as the last owner
+feed or without reconfirming when another owner tab stays open), the kernel
+releases the tab binding and clears stale presentation data while keeping the
+watching agents attached so another owner tab can take over sharing without
+agents re-watching. Its status projection carries watcher names and the tab
+identity. The presentation itself is kept in memory.
 
 An authenticated provider agent uses `chariox.owner_view` with `watch`, `read`,
 or `leave`. The kernel checks that the agent and its Room belong to the enrolled

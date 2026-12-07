@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,10 +19,31 @@ use crate::transport::runtime_tools::RuntimeToolResult;
 
 use super::{KernelRuntimeState, RuntimeChangeSignal};
 
-#[derive(Default)]
+/// Grace period for the bound owner tab to reconfirm after one of several owner_view feeds
+/// disconnects. When the last owner_view feed disconnects, the tab binding releases immediately.
+const TAB_RECONFIRM_WINDOW: Duration = Duration::from_secs(5);
+
 pub(super) struct OwnerView {
     state: Mutex<State>,
     pub(crate) changes: RuntimeChangeSignal,
+    reconfirm_window_ms: AtomicU64,
+}
+
+impl Default for OwnerView {
+    fn default() -> Self {
+        Self::with_reconfirm_window(TAB_RECONFIRM_WINDOW)
+    }
+}
+
+pub(crate) struct OwnerViewFeedGuard {
+    owner_view: Arc<OwnerView>,
+    owner: OwnerAccount,
+}
+
+impl Drop for OwnerViewFeedGuard {
+    fn drop(&mut self) {
+        self.owner_view.unregister_feed(&self.owner, Instant::now());
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +57,10 @@ struct State {
     /// Counts the agents' snapshot requests; the owner tab answers the newest one.
     snapshot_wanted: u64,
     snapshot: Option<(u64, OwnerViewSnapshot)>,
+    /// Active authenticated owner `owner_view` feeds for `owner`.
+    active_feeds: usize,
+    /// Deadline for the bound tab to reconfirm after a sibling owner feed disconnects.
+    reconfirm_deadline: Option<Instant>,
 }
 
 /// A snapshot is one bounded JPEG (512 KiB once decoded).
@@ -64,8 +91,34 @@ impl State {
         self.presentation = None;
         self.browser = None;
         self.snapshot = None;
+        // A closed bound tab must still expire while other watchers remain; a live one
+        // clears the deadline when it re-publishes for the new generation.
         if self.watchers.is_empty() {
             self.tab_id = None;
+            self.reconfirm_deadline = None;
+        }
+    }
+
+    fn release_tab(&mut self) {
+        self.tab_id = None;
+        self.presentation = None;
+        self.browser = None;
+        self.snapshot = None;
+        self.reconfirm_deadline = None;
+        if !self.watchers.is_empty() {
+            self.generation = format!("{:032x}", rand::random::<u128>());
+        }
+    }
+
+    fn expire_reconfirm_if_due(&mut self, now: Instant) -> bool {
+        if self
+            .reconfirm_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.release_tab();
+            true
+        } else {
+            false
         }
     }
 
@@ -95,6 +148,29 @@ impl KernelRuntimeState {
         &self.owned.owner_view.changes
     }
 
+    pub(crate) fn register_owner_view_feed(&self) -> Option<OwnerViewFeedGuard> {
+        let owner = owner_account(&self.owned.config_projection.snapshot())?;
+        Some(self.owned.owner_view.register_feed(owner))
+    }
+
+    pub(crate) fn next_owner_view_reconfirm_deadline(&self) -> Option<Instant> {
+        self.owned.owner_view.next_reconfirm_deadline()
+    }
+
+    pub(crate) fn expire_unconfirmed_owner_view_tab(&self) -> bool {
+        self.owned
+            .owner_view
+            .expire_reconfirm_if_due(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_owner_view_reconfirm_window_for_tests(&self, window: Duration) {
+        self.owned
+            .owner_view
+            .reconfirm_window_ms
+            .store(window.as_millis() as u64, Ordering::Relaxed);
+    }
+
     pub(crate) fn owner_view_request(
         &self,
         command: &KernelCommand,
@@ -115,7 +191,7 @@ impl KernelRuntimeState {
             .terminal_request(&self.owned.durable_state_store, &owner, request)
     }
 
-    pub(super) fn owner_view_runtime_tool(
+    pub(crate) fn owner_view_runtime_tool(
         &self,
         session: &RuntimeSession,
         agent: &AgentInstance,
@@ -151,6 +227,72 @@ fn owner_account(config: &crate::config::DaemonConfig) -> Option<OwnerAccount> {
 }
 
 impl OwnerView {
+    pub(super) fn with_reconfirm_window(reconfirm_window: Duration) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changes: RuntimeChangeSignal::default(),
+            reconfirm_window_ms: AtomicU64::new(reconfirm_window.as_millis() as u64),
+        }
+    }
+
+    fn reconfirm_window(&self) -> Duration {
+        Duration::from_millis(self.reconfirm_window_ms.load(Ordering::Relaxed))
+    }
+
+    fn register_feed(self: &Arc<Self>, owner: OwnerAccount) -> OwnerViewFeedGuard {
+        let mut guard = self.state.lock().expect("owner view lock poisoned");
+        let state = guard.for_owner(&owner);
+        state.active_feeds += 1;
+        OwnerViewFeedGuard {
+            owner_view: Arc::clone(self),
+            owner,
+        }
+    }
+
+    fn unregister_feed(&self, owner: &OwnerAccount, now: Instant) {
+        let mut guard = self.state.lock().expect("owner view lock poisoned");
+        if &guard.owner != owner {
+            return;
+        }
+        guard.active_feeds = guard.active_feeds.saturating_sub(1);
+        if guard.tab_id.is_none() {
+            guard.reconfirm_deadline = None;
+            return;
+        }
+        if guard.active_feeds == 0 {
+            guard.release_tab();
+            self.changes.record_change();
+        } else {
+            // Another owner tab is still subscribed; rotate generation so a live bound tab
+            // re-publishes immediately, and release the binding if it does not confirm in time.
+            let candidate = now + self.reconfirm_window();
+            guard.generation = format!("{:032x}", rand::random::<u128>());
+            guard.reconfirm_deadline = Some(
+                guard
+                    .reconfirm_deadline
+                    .map_or(candidate, |existing| existing.min(candidate)),
+            );
+            self.changes.record_change();
+        }
+    }
+
+    fn next_reconfirm_deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .expect("owner view lock poisoned")
+            .reconfirm_deadline
+    }
+
+    fn expire_reconfirm_if_due(&self, now: Instant) -> bool {
+        let mut guard = self.state.lock().expect("owner view lock poisoned");
+        if guard.expire_reconfirm_if_due(now) {
+            self.changes.record_change();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn detach(&self, agent_id: &str) {
         let mut state = self.state.lock().expect("owner view lock poisoned");
         if state.watchers.remove(agent_id).is_some() {
@@ -165,8 +307,21 @@ impl OwnerView {
         owner: &OwnerAccount,
         request: OwnerViewRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.terminal_request_at(store, owner, request, Instant::now())
+    }
+
+    fn terminal_request_at(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &OwnerAccount,
+        request: OwnerViewRequest,
+        now: Instant,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let mut guard = self.state.lock().expect("owner view lock poisoned");
         let state = guard.for_owner(owner);
+        if state.expire_reconfirm_if_due(now) {
+            self.changes.record_change();
+        }
         match request {
             OwnerViewRequest::Status {} => {}
             OwnerViewRequest::Publish {
@@ -189,18 +344,11 @@ impl OwnerView {
                         "Open the owner Web view again.",
                     ));
                 }
-                match state.tab_id.as_ref() {
-                    Some(tab) if tab != &tab_id => {
-                        return Err(view_error(
-                            "owner_view_other_tab",
-                            "This view is shared from another owner tab.",
-                        ));
-                    }
-                    None => {
-                        state.tab_id = Some(tab_id);
-                        self.changes.record_change();
-                    }
-                    Some(_) => {}
+                if state.tab_id.as_ref().is_some_and(|tab| tab != &tab_id) {
+                    return Err(view_error(
+                        "owner_view_other_tab",
+                        "This view is shared from another owner tab.",
+                    ));
                 }
                 if !browser.as_ref().is_none_or(browser_valid)
                     || !snapshot
@@ -212,6 +360,11 @@ impl OwnerView {
                         "Open the owner Web view again.",
                     ));
                 }
+                if state.tab_id.is_none() {
+                    state.tab_id = Some(tab_id);
+                    self.changes.record_change();
+                }
+                state.reconfirm_deadline = None;
                 let at = unix_epoch_ms();
                 state.presentation = Some((at, rows));
                 if let Some(browser) = browser {
@@ -240,6 +393,18 @@ impl OwnerView {
         name: &str,
         arguments: Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
+        self.viewer_request_at(store, owner, id, name, arguments, Instant::now())
+    }
+
+    fn viewer_request_at(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &OwnerAccount,
+        id: &str,
+        name: &str,
+        arguments: Value,
+        now: Instant,
+    ) -> Result<RuntimeToolResult, DaemonError> {
         let Ok(request) = serde_json::from_value::<ViewerRequest>(arguments) else {
             crate::logging::warn_with_fields(
                 "daemon.owner_view",
@@ -252,6 +417,9 @@ impl OwnerView {
         };
         let mut guard = self.state.lock().expect("owner view lock poisoned");
         let state = guard.for_owner(owner);
+        if state.expire_reconfirm_if_due(now) {
+            self.changes.record_change();
+        }
         if !matches!(request, ViewerRequest::Leave {})
             && !state.watchers.contains_key(id)
             && store.owner_view_revoked(&owner.realm_id, &owner.user_id, id)?
@@ -616,5 +784,519 @@ mod tests {
         ] {
             assert!(!read(frame).ok);
         }
+    }
+
+    #[test]
+    fn closing_last_watched_tab_releases_binding_immediately_for_new_tab_without_rewatching() {
+        let view = Arc::new(OwnerView::default());
+        let temp = crate::test_temp_dir::TestTempDir::new("owner-view-tab-takeover");
+        let store = DurableKernelStateStore::open(temp.join("kernel.db")).unwrap();
+        let owner = OwnerAccount {
+            realm_id: "hosted".into(),
+            user_id: "owner".into(),
+        };
+        let status = || match view
+            .terminal_request(&store, &owner, OwnerViewRequest::Status {})
+            .unwrap()
+        {
+            LocalDaemonResponse::OwnerViewStatus {
+                generation,
+                tab_id,
+                watchers,
+                snapshot_wanted,
+            } => (generation, tab_id, watchers, snapshot_wanted),
+            _ => panic!("expected status"),
+        };
+
+        assert_eq!(
+            view.viewer_request(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "watch"})
+            )
+            .unwrap()
+            .payload["status"],
+            "waiting_for_owner_tab"
+        );
+
+        let feed_a = view.register_feed(owner.clone());
+        let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90".to_owned();
+        let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91".to_owned();
+        let (gen_a, bound_before, _, _) = status();
+        assert_eq!(bound_before, None);
+
+        view.terminal_request(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_a.clone(),
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            view.viewer_request(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"})
+            )
+            .unwrap()
+            .payload["rows"]["navigator"][0],
+            "Room A"
+        );
+        // Request a snapshot while Tab A is open so takeover preserves snapshot_wanted.
+        assert_eq!(
+            view.viewer_request(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read", "snapshot": true}),
+            )
+            .unwrap()
+            .payload["snapshot"]["status"],
+            "requested"
+        );
+        // While Tab A is open, Tab B cannot steal sharing.
+        assert!(view
+            .terminal_request(
+                &store,
+                &owner,
+                OwnerViewRequest::Publish {
+                    generation: gen_a.clone(),
+                    tab_id: tab_b.clone(),
+                    rows: OwnerViewRows {
+                        navigator: vec!["Stolen".into()],
+                        settings: vec![],
+                    },
+                    browser: None,
+                    snapshot: None,
+                },
+            )
+            .is_err());
+
+        // Owner closes Tab A -> feed drops -> tab binding releases immediately while watcher stays.
+        let seq_before_close = view.changes.sequence();
+        drop(feed_a);
+        assert!(view.changes.sequence() > seq_before_close);
+        let (gen_after_close, bound_after_close, watchers, snapshot_wanted) = status();
+        assert_eq!(bound_after_close, None);
+        assert_ne!(gen_after_close, gen_a);
+        assert_eq!(watchers.len(), 1);
+        assert_eq!(watchers[0].agent_id, "agent");
+        assert_eq!(snapshot_wanted, 1);
+        // Agent read sees waiting_for_owner_tab instead of stale Room A rows.
+        assert_eq!(
+            view.viewer_request(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"})
+            )
+            .unwrap()
+            .payload["status"],
+            "waiting_for_owner_tab"
+        );
+
+        // Owner opens Tab B -> takes over sharing without the agent re-watching.
+        let _feed_b = view.register_feed(owner.clone());
+        view.terminal_request(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_after_close,
+                tab_id: tab_b.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room B".into()],
+                    settings: vec!["Appearance".into()],
+                },
+                browser: None,
+                snapshot: None,
+            },
+        )
+        .unwrap();
+        let (_, bound_b, _, _) = status();
+        assert_eq!(bound_b.as_deref(), Some(tab_b.as_str()));
+        let read_b = view
+            .viewer_request(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"}),
+            )
+            .unwrap();
+        assert!(read_b.ok);
+        assert_eq!(read_b.payload["status"], "watching");
+        assert_eq!(read_b.payload["rows"]["navigator"][0], "Room B");
+    }
+
+    #[test]
+    fn closing_bound_tab_while_sibling_tab_is_open_releases_after_reconfirm_window() {
+        let view = Arc::new(OwnerView::with_reconfirm_window(Duration::from_secs(5)));
+        let temp = crate::test_temp_dir::TestTempDir::new("owner-view-sibling-takeover");
+        let store = DurableKernelStateStore::open(temp.join("kernel.db")).unwrap();
+        let owner = OwnerAccount {
+            realm_id: "hosted".into(),
+            user_id: "owner".into(),
+        };
+        let t0 = Instant::now();
+        view.viewer_request_at(
+            &store,
+            &owner,
+            "agent",
+            "agent",
+            json!({"operation": "watch"}),
+            t0,
+        )
+        .unwrap();
+
+        let feed_a = view.register_feed(owner.clone());
+        let _feed_b = view.register_feed(owner.clone());
+        let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90".to_owned();
+        let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91".to_owned();
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen0, ..
+        } = view
+            .terminal_request_at(&store, &owner, OwnerViewRequest::Status {}, t0)
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen0.clone(),
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0,
+        )
+        .unwrap();
+
+        // Tab A closes while Tab B remains open: generation rotates and reconfirm deadline arms.
+        view.unregister_feed(&owner, t0);
+        std::mem::forget(feed_a); // already unregistered at t0 above
+        assert_eq!(
+            view.next_reconfirm_deadline(),
+            Some(t0 + Duration::from_secs(5))
+        );
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen_grace,
+            tab_id: tab_during_grace,
+            ..
+        } = view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Status {},
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        assert_ne!(gen_grace, gen0);
+        assert_eq!(tab_during_grace.as_deref(), Some(tab_a.as_str()));
+        // During the grace window Tab B still cannot steal sharing.
+        assert!(view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Publish {
+                    generation: gen_grace,
+                    tab_id: tab_b.clone(),
+                    rows: OwnerViewRows {
+                        navigator: vec!["Early B".into()],
+                        settings: vec![],
+                    },
+                    browser: None,
+                    snapshot: None,
+                },
+                t0 + Duration::from_secs(2),
+            )
+            .is_err());
+
+        // Once the reconfirm window elapses without Tab A publishing, Tab A is released.
+        assert!(view.expire_reconfirm_if_due(t0 + Duration::from_secs(5)));
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen_released,
+            tab_id: tab_after_expiry,
+            watchers,
+            ..
+        } = view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Status {},
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        assert_eq!(tab_after_expiry, None);
+        assert_eq!(watchers.len(), 1);
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_released,
+                tab_id: tab_b.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room B".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0 + Duration::from_secs(5),
+        )
+        .unwrap();
+        let read = view
+            .viewer_request_at(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"}),
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(read.payload["rows"]["navigator"][0], "Room B");
+    }
+
+    #[test]
+    fn closing_sibling_tab_while_bound_tab_stays_alive_reconfirms_bound_tab() {
+        let view = Arc::new(OwnerView::with_reconfirm_window(Duration::from_secs(5)));
+        let temp = crate::test_temp_dir::TestTempDir::new("owner-view-sibling-reconfirm");
+        let store = DurableKernelStateStore::open(temp.join("kernel.db")).unwrap();
+        let owner = OwnerAccount {
+            realm_id: "hosted".into(),
+            user_id: "owner".into(),
+        };
+        let t0 = Instant::now();
+        view.viewer_request_at(
+            &store,
+            &owner,
+            "agent",
+            "agent",
+            json!({"operation": "watch"}),
+            t0,
+        )
+        .unwrap();
+
+        let _feed_a = view.register_feed(owner.clone());
+        let feed_p = view.register_feed(owner.clone());
+        let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90".to_owned();
+        let tab_p = "e400ab77-217b-4509-b64b-c1cf40551a92".to_owned();
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen0, ..
+        } = view
+            .terminal_request_at(&store, &owner, OwnerViewRequest::Status {}, t0)
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen0,
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0,
+        )
+        .unwrap();
+
+        // Pop-out closes while Tab A stays open.
+        view.unregister_feed(&owner, t0);
+        std::mem::forget(feed_p);
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen_reconfirm,
+            ..
+        } = view
+            .terminal_request_at(&store, &owner, OwnerViewRequest::Status {}, t0)
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        // Live Tab A answers the rotated generation immediately -> reconfirm deadline clears.
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_reconfirm.clone(),
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A still open".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0 + Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(view.next_reconfirm_deadline(), None);
+        assert!(!view.expire_reconfirm_if_due(t0 + Duration::from_secs(10)));
+        // Tab A keeps ownership and another tab is still refused.
+        assert!(view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Publish {
+                    generation: gen_reconfirm,
+                    tab_id: tab_p,
+                    rows: OwnerViewRows {
+                        navigator: vec!["Stolen".into()],
+                        settings: vec![],
+                    },
+                    browser: None,
+                    snapshot: None,
+                },
+                t0 + Duration::from_secs(10),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn watcher_change_during_reconfirm_window_still_releases_closed_bound_tab() {
+        let view = Arc::new(OwnerView::with_reconfirm_window(Duration::from_secs(5)));
+        let temp = crate::test_temp_dir::TestTempDir::new("owner-view-reconfirm-watchers");
+        let store = DurableKernelStateStore::open(temp.join("kernel.db")).unwrap();
+        let owner = OwnerAccount {
+            realm_id: "hosted".into(),
+            user_id: "owner".into(),
+        };
+        let t0 = Instant::now();
+        for agent in ["agent", "helper"] {
+            view.viewer_request_at(
+                &store,
+                &owner,
+                agent,
+                agent,
+                json!({"operation": "watch"}),
+                t0,
+            )
+            .unwrap();
+        }
+
+        let feed_a = view.register_feed(owner.clone());
+        let _feed_b = view.register_feed(owner.clone());
+        let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90".to_owned();
+        let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91".to_owned();
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen0, ..
+        } = view
+            .terminal_request_at(&store, &owner, OwnerViewRequest::Status {}, t0)
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen0,
+                tab_id: tab_a.clone(),
+                rows: OwnerViewRows {
+                    navigator: vec!["Room A".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0,
+        )
+        .unwrap();
+
+        // Tab A closes while Tab B stays open, then one of two watchers leaves inside the window.
+        view.unregister_feed(&owner, t0);
+        std::mem::forget(feed_a);
+        view.viewer_request_at(
+            &store,
+            &owner,
+            "helper",
+            "helper",
+            json!({"operation": "leave"}),
+            t0 + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(
+            view.next_reconfirm_deadline(),
+            Some(t0 + Duration::from_secs(5))
+        );
+
+        // The closed Tab A still expires on schedule and Tab B takes over for the remaining agent.
+        assert!(view.expire_reconfirm_if_due(t0 + Duration::from_secs(5)));
+        let LocalDaemonResponse::OwnerViewStatus {
+            generation: gen_released,
+            tab_id,
+            watchers,
+            ..
+        } = view
+            .terminal_request_at(
+                &store,
+                &owner,
+                OwnerViewRequest::Status {},
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap()
+        else {
+            panic!("expected status");
+        };
+        assert_eq!(tab_id, None);
+        assert_eq!(watchers.len(), 1);
+        view.terminal_request_at(
+            &store,
+            &owner,
+            OwnerViewRequest::Publish {
+                generation: gen_released,
+                tab_id: tab_b,
+                rows: OwnerViewRows {
+                    navigator: vec!["Room B".into()],
+                    settings: vec![],
+                },
+                browser: None,
+                snapshot: None,
+            },
+            t0 + Duration::from_secs(5),
+        )
+        .unwrap();
+        let read = view
+            .viewer_request_at(
+                &store,
+                &owner,
+                "agent",
+                "agent",
+                json!({"operation": "read"}),
+                t0 + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(read.payload["rows"]["navigator"][0], "Room B");
     }
 }
