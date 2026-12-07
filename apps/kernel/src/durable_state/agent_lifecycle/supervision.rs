@@ -1076,12 +1076,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
     }
 }
 /// Shown to the person on the Stopped stripe; the supervised cancellation state itself stays in the task's obligations.
-pub(super) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
+pub(in crate::durable_state) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
 /// An agent's cancel ends the turn; the agent stays reachable, so this is not `stopped_by_owner`.
 pub(super) const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
 /// The owner's Stop ended this task, and the agent is moving to a new parent: it stays stopped
 /// until the moved team runs within the new parent's limits.
-pub(super) const HANDING_OVER_REASON: &str = "Stopped by you, moving to a new parent";
+pub(in crate::durable_state) const HANDING_OVER_REASON: &str =
+    "Stopped by you, moving to a new parent";
 /// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
 pub(super) const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
 fn cancel_task(

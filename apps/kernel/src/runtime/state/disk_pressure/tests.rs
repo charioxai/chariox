@@ -613,3 +613,24 @@ async fn disk_maintenance_caps_recent_settled_tasks_per_agent() {
     assert_eq!(remaining.first().unwrap().task_id, "recent-burst-026");
     assert_eq!(remaining.last().unwrap().task_id, "recent-burst-089");
 }
+
+#[tokio::test]
+async fn sustained_disk_pressure_with_zero_reclaim_does_not_hammer_storage_maintenance() {
+    crate::test_support::isolated_env_test!();
+    let mut state = crate::test_support::allocation::runtime_with_rooms(1);
+    state.disk_volume_probe = Some(|_| Some((1, GIB, 10 * GIB)));
+    let captured = crate::logging::capture::start();
+    let mut pace = Pace::default();
+    for _ in 0..5 {
+        state.tend_disk(&mut pace).await;
+    }
+    let maintenance_logs = captured
+        .records()
+        .into_iter()
+        .filter(|line| line.starts_with("durable_state.maintenance "))
+        .count();
+    assert_eq!(
+        maintenance_logs, 1,
+        "sustained disk pressure with zero reclaimed bytes must not run storage maintenance on every 5s tick"
+    );
+}

@@ -20,7 +20,21 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 struct Pace {
     trimmed: Option<Instant>,
     storage_compacted: Option<Instant>,
+    storage_pressure_active: bool,
+    storage_had_progress: bool,
     logged: Option<Instant>,
+}
+
+struct StorageMaintenanceRun {
+    reclaimed_bytes: u64,
+    had_progress: bool,
+}
+
+struct DiskScanOutcome {
+    unhelped_short: Vec<ShortVolume>,
+    pressure_active: bool,
+    ran_storage: bool,
+    storage_had_progress: bool,
 }
 
 /// A volume below its floor: free bytes against the floor.
@@ -69,6 +83,8 @@ impl KernelRuntimeState {
     async fn tend_disk(&self, pace: &mut Pace) {
         let trim = due(&mut pace.trimmed, TRIM_EVERY);
         let compact_storage = due(&mut pace.storage_compacted, STORAGE_COMPACT_EVERY);
+        let allow_pressure_storage =
+            !compact_storage && (!pace.storage_pressure_active || pace.storage_had_progress);
         let state = self.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_scan = ScanCancellation(cancelled.clone());
@@ -76,14 +92,24 @@ impl KernelRuntimeState {
         // periodic trims cannot overlap the pressure scan or another pass.
         let scan = tokio::task::spawn_blocking(move || {
             if cancelled.load(Ordering::Acquire) {
-                return Vec::new();
+                return DiskScanOutcome {
+                    unhelped_short: Vec::new(),
+                    pressure_active: false,
+                    ran_storage: false,
+                    storage_had_progress: false,
+                };
             }
             let mut freed = 0;
+            let mut ran_storage = false;
+            let mut storage_had_progress = false;
             if trim {
                 freed += Self::trim_temp(agent_temp_idle()).bytes;
             }
             if compact_storage && !cancelled.load(Ordering::Acquire) {
-                freed += state.maintain_durable_storage();
+                let run = state.maintain_durable_storage();
+                freed += run.reclaimed_bytes;
+                ran_storage = true;
+                storage_had_progress = run.had_progress;
             }
             let volume_floor = state.disk_volume_floor();
             let short = state.volumes_below_floor(|path| {
@@ -92,39 +118,54 @@ impl KernelRuntimeState {
                     .flatten()
             });
             if cancelled.load(Ordering::Acquire) || short.is_empty() {
-                return Vec::new();
+                return DiskScanOutcome {
+                    unhelped_short: Vec::new(),
+                    pressure_active: false,
+                    ran_storage,
+                    storage_had_progress,
+                };
             }
             freed += Self::trim_temp(PRESSURE_IDLE).bytes;
-            if !compact_storage && !cancelled.load(Ordering::Acquire) {
-                freed += state.maintain_durable_storage();
+            if allow_pressure_storage && !cancelled.load(Ordering::Acquire) {
+                let run = state.maintain_durable_storage();
+                freed += run.reclaimed_bytes;
+                ran_storage = true;
+                storage_had_progress = run.had_progress;
             }
-            if freed > 0 {
-                Vec::new()
-            } else {
-                short
+            DiskScanOutcome {
+                unhelped_short: if freed > 0 { Vec::new() } else { short },
+                pressure_active: true,
+                ran_storage,
+                storage_had_progress,
             }
         })
         .await;
         match scan {
-            Ok(short) if !short.is_empty() && due(&mut pace.logged, LOG_EVERY) => {
-                for volume in short {
-                    // The kernel asks no agent about disk space; this is the
-                    // only trace of a volume the trim could not help.
-                    tracing::warn!(
-                        free_bytes = volume.free,
-                        floor_bytes = volume.floor,
-                        "a volume is below its free-space floor and trimming idle scratch freed nothing"
-                    );
+            Ok(outcome) => {
+                pace.storage_pressure_active = outcome.pressure_active;
+                if outcome.ran_storage {
+                    pace.storage_compacted = Some(Instant::now());
+                    pace.storage_had_progress = outcome.storage_had_progress;
+                }
+                if !outcome.unhelped_short.is_empty() && due(&mut pace.logged, LOG_EVERY) {
+                    for volume in outcome.unhelped_short {
+                        // The kernel asks no agent about disk space; this is the
+                        // only trace of a volume the trim could not help.
+                        tracing::warn!(
+                            free_bytes = volume.free,
+                            floor_bytes = volume.floor,
+                            "a volume is below its free-space floor and trimming idle scratch freed nothing"
+                        );
+                    }
                 }
             }
-            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, "disk maintenance scan failed; retrying next pass")
             }
         }
     }
 
-    fn maintain_durable_storage(&self) -> u64 {
+    fn maintain_durable_storage(&self) -> StorageMaintenanceRun {
         let now_ms = crate::session::unix_epoch_ms();
         match self.owned.durable_state_store.maintain_storage(
             now_ms,
@@ -134,6 +175,11 @@ impl KernelRuntimeState {
                 let reclaimed_bytes = outcome
                     .reclaimed_pages
                     .saturating_mul(outcome.gauges.page_size);
+                let had_progress = outcome.reclaimed_pages > 0
+                    || outcome.pruned_tasks > 0
+                    || outcome.pruned_obligations > 0
+                    || outcome.pruned_registrations > 0
+                    || outcome.compacted_tasks > 0;
                 crate::logging::info_with_fields(
                     "durable_state.maintenance",
                     "completed durable storage maintenance",
@@ -162,7 +208,10 @@ impl KernelRuntimeState {
                         "agent_registrations_closed": outcome.gauges.agent_registrations_closed,
                     }),
                 );
-                reclaimed_bytes
+                StorageMaintenanceRun {
+                    reclaimed_bytes,
+                    had_progress,
+                }
             }
             Err(error) => {
                 crate::logging::warn_with_fields(
@@ -170,7 +219,10 @@ impl KernelRuntimeState {
                     "durable storage maintenance failed",
                     serde_json::json!({ "error": error.to_string() }),
                 );
-                0
+                StorageMaintenanceRun {
+                    reclaimed_bytes: 0,
+                    had_progress: false,
+                }
             }
         }
     }

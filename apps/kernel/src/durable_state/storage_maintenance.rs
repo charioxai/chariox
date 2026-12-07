@@ -1,7 +1,9 @@
 //! Bounded retention, compaction, and size/row-count gauges for durable agent
 //! task history on the sole SQLite writer.
 use super::{
-    agent_lifecycle::{AgentObligation, AgentTaskExecution},
+    agent_lifecycle::{
+        AgentObligation, AgentTaskExecution, HANDING_OVER_REASON, OWNER_CANCELLED_REASON,
+    },
     reclaim_unused_pages_on_connection, storage_full, DurableKernelStateStore,
     DurableWriterRequest, FINISHED_RETENTION_MS,
 };
@@ -209,136 +211,194 @@ fn prune_settled_tasks(
             pruned_registrations: 0,
         });
     }
-    let candidates: Vec<(i64, String, String, String, i64)> = {
-        let mut statement = tx
-            .prepare(
-                "WITH eligible AS (
-                    SELECT
-                        t.rowid AS rowid,
-                        t.task_id AS task_id,
-                        t.room_id AS room_id,
-                        t.payload AS payload,
-                        COALESCE(CAST(json_extract(t.payload, '$.last_progress_at_ms') AS INTEGER), 0) AS progress_ms,
-                        ROW_NUMBER() OVER (PARTITION BY t.room_id, t.agent_id ORDER BY t.rowid DESC) AS agent_rank,
-                        (SELECT MAX(latest.rowid) FROM agent_tasks latest
-                         WHERE latest.room_id = t.room_id AND latest.agent_id = t.agent_id) AS latest_rowid
-                    FROM agent_tasks t
-                    WHERE t.state IN ('done', 'cancelled')
-                      AND t.terminal_outcome_recorded = 1
-                      AND t.owes_resolution = 0
-                      AND t.pending_prompt_id IS NULL
-                      AND json_valid(t.payload)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM agent_registrations r
-                          WHERE r.task_id = t.task_id
-                            AND (NOT json_valid(r.payload) OR COALESCE(json_extract(r.payload, '$.live'), 0) != 0)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM agent_registrations r
-                          WHERE r.source_id = t.task_id
-                            AND (NOT json_valid(r.payload) OR COALESCE(json_extract(r.payload, '$.live'), 0) != 0)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM agent_wakes w
-                          WHERE w.task_id = t.task_id
-                            AND json_extract(w.payload, '$.state') IN ('scheduled', 'starting', 'running', 'cancelling')
-                      )
-                      AND NOT EXISTS (SELECT 1 FROM agent_held_turn_ends h WHERE h.task_id = t.task_id)
-                      AND NOT EXISTS (SELECT 1 FROM agent_interrupted_blocks b WHERE b.task_id = t.task_id)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM agent_reply_turns rt
-                          LEFT JOIN agent_reply_turn_outcomes rto ON rto.sequence = rt.sequence
-                          WHERE rt.task_id = t.task_id AND (rto.sequence IS NULL OR rto.seen = 0)
-                      )
-                )
-                SELECT rowid, task_id, room_id, payload, latest_rowid
-                FROM eligible
-                WHERE progress_ms <= ?1 OR agent_rank > ?2
-                ORDER BY rowid ASC
-                LIMIT ?3",
-            )
-            .map_err(|error| sql_error("durable_state.maintenance.select_tasks", error))?;
-        let rows = statement
-            .query_map(
-                params![
-                    sql_i64(cutoff_ms),
-                    sql_i64(policy.max_retained_settled_tasks_per_agent as u64),
-                    sql_i64(policy.batch_limit as u64),
-                ],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .map_err(|error| sql_error("durable_state.maintenance.query_tasks", error))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| sql_error("durable_state.maintenance.read_tasks", error))?
-    };
-
     let mut counts = TaskPruneCounts {
         pruned_tasks: 0,
         pruned_obligations: 0,
         pruned_registrations: 0,
     };
-    for (rowid, task_id, room_id, payload, latest_rowid) in candidates {
-        let Ok(task) = serde_json::from_str::<AgentTaskExecution>(&payload) else {
-            continue;
+    let mut after_rowid = 0i64;
+    let batch_limit = policy.batch_limit as u64;
+    while counts.pruned_tasks < batch_limit {
+        let remaining = batch_limit.saturating_sub(counts.pruned_tasks);
+        let candidates: Vec<(i64, String, String, String, i64)> = {
+            let mut statement = tx
+                .prepare(
+                    "WITH eligible AS (
+                        SELECT
+                            t.rowid AS rowid,
+                            t.task_id AS task_id,
+                            t.room_id AS room_id,
+                            t.agent_id AS agent_id,
+                            t.payload AS payload,
+                            json_extract(t.payload, '$.reason') AS reason,
+                            COALESCE(CAST(json_extract(t.payload, '$.last_progress_at_ms') AS INTEGER), 0) AS progress_ms,
+                            ROW_NUMBER() OVER (PARTITION BY t.room_id, t.agent_id ORDER BY t.rowid DESC) AS agent_rank,
+                            (SELECT MAX(latest.rowid) FROM agent_tasks latest
+                             WHERE latest.room_id = t.room_id AND latest.agent_id = t.agent_id) AS latest_rowid
+                        FROM agent_tasks t
+                        WHERE t.state IN ('done', 'cancelled')
+                          AND t.terminal_outcome_recorded = 1
+                          AND t.owes_resolution = 0
+                          AND t.pending_prompt_id IS NULL
+                          AND json_valid(t.payload)
+                          AND COALESCE(json_extract(t.payload, '$.reason'), '') != ?6
+                          AND NOT EXISTS (
+                              SELECT 1 FROM agent_registrations r
+                              WHERE r.task_id = t.task_id
+                                AND (NOT json_valid(r.payload) OR COALESCE(json_extract(r.payload, '$.live'), 0) != 0)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM agent_registrations r
+                              WHERE r.source_id = t.task_id
+                                AND (NOT json_valid(r.payload) OR COALESCE(json_extract(r.payload, '$.live'), 0) != 0)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM agent_wakes w
+                              WHERE w.task_id = t.task_id
+                                AND (NOT json_valid(w.payload)
+                                     OR json_extract(w.payload, '$.state') IN ('scheduled', 'starting', 'running', 'cancelling'))
+                          )
+                          AND NOT EXISTS (SELECT 1 FROM agent_held_turn_ends h WHERE h.task_id = t.task_id)
+                          AND NOT EXISTS (SELECT 1 FROM agent_interrupted_blocks b WHERE b.task_id = t.task_id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM agent_reply_turns rt
+                              JOIN agent_inbox i ON i.sequence = rt.sequence
+                              WHERE rt.task_id = t.task_id
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM agent_source_occurrences o
+                                    WHERE o.room_id = i.room_id
+                                      AND o.source_id = 'agent-event-' || i.agent_id || '-' || i.sequence
+                                )
+                          )
+                    )
+                    SELECT rowid, task_id, room_id, payload, latest_rowid
+                    FROM eligible
+                    WHERE rowid > ?1
+                      AND (progress_ms <= ?2 OR agent_rank > ?3)
+                      AND NOT (
+                          rowid = latest_rowid
+                          AND (
+                              COALESCE(reason, '') IN (?5, ?6)
+                              OR EXISTS (
+                                  SELECT 1 FROM agent_tasks earlier
+                                  WHERE earlier.room_id = eligible.room_id
+                                    AND earlier.agent_id = eligible.agent_id
+                                    AND earlier.rowid < eligible.rowid
+                                    AND earlier.state IN ('done', 'cancelled')
+                                    AND json_valid(earlier.payload)
+                                    AND json_extract(earlier.payload, '$.reason') IN (?5, ?6)
+                              )
+                          )
+                      )
+                    ORDER BY rowid ASC
+                    LIMIT ?4",
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.select_tasks", error))?;
+            let rows = statement
+                .query_map(
+                    params![
+                        after_rowid,
+                        sql_i64(cutoff_ms),
+                        sql_i64(policy.max_retained_settled_tasks_per_agent as u64),
+                        sql_i64(remaining),
+                        OWNER_CANCELLED_REASON,
+                        HANDING_OVER_REASON,
+                    ],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.query_tasks", error))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| sql_error("durable_state.maintenance.read_tasks", error))?
         };
-        if task
-            .obligations
-            .iter()
-            .any(AgentObligation::requires_resolution)
-        {
-            continue;
+        if candidates.is_empty() {
+            break;
         }
-        // Keep the latest owner-stopped task so owner Stop / handover state is never lost.
-        if task.handing_over() || (task.stopped_by_owner() && rowid == latest_rowid) {
-            continue;
-        }
-        let regs = tx
-            .execute(
-                "DELETE FROM agent_registrations WHERE task_id = ?1",
+        for (rowid, task_id, room_id, payload, latest_rowid) in candidates {
+            after_rowid = rowid;
+            let Ok(task) = serde_json::from_str::<AgentTaskExecution>(&payload) else {
+                continue;
+            };
+            if task
+                .obligations
+                .iter()
+                .any(AgentObligation::requires_resolution)
+            {
+                continue;
+            }
+            // Keep the latest owner-stopped task so owner Stop / handover state is never lost.
+            if task.handing_over() || (task.stopped_by_owner() && rowid == latest_rowid) {
+                continue;
+            }
+            let regs = tx
+                .execute(
+                    "DELETE FROM agent_registrations WHERE task_id = ?1",
+                    [&task_id],
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.delete_task_regs", error))?;
+            tx.execute(
+                "DELETE FROM agent_progress_receipts WHERE task_id = ?1",
                 [&task_id],
             )
-            .map_err(|error| sql_error("durable_state.maintenance.delete_task_regs", error))?;
-        tx.execute(
-            "DELETE FROM agent_progress_receipts WHERE task_id = ?1",
-            [&task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.delete_progress", error))?;
-        tx.execute(
-            "DELETE FROM agent_task_workflows WHERE task_id = ?1",
-            [&task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.delete_task_workflows", error))?;
-        tx.execute(
-            "DELETE FROM agent_delegation_messages WHERE task_id = ?1",
-            [&task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.delete_delegation_msgs", error))?;
-        tx.execute(
-            "DELETE FROM agent_reply_turns WHERE task_id = ?1",
-            [&task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.delete_reply_turns", error))?;
-        tx.execute(
-            "DELETE FROM agent_source_occurrences
-             WHERE room_id = ?1 AND source_id = ?2 AND occurrence_id = 'task-terminal-' || ?2",
-            params![room_id, task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.delete_source_occurrence", error))?;
-        let deleted = tx
-            .execute("DELETE FROM agent_tasks WHERE task_id = ?1", [&task_id])
-            .map_err(|error| sql_error("durable_state.maintenance.delete_task", error))?;
-        if deleted > 0 {
-            counts.pruned_tasks += deleted as u64;
-            counts.pruned_obligations += task.obligations.len() as u64;
-            counts.pruned_registrations += regs as u64;
+            .map_err(|error| sql_error("durable_state.maintenance.delete_progress", error))?;
+            tx.execute(
+                "DELETE FROM agent_task_workflows WHERE task_id = ?1",
+                [&task_id],
+            )
+            .map_err(|error| sql_error("durable_state.maintenance.delete_task_workflows", error))?;
+            tx.execute(
+                "DELETE FROM agent_delegation_messages WHERE task_id = ?1",
+                [&task_id],
+            )
+            .map_err(|error| {
+                sql_error("durable_state.maintenance.delete_delegation_msgs", error)
+            })?;
+            tx.execute(
+                "DELETE FROM agent_reply_turn_outcomes
+                 WHERE sequence IN (SELECT sequence FROM agent_reply_turns WHERE task_id = ?1)",
+                [&task_id],
+            )
+            .map_err(|error| sql_error("durable_state.maintenance.delete_reply_outcomes", error))?;
+            tx.execute(
+                "DELETE FROM agent_reply_turns WHERE task_id = ?1",
+                [&task_id],
+            )
+            .map_err(|error| sql_error("durable_state.maintenance.delete_reply_turns", error))?;
+            tx.execute(
+                "DELETE FROM agent_source_occurrences
+                 WHERE room_id = ?1
+                   AND source_id = ?2
+                   AND occurrence_id = 'task-terminal-' || ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_inbox i
+                       WHERE i.room_id = ?1
+                         AND json_valid(i.payload)
+                         AND json_extract(i.payload, '$.reply_requested') = 1
+                         AND 'agent-event-' || i.agent_id || '-' || i.sequence = ?2
+                   )",
+                params![room_id, task_id],
+            )
+            .map_err(|error| {
+                sql_error("durable_state.maintenance.delete_source_occurrence", error)
+            })?;
+            let deleted = tx
+                .execute("DELETE FROM agent_tasks WHERE task_id = ?1", [&task_id])
+                .map_err(|error| sql_error("durable_state.maintenance.delete_task", error))?;
+            if deleted > 0 {
+                counts.pruned_tasks += deleted as u64;
+                counts.pruned_obligations += task.obligations.len() as u64;
+                counts.pruned_registrations += regs as u64;
+                if counts.pruned_tasks >= batch_limit {
+                    break;
+                }
+            }
         }
     }
     Ok(counts)
@@ -354,72 +414,110 @@ fn compact_old_finished_task_obligations(
     if batch_limit == 0 {
         return Ok((0, 0));
     }
-    let rows: Vec<(String, String)> = {
-        let mut statement = tx
-            .prepare(
-                "SELECT task_id, payload
-                 FROM agent_tasks
-                 WHERE state IN ('done', 'cancelled')
-                   AND obligated = 1
-                   AND json_valid(payload)
-                   AND COALESCE(CAST(json_extract(payload, '$.last_progress_at_ms') AS INTEGER), 0) <= ?1
-                 ORDER BY rowid ASC
-                 LIMIT ?2",
-            )
-            .map_err(|error| sql_error("durable_state.maintenance.select_obligations", error))?;
-        let mapped = statement
-            .query_map(
-                params![sql_i64(cutoff_ms), sql_i64(batch_limit as u64)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| sql_error("durable_state.maintenance.query_obligations", error))?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| sql_error("durable_state.maintenance.read_obligations", error))?
-    };
-
     let mut compacted_tasks = 0u64;
     let mut pruned_obligations = 0u64;
-    for (task_id, payload) in rows {
-        let Ok(mut task) = serde_json::from_str::<AgentTaskExecution>(&payload) else {
-            continue;
-        };
-        let live_obligation_ids: BTreeSet<String> = {
+    let mut after_rowid = 0i64;
+    let batch_limit = batch_limit as u64;
+    while compacted_tasks < batch_limit {
+        let remaining = batch_limit.saturating_sub(compacted_tasks);
+        let rows: Vec<(i64, String, String)> = {
             let mut statement = tx
                 .prepare(
-                    "SELECT json_extract(payload, '$.obligation_id')
-                     FROM agent_registrations
-                     WHERE task_id = ?1
-                       AND (NOT json_valid(payload) OR COALESCE(json_extract(payload, '$.live'), 0) != 0)
-                       AND json_extract(payload, '$.obligation_id') IS NOT NULL",
+                    "SELECT t.rowid, t.task_id, t.payload
+                     FROM agent_tasks t
+                     WHERE t.rowid > ?1
+                       AND t.state IN ('done', 'cancelled')
+                       AND t.obligated = 1
+                       AND json_valid(t.payload)
+                       AND json_type(t.payload, '$.obligations') = 'array'
+                       AND COALESCE(CAST(json_extract(t.payload, '$.last_progress_at_ms') AS INTEGER), 0) <= ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agent_registrations r
+                           WHERE r.task_id = t.task_id AND NOT json_valid(r.payload)
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM json_each(t.payload, '$.obligations') o
+                           WHERE o.type = 'object'
+                             AND NOT (
+                                 json_extract(o.value, '$.status') IN ('open', 'settling')
+                                 OR (json_extract(o.value, '$.status') = 'failed'
+                                     AND json_extract(o.value, '$.dispatch_state') IS NOT 'rejected')
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM agent_registrations r
+                                 WHERE r.task_id = t.task_id
+                                   AND json_valid(r.payload)
+                                   AND COALESCE(json_extract(r.payload, '$.live'), 0) != 0
+                                   AND json_extract(r.payload, '$.obligation_id') = json_extract(o.value, '$.id')
+                             )
+                       )
+                     ORDER BY t.rowid ASC
+                     LIMIT ?3",
                 )
-                .map_err(|error| sql_error("durable_state.maintenance.live_obligations", error))?;
-            let ids = statement
-                .query_map([&task_id], |row| row.get::<_, String>(0))
-                .map_err(|error| sql_error("durable_state.maintenance.query_live_obs", error))?;
-            ids.collect::<Result<BTreeSet<_>, _>>()
-                .map_err(|error| sql_error("durable_state.maintenance.read_live_obs", error))?
+                .map_err(|error| sql_error("durable_state.maintenance.select_obligations", error))?;
+            let mapped = statement
+                .query_map(
+                    params![after_rowid, sql_i64(cutoff_ms), sql_i64(remaining)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.query_obligations", error))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| sql_error("durable_state.maintenance.read_obligations", error))?
         };
-        let before = task.obligations.len();
-        task.obligations.retain(|obligation| {
-            obligation.requires_resolution() || live_obligation_ids.contains(&obligation.id)
-        });
-        let removed = before.saturating_sub(task.obligations.len());
-        if removed == 0 {
-            continue;
+        if rows.is_empty() {
+            break;
         }
-        let encoded =
-            serde_json::to_string(&task).map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.maintenance.encode_compacted_task",
-                message: error.to_string(),
-            })?;
-        tx.execute(
-            "UPDATE agent_tasks SET payload = ?1 WHERE task_id = ?2",
-            params![encoded, task_id],
-        )
-        .map_err(|error| sql_error("durable_state.maintenance.update_compacted_task", error))?;
-        compacted_tasks += 1;
-        pruned_obligations += removed as u64;
+        for (rowid, task_id, payload) in rows {
+            after_rowid = rowid;
+            let Ok(mut task) = serde_json::from_str::<AgentTaskExecution>(&payload) else {
+                continue;
+            };
+            let live_obligation_ids: BTreeSet<String> = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT json_extract(payload, '$.obligation_id')
+                         FROM agent_registrations
+                         WHERE task_id = ?1
+                           AND json_valid(payload)
+                           AND COALESCE(json_extract(payload, '$.live'), 0) != 0
+                           AND json_extract(payload, '$.obligation_id') IS NOT NULL",
+                    )
+                    .map_err(|error| {
+                        sql_error("durable_state.maintenance.live_obligations", error)
+                    })?;
+                let ids = statement
+                    .query_map([&task_id], |row| row.get::<_, String>(0))
+                    .map_err(|error| {
+                        sql_error("durable_state.maintenance.query_live_obs", error)
+                    })?;
+                ids.collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|error| sql_error("durable_state.maintenance.read_live_obs", error))?
+            };
+            let before = task.obligations.len();
+            task.obligations.retain(|obligation| {
+                obligation.requires_resolution() || live_obligation_ids.contains(&obligation.id)
+            });
+            let removed = before.saturating_sub(task.obligations.len());
+            if removed == 0 {
+                continue;
+            }
+            let encoded =
+                serde_json::to_string(&task).map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.maintenance.encode_compacted_task",
+                    message: error.to_string(),
+                })?;
+            tx.execute(
+                "UPDATE agent_tasks SET payload = ?1 WHERE task_id = ?2",
+                params![encoded, task_id],
+            )
+            .map_err(|error| sql_error("durable_state.maintenance.update_compacted_task", error))?;
+            compacted_tasks += 1;
+            pruned_obligations += removed as u64;
+            if compacted_tasks >= batch_limit {
+                break;
+            }
+        }
     }
     Ok((compacted_tasks, pruned_obligations))
 }
@@ -676,5 +774,476 @@ mod tests {
         assert_eq!(second.pruned_obligations, 0);
         assert_eq!(second.pruned_registrations, 0);
         assert_eq!(second.compacted_tasks, 0);
+    }
+
+    fn seed_task_for(
+        db: &Connection,
+        agent_id: &str,
+        task_id: &str,
+        state: &str,
+        reason: &str,
+        last_progress_at_ms: u64,
+        obligations: serde_json::Value,
+    ) {
+        let room_id = "room-1";
+        let payload = serde_json::json!({
+            "task_id": task_id,
+            "room_id": room_id,
+            "owner_user_id": "owner-1",
+            "agent_id": agent_id,
+            "prompt_id": task_id,
+            "provider_run_id": "run-1",
+            "revision": 2,
+            "blocked_revision": 0,
+            "state": state,
+            "reason": reason,
+            "obligations": obligations,
+            "wait": null,
+            "last_progress_at_ms": last_progress_at_ms,
+            "correction_used": false,
+            "pending_prompt_id": null,
+        });
+        db.execute(
+            "INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload,terminal_outcome_recorded) VALUES(?1,?2,?3,?1,?4,1)",
+            params![task_id, room_id, agent_id, payload.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn maintenance_preserves_settled_reply_request_occurrences_and_monotonic_cursor() {
+        let temp = TestTempDir::new("storage-maintenance-reply-occurrences");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        db.execute(
+            "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(1,'room-1','agent-1','caller','occ-1',?1)",
+            [serde_json::json!({"reply_requested": true, "state": "delivered"}).to_string()],
+        )
+        .unwrap();
+        let reply_task_id = "agent-event-agent-1-1";
+        seed_task_for(
+            &db,
+            "agent-1",
+            reply_task_id,
+            "done",
+            "done",
+            old_ms,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES('room-1',?1,?2,1,'\"ok\"')",
+            params![reply_task_id, format!("task-terminal-{reply_task_id}")],
+        )
+        .unwrap();
+
+        seed_task_for(
+            &db,
+            "agent-1",
+            "ordinary-1",
+            "done",
+            "done",
+            old_ms + 1,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES('room-1','ordinary-1','task-terminal-ordinary-1',1,'\"ok\"')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let cursor_before = store.agent_source_cursor().unwrap();
+        assert!(cursor_before >= 2);
+        assert!(store.agent_unsettled_reply_recipients().unwrap().is_empty());
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .unwrap();
+        assert_eq!(outcome.pruned_tasks, 2);
+        assert!(
+            store.agent_unsettled_reply_recipients().unwrap().is_empty(),
+            "pruning a settled reply task must not delete the agent_source_occurrences row proving settlement"
+        );
+        assert!(
+            store.agent_source_cursor().unwrap() >= cursor_before,
+            "agent_source_cursor must stay monotonic after pruning the newest task occurrence"
+        );
+    }
+
+    #[test]
+    fn maintenance_handles_settled_and_unsettled_agent_reply_turns_correctly() {
+        let temp = TestTempDir::new("storage-maintenance-reply-turns");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        // Seq 10: normal settled reply turn (settled in agent_source_occurrences, NO agent_reply_turn_outcomes row)
+        db.execute(
+            "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(10,'room-1','agent-1','caller','occ-10',?1)",
+            [serde_json::json!({"reply_requested": true, "state": "delivered"}).to_string()],
+        )
+        .unwrap();
+        seed_task_for(
+            &db,
+            "agent-1",
+            "task-settled-normal",
+            "done",
+            "done",
+            old_ms,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_reply_turns(sequence,task_id,started_by_request) VALUES(10,'task-settled-normal',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES('room-1','agent-event-agent-1-10','reply-terminal-10',1,'\"ok\"')",
+            [],
+        )
+        .unwrap();
+
+        // Seq 11: unsettled reply turn (submitting/uncertain, seen=1 in agent_reply_turn_outcomes, NO occurrence yet)
+        db.execute(
+            "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(11,'room-1','agent-1','caller','occ-11',?1)",
+            [serde_json::json!({"reply_requested": true, "state": "submitting"}).to_string()],
+        )
+        .unwrap();
+        seed_task_for(
+            &db,
+            "agent-1",
+            "task-unsettled-seen",
+            "done",
+            "done",
+            old_ms + 1,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_reply_turns(sequence,task_id,started_by_request) VALUES(11,'task-unsettled-seen',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_reply_turn_outcomes(sequence,success,public_answer,seen,reread) VALUES(11,1,'\"ok\"',1,0)",
+            [],
+        )
+        .unwrap();
+
+        // Seq 12: settled reply turn that ALSO had an agent_reply_turn_outcomes row
+        db.execute(
+            "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(12,'room-1','agent-1','caller','occ-12',?1)",
+            [serde_json::json!({"reply_requested": true, "state": "delivered"}).to_string()],
+        )
+        .unwrap();
+        seed_task_for(
+            &db,
+            "agent-1",
+            "task-settled-with-outcome",
+            "done",
+            "done",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_reply_turns(sequence,task_id,started_by_request) VALUES(12,'task-settled-with-outcome',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_reply_turn_outcomes(sequence,success,public_answer,seen,reread) VALUES(12,1,'\"ok\"',1,0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES('room-1','agent-event-agent-1-12','reply-terminal-12',1,'\"ok\"')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .unwrap();
+        assert_eq!(
+            outcome.pruned_tasks, 2,
+            "both settled reply tasks must prune"
+        );
+
+        let remaining = store.agent_tasks(Some("room-1"), Some("agent-1")).unwrap();
+        let ids: Vec<&str> = remaining.iter().map(|t| t.task_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["task-unsettled-seen"],
+            "unsettled reply turn with seen=1 must stay until settled in agent_source_occurrences"
+        );
+        let db = Connection::open(store.path()).unwrap();
+        let outcome_seqs: Vec<i64> = db
+            .prepare("SELECT sequence FROM agent_reply_turn_outcomes ORDER BY sequence")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            outcome_seqs,
+            vec![11],
+            "pruning a settled reply turn must clean up its agent_reply_turn_outcomes row without touching unsettled rows"
+        );
+    }
+
+    #[test]
+    fn maintenance_preserves_latest_resumed_task_above_pinned_stopped_by_owner_task() {
+        let temp = TestTempDir::new("storage-maintenance-owner-stop-shield");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        // Older owner-stopped Done task pinned by a live peer registration.
+        seed_task_for(
+            &db,
+            "agent-1",
+            "old-pinned-stopped",
+            "done",
+            "Stopped by you",
+            old_ms,
+            serde_json::json!([]),
+        );
+        db.execute(
+            "INSERT INTO agent_registrations(id,task_id,payload) VALUES('pin-stop','old-pinned-stopped',?1)",
+            [serde_json::json!({
+                "id": "pin-stop",
+                "task_id": "old-pinned-stopped",
+                "source_id": "peer-1",
+                "obligation_id": null,
+                "source_cursor": 0,
+                "live": true,
+                "peer": true,
+            })
+            .to_string()],
+        )
+        .unwrap();
+        seed_task_for(
+            &db,
+            "agent-1",
+            "resumed-mid",
+            "done",
+            "done",
+            old_ms + 1,
+            serde_json::json!([]),
+        );
+        seed_task_for(
+            &db,
+            "agent-1",
+            "resumed-latest",
+            "done",
+            "done",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
+        drop(db);
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .unwrap();
+        assert_eq!(outcome.pruned_tasks, 1, "only resumed-mid should prune");
+
+        let remaining = store.agent_tasks(Some("room-1"), Some("agent-1")).unwrap();
+        assert_eq!(
+            remaining.last().map(|t| t.task_id.as_str()),
+            Some("resumed-latest"),
+            "latest resumed non-stopped task must stay so older pinned stopped_by_owner task never becomes tasks.last()"
+        );
+        assert!(!remaining.last().unwrap().stopped_by_owner());
+    }
+
+    #[test]
+    fn maintenance_does_not_starve_behind_unprunable_or_already_compacted_rows() {
+        let temp = TestTempDir::new("storage-maintenance-no-starvation");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        // 4 older unprunable latest owner-stopped tasks occupy the lowest rowids.
+        for i in 0..4 {
+            seed_task_for(
+                &db,
+                &format!("stopped-agent-{i}"),
+                &format!("stopped-task-{i}"),
+                "cancelled",
+                "Stopped by you",
+                old_ms + i,
+                serde_json::json!([]),
+            );
+        }
+        // 3 prunable old tasks at higher rowids.
+        for i in 0..3 {
+            seed_task_for(
+                &db,
+                "agent-prunable",
+                &format!("prunable-{i}"),
+                "done",
+                "done",
+                old_ms + 10 + i,
+                serde_json::json!([]),
+            );
+        }
+        // 4 older already-compacted obligated tasks (only 1 open obligation, 0 closed) at lower rowids.
+        let open_only = serde_json::json!([{
+            "id": "ob-open",
+            "kind": "timer",
+            "status": "open",
+            "dispatch_state": "accepted",
+            "detail": "pending"
+        }]);
+        for i in 0..4 {
+            seed_task_for(
+                &db,
+                &format!("compacted-agent-{i}"),
+                &format!("already-compacted-{i}"),
+                "done",
+                "done",
+                old_ms + 20 + i,
+                open_only.clone(),
+            );
+        }
+        // 2 tasks that STILL have a closed obligation to compact at higher rowids.
+        let mixed = serde_json::json!([
+            {"id": "ob-open", "kind": "timer", "status": "open", "dispatch_state": "accepted", "detail": "pending"},
+            {"id": "ob-closed", "kind": "timer", "status": "fulfilled", "dispatch_state": "accepted", "detail": "done"}
+        ]);
+        for i in 0..2 {
+            seed_task_for(
+                &db,
+                &format!("needs-compact-agent-{i}"),
+                &format!("needs-compact-{i}"),
+                "done",
+                "done",
+                old_ms + 30 + i,
+                mixed.clone(),
+            );
+        }
+        drop(db);
+
+        let policy = StorageRetentionPolicy {
+            batch_limit: 2,
+            ..StorageRetentionPolicy::default()
+        };
+        let first = store.maintain_storage(now_ms, policy).unwrap();
+        assert_eq!(
+            first.pruned_tasks, 2,
+            "pruning must not starve behind unprunable low-rowid tasks"
+        );
+        assert_eq!(
+            first.compacted_tasks, 2,
+            "compaction must not starve behind already-compacted low-rowid tasks"
+        );
+        assert_eq!(first.pruned_obligations, 2);
+
+        let second = store.maintain_storage(now_ms, policy).unwrap();
+        assert_eq!(second.pruned_tasks, 1);
+        assert_eq!(second.compacted_tasks, 0);
+    }
+
+    #[test]
+    fn maintenance_tolerates_malformed_json_in_wakes_and_registrations() {
+        let temp = TestTempDir::new("storage-maintenance-malformed-json");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        seed_task_for(
+            &db,
+            "agent-1",
+            "task-bad-wake",
+            "done",
+            "done",
+            old_ms,
+            serde_json::json!([]),
+        );
+        // Drop agent_wakes expression indexes in this test DB so we can seed a legacy/corrupt
+        // non-JSON wake payload and prove maintenance guards json_extract with json_valid.
+        db.execute_batch(
+            "DROP INDEX IF EXISTS agent_wakes_room_armed;
+             DROP INDEX IF EXISTS agent_wakes_state;
+             DROP INDEX IF EXISTS agent_wakes_live_task;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_wakes(id,task_id,room_id,agent_id,payload) VALUES('wake-bad','task-bad-wake','room-1','agent-1','{corrupt')",
+            [],
+        )
+        .unwrap();
+
+        let mixed = serde_json::json!([
+            {"id": "ob-open", "kind": "timer", "status": "open", "dispatch_state": "accepted", "detail": "pending"},
+            {"id": "ob-closed", "kind": "timer", "status": "fulfilled", "dispatch_state": "accepted", "detail": "done"}
+        ]);
+        seed_task_for(
+            &db,
+            "agent-2",
+            "task-bad-reg",
+            "done",
+            "done",
+            old_ms + 1,
+            mixed.clone(),
+        );
+        db.execute(
+            "INSERT INTO agent_registrations(id,task_id,payload) VALUES('reg-bad','task-bad-reg','{corrupt')",
+            [],
+        )
+        .unwrap();
+
+        seed_task_for(
+            &db,
+            "agent-3",
+            "task-good-old",
+            "done",
+            "done",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
+        seed_task_for(
+            &db,
+            "agent-4",
+            "task-good-compact",
+            "done",
+            "done",
+            old_ms + 3,
+            mixed,
+        );
+        drop(db);
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .expect("malformed JSON in wakes or registrations must not abort maintenance");
+        assert_eq!(outcome.pruned_tasks, 1);
+        assert_eq!(outcome.compacted_tasks, 1);
+        assert_eq!(
+            store
+                .agent_tasks(Some("room-1"), Some("agent-1"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.agent_tasks(Some("room-1"), Some("agent-2")).unwrap()[0]
+                .obligations
+                .len(),
+            2,
+            "task with corrupt registration must not be compacted"
+        );
+        assert_eq!(
+            store.agent_tasks(Some("room-1"), Some("agent-4")).unwrap()[0]
+                .obligations
+                .len(),
+            1
+        );
     }
 }
