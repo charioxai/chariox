@@ -51,6 +51,9 @@ struct Fixture {
     router: CommandRouter,
     root: std::path::PathBuf,
     profile: String,
+    session_id: Option<String>,
+    agent_id: Option<String>,
+    vault_config: crate::config::UserCredentialVaultConfig,
     environment: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
@@ -91,6 +94,7 @@ impl Fixture {
             "CHARIOX_HOME",
             "CHARIOX_LOG_DIR",
             "CHARIOX_OPENCODE_BIN",
+            "CHARIOX_CLAUDE_BIN",
             "CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS",
             "CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT",
         ];
@@ -123,7 +127,10 @@ impl Fixture {
             )
             .unwrap();
         }
+        let vault_config = config.user_config.credential_vault.clone();
         let mut app = DaemonApp::bootstrap(config).unwrap();
+        let mut session_id = None;
+        let mut agent_id = None;
         let token = agent_owner.map(|owner_user_id| {
             let workspace = root.join("workspace");
             std::fs::create_dir_all(&workspace).unwrap();
@@ -141,6 +148,8 @@ impl Fixture {
                     .expect("agent should spawn"),
                 None => owner_agent,
             };
+            session_id = Some(session.id().to_string());
+            agent_id = Some(agent.id().to_string());
             let run = launch_test_provider(
                 &mut app,
                 session.id(),
@@ -165,6 +174,9 @@ impl Fixture {
                 router,
                 root,
                 profile,
+                session_id,
+                agent_id,
+                vault_config,
                 environment,
             },
             token,
@@ -769,4 +781,210 @@ async fn non_owner_agent_cannot_start_provider_login_through_kernel_request() {
             .contains("only agents of this kernel's owner"),
         "unexpected non-owner refusal: {error}"
     );
+}
+
+#[tokio::test]
+async fn owner_agent_locked_vault_login_raises_room_unlock_card_and_audits_agent_actor() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let (fixture, owner_token) = Fixture::with_program_and_agent(
+        crate::config::CredentialVaultBackend::CharioxEncrypted,
+        FAKE_OPENCODE,
+        Some(None),
+    );
+    let owner_token = owner_token.expect("owner token should be created");
+    let session_id = fixture.session_id.clone().expect("session_id");
+    let agent_id = fixture.agent_id.clone().expect("agent_id");
+    let entry = fixture.owner_entry(OPENCODE_SITE).await;
+
+    let vault = fixture.root.join("vault/vault.enc");
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+
+    let started = fixture
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &owner_token,
+            "chariox_kernel_request",
+            serde_json::json!({
+                "request": {
+                    "StartProviderLogin": {
+                        "provider": "opencode",
+                        "account_profile": fixture.profile,
+                        "method": "opencode_go_api_key",
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("owner agent should start provider login");
+    let login_id = started
+        .payload
+        .pointer("/ProviderLoginStarted/login/login_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("ProviderLoginStarted should include login_id")
+        .to_string();
+
+    let router = fixture.router.clone();
+    let owner_token_clone = owner_token.clone();
+    let login_id_clone = login_id.clone();
+    let entry_clone = entry.clone();
+    let fill_task = tokio::spawn(async move {
+        router
+            .dispatch_authenticated_runtime_tool_call(
+                &owner_token_clone,
+                "chariox_kernel_request",
+                serde_json::json!({
+                    "request": {
+                        "SendProviderLoginVaultEntry": {
+                            "login_id": login_id_clone,
+                            "credential_id": entry_clone,
+                        }
+                    }
+                }),
+            )
+            .await
+    });
+
+    let interaction_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snapshot = fixture
+                .router
+                .runtime_state
+                .session_snapshot(&session_id)
+                .await
+                .unwrap();
+            if let Some(prompt) = snapshot.active_interaction_for_agent(&agent_id) {
+                break prompt.id().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(
+        "locked CharioxEncrypted Vault should raise an unlock card in the calling agent's Room",
+    );
+
+    fixture
+        .send(LocalDaemonRequest::RespondToInteraction(
+            crate::local::RespondToInteractionRequest {
+                session_id: session_id.clone(),
+                interaction_id,
+                choice_id: "unlock_kernel".into(),
+                custom_reply: Some("correct horse battery".into()),
+                passkey: None,
+                passkey_remember_minutes: None,
+            },
+        ))
+        .await
+        .expect("owner unlock response should succeed");
+
+    let filled = fill_task
+        .await
+        .expect("fill task should join")
+        .expect("SendProviderLoginVaultEntry should succeed once owner unlocks Vault");
+    assert!(filled.ok);
+    assert!(!filled.payload.to_string().contains(KEY));
+
+    let status = fixture.until_finished(&login_id).await;
+    assert_eq!(status.state, ProviderLoginProcessState::Succeeded);
+    assert_eq!(fixture.received().as_deref(), Some(KEY));
+    assert!(!screen(&status).contains(KEY));
+
+    let activity =
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &fixture.vault_config)
+            .unwrap()
+            .vault_activity(&entry)
+            .unwrap();
+    let expected_actor = format!("Used at {OPENCODE_SITE} by {agent_id}");
+    assert!(
+        activity.iter().any(|item| item.event == expected_actor),
+        "Vault audit must record the calling agent actor `{expected_actor}`, got: {activity:?}"
+    );
+}
+
+#[tokio::test]
+async fn owner_agent_claude_setup_token_login_spawns_room_interaction() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let (fixture, owner_token) = Fixture::with_program_and_agent(
+        crate::config::CredentialVaultBackend::ProcessMemory,
+        FAKE_OPENCODE,
+        Some(None),
+    );
+    let owner_token = owner_token.expect("owner token should be created");
+    let session_id = fixture.session_id.clone().expect("session_id");
+    let agent_id = fixture.agent_id.clone().expect("agent_id");
+
+    let fake_claude = fixture.root.join("claude");
+    std::fs::write(
+        &fake_claude,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
+printf 'Open https://claude.com/cai/oauth/authorize?code=true\n'
+printf 'Paste code:\n'
+IFS= read -r _line
+sleep 30
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &fake_claude);
+
+    let claude_profile = fixture
+        .router
+        .provider_account_profiles
+        .create_managed("local", "claude", "fixture-claude")
+        .unwrap()
+        .profile_id;
+
+    let started = fixture
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &owner_token,
+            "chariox_kernel_request",
+            serde_json::json!({
+                "request": {
+                    "StartProviderLogin": {
+                        "provider": "claude",
+                        "account_profile": claude_profile,
+                        "method": "setup_token",
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("owner agent should start Claude setup_token login");
+    let login_id = started
+        .payload
+        .pointer("/ProviderLoginStarted/login/login_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("ProviderLoginStarted should include login_id")
+        .to_string();
+
+    let expected_interaction_id = format!("provider-auth-recovery:{login_id}");
+    let interaction_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snapshot = fixture
+                .router
+                .runtime_state
+                .session_snapshot(&session_id)
+                .await
+                .unwrap();
+            if let Some(prompt) = snapshot.active_interaction_for_agent(&agent_id) {
+                break prompt.id().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Claude setup_token login started by owner agent should spawn a Room login card");
+    assert_eq!(interaction_id, expected_interaction_id);
+
+    fixture
+        .send(LocalDaemonRequest::CancelProviderLogin(
+            crate::local::CancelProviderLoginRequest { login_id },
+        ))
+        .await
+        .expect("cancel login should succeed");
 }
