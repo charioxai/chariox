@@ -79,7 +79,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
                 provider: "slow-structured".to_string(),
                 account_profile: "default".to_string(),
                 model: "sonnet".to_string(),
-                variant: None,
+                variant: Some(SLOW_STRUCTURED_IO_DELAY_VARIANT.to_string()),
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_checkpoint_binding: None,
@@ -129,7 +129,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
                 provider: "slow-structured".to_string(),
                 account_profile: "default".to_string(),
                 model: "sonnet".to_string(),
-                variant: None,
+                variant: Some(SLOW_STRUCTURED_IO_DELAY_VARIANT.to_string()),
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_checkpoint_binding: None,
@@ -261,7 +261,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
             "cancel should ack while structured provider abort is slow: {cancel_response}"
         );
 
-        sleep(Duration::from_millis(800)).await;
+        sleep(SLOW_STRUCTURED_IO_DELAY + Duration::from_millis(50)).await;
         let state_during_abort_response = send_request_with_ux_budget(
             &mut socket,
             "state-during-slow-abort",
@@ -356,4 +356,16 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
             .expect("kernel websocket task should join")
             .expect("kernel websocket server should shut down cleanly");
     });
+}
+
+#[test]
+fn ux_response_budget_tolerates_busy_runners_without_sub_second_deadline() {
+    assert!(
+        UX_RESPONSE_BUDGET >= Duration::from_secs(1),
+        "UX_RESPONSE_BUDGET ({UX_RESPONSE_BUDGET:?}) must be at least 1s so busy CI/host runners do not flake"
+    );
+    assert!(
+        UX_RESPONSE_BUDGET * 2 <= SLOW_STRUCTURED_IO_DELAY,
+        "UX_RESPONSE_BUDGET ({UX_RESPONSE_BUDGET:?}) must stay well below SLOW_STRUCTURED_IO_DELAY ({SLOW_STRUCTURED_IO_DELAY:?}) so blocking regressions still fail"
+    );
 }
