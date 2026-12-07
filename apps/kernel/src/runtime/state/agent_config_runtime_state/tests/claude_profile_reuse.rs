@@ -390,7 +390,7 @@ async fn claude_profile_update_clears_stale_home_copy_status_when_worker_lost_co
             );
             assert_eq!(
                 lost.and_then(|status| status.last_error.as_deref()),
-                Some("worker lost its copy of this account"),
+                Some("the worker no longer holds the account copy"),
                 "lost copy marker must be recorded so recovery allocates a fresh copy operation: {lost:?}"
             );
             break;
