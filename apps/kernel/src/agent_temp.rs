@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime};
 const IDLE_SECONDS_ENV: &str = "CHARIOX_TEMP_IDLE_SECONDS";
 /// Optional isolated parent directory for agent temporary roots (used by drills/isolated kernels).
 const TEMP_PARENT_ENV: &str = "CHARIOX_AGENT_TEMP_PARENT";
-/// Short `TMPDIR` threshold so `<parent>/cx-<16>/<12>/<12>` leaves room for Unix socket names.
-const MAX_SHORT_TMPDIR_BYTES: usize = 48;
+/// Canonicalized `TMPDIR` threshold so `<parent>/cx-<16>/<12>/<12>` (+46 bytes) leaves >= 30 bytes
+/// for Unix socket filenames on macOS (`sun_path` = 104 bytes) and Linux (`sun_path` = 108 bytes).
+const MAX_SHORT_TMPDIR_BYTES: usize = 28;
 const DEFAULT_IDLE: Duration = Duration::from_secs(3600);
 /// Entries looked at to decide an item is idle; a bigger tree counts as busy.
 const SCAN_LIMIT: usize = 100_000;
@@ -51,8 +52,11 @@ fn configured_temp_parent_from(explicit: Option<&str>, tmpdir: Option<&str>) -> 
     }
     if let Some(raw) = tmpdir.map(str::trim).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(raw);
-        if path.is_absolute() && raw.len() <= MAX_SHORT_TMPDIR_BYTES && path.is_dir() {
-            return Some(path.canonicalize().unwrap_or(path));
+        if path.is_absolute() && path.is_dir() {
+            let canonical = path.canonicalize().unwrap_or(path);
+            if canonical.as_os_str().len() <= MAX_SHORT_TMPDIR_BYTES {
+                return Some(canonical);
+            }
         }
     }
     None
@@ -148,9 +152,10 @@ fn check_or_repair_private_directory(path: &Path) -> std::io::Result<()> {
 pub(crate) fn is_protected_shared_or_parent_dir(path: &Path, metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
-    // Never chmod a sticky/setuid/setgid directory (such as /tmp or /var/tmp at 01777)
-    // or filesystem root.
-    if metadata.mode() & 0o7000 != 0 || path.parent().is_none() {
+    // Never chmod a sticky or setuid directory (such as /tmp or /var/tmp at 01777)
+    // or filesystem root. Inherited setgid (02000) under a `g+s` parent is allowed
+    // on owner-only directories (`02700`).
+    if metadata.mode() & 0o5000 != 0 || path.parent().is_none() {
         return true;
     }
     let identity = (metadata.dev(), metadata.ino());
@@ -203,15 +208,16 @@ fn check_or_repair_private_directory_for_uid(
             "expected an owned private directory",
         ));
     }
-    let mode = metadata.mode() & 0o7777;
-    if mode != 0o700 {
+    let perm = metadata.mode() & 0o777;
+    if perm != 0o700 {
+        let previous = metadata.mode() & 0o7777;
         directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         crate::logging::warn_with_fields(
             "agent_temp.repair",
             "repaired temporary directory permissions",
             serde_json::json!({
                 "path": path.display().to_string(),
-                "previous_mode": format!("{mode:04o}"),
+                "previous_mode": format!("{previous:04o}"),
                 "repaired_mode": "0700",
             }),
         );

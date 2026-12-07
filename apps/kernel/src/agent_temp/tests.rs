@@ -573,10 +573,55 @@ fn repair_never_modifies_temp_parent_sticky_dir_or_sibling_directories() {
     );
     let long_dir = scratch
         .0
-        .join("this-directory-name-is-intentionally-longer-than-forty-eight-bytes");
+        .join("this-directory-name-is-intentionally-longer-than-twenty-eight-bytes");
     fs::create_dir(&long_dir).unwrap();
     assert_eq!(
         configured_temp_parent_from(None, Some(long_dir.to_str().unwrap())),
         None
+    );
+
+    // Inherited setgid (02700) on an owner-only directory under a `g+s` parent must be accepted
+    // without error or permission loss, while permissive setgid (02755) is repaired to 0700.
+    let setgid_private = scratch.0.join("setgid-private");
+    fs::create_dir(&setgid_private).unwrap();
+    fs::set_permissions(&setgid_private, fs::Permissions::from_mode(0o2700)).unwrap();
+    ensure_private_directory(&setgid_private).expect("owner-only 02700 directory must be accepted");
+    assert_eq!(
+        fs::symlink_metadata(&setgid_private)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let setgid_wide = scratch.0.join("setgid-wide");
+    fs::create_dir(&setgid_wide).unwrap();
+    fs::set_permissions(&setgid_wide, fs::Permissions::from_mode(0o2755)).unwrap();
+    ensure_private_directory(&setgid_wide).expect("owned 02755 directory must be repaired");
+    assert_eq!(
+        fs::symlink_metadata(&setgid_wide)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // A short symlink TMPDIR whose canonicalized target exceeds MAX_SHORT_TMPDIR_BYTES must be rejected.
+    struct RemoveFileOnDrop(PathBuf);
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let short_link = PathBuf::from(format!("/tmp/cx807l-{}", std::process::id()));
+    let _ = fs::remove_file(&short_link);
+    std::os::unix::fs::symlink(&long_dir, &short_link).unwrap();
+    let _cleanup_link = RemoveFileOnDrop(short_link.clone());
+    let resolved = configured_temp_parent_from(None, Some(short_link.to_str().unwrap()));
+    assert_eq!(
+        resolved, None,
+        "short symlink expanding past MAX_SHORT_TMPDIR_BYTES after canonicalize must be skipped"
     );
 }
