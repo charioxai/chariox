@@ -207,6 +207,11 @@ export function classifyBrowserExit({code=null, signal=null, stderr='', cdpClose
  return {cause,code:normalizedCode,signal:resolvedSignal,fatalLocation,cdp};
 }
 
+const NON_CRASH_CAUSES=new Set(['browser_exited_cleanly','browser_terminated_sigterm']);
+export function isCrashExit(exitInfo) {
+ return typeof exitInfo?.cause==='string'&&!NON_CRASH_CAUSES.has(exitInfo.cause);
+}
+
 export function browserExitLogLine(exitInfo) {
  if(!exitInfo?.cause)return null;
  const parts=[`browser_exited cause=${exitInfo.cause}`];

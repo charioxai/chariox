@@ -249,7 +249,7 @@ export class HostChromium {
       observedCode: null,
       observedSignal: null,
       cdpCloseReason: null,
-      loggedKey: null,
+      loggedExit: false,
       cdpTimer: null,
       exitResolved: false,
       exitWaiters: [],
@@ -271,8 +271,8 @@ export class HostChromium {
       connection.exitInfo = info;
       if (this.activeLaunch === launchState) this.lastExit = info;
       const line = browserExitLogLine(info);
-      if (line && line !== launchState.loggedKey) {
-        launchState.loggedKey = line;
+      if (line && !launchState.loggedExit) {
+        launchState.loggedExit = true;
         process.stderr.write(`CHARIOX-LOG ${line}\n`);
       }
     };
@@ -316,7 +316,7 @@ export class HostChromium {
         launchState.cdpTimer = setTimeout(() => {
           launchState.cdpTimer = null;
           recordUnexpectedExit(launchState.observedCode, launchState.observedSignal);
-        }, 150);
+        }, 400);
         launchState.cdpTimer.unref?.();
       }
     });

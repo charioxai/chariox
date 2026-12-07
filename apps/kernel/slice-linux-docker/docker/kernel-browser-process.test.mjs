@@ -293,3 +293,33 @@ setInterval(()=>{},1000);
   await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
  }
 });
+
+test('Row 954: HostChromium logs browser_exited at most once even if Chrome exits long after CDP pipe closes',async()=>{
+ const {writeFile,chmod}=await import('node:fs/promises');
+ const root=await mkdtemp(tmpdir()+'/chariox-exit-once-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-once-bin-');
+ const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
+ const logged=[];
+ process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG browser_exited '))logged.push(text.trim());return origWrite(chunk,...rest);};
+ const browser=path.join(bin,'slow-exit-browser');
+ await writeFile(browser,`#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id,method}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ if(method==='Drop.pipe'){out.end();setTimeout(()=>process.kill(process.pid,'SIGABRT'),550);return;}
+ out.write(JSON.stringify({id,result:{product:'Chrome/155.0.8059.79'}})+'\\0');}});
+setInterval(()=>{},1000);
+`);await chmod(browser,0o755);await chmod(bin,0o755);
+ process.getuid=()=>1000;
+ const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ host.desktop=null;
+ try{
+  const conn=await host.start();
+  await assert.rejects(conn.send('Drop.pipe'));
+  await host.awaitExitInfo(1500,conn);
+  assert.equal(logged.length,1,`expected exactly one browser_exited log line, got: ${JSON.stringify(logged)}`);
+ }finally{
+  process.stderr.write=origWrite;process.getuid=getuid;
+  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+ }
+});

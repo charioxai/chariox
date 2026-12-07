@@ -22,7 +22,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
-import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary } from './kernel-browser-error-label.mjs';
+import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -184,6 +184,8 @@ export class KernelBrowserHost {
     this.quarantinedRestoreUrls = new Map();
     this.rapidCrashes = 0;
     this.lastStartedAtMs = null;
+    this.lastCrashAtMs = null;
+    this.pendingCrashExit = null;
     this.adoptedByInput = new WeakSet();
     this.keepaliveTarget = null;
     this.observedDocuments = new Map();
@@ -246,17 +248,18 @@ export class KernelBrowserHost {
       tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
         const live = [...this.tabs.values()], restored = this.restoredOpeners.get(tab_id);
         const opener = live.find(other => other.target_id === opener_target_id)?.tab_id ?? (live.some(other => other.tab_id === restored) ? restored : undefined);
+        const quarantinedUrl = this.quarantinedRestoreUrls.get(tab_id);
         const deferred = this.webBotAuthRestoreUrls.get(tab_id);
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
-        const restoreUrl = deferred?.url ?? url;
+        const restoreUrl = quarantinedUrl ?? deferred?.url ?? url;
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
         return { tab_id, url: safeUrl, ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}), ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}) };
       }) };
     data.active_tab_id = this.pendingActive?.tab_id ?? active?.tab_id ?? null;
     data.card_frames = [...this.cardFrames];
     data.window_layout = this.resizeSettled ? { width: this.resizeSettled.width, height: this.resizeSettled.height } : null;
-    if (this.lastStartedAtMs !== null) {
-      data.started_at_ms = this.lastStartedAtMs;
+    if (this.lastCrashAtMs !== null && this.rapidCrashes > 0) {
+      data.last_crash_at_ms = this.lastCrashAtMs;
       data.rapid_crashes = this.rapidCrashes;
     }
     const serialized = JSON.stringify(data);
@@ -311,12 +314,21 @@ export class KernelBrowserHost {
   noteBrowserStable() {
     this.rapidCrashes = 0;
     this.lastStartedAtMs = null;
+    this.lastCrashAtMs = null;
+    this.pendingCrashExit = null;
     if (this.tabs.size) void this.save().catch(() => {});
   }
   async startNow({ signal } = {}) {
     this.stopped = false;
     // MP-08/MP-10: settle the last durable tab snapshot before replacing CDP.
     await this.saving?.catch(() => {});
+    if (this.browser) {
+      const prevExit = await this.chromium?.awaitExitInfo?.(80, this.browser.connection) ?? this.browserExitInfo(this.browser);
+      if (isCrashExit(prevExit)) this.pendingCrashExit = prevExit;
+      else { this.pendingCrashExit = null; this.rapidCrashes = 0; this.lastCrashAtMs = null; }
+    } else if (!this.pendingCrashExit && isCrashExit(this.chromium?.lastExit)) {
+      this.pendingCrashExit = this.chromium.lastExit;
+    }
     await this.desktopDisplay.close();
     await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
     await Promise.all(this.displayTeardowns);
@@ -400,12 +412,17 @@ export class KernelBrowserHost {
         }
       }
       const restoreTabs = saved.tabs.slice(0, TAB_LIMIT);
-      const persistedRapid = typeof saved.started_at_ms === "number" && Date.now() - saved.started_at_ms < 60_000
-        ? (Number.isSafeInteger(saved.rapid_crashes) && saved.rapid_crashes >= 0 ? saved.rapid_crashes : 0) + 1
-        : 0;
-      const rapidCrashes = Math.max(this.recovery?.attempts ?? 0, persistedRapid);
+      const now = Date.now();
+      const crashExit = this.pendingCrashExit;
+      this.pendingCrashExit = null;
+      const inMemoryRapid = this.lastStartedAtMs !== null && now - this.lastStartedAtMs < 60_000 ? this.rapidCrashes : 0;
+      const persistedRapid = typeof saved.last_crash_at_ms === "number" && now - saved.last_crash_at_ms < 60_000
+        && Number.isSafeInteger(saved.rapid_crashes) && saved.rapid_crashes > 0
+        ? saved.rapid_crashes : 0;
+      const rapidCrashes = isCrashExit(crashExit) ? Math.max(inMemoryRapid, persistedRapid) + 1 : 0;
       this.rapidCrashes = rapidCrashes;
-      this.lastStartedAtMs = Date.now();
+      this.lastCrashAtMs = rapidCrashes > 0 ? now : null;
+      this.lastStartedAtMs = now;
       const quarantineIds = new Set();
       if (rapidCrashes >= 3) {
         for (const tab of restoreTabs) {
@@ -723,9 +740,11 @@ export class KernelBrowserHost {
     lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
     if (!recovering) {
       this.recovery?.stop();
-      if (this.lastStartedAtMs !== null || this.rapidCrashes > 0) {
+      if (this.lastStartedAtMs !== null || this.lastCrashAtMs !== null || this.rapidCrashes > 0) {
         this.rapidCrashes = 0;
         this.lastStartedAtMs = null;
+        this.lastCrashAtMs = null;
+        this.pendingCrashExit = null;
         if (this.tabs.size) await this.save().catch(() => {});
       }
     }
@@ -774,7 +793,7 @@ export class KernelBrowserHost {
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
-        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash" } : {}),
+        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
       })), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
       // MP-11: whether Chromium's managed policies apply, or only the kernel's CDP lockdown layer.
       browser_lockdown: this.chromium?.policy ?? null }, this.protection.values);
@@ -1105,6 +1124,23 @@ export class KernelBrowserHost {
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
     this.stateSignal.notify();
+  }
+  async resumeQuarantinedRestore(tabId) {
+    const url = this.quarantinedRestoreUrls.get(tabId);
+    if (!url) return false;
+    const tab = this.tabs.get(tabId);
+    if (!tab) {
+      this.quarantinedRestoreUrls.delete(tabId);
+      return false;
+    }
+    const connection = await this.browser.ensureConnection();
+    const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
+    await connection.send("Page.navigate", { url }, sessionId);
+    this.quarantinedRestoreUrls.delete(tabId);
+    tab.url = url;
+    await this.save().catch(() => {});
+    this.stateSignal.notify();
+    return true;
   }
   async target(command) {
     const started = timestamp();
@@ -1586,6 +1622,7 @@ export class KernelBrowserHost {
       await this.browser.clearWebBotAuth?.(tab.tab_id);
       this.webBotAuthProjects.delete(tab.tab_id);
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.quarantinedRestoreUrls.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
       for (const references of this.cardReferences.values()) references.delete(tab.tab_id);
       for (const [id, anchor] of this.cardAnchors) if (anchor.tab_id === tab.tab_id) forgetCardAnchor(this, id);
@@ -1624,6 +1661,7 @@ export class KernelBrowserHost {
       }
       const navigated = await this.browser.navigate({ ...binding, url: navigationUrl(command.url) }, { signal });
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.quarantinedRestoreUrls.delete(tab.tab_id);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
@@ -1657,6 +1695,15 @@ export class KernelBrowserHost {
       const toolbarHistoryKey = historyKey && !agentRequest && command.document_id == null;
       const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
+      // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
+      const key = command.input?.kind === 'key' ? command.input.key : null;
+      const modifiers = Array.isArray(command.input?.modifiers) ? command.input.modifiers : [];
+      const isReloadKey = key === 'BrowserReload' || key === 'F5'
+        || (typeof key === 'string' && key.toLowerCase() === 'r' && modifiers.some(m => m === 'Control' || m === 'Meta'));
+      if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
+        await this.resumeQuarantinedRestore(tab.tab_id);
+        return this.observe(await this.reconcile(), null, scope);
+      }
       const at = timestamp();
       let dispatched = false, uploadResult, historyUrl = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.

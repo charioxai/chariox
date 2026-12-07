@@ -1,6 +1,6 @@
 // MP-11: supplementary diagnostics privacy regression.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary} from './kernel-browser-error-label.mjs';
+import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {nativeReadbackFailure} from './kernel-browser-native-readback.mjs';
 test('MP-11 ordinary unprefixed failures retain public source location without private data',()=>{
@@ -208,4 +208,10 @@ test('Row 954: runtime Chrome exit classifier decodes signals, 128+sig superviso
  assert.equal(classifyBrowserExit({cdpCloseReason:'cdp_pipe_eof'}).cause,'browser_cdp_pipe_closed');
  assert.equal(classifyBrowserExit({cdpCloseReason:'browser_process_gone'}).cause,'browser_process_gone');
  assert.equal(classifyBrowserExit({}),null);
+ assert.equal(isCrashExit(classifyBrowserExit({code:139})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({code:1})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({cdpCloseReason:'cdp_pipe_oversized_event'})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({code:0})),false);
+ assert.equal(isCrashExit(classifyBrowserExit({signal:'SIGTERM'})),false);
+ assert.equal(isCrashExit(null),false);
 });

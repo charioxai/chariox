@@ -53,8 +53,8 @@ pub(super) fn error_text(line: &str) -> Option<String> {
 }
 
 pub(super) fn is_warning_event(text: &str) -> bool {
-    text.starts_with("browser_exited ")
-        || text.starts_with("browser_cdp_closed ")
+    (text.starts_with("browser_exited ")
+        && !text.starts_with("browser_exited cause=browser_exited_cleanly"))
         || text.starts_with("browser_launch_failed ")
 }
 
@@ -99,7 +99,9 @@ mod tests {
         assert!(is_warning_event(
             "browser_exited cause=browser_crashed_sigtrap signal=SIGTRAP code=133"
         ));
-        assert!(is_warning_event("browser_cdp_closed reason=cdp_pipe_eof"));
+        assert!(!is_warning_event(
+            "browser_exited cause=browser_exited_cleanly code=0"
+        ));
         assert!(is_warning_event(
             "browser_launch_failed browser_startup_timeout"
         ));
