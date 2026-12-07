@@ -464,6 +464,42 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.ok(assembled.includes('Newsletter paragraph content 0123456789.'));
       assert.ok(assembled.endsWith('</div>'));
 
+      // Row 961: an inline image (cid: already turned into data: at sync) that does not fit in the
+      // rest of a part is never cut: the part ends before its tag, the next one carries it whole.
+      const inlineImage = `<img src="data:image/png;base64,${'A'.repeat(12 * 1024)}" width="120" height="40" alt="logo">`;
+      const inlineHtml = `<p>${'Intro text. '.repeat(400)}</p>${inlineImage}<p>after</p>`;
+      db.upsertMessage(
+        {
+          id: 'msg-inline-img',
+          occurrenceId: 'evt1.1700000098000.2222222222222222222222222222222222222222222222222222222222222222',
+          accountId: 'acct-1',
+          vaultBindingId: 'vb-m3-1',
+          folderId: 'acct-1::INBOX',
+          uid: 98,
+          messageId: '<inline@example.test>',
+          threadId: 'thread-inline',
+          subject: 'Inline logo',
+          from: { name: 'Brand', address: 'brand@example.test' },
+          to: [{ name: 'Alice', address: 'alice@example.test' }],
+          dateMs: 1700000098000,
+          arrivalMs: 1700000098000,
+          snippet: 'Inline',
+          flags: [],
+        },
+        { textBody: 'plain', htmlBody: inlineHtml },
+      );
+      const parts = [];
+      for (let offset = 0, guard = 0; guard < 20; guard += 1) {
+        const m = actions.mailRead({ messageId: 'msg-inline-img', htmlOffset: offset, htmlLimit: 16 * 1024 }).messages[0];
+        parts.push(m.sanitizedHtmlExcerpt || '');
+        if (m.nextHtmlOffset == null) break;
+        offset = m.nextHtmlOffset;
+      }
+      assert.ok(parts.length >= 2, 'the message needs more than one part');
+      for (const part of parts) assert.ok(!/<[^>]*$/.test(part), `a part ends inside a tag: ...${part.slice(-80)}`);
+      assert.ok(parts.some((part) => part.includes(inlineImage)), 'one part carries the whole inline image');
+      assert.equal(parts.join(''), inlineHtml);
+
       // 3. SQLite identities + remote_image_allowlist + disabledAgentActions round-trip
       const prefRes = actions.mailPreferences({
         update: {
