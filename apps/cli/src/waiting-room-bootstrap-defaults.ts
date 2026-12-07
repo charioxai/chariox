@@ -9,16 +9,24 @@ export function createWaitingRoomBootstrapDefaultsController(deps: {
   ownershipRevision(): number
   isAttached(): boolean
   apply(state: WaitingRoomState): void
+  savedPreferences?: (providerId: string) => { model?: string; effort?: string } | undefined
 }) {
   const revision = deps.ownershipRevision()
   return {
     apply(defaults: WaitingRoomBootstrapDefaults) {
       if (deps.isAttached() || deps.ownershipRevision() !== revision) return
       const state = deps.state()
+      const resolvedProvider = defaults.provider ? normalizeBackendProviderId(defaults.provider) : undefined
+      const providerChanged = Boolean(resolvedProvider && state.providerId && state.providerId !== resolvedProvider)
+      const saved = resolvedProvider ? deps.savedPreferences?.(resolvedProvider) : undefined
+      const modelId = defaults.model
+        ?? (saved?.model ? saved.model : providerChanged ? "default" : undefined)
+      const effort = defaults.effort
+        ?? (saved?.effort ? saved.effort : providerChanged ? "" : undefined)
       deps.apply({ ...state,
-        ...(defaults.provider ? { providerId: normalizeBackendProviderId(defaults.provider) } : {}),
-        ...(defaults.model ? { modelId: defaults.model } : {}),
-        ...(defaults.effort ? { effort: defaults.effort } : {}),
+        ...(resolvedProvider ? { providerId: resolvedProvider } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+        ...(effort !== undefined ? { effort } : {}),
       })
     },
   }

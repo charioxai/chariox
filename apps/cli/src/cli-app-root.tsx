@@ -932,7 +932,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     replaceTranscriptEntries, setDeferredRoomNotices, primeAttachedSessionBinding, bumpHistoryLoadGeneration, transcriptHistoryAutoloadController,
   } = createCliPrimaryTranscriptComposition({
     waitingRoomLaunchOwnershipRevision,
-    applyWaitingRoomBootstrapDefaults: reconcileWaitingRoom,
+    applyWaitingRoomBootstrapDefaults: reconcileLaunchState,
     reconcileLaunchState,
     client,
     bootstrap: props.bootstrap,

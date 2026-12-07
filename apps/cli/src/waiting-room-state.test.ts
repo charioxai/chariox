@@ -82,6 +82,18 @@ test("start screen preserves configured model and effort when daemon catalog arr
   }
 })
 
+test("start screen preserves configured effort with model=default when providerCommandCatalogs arrives before providerCatalog", () => {
+  registerKernelProviders()
+  const emptyFallback = unavailableProviderCatalog({ source: "local_fallback" })
+  const initial = createStartState([], emptyFallback, "codex", "default", "high")
+  assert.equal(initial.effort, "high")
+  const reconciled = normalizeStartState(initial, [], emptyFallback)
+  assert.equal(reconciled.modelId, "default")
+  assert.equal(reconciled.effort, "high")
+  const hydrated = normalizeStartState(reconciled, [], testProviderCatalog())
+  assert.equal(hydrated.effort, "high")
+})
+
 test("waiting room state creation normalizes provider model, variant, and theme", () => {
   const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high", "missing-theme")

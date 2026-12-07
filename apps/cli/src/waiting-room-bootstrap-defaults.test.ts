@@ -1,8 +1,8 @@
 import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
-import { createWaitingRoomState } from "./waiting-room-state.js"
+import { createWaitingRoomBootstrapDefaultsController as makeController, createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
+import { createWaitingRoomState as makeState, createWaitingRoomState } from "./waiting-room-state.js"
 
 
 test("background defaults reconcile only before user launch choices or attachment", () => {
@@ -33,4 +33,23 @@ test("MP-08/MP-11 defaults never retry an authentication refusal", async () => {
   }), /permission denied/)
   assert.equal(reads, 1)
   assert.equal(disposed, 1)
+})
+
+test("bootstrap defaults load saved provider preferences when providerCommandCatalogs arrived first", () => {
+  // Simulate providerCommandCatalogs arriving before configured defaults: startState moved
+  // from "" to "antigravity" without bumping ownershipRevision.
+  let state = makeState([], testProviderCatalog(), "antigravity", "antigravity/gemini-pro", "low")
+  const controller = makeController({
+    state: () => state,
+    ownershipRevision: () => 0,
+    isAttached: () => false,
+    apply: next => { state = next },
+    savedPreferences: providerId => providerId === "codex"
+      ? { model: "codex/gpt-6.1-sol", effort: "high" }
+      : undefined,
+  })
+  controller.apply({ provider: "codex" })
+  assert.equal(state.providerId, "codex")
+  assert.equal(state.modelId, "codex/gpt-6.1-sol")
+  assert.equal(state.effort, "high")
 })

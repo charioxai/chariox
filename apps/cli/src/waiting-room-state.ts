@@ -61,7 +61,9 @@ export function createWaitingRoomState(
   const configuredModelPending = (catalog.source === "local_fallback" || registryPending)
     && Boolean(model && model !== "default")
     && selected?.id !== model && !selected?.id.endsWith(`/${model}`)
-  const configuredEffortPending = registryPending && Boolean(effort.trim()) && !selected
+  const configuredEffortPending = (catalog.source === "local_fallback" || registryPending)
+    && Boolean(effort.trim())
+    && !selected
   return normalizeWaitingRoomState(
     {
       focus: "new",
@@ -128,7 +130,9 @@ export function normalizeWaitingRoomState(
   const configuredModelPending = (catalog.source === "local_fallback" || registryPending)
     && Boolean(state.modelId && state.modelId !== "default")
     && selected?.id !== state.modelId && !selected?.id.endsWith(`/${state.modelId}`)
-  const configuredEffortPending = registryPending && Boolean(state.effort.trim()) && !selected
+  const configuredEffortPending = (catalog.source === "local_fallback" || registryPending)
+    && Boolean(state.effort.trim())
+    && !selected
   const efforts = waitingRoomEfforts(selected)
   const sliceSelection = normalizeWaitingRoomSliceSelection(
     state.sliceSelectionId,

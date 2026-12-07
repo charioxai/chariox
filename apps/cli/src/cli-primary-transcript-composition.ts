@@ -366,6 +366,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     ownershipRevision: deps.waitingRoomLaunchOwnershipRevision ?? (() => 0),
     isAttached: deps.isAttached,
     apply: (state) => deps.applyWaitingRoomBootstrapDefaults?.(state),
+    savedPreferences: (providerId) => deps.preferencesState?.()?.providers?.[providerId],
   })
   const deferredBootstrapController = createDeferredBootstrapController({
     getDeferred: () => deps.bootstrap.deferred,
