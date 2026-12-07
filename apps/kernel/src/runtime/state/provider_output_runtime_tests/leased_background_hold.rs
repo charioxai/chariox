@@ -701,6 +701,13 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
     let projected_run =
         crate::provider::projected_leased_provider_run_id(LEASED_AGENT, &leased.worker_run);
     // Simulate a live open tool from a newer prompt on the same still-running projected run.
+    let running_worker_run = leased
+        .team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&leased.worker_run)
+        .unwrap();
     let mut open_tool = lifecycle("claude_newer_prompt_tool");
     open_tool["id"] = serde_json::json!("toolu_live_newer");
     open_tool["status"] = serde_json::json!("running");
@@ -710,7 +717,7 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
         authority(&leased, None, true),
         vec![tool(&open_tool)],
         vec![],
-        None,
+        Some(running_worker_run),
     )
     .await;
     let open_before = crate::app::ended_open_provider_tool_rows(
