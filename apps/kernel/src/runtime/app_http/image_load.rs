@@ -22,6 +22,8 @@ use tokio::{sync::watch, time::Instant};
 pub(crate) const REPLY_BUDGET: usize = 900 * 1024;
 /// Largest single image: its base64 data: URL alone fills one answer.
 pub(crate) const MAX_IMAGE_BYTES: usize = REPLY_BUDGET / 4 * 3 - 1024;
+// One largest image always fits one answer, so a deferred image is never deferred for ever.
+const _: () = assert!(MAX_IMAGE_BYTES / 3 * 4 + 64 < REPLY_BUDGET);
 /// Most images one call loads (one message's worth).
 pub(crate) const MAX_IMAGES: usize = 100;
 /// One image, connection to last byte.
@@ -224,16 +226,14 @@ mod tests {
     use crate::runtime::app_http::{transport::ResponseHead, HttpError};
     use bytes::Bytes;
 
+    type Answer = std::pin::Pin<Box<dyn Future<Output = Result<()>>>>;
+
     /// Answers the exchange the way the transport would, without a socket.
     fn answering(
         status: u16,
         headers: &[(&str, &str)],
         chunks: Vec<Vec<u8>>,
-    ) -> impl FnOnce(
-        ApprovedTarget,
-        Exchange,
-        watch::Receiver<bool>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>>>> {
+    ) -> impl FnOnce(ApprovedTarget, Exchange, watch::Receiver<bool>) -> Answer {
         let headers: Vec<(String, String)> = headers
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -363,10 +363,6 @@ mod tests {
             reason: "not_an_image",
         };
         assert_eq!(carry(refused.clone(), &mut carried), refused);
-        assert!(
-            MAX_IMAGE_BYTES / 3 * 4 + 64 < REPLY_BUDGET,
-            "one largest image fits one answer"
-        );
     }
 
     #[tokio::test]
