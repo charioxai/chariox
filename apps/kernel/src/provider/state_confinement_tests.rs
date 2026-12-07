@@ -964,6 +964,10 @@ fn an_agent_shell_cannot_read_the_kernels_state_through_its_process() {
         output.status.success() && text.contains("1 passed"),
         "the isolated route 3 guard failed or did not run:\n{text}"
     );
+    // A child that cannot unshare a user namespace skips and still reports `1 passed`.
+    for line in crate::test_support::child_skip_lines(NAME, text.lines()) {
+        eprintln!("{line}");
+    }
     // The child's flag died with the child: this process is still dumpable.
     assert_test_process_dumpable();
 }

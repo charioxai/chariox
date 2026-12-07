@@ -107,12 +107,20 @@ pub(crate) fn isolate_environment_test(timeout: Duration) -> bool {
         status.is_some_and(|status| status.success()) && stdout.contains("running 1 test"),
         "isolated environment test {name} failed ({status:?}):\n{stdout}\n{stderr}"
     );
-    for line in stdout.lines().chain(stderr.lines()) {
-        if line.starts_with("SKIP ") || line.starts_with("skipping ") {
-            eprintln!("{name}: {line}");
-        }
+    for line in child_skip_lines(name, stdout.lines().chain(stderr.lines())) {
+        eprintln!("{line}");
     }
     true
+}
+
+/// A child that skips still exits as `1 passed`; its parent repeats the skip under the test's name.
+pub(crate) fn child_skip_lines<'a>(
+    name: &'a str,
+    child_lines: impl Iterator<Item = &'a str> + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    child_lines
+        .filter(|line| line.starts_with("SKIP ") || line.starts_with("skipping "))
+        .map(move |line| format!("{name}: {line}"))
 }
 
 #[cfg(all(test, unix))]
@@ -123,6 +131,7 @@ mod tests {
     use super::super::{
         detached_job, detached_sleeper_running, environment_test_isolated, TestTempDir,
     };
+    use super::child_skip_lines;
 
     /// Marks the middle process of `an_isolated_test_keeps_its_directory_when_asked`.
     const KEEP_PROBE: &str = "CHARIOX_KEEP_PROBE";
@@ -204,5 +213,18 @@ mod tests {
             "stderr should name {}: {stderr}",
             fixture.display()
         );
+    }
+
+    #[test]
+    fn a_child_skip_is_repeated_under_the_parents_test_name() {
+        let child = "running 1 test\nSKIP needs user namespaces; run in a systemd unit\ntest t ... ok\nskipping nothing here";
+        assert_eq!(
+            child_skip_lines("route3", child.lines()).collect::<Vec<_>>(),
+            [
+                "route3: SKIP needs user namespaces; run in a systemd unit",
+                "route3: skipping nothing here"
+            ]
+        );
+        assert_eq!(child_skip_lines("route3", "1 passed".lines()).count(), 0);
     }
 }
