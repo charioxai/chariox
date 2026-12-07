@@ -51,6 +51,11 @@ const REGISTRY_VERSION: u32 = 1;
 const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) fn provider_supports_managed_account_profiles(provider: &str) -> bool {
+    crate::provider::canonical_provider_family(provider)
+        .is_some_and(|family| SUPPORTED_PROVIDERS.contains(&family))
+}
+
 /// Relative paths (under `materialization_destination`) that hold a provider's
 /// portable native login. Adding a file-login provider is one entry here.
 pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'static str]> {

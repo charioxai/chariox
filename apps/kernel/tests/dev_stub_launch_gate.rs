@@ -54,10 +54,19 @@ async fn refuses_dev_stub_without_exact_opt_in() {
         let error = launch(&mut socket, &session).await.unwrap_err();
         assert_eq!(error["code"], "provider_dev_stub_disabled");
         assert_eq!(error["retryable"], false);
-        assert!(error["message"]
-            .as_str()
-            .unwrap()
-            .contains("CHARIOX_PROVIDER_DEV_STUB=1"));
+        let message = error["message"].as_str().unwrap();
+        for expected in [
+            "codex",
+            "claude",
+            "opencode",
+            "antigravity",
+            "CHARIOX_PROVIDER_DEV_STUB=1",
+        ] {
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in refusal message: {message}"
+            );
+        }
         assert!(processes(&mut socket).await.is_empty());
     }
 }
@@ -81,6 +90,49 @@ async fn starts_dev_stub_pty_on_an_opted_in_private_kernel() {
             break;
         }
         assert!(Instant::now() < deadline, "dev-stub process did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn starts_dev_stub_pty_on_cloud_enrolled_loopback_kernel() {
+    let scratch = scratch("cloud-loopback");
+    let cloud_profile = json!({
+        "api_url": "http://127.0.0.1:18786",
+        "relay_url": "ws://127.0.0.1:18787",
+        "email": "test@example.test",
+        "account_id": "account",
+        "user_id": "cloud-owner",
+        "account_slug": "account",
+        "realm_id": "realm",
+        "issuer_id": "issuer"
+    });
+    let env: Vec<(&str, OsString)> = vec![
+        (OPT_IN, "1".into()),
+        (
+            "CHARIOX_CLOUD_RELAY_CONFIG_JSON",
+            cloud_profile.to_string().into(),
+        ),
+    ];
+    let kernel = real_kernel::start(&scratch, &env, None);
+    let mut socket = connect(&kernel).await;
+    let session = create_session(&mut socket, &scratch).await;
+    let launched = launch(&mut socket, &session).await.unwrap();
+    assert!(launched["ProviderRunLaunchAccepted"]["provider_run"]["id"].is_string());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if processes(&mut socket)
+            .await
+            .iter()
+            .any(|process| process["pid"].as_u64().is_some())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dev-stub process did not start on Cloud-enrolled loopback kernel"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -133,7 +185,8 @@ fn rejects_dev_stub_opt_in_at_hosted_or_managed_startup() {
         let log = std::fs::read_to_string(scratch.join("kernel.log")).unwrap();
         assert!(
             log.contains("Unset CHARIOX_PROVIDER_DEV_STUB")
-                && log.contains("hosted or managed kernel"),
+                && log.contains("hosted or managed kernel")
+                && log.contains("codex"),
             "{cell} startup log did not explain how to fix the configuration"
         );
     }

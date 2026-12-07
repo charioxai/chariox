@@ -218,3 +218,50 @@ fn an_opencode_prompt_needs_no_account_but_a_claude_prompt_does() {
         );
     }
 }
+
+#[test]
+fn dev_stub_authority_resolution_succeeds_on_cloud_enrolled_kernel() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("dev-stub-cloud-authority");
+    let registry = ProviderAccountProfileRegistry::open(root.path().join("profiles.json")).unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "ws://127.0.0.1:18787".into(),
+        user_id: "cloud-owner".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        provider_account_authority_owner_for_profile(
+            &config,
+            &registry,
+            "cloud-owner",
+            "dev-stub",
+            "default",
+        )
+        .unwrap(),
+        "local"
+    );
+    assert_eq!(
+        provider_account_authority_owner_for_lease(
+            &config,
+            &registry,
+            "cloud-owner",
+            "dev-stub",
+            "default",
+        )
+        .unwrap(),
+        "cloud-owner"
+    );
+    let request = crate::provider::LaunchProviderRequest::new(
+        "session-1",
+        "dev-stub",
+        "dev-stub",
+        "default",
+        "workflow-single-turn-node",
+    )
+    .with_owner_user_id("cloud-owner");
+    assert_eq!(
+        provider_account_authority_for_launch(&config, &registry, &request).unwrap(),
+        "local"
+    );
+}

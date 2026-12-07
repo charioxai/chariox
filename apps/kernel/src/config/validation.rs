@@ -43,7 +43,7 @@ impl DaemonConfig {
         {
             return Err(DaemonError::InvalidConfig {
                 field: crate::provider::DEV_STUB_ENV,
-                message: "dev-stub is restricted to private development kernels. Unset CHARIOX_PROVIDER_DEV_STUB before starting a hosted or managed kernel.",
+                message: "dev-stub is restricted to private development kernels. Unset CHARIOX_PROVIDER_DEV_STUB before starting a hosted or managed kernel, and use a supported provider (codex, claude, opencode, or antigravity).",
             });
         }
         if self.lease_worker_home_caller_parse_error {
