@@ -84,6 +84,7 @@ export type SessionHistoryTranscriptEntry = KernelTranscriptEntry & {
   historyBlobError?: string
   historyTurnCompletedAtMs?: number | null
   historyTurnLifecycle?: TranscriptHistoryTurnLifecycle
+  turnTracking?: "none" | string | null
 }
 
 export type SessionHistoryTranscriptHydrateOptions = {
@@ -285,6 +286,19 @@ export function hydrateSessionHistoryTranscriptEntries(
   return markDeferredHistoryTranscriptEntries(entries)
 }
 
+function outlineTurnStartSequence(turn: SessionHistoryOutlineTurn): number | null {
+  const candidates = [
+    ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
+    ...(turn.entries ?? []).map((entry) => entry.entry_index),
+    ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
+  ]
+  if (candidates.length === 0) {
+    return null
+  }
+  const earliest = Math.min(...candidates)
+  return Number.isFinite(earliest) ? earliest : null
+}
+
 function earliestOutlineTurnSequence(agent: SessionHistoryOutlineAgent): number | null {
   if (agent.next_cursor == null) {
     return null
@@ -294,11 +308,9 @@ function earliestOutlineTurnSequence(agent: SessionHistoryOutlineAgent): number 
     return null
   }
   const earliest = Math.min(
-    ...orderedTurns.flatMap((turn) => [
-      ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
-      ...(turn.entries ?? []).map((entry) => entry.entry_index),
-      ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
-    ]),
+    ...orderedTurns
+      .map((turn) => outlineTurnStartSequence(turn))
+      .filter((sequence): sequence is number => sequence !== null),
   )
   return Number.isFinite(earliest) ? earliest : null
 }
@@ -339,17 +351,32 @@ export function hydrateSessionHistoryOutlineAgentEntries(
     ? (options.roomNotices ?? []).filter((entry) => entry.entry_index >= earliestTurnSeq)
     : (options.roomNotices ?? [])
 
-  const leadingNotices = deduplicateSortedNoticeEntries([
+  const allNotices = deduplicateSortedNoticeEntries([
     ...(agent.notices ?? []),
     ...scopedRoomNotices,
   ])
-  if (leadingNotices.length > 0) {
-    for (const entry of hydrateSessionHistoryTranscriptEntries(leadingNotices)) {
-      entries.push({ ...entry, id: ++nextId })
+  let nextNoticeIndex = 0
+  const appendNoticesBefore = (limitSequence: number | null) => {
+    const batch: SessionHistoryPageEntry[] = []
+    while (
+      nextNoticeIndex < allNotices.length
+      && (limitSequence === null || allNotices[nextNoticeIndex]!.entry_index < limitSequence)
+    ) {
+      batch.push(allNotices[nextNoticeIndex]!)
+      nextNoticeIndex += 1
+    }
+    if (batch.length > 0) {
+      for (const entry of hydrateSessionHistoryTranscriptEntries(batch)) {
+        entries.push({ ...entry, id: ++nextId, turnTracking: "none" })
+      }
     }
   }
 
   orderedTurns.forEach((turn, turnIndex) => {
+    const turnStartSeq = outlineTurnStartSequence(turn)
+    if (turnStartSeq !== null) {
+      appendNoticesBefore(turnStartSeq)
+    }
     const turnId = sessionHistoryOutlineTurnDisplayId(turn, turnIndex)
     const completedAtMs = sessionHistoryOutlineTurnCompletedAtMs(turn)
     const lifecycle = sessionHistoryOutlineTurnLifecycle(turn)
@@ -399,6 +426,8 @@ export function hydrateSessionHistoryOutlineAgentEntries(
     }
     appendPageEntries(adjacentPageEntries)
   })
+
+  appendNoticesBefore(null)
 
   return applyTranscriptDisplayState(entries, [], activeTurnId) as SessionHistoryTranscriptEntry[]
 }

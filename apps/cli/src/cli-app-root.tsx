@@ -915,6 +915,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     onQueuedPromptAction: (entry, action) => handleQueuedPromptAction(entry, action),
     renderScheduler, primaryTranscriptRuntimeStore,
     replaceTranscriptEntries: (nextEntries, agentId) => replaceTranscriptEntries(nextEntries, agentId),
+    setDeferredRoomNotices: (sessionId, agentId, notices) => setDeferredRoomNotices(sessionId, agentId, notices),
     applyResponseLayout,
   })
 
@@ -928,7 +929,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
   hydratedNotices.recordFromEntries(props.bootstrap.historyEntries)
   const {
     hydrateComposer, hydratePromptInputHistory, mountTranscriptEntry, reconcileMountedTranscript, updateTranscriptEntry, rebuildTranscript, flushDeferredRebuild,
-    replaceTranscriptEntries, primeAttachedSessionBinding, bumpHistoryLoadGeneration, transcriptHistoryAutoloadController,
+    replaceTranscriptEntries, setDeferredRoomNotices, primeAttachedSessionBinding, bumpHistoryLoadGeneration, transcriptHistoryAutoloadController,
   } = createCliPrimaryTranscriptComposition({
     waitingRoomLaunchOwnershipRevision,
     applyWaitingRoomBootstrapDefaults: reconcileWaitingRoom,

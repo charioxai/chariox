@@ -436,6 +436,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     flushDeferredRebuild: primaryTranscriptRenderController.flushDeferredRebuild,
     replaceTranscriptEntries,
     prependTranscriptEntries,
+    setDeferredRoomNotices,
     primeAttachedSessionBinding,
     bumpHistoryLoadGeneration: () => undefined,
     transcriptHistoryAutoloadController,

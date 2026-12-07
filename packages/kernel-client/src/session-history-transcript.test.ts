@@ -1211,8 +1211,40 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
     ],
   )
 
+  // Mid-conversation and post-turn Room notices are merged chronologically by entry_index
+  // between turns rather than hoisted ahead of the first turn.
+  const multiTurnEntries = hydrateSessionHistoryOutlineAgentEntries(
+    {
+      agent_id: "agent-1",
+      turns: [
+        outlineTurn(10, "prompt-1", "first", "reply-1"),
+        outlineTurn(20, "prompt-2", "second", "reply-2"),
+      ],
+      next_cursor: null,
+    },
+    {
+      roomNotices: [
+        noticePage(3, null, "Pre-turn room notice.", 90),
+        noticePage(15, null, "Mid-conversation room notice.", 150),
+        noticePage(25, null, "Post-turn room notice.", 250),
+      ],
+    },
+  )
+  assert.deepEqual(
+    multiTurnEntries.map((entry) => ({ role: entry.role, text: entry.text })),
+    [
+      { role: "notice", text: "Pre-turn room notice." },
+      { role: "user", text: "first" },
+      { role: "assistant", text: "reply-1" },
+      { role: "notice", text: "Mid-conversation room notice." },
+      { role: "user", text: "second" },
+      { role: "assistant", text: "reply-2" },
+      { role: "notice", text: "Post-turn room notice." },
+    ],
+  )
+
   // When next_cursor is non-null (older turns remain above this page), pre-turn roomNotices older
-  // than the earliest loaded turn are held back so pagination and cached-history reconciliation stay ordered.
+  // than the earliest loaded turn are held back, while notices at or after the turn render chronologically.
   const pagedEntries = hydrateSessionHistoryOutlineAgentEntries(
     {
       agent_id: "agent-1",
@@ -1229,9 +1261,9 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
   assert.deepEqual(
     pagedEntries.map((entry) => ({ role: entry.role, text: entry.text })),
     [
-      { role: "notice", text: "Recent room notice." },
       { role: "user", text: "second" },
       { role: "assistant", text: "reply-2" },
+      { role: "notice", text: "Recent room notice." },
     ],
   )
 

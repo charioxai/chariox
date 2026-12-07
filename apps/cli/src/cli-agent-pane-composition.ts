@@ -20,7 +20,10 @@ import {
   getSessionHistoryBlobContent,
   getSessionHistoryOutline,
 } from "./session-history-api.js"
-import { hydrateSessionHistoryOutlineAgentEntries } from "@chariox/kernel-client/session-history-transcript"
+import {
+  deferredSessionHistoryRoomNotices,
+  hydrateSessionHistoryOutlineAgentEntries,
+} from "@chariox/kernel-client/session-history-transcript"
 import { splitPaneAuxiliaryAgentIds } from "@chariox/kernel-client/response-pane-selection"
 import {
   buildTranscriptEntryRenderable,
@@ -70,6 +73,7 @@ export type CliAgentPaneCompositionDeps = {
     getMountedTranscriptAgentId: AnyFn
   }
   replaceTranscriptEntries: AnyFn
+  setDeferredRoomNotices?: AnyFn
   applyResponseLayout: AnyFn
 }
 
@@ -243,6 +247,13 @@ export function createCliAgentPaneComposition(deps: CliAgentPaneCompositionDeps)
     loadHistoryPage: async (sessionId, agentId, cursor) => {
       const outline = await getSessionHistoryOutline(deps.client, sessionId, [agentId], 4, cursor)
       const outlineAgent = outline.agents.find((agent) => agent.agent_id === agentId)
+      if (cursor == null && outlineAgent && agentId === deps.visibleTranscriptAgentId()) {
+        deps.setDeferredRoomNotices?.(
+          sessionId,
+          agentId,
+          deferredSessionHistoryRoomNotices(outlineAgent, outline.notices),
+        )
+      }
       const includeRoomNotices = (cursor == null || outlineAgent?.next_cursor == null)
         && agentId === deps.visibleTranscriptAgentId()
         && Boolean(outline.notices?.length)
