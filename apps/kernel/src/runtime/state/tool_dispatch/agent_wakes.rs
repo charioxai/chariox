@@ -76,6 +76,11 @@ impl KernelRuntimeState {
         };
         let pattern = args["match_text"].as_str().map(metadata);
         let cwd = args["cwd"].as_str();
+        let Ok(confinement) =
+            super::super::agent_process_watch::ProcessConfinement::parse(args.get("confinement"))
+        else {
+            return Ok(None);
+        };
         let store = &self.owned.durable_state_store;
         // Only a watch this task can wait on: its own, or one whose task has ended. An earlier
         // task that still waits keeps its watch (a later wait takes it over at its yield), so
@@ -99,6 +104,9 @@ impl KernelRuntimeState {
                     && w.label == label
                     && w.match_text == pattern
                     && w.detail["cwd"].as_str() == cwd
+                    && super::super::agent_process_watch::ProcessConfinement::from_wake_detail(
+                        &w.detail,
+                    ) == confinement
             }))
     }
 
@@ -185,7 +193,14 @@ impl KernelRuntimeState {
                 self.arm_terminal_wake(task, wake, detail).await?
             }
             "chariox.events.process" => {
+                use super::super::agent_process_watch::ProcessConfinement;
+                let confinement = ProcessConfinement::parse(args.get("confinement"))?;
                 if let Some(pid) = args.get("pid").filter(|pid| !pid.is_null()) {
+                    if args.get("confinement").is_some_and(|v| !v.is_null()) {
+                        return Err(ledger::error(
+                            "confinement applies only when starting argv, not when handing over a pid",
+                        ));
+                    }
                     if args.get("argv").is_some_and(|argv| !argv.is_null()) {
                         return Err(ledger::error(
                             "pass argv to start a command, or pid to hand over one you started, not both",
@@ -217,11 +232,16 @@ impl KernelRuntimeState {
                 // registration is the one to wait on, and a wait takes it over from its task.
                 if let Some(first) = self.process_already_watched(task, args)? {
                     return Ok(
-                        serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true}),
+                        serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true,"confinement":ProcessConfinement::from_wake_detail(&first.detail).as_str()}),
                     );
                 }
                 let agent = self.owned.agent_store.get_agent(&task.agent_id)?;
                 if agent.remote_execution().is_some() {
+                    if confinement == ProcessConfinement::Unconfined {
+                        return Err(ledger::error(
+                            "unconfined watched processes are not supported on leased workers; run on the owner's local host kernel or use default confined mode",
+                        ));
+                    }
                     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())
                         .ok()
                         .filter(|a: &Vec<String>| {
@@ -242,7 +262,7 @@ impl KernelRuntimeState {
                     let mut wake = new_wake(task, "process", label(args)?, now);
                     wake.command = argv;
                     wake.match_text = pattern;
-                    wake.detail = serde_json::json!({"cwd": args["cwd"].as_str()});
+                    wake.detail = serde_json::json!({"cwd": args["cwd"].as_str(), "confinement": ProcessConfinement::Confined.as_str()});
                     let wake = self
                         .start_home_leased_process(
                             wake,
@@ -253,7 +273,7 @@ impl KernelRuntimeState {
                         )
                         .await?;
                     return Ok(
-                        serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"execution":"leased_worker"}),
+                        serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"execution":"leased_worker","confinement":ProcessConfinement::Confined.as_str()}),
                     );
                 }
                 if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -267,6 +287,14 @@ impl KernelRuntimeState {
                     ));
                 };
                 let run = self.watched_process_run(run.id())?;
+                if confinement == ProcessConfinement::Unconfined {
+                    self.authorize_unconfined_watched_process(
+                        &task.room_id,
+                        &task.agent_id,
+                        &task.owner_user_id,
+                        &run,
+                    )?;
+                }
                 let cwd = super::super::agent_process_watch::watched_process_cwd(
                     &run,
                     args["cwd"].as_str(),
@@ -286,16 +314,24 @@ impl KernelRuntimeState {
                 let mut wake = new_wake(task, "process", label(args)?, now);
                 wake.command = argv.clone();
                 wake.match_text = match_text;
-                wake.detail = serde_json::json!({"cwd": args["cwd"].as_str()});
+                wake.detail = serde_json::json!({"cwd": args["cwd"].as_str(), "confinement": confinement.as_str()});
                 self.approve_agent_process(&run, &wake, &cwd, &task.prompt_id)
                     .await?;
                 let run = self.watched_process_run(run.id())?;
+                if confinement == ProcessConfinement::Unconfined {
+                    self.authorize_unconfined_watched_process(
+                        &task.room_id,
+                        &task.agent_id,
+                        &task.owner_user_id,
+                        &run,
+                    )?;
+                }
                 self.authorize_current_external_command()?;
                 let wake = self
                     .start_agent_process(wake, argv, cwd, &task.task_id, &task.prompt_id, &run)
                     .await?;
                 self.refresh_wake_projection(&task.room_id);
-                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms})
+                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"confinement":confinement.as_str()})
             }
             "chariox.events.cancel_wake" => {
                 let id = args["wake_id"]
@@ -524,3 +560,6 @@ mod security_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod sibling_worktree_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod confinement_tests;

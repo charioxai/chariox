@@ -943,7 +943,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             .into();
             wake.exit_code = exit_code;
-            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail});
+            let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
+            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail,"confinement":confinement});
             settle_source(
                 tx,
                 &mut wake,
