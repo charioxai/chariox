@@ -591,7 +591,7 @@ fn model_refused(provider: &str, profile_id: &str, refusal: ModelRefusal) -> Dae
     let message = if crate::provider::canonical_provider_family(provider) == Some("opencode") {
         if is_not_offered {
             format!(
-                "{message}. If this model needs an account, sign in to its provider in Provider Accounts. For a custom or workspace-defined model, register it in the OpenCode profile's `opencode.json` (or omit the model / choose `default` so the workspace's `opencode.json` selects it)"
+                "{message}. If this model needs an account, sign in to its provider in Provider Accounts. For a custom or workspace-defined model, register it in the OpenCode profile's `opencode.json` and refresh the account in Provider Accounts"
             )
         } else {
             format!(
@@ -625,7 +625,11 @@ mod refusal_tests {
         assert!(error.contains("custom/my-local-model"), "{error}");
         assert!(error.contains("opencode.json"), "{error}");
         assert!(error.contains("workspace-defined"), "{error}");
-        assert!(error.contains("default"), "{error}");
+        assert!(error.contains("refresh the account"), "{error}");
+        assert!(
+            !error.contains("choose `default`"),
+            "must not inaccurately claim `default` reads workspace opencode.json: {error}"
+        );
         assert!(error.contains("Provider Accounts"), "{error}");
     }
 

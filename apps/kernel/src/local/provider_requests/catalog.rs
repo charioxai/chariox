@@ -569,6 +569,12 @@ fn refresh_provider_account_profile_observation(
             (status, usage)
         }
         Some("opencode") => {
+            if reload_codex_endpoint {
+                crate::provider::invalidate_opencode_account_endpoint(
+                    owner_user_id,
+                    &profile.profile_id,
+                );
+            }
             let observed_at_ms = crate::session::unix_epoch_ms();
             let go = opencode_go_usage(&environment, observed_at_ms);
             let services = observed_opencode_services(&environment, &go);
