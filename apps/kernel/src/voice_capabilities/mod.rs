@@ -4,9 +4,20 @@
 //! provider: the speech model is the voice front and invokes the Chariox agent
 //! through the normal kernel prompt path as a tool (`ask_chariox_agent`).
 pub mod duplex;
+pub mod manager;
 
 #[cfg(test)]
+mod manager_tests;
+#[cfg(test)]
 mod tests;
+
+pub use manager::{
+    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,
+    DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest,
+    StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
+    DEFAULT_DUPLEX_INSTRUCTIONS, DEFAULT_DUPLEX_VOICE, EMPTY_AGENT_REPLY_FALLBACK,
+    MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER, MAX_TOTAL_SESSIONS,
+};
 
 use chariox_app_package::Capabilities;
 pub use chariox_app_package::VoiceCapability;
