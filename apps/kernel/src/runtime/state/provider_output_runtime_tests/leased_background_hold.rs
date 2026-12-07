@@ -708,6 +708,12 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
         .provider_store
         .get_run(&leased.worker_run)
         .unwrap();
+    let initial_run_state = running_worker_run.state();
+    assert_ne!(
+        initial_run_state,
+        crate::provider::ProviderRunState::Ended,
+        "precondition: projected run must be live before failed notification drains"
+    );
     let mut open_tool = lifecycle("claude_newer_prompt_tool");
     open_tool["id"] = serde_json::json!("toolu_live_newer");
     open_tool["status"] = serde_json::json!("running");
@@ -812,7 +818,12 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
         .expect("projected run must remain in projection");
     assert_eq!(
         projected.state(),
-        crate::provider::ProviderRunState::Running,
+        initial_run_state,
+        "failed notification without run_ended must preserve the live projected run state"
+    );
+    assert_ne!(
+        projected.state(),
+        crate::provider::ProviderRunState::Ended,
         "failed notification without run_ended must not mark the projected run Ended"
     );
     let open_after = crate::app::ended_open_provider_tool_rows(
