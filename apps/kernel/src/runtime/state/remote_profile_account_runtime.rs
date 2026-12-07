@@ -176,17 +176,29 @@ impl KernelRuntimeState {
     /// Row 577 + Row 713: Claude and Codex worker leases install credentials through the
     /// tracked `CopyProviderAccountToKernel` path instead of materializing credential copies
     /// inside `EnsureRemoteProviderAccount`. Managed slices keep their separate slice path.
-    fn uses_tracked_worker_account_copy(&self, agent: &crate::agent::AgentInstance) -> bool {
-        match crate::provider::canonical_provider_family(agent.provider()) {
+    pub(super) fn provider_uses_tracked_worker_account_copy(
+        &self,
+        provider: &str,
+        worker_kernel_id: &str,
+    ) -> bool {
+        match crate::provider::canonical_provider_family(provider) {
             Some("claude") => true,
-            Some("codex") => agent.remote_execution().is_some_and(|binding| {
-                self.owned
-                    .slice_store
-                    .resolve_by_worker_kernel_ref(&binding.worker_kernel_id)
-                    .is_none()
-            }),
+            Some("codex") => self
+                .owned
+                .slice_store
+                .resolve_by_worker_kernel_ref(worker_kernel_id)
+                .is_none(),
             _ => false,
         }
+    }
+
+    fn uses_tracked_worker_account_copy(&self, agent: &crate::agent::AgentInstance) -> bool {
+        agent.remote_execution().is_some_and(|binding| {
+            self.provider_uses_tracked_worker_account_copy(
+                agent.provider(),
+                &binding.worker_kernel_id,
+            )
+        })
     }
 
     /// Restore a lost tracked Claude or Codex worker copy for either a native launch or a prompt retry.
@@ -195,31 +207,55 @@ impl KernelRuntimeState {
         agent_id: &str,
     ) -> Result<(), DaemonError> {
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        if !self.uses_tracked_worker_account_copy(&agent) {
-            return Ok(());
-        }
-        let Some(provider) = crate::provider::canonical_provider_family(agent.provider()) else {
+        let Some(binding) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        self.reinstall_tracked_worker_account_copy(
+            agent_id,
+            agent.provider(),
+            agent.provider_account_profile(),
+            &binding.worker_kernel_id,
+        )
+        .await
+    }
+
+    pub(super) async fn reinstall_tracked_worker_account_copy(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        home_profile_id: &str,
+        worker_kernel_id: &str,
+    ) -> Result<(), DaemonError> {
+        if !self.provider_uses_tracked_worker_account_copy(provider, worker_kernel_id) {
+            return Ok(());
+        }
+        let Some(provider) = crate::provider::canonical_provider_family(provider) else {
+            return Ok(());
+        };
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
         // Row 577 + Row 713: the worker lost its copy. Forget the tracked copy and make it again.
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
-        if let Some(binding) = agent.remote_execution() {
-            self.owned
-                .provider_account_profiles
-                .update_materialization_status(
-                    &owner,
-                    provider,
-                    agent.provider_account_profile(),
-                    ProviderAccountMaterializationStatus {
-                        target_kind: ProviderAccountMaterializationTargetKind::Copy,
-                        target_ref: binding.worker_kernel_id.clone(),
-                        state: ProviderAccountMaterializationState::Error,
-                        observed_at_ms: crate::session::unix_epoch_ms(),
-                        last_error: Some(WORKER_LOST_COPY.into()),
-                    },
-                )?;
-        }
-        self.ensure_agent_account_on_worker(agent_id).await
+        self.owned
+            .provider_account_profiles
+            .update_materialization_status(
+                &owner,
+                provider,
+                home_profile_id,
+                ProviderAccountMaterializationStatus {
+                    target_kind: ProviderAccountMaterializationTargetKind::Copy,
+                    target_ref: worker_kernel_id.to_string(),
+                    state: ProviderAccountMaterializationState::Error,
+                    observed_at_ms: crate::session::unix_epoch_ms(),
+                    last_error: Some(WORKER_LOST_COPY.into()),
+                },
+            )?;
+        self.ensure_tracked_worker_account_copy(
+            agent_id,
+            provider,
+            home_profile_id,
+            worker_kernel_id,
+        )
+        .await
     }
 
     /// Row 577 + Row 713: a leased Claude or Codex worker agent runs from the worker's OWN copy
@@ -233,33 +269,50 @@ impl KernelRuntimeState {
         agent_id: &str,
     ) -> Result<(), DaemonError> {
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        if !self.uses_tracked_worker_account_copy(&agent) {
-            return Ok(());
-        }
-        let Some(provider) = crate::provider::canonical_provider_family(agent.provider()) else {
-            return Ok(());
-        };
         let Some(binding) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        self.ensure_tracked_worker_account_copy(
+            agent_id,
+            agent.provider(),
+            agent.provider_account_profile(),
+            &binding.worker_kernel_id,
+        )
+        .await
+    }
+
+    pub(super) async fn ensure_tracked_worker_account_copy(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        home_profile_id: &str,
+        worker_kernel_id: &str,
+    ) -> Result<(), DaemonError> {
+        if !self.provider_uses_tracked_worker_account_copy(provider, worker_kernel_id) {
+            return Ok(());
+        }
+        let Some(provider) = crate::provider::canonical_provider_family(provider) else {
+            return Ok(());
+        };
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let registry = self.owned.provider_account_profiles.clone();
-        let profile = registry.get(&owner, provider, agent.provider_account_profile())?;
+        let profile = registry.get(&owner, provider, home_profile_id)?;
         if profile.is_installed_at(
             crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
-            &binding.worker_kernel_id,
+            worker_kernel_id,
         ) {
             return Ok(());
         }
         // A copy replacing one the worker lost is its own operation; until it finishes the
         // recorded loss stays, so its retries keep that operation.
-        let recovery = lost_copy_generation(&profile.materializations, &binding.worker_kernel_id);
+        let recovery = lost_copy_generation(&profile.materializations, worker_kernel_id);
         let result = self
             .copy_account_to_worker(
                 provider,
                 agent_id,
                 &profile.profile_id,
-                &binding.worker_kernel_id,
+                worker_kernel_id,
                 recovery,
             )
             .await;
@@ -273,7 +326,7 @@ impl KernelRuntimeState {
             &profile.profile_id,
             ProviderAccountMaterializationStatus {
                 target_kind: ProviderAccountMaterializationTargetKind::Copy,
-                target_ref: binding.worker_kernel_id.clone(),
+                target_ref: worker_kernel_id.to_string(),
                 state: if installed {
                     ProviderAccountMaterializationState::Materialized
                 } else {

@@ -258,8 +258,11 @@ impl RemoteProviderAccountProvisioning {
         &self,
         profile: ProviderAccountProfile,
     ) -> Result<ProviderAccountProfile, DaemonError> {
-        if !remote_provider_account_requires_auth_validation(&profile.provider, profile.auth_state)
-        {
+        if !remote_provider_account_requires_auth_validation(
+            &profile.provider,
+            profile.auth_state,
+            self.config.managed_slice_relay_owner_public_key.is_some(),
+        ) {
             return Ok(profile);
         }
         let registry = self.registry.clone();
@@ -283,12 +286,15 @@ impl RemoteProviderAccountProvisioning {
 pub(super) fn remote_provider_account_requires_auth_validation(
     provider: &str,
     auth_state: ProviderAccountAuthState,
+    is_managed_slice: bool,
 ) -> bool {
-    // Claude and Codex credentials never cross EnsureRemoteProviderAccount on workers
-    // (row 274 / row 577 / row 713); their verified copies arrive through the tracked
-    // CopyProviderAccountToKernel path, so preserve that separate handoff contract.
-    !matches!(
-        crate::provider::canonical_provider_family(provider),
-        Some("claude" | "codex")
-    ) && auth_state != ProviderAccountAuthState::Authenticated
+    // Claude credentials never cross EnsureRemoteProviderAccount (row 274 / row 577).
+    // Codex credentials cross EnsureRemoteProviderAccount only for managed slices, never
+    // for worker kernels (row 713); worker copies arrive via CopyProviderAccountToKernel.
+    let uses_separate_worker_handoff = match crate::provider::canonical_provider_family(provider) {
+        Some("claude") => true,
+        Some("codex") => !is_managed_slice,
+        _ => false,
+    };
+    !uses_separate_worker_handoff && auth_state != ProviderAccountAuthState::Authenticated
 }

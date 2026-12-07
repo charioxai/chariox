@@ -47,20 +47,60 @@ impl KernelRuntimeState {
         if let (Some(url), Some(token)) = (update.relay_url.clone(), update.relay_token.clone()) {
             config.apply_remote_relay_override(url, token);
         }
-        let account_profile = self
+        let uses_tracked_copy = self
+            .provider_uses_tracked_worker_account_copy(&update.provider, &update.worker_kernel_id);
+        if uses_tracked_copy {
+            self.ensure_tracked_worker_account_copy(
+                agent_id,
+                &update.provider,
+                &update.account_profile,
+                &update.worker_kernel_id,
+            )
+            .await?;
+        }
+        let mut account_profile = self
             .ensure_remote_profile_account(agent_id, update, &config)
             .await?;
-        let request = RelayPeerRequest::UpdateLeasedAgentProfile {
+        let make_request = |profile: &str| RelayPeerRequest::UpdateLeasedAgentProfile {
             leased_agent_id: update.leased_agent_id.clone(),
             provider: update.provider.clone(),
-            account_profile: account_profile.clone(),
+            account_profile: profile.to_string(),
             model: update.model.clone(),
             effort: update.effort.clone(),
             service_tier: update.service_tier.clone(),
         };
-        let response = self
-            .send_remote_profile_request(&config, &update.worker_kernel_id, request)
-            .await?;
+        let response = match self
+            .send_remote_profile_request(
+                &config,
+                &update.worker_kernel_id,
+                make_request(&account_profile),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(error)
+                if uses_tracked_copy
+                    && super::remote_prompt_worker_submission_runtime::remote_prompt_error_is_account_missing(&error) =>
+            {
+                self.reinstall_tracked_worker_account_copy(
+                    agent_id,
+                    &update.provider,
+                    &update.account_profile,
+                    &update.worker_kernel_id,
+                )
+                .await?;
+                account_profile = self
+                    .ensure_remote_profile_account(agent_id, update, &config)
+                    .await?;
+                self.send_remote_profile_request(
+                    &config,
+                    &update.worker_kernel_id,
+                    make_request(&account_profile),
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         match response {
             RelayPeerResponse::LeasedAgentProfileUpdated { leased_agent } => {
                 update.validate_worker_acknowledgement(agent_id, &leased_agent, &account_profile)

@@ -945,22 +945,127 @@ exit 2
 
     #[test]
     fn remote_auth_validation_policy_preserves_codex_and_claude_handoffs() {
+        // Managed slices still materialize and validate Codex auth.json; worker kernels
+        // receive Codex credentials through tracked CopyProviderAccountToKernel instead.
+        assert!(remote_provider_account_requires_auth_validation(
+            "codex",
+            ProviderAccountAuthState::Unknown,
+            true,
+        ));
         assert!(!remote_provider_account_requires_auth_validation(
             "codex",
             ProviderAccountAuthState::Unknown,
+            false,
         ));
         assert!(!remote_provider_account_requires_auth_validation(
             "codex",
             ProviderAccountAuthState::Authenticated,
+            true,
         ));
         assert!(!remote_provider_account_requires_auth_validation(
             "claude",
             ProviderAccountAuthState::Unknown,
+            false,
+        ));
+        assert!(!remote_provider_account_requires_auth_validation(
+            "claude",
+            ProviderAccountAuthState::Unknown,
+            true,
         ));
         assert!(remote_provider_account_requires_auth_validation(
             "opencode",
             ProviderAccountAuthState::Unknown,
+            false,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_slice_codex_replica_with_auth_json_requires_authentication_while_worker_metadata_replica_validates(
+    ) {
+        use base64::Engine as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "chariox-codex-slice-vs-worker-validation-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (app, _context) = remote_account_fixture(&root);
+        let registry = app.provider_account_profile_registry();
+
+        // 1. Managed-slice Codex replica carrying auth.json must NOT validate while Unknown.
+        let slice_mat = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-1".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "slice-codex-1".to_string(),
+                label: "Slice Codex".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: base64::engine::general_purpose::STANDARD
+                    .encode(br#"{"tokens":{"access_token":"slice-token"}}"#),
+            }],
+            generated_at_ms: 1,
+        };
+        let (slice_profile, _) = registry
+            .materialize_replica_with_rollback_state("owner-1", &slice_mat)
+            .unwrap();
+        assert_eq!(slice_profile.auth_state, ProviderAccountAuthState::Unknown);
+        let err = registry
+            .mark_materialized_replica_validated("owner-1", "codex", &slice_profile.profile_id)
+            .expect_err(
+                "managed-slice Codex replica with auth.json must fail validation while Unknown",
+            );
+        assert!(
+            err.to_string()
+                .contains("provider-native authentication has not succeeded"),
+            "unexpected error: {err}"
+        );
+
+        // Once observed as Authenticated, the managed-slice replica validates cleanly.
+        registry
+            .update_observation(
+                "owner-1",
+                "codex",
+                &slice_profile.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry
+            .mark_materialized_replica_validated("owner-1", "codex", &slice_profile.profile_id)
+            .expect("authenticated managed-slice Codex replica should validate");
+
+        // 2. Worker metadata-only Codex replica (no auth.json) validates while Unknown.
+        let worker_mat = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-1".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "worker-codex-1".to_string(),
+                label: "Worker Codex".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
+        let (worker_profile, _) = registry
+            .materialize_replica_with_rollback_state("owner-1", &worker_mat)
+            .unwrap();
+        registry
+            .mark_materialized_replica_validated("owner-1", "codex", &worker_profile.profile_id)
+            .expect("worker metadata-only Codex replica without auth.json should validate");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
