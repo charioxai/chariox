@@ -1416,14 +1416,86 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
     assert_eq!(runtime.node_binary(), real_node.as_path());
     assert!(runtime.identity().worker_build.starts_with("sha256:"));
 
-    // Primary-group writable (0o775, e.g. Linux UPG umask 0002 / nvm / fnm) symlink parent
-    // is trusted, while world-writable (0o777) remains rejected before exec.
-    let upg_dir = root.join("upg-node-bin");
-    fs::create_dir(&upg_dir).unwrap();
-    fs::set_permissions(&upg_dir, fs::Permissions::from_mode(0o775)).unwrap();
-    std::os::unix::fs::symlink(&real_node, upg_dir.join("node")).unwrap();
-    let upg_path = std::env::join_paths([&upg_dir]).unwrap();
-    let upg_runtime = NodeRuntime::open_beside_dir(&bin_dir, None, Some(upg_path.as_os_str()))
-        .expect("0o775 user-owned primary-group directory must be accepted for Node discovery");
-    assert_eq!(upg_runtime.node_binary(), real_node.as_path());
+    // Group-writable (0o775) directory trust: accepted only for root/wheel (gid 0),
+    // macOS Homebrew admin (gid 80), or a verified Linux single-user private group (UPG),
+    // and rejected on shared primary groups (e.g. macOS staff gid=20, Linux docker/users).
+    let group_dir = root.join("group-writable-node-bin");
+    fs::create_dir(&group_dir).unwrap();
+    fs::set_permissions(&group_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(&real_node, group_dir.join("node")).unwrap();
+    let group_path = std::env::join_paths([&group_dir]).unwrap();
+    let group_result = NodeRuntime::open_beside_dir(&bin_dir, None, Some(group_path.as_os_str()));
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir_gid = fs::metadata(&group_dir).unwrap().gid();
+        if dir_gid == 0 || dir_gid == 80 {
+            let runtime = group_result.expect("0o775 wheel/admin dir must be accepted on macOS");
+            assert_eq!(runtime.node_binary(), real_node.as_path());
+        } else {
+            assert!(
+                matches!(group_result, Err(AotError::Runtime)),
+                "0o775 shared-group dir (gid={dir_gid}, e.g. staff) must be rejected on macOS"
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&group_dir).unwrap();
+        let expected_trusted = meta.gid() == 0 || {
+            let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+            let group = fs::read_to_string("/etc/group").unwrap_or_default();
+            let user = passwd.lines().find_map(|line| {
+                let mut f = line.split(':');
+                let name = f.next()?;
+                let _ = f.next()?;
+                let uid = f.next()?.parse::<u32>().ok()?;
+                let gid = f.next()?.parse::<u32>().ok()?;
+                (uid == meta.uid() && gid == meta.gid()).then_some(name)
+            });
+            let sole_primary = passwd.lines().all(|line| {
+                let mut f = line.split(':');
+                let _ = (f.next(), f.next());
+                let Some(uid) = f.next().and_then(|v| v.parse::<u32>().ok()) else {
+                    return true;
+                };
+                let Some(gid) = f.next().and_then(|v| v.parse::<u32>().ok()) else {
+                    return true;
+                };
+                uid == meta.uid() || gid != meta.gid()
+            });
+            user.is_some_and(|uname| {
+                sole_primary
+                    && group.lines().any(|line| {
+                        let mut f = line.split(':');
+                        let Some(gname) = f.next() else {
+                            return false;
+                        };
+                        let _ = f.next();
+                        let Some(gid) = f.next().and_then(|v| v.parse::<u32>().ok()) else {
+                            return false;
+                        };
+                        let members = f.next().unwrap_or("");
+                        gid == meta.gid()
+                            && gname == uname
+                            && members
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .all(|m| m == uname)
+                    })
+            })
+        };
+        if expected_trusted {
+            let runtime = group_result.expect("0o775 root or UPG dir must be accepted on Linux");
+            assert_eq!(runtime.node_binary(), real_node.as_path());
+        } else {
+            assert!(
+                matches!(group_result, Err(AotError::Runtime)),
+                "0o775 shared-group dir (gid={}) must be rejected on Linux",
+                meta.gid()
+            );
+        }
+    }
 }

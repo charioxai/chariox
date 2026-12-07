@@ -108,24 +108,28 @@ jobs:
         with:
           node-version: '24.20.0'
       - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Test package, persistence, Node worker containment and Rust/Node wire contract
+      - name: Stage trusted Node.js binary on PATH
         if: matrix.check == 'components'
         shell: bash
         run: |
           set -euo pipefail
           # GitHub-hosted runners initialize /opt/hostedtoolcache as world-writable (0777).
           # Keep NodeRuntime's world-writable rejection intact by staging the runner's
-          # setup-node binary into an owner-private (0755) directory for the test run.
+          # setup-node binary into an owner-private (0755) directory prepended to GITHUB_PATH
+          # so both app-node-worker and kernel node_v2 tests discover Node 24.20.0.
           RUNNER_NODE="$(command -v node)"
           TRUSTED_NODE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/chariox-trusted-node.XXXXXX")"
-          trap 'rm -rf "$TRUSTED_NODE_ROOT"' EXIT
           TRUSTED_NODE_DIR="${TRUSTED_NODE_ROOT}/bin"
           mkdir -p "$TRUSTED_NODE_DIR"
           chmod 0755 "$TRUSTED_NODE_ROOT" "$TRUSTED_NODE_DIR"
           cp -L "$RUNNER_NODE" "$TRUSTED_NODE_DIR/node"
           chmod 0755 "$TRUSTED_NODE_DIR/node"
-          export CHARIOX_NODE_BIN="$TRUSTED_NODE_DIR/node"
-          cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
+          echo "$TRUSTED_NODE_DIR" >> "$GITHUB_PATH"
+          echo "CHARIOX_TRUSTED_NODE_ROOT=$TRUSTED_NODE_ROOT" >> "$GITHUB_ENV"
+          "$TRUSTED_NODE_DIR/node" --version
+      - name: Test package, persistence, Node worker containment and Rust/Node wire contract
+        if: matrix.check == 'components'
+        run: cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
       - name: Test actual native SDK fixture through the worker peer
         if: matrix.check == 'components'
         run: cargo test --locked -p chariox-app-runtime --features test-fixtures --test worker_sdk_fixture -- --test-threads=1
@@ -269,5 +273,12 @@ jobs:
         run: |
           cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1
           cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1
+      - name: Remove staged trusted Node.js directory
+        if: always() && matrix.check == 'components'
+        shell: bash
+        run: |
+          if [ -n "${CHARIOX_TRUSTED_NODE_ROOT:-}" ]; then
+            rm -rf "$CHARIOX_TRUSTED_NODE_ROOT"
+          fi
       # Component checks do not certify a signed worker or an OS sandbox. Those
       # remain separate Phase 1 artifact and hostile-package release gates.
