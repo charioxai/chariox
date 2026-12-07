@@ -1067,3 +1067,163 @@ async fn appearance_import_refuses_unregistered_image_token_names_and_unsafe_cur
     assert!(joined.contains("extra-background-image"), "{joined}");
     assert!(joined.contains("hotspot"), "{joined}");
 }
+
+#[tokio::test]
+async fn appearance_export_and_import_resolve_relative_workspace_and_tilde_paths() {
+    let workspace = crate::test_temp_dir::TestTempDir::new("appearance-rel-workspace");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let ws_str = workspace.path().to_string_lossy().to_string();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(ws_str.clone(), ws_str))
+        .expect("session should be created");
+
+    let run_with_cwd = "appearance-rel-cwd-token";
+    let launch_cwd = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id(agent.id())
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        run_with_cwd,
+    ));
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "run-rel-cwd",
+        &launch_cwd,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "claude:stream-json".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(workspace.path().to_path_buf()),
+            structured_endpoint: Some("stdio://claude".to_string()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run);
+
+    let run_no_cwd = "appearance-rel-nocwd-token";
+    let launch_nocwd = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id(agent.id())
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        run_no_cwd,
+    ));
+    let mut run2 = crate::provider::RuntimeProviderRun::new(
+        "run-rel-nocwd",
+        &launch_nocwd,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "claude:stream-json".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("stdio://claude".to_string()),
+        },
+    );
+    run2.mark_running();
+    app.providers_mut().insert_run_for_test(run2);
+
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    let k = Kernel {
+        router,
+        agent: agent.alias().unwrap_or(agent.agent_ref()).to_owned(),
+        _root: workspace,
+    };
+
+    // 1. Relative export resolves against the run's working_directory (not kernel cwd).
+    let expected_file = k._root.path().join("my-theme.chariox-theme");
+    let (ok, exported) = k
+        .call(
+            run_with_cwd,
+            "chariox.appearance_export",
+            json!({"path": "my-theme.chariox-theme"}),
+        )
+        .await;
+    assert!(ok, "relative export should succeed: {exported}");
+    assert!(
+        expected_file.is_file(),
+        "archive must be written inside workspace {}: {exported}",
+        expected_file.display()
+    );
+    assert_eq!(
+        exported["path"].as_str(),
+        Some(expected_file.to_string_lossy().as_ref()),
+        "returned path should be the resolved workspace path: {exported}"
+    );
+
+    // 2. Relative import resolves against the same working_directory.
+    let (ok, imported) = k
+        .call(
+            run_with_cwd,
+            "chariox.appearance_import",
+            json!({"path": "my-theme.chariox-theme"}),
+        )
+        .await;
+    assert!(ok, "relative import should succeed: {imported}");
+    assert_eq!(imported["id"].as_str(), Some("original-2"), "{imported}");
+
+    // 2b. Tilde path ~/ resolves against HOME (not a literal "~" folder).
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME set in test"));
+    let tilde_file = home.join("appearance-tilde-test.chariox-theme");
+    let _ = std::fs::remove_file(&tilde_file);
+    let (ok, exported_tilde) = k
+        .call(
+            run_with_cwd,
+            "chariox.appearance_export",
+            json!({"path": "~/appearance-tilde-test.chariox-theme"}),
+        )
+        .await;
+    assert!(ok, "tilde export should succeed: {exported_tilde}");
+    assert!(tilde_file.is_file(), "tilde export must write to {}", tilde_file.display());
+    let (ok, imported_tilde) = k
+        .call(
+            run_with_cwd,
+            "chariox.appearance_import",
+            json!({"path": "~/appearance-tilde-test.chariox-theme"}),
+        )
+        .await;
+    let _ = std::fs::remove_file(&tilde_file);
+    assert!(ok, "tilde import should succeed: {imported_tilde}");
+    assert!(imported_tilde["id"].as_str().is_some(), "{imported_tilde}");
+
+    // 3. Relative path without a working_directory fails clearly instead of using kernel cwd.
+    let (ok, refused) = k
+        .call(
+            run_no_cwd,
+            "chariox.appearance_export",
+            json!({"path": "orphan.chariox-theme"}),
+        )
+        .await;
+    assert!(!ok, "relative export without cwd must be refused: {refused}");
+    assert_eq!(refused["code"], "invalid_arguments");
+
+    // 4. Unsupported ~user syntax is refused clearly.
+    let (ok, refused_tilde) = k
+        .call(
+            run_with_cwd,
+            "chariox.appearance_import",
+            json!({"path": "~other/theme.chariox-theme"}),
+        )
+        .await;
+    assert!(!ok, "~other path must be refused: {refused_tilde}");
+    assert_eq!(refused_tilde["code"], "invalid_arguments");
+}

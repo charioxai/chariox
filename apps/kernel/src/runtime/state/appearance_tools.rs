@@ -16,6 +16,7 @@ use crate::local::PERSON_ASSETS_MAX_TOTAL_BYTES;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 use serde_json::{json, Map, Value};
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(crate) const APPEARANCE_SCHEMA: &str = "chariox.appearance_schema";
@@ -177,7 +178,8 @@ impl KernelRuntimeState {
     fn appearance_agent(
         &self,
         token: &str,
-    ) -> Result<Result<crate::agent::AgentInstance, RuntimeToolResult>, DaemonError> {
+    ) -> Result<Result<(crate::agent::AgentInstance, Option<PathBuf>), RuntimeToolResult>, DaemonError>
+    {
         let runs = self
             .owned
             .provider_store
@@ -216,7 +218,7 @@ impl KernelRuntimeState {
                 vec![],
             )));
         }
-        Ok(Ok(agent))
+        Ok(Ok((agent, run.working_directory().cloned())))
     }
 
     /// The tools are listed for the owner's agents only; the dispatch checks again.
@@ -248,8 +250,8 @@ impl KernelRuntimeState {
         tool: &str,
         args: Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let agent = match self.appearance_agent(token)? {
-            Ok(agent) => agent,
+        let (agent, working_directory) = match self.appearance_agent(token)? {
+            Ok(caller) => caller,
             Err(refusal) => return Ok(refusal),
         };
         let tool = canonical(tool).unwrap_or(tool);
@@ -319,11 +321,13 @@ impl KernelRuntimeState {
             }
             APPEARANCE_EXPORT => {
                 let args = parsed!(ExportArgs);
-                self.appearance_export(&agent, args).await
+                self.appearance_export(&agent, working_directory.as_deref(), args)
+                    .await
             }
             APPEARANCE_IMPORT => {
                 let args = parsed!(ImportArgs);
-                self.appearance_import(&agent, args).await
+                self.appearance_import(&agent, working_directory.as_deref(), args)
+                    .await
             }
             _ => Err(DaemonError::LocalTransport {
                 operation: "appearance",
@@ -504,27 +508,25 @@ impl KernelRuntimeState {
     async fn appearance_export(
         &self,
         agent: &crate::agent::AgentInstance,
+        working_directory: Option<&Path>,
         args: ExportArgs,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let path = args.path.trim().to_owned();
-        if path.is_empty() {
-            return Ok(refused(
-                "invalid_arguments",
-                "give a non-empty destination path for the .chariox-theme file",
-                vec![],
-            ));
-        }
+        let resolved = match resolve_theme_archive_path(&args.path, working_directory) {
+            Ok(path) => path,
+            Err(message) => return Ok(refused("invalid_arguments", message, vec![])),
+        };
+        let path = resolved.display().to_string();
         let view = self.person_doc_agent_view(agent.id())?;
         let copy = HeldCopy::new(&view.entries);
         let assets = self.person_assets();
         let theme_id = args.theme_id;
-        let dest = path.clone();
+        let dest = resolved;
         let outcome = tokio::task::spawn_blocking(move || {
             let exported = export_theme_archive(&copy, theme_id.as_deref(), &assets)?;
             std::fs::write(&dest, &exported.zip_bytes).map_err(|error| {
                 (
                     "write_failed".to_owned(),
-                    vec![format!("could not write {dest}: {error}")],
+                    vec![format!("could not write {}: {error}", dest.display())],
                 )
             })?;
             Ok::<_, (String, Vec<String>)>(exported)
@@ -562,13 +564,20 @@ impl KernelRuntimeState {
     async fn appearance_import(
         &self,
         agent: &crate::agent::AgentInstance,
+        working_directory: Option<&Path>,
         args: ImportArgs,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let source = match (
             args.path.filter(|p| !p.trim().is_empty()),
             args.url.filter(|u| !u.trim().is_empty()),
         ) {
-            (Some(path), None) => ImportSource::Path(path),
+            (Some(raw_path), None) => {
+                let resolved = match resolve_theme_archive_path(&raw_path, working_directory) {
+                    Ok(path) => path,
+                    Err(message) => return Ok(refused("invalid_arguments", message, vec![])),
+                };
+                ImportSource::Path(resolved.to_string_lossy().into_owned())
+            }
             (None, Some(url)) => ImportSource::Url(url),
             _ => {
                 return Ok(refused(
@@ -648,6 +657,40 @@ impl KernelRuntimeState {
                 "note": saved_on(&machine),
             }),
         })
+    }
+}
+
+fn resolve_theme_archive_path(
+    raw: &str,
+    working_directory: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("give a non-empty path for the .chariox-theme file".to_owned());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "could not expand ~/: HOME is not set; pass an absolute path".to_owned())?;
+        let rest = trimmed.get(2..).unwrap_or("");
+        return Ok(if rest.is_empty() { home } else { home.join(rest) });
+    }
+    if trimmed.starts_with('~') {
+        return Err(format!(
+            "tilde expansion only supports ~/..., not {trimmed:?}; pass an absolute path"
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    match working_directory {
+        Some(cwd) if cwd.is_absolute() => Ok(cwd.join(path)),
+        _ => Err(
+            "relative path requires a workspace working directory; pass an absolute path or ~/"
+                .to_owned(),
+        ),
     }
 }
 
