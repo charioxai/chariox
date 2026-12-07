@@ -212,7 +212,13 @@
       "usage_alert_account_window_title": "{label} passed {threshold}",
       "usage_alert_account_window_body": "Now at {observed}{window}.",
       "usage_alert_account_spend_title": "{label} passed {threshold}",
-      "usage_alert_account_spend_body": "Now at {observed} spent."
+      "usage_alert_account_spend_body": "Now at {observed} spent.",
+      "usage_alert_default_agent_name": "Agent",
+      "usage_alert_context_meter_on_account": " ({meter} on {acct})",
+      "usage_alert_context_meter": " ({meter})",
+      "usage_alert_context_account": " ({acct})",
+      "usage_alert_window_named": " of {meter}",
+      "usage_alert_window_unnamed": " of its usage window"
     }
   },
   {

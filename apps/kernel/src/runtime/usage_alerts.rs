@@ -545,43 +545,43 @@ fn evaluate_agent_rule_with_profile(
         return Ok(());
     };
     if observed >= rule.threshold {
+        let Some(default_name) = registered_copy("usage_alert_default_agent_name") else {
+            return Ok(());
+        };
+        let name = agent_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_name);
+        let (threshold_text, observed_text, context) = match rule.unit {
+            UsageAlertUnit::PercentPerHour => {
+                let Some(context) = agent_rate_context_copy(
+                    consumption.meter_label.as_deref(),
+                    consumption.account_label.as_deref(),
+                ) else {
+                    return Ok(());
+                };
+                (
+                    format_percent(rule.threshold),
+                    format_percent(observed),
+                    context,
+                )
+            }
+            UsageAlertUnit::UsdPerHour => {
+                let Some(context) =
+                    agent_rate_context_copy(None, consumption.account_label.as_deref())
+                else {
+                    return Ok(());
+                };
+                (format_usd(rule.threshold), format_usd(observed), context)
+            }
+            _ => return Ok(()),
+        };
+        let Some((title, body)) =
+            agent_rate_card_copy(name, &threshold_text, &observed_text, &context)
+        else {
+            return Ok(());
+        };
         if durable_state_store.try_trigger_usage_alert(&rule.rule_id, rule.updated_at_ms, now_ms)? {
-            let name = agent_label
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Agent");
-            let (threshold_text, observed_text, context) = match rule.unit {
-                UsageAlertUnit::PercentPerHour => {
-                    let context = match (
-                        consumption.meter_label.as_deref(),
-                        consumption.account_label.as_deref(),
-                    ) {
-                        (Some(meter), Some(acct)) => format!(" ({meter} on {acct})"),
-                        (Some(meter), None) => format!(" ({meter})"),
-                        (None, Some(acct)) => format!(" ({acct})"),
-                        (None, None) => String::new(),
-                    };
-                    (
-                        format_percent(rule.threshold),
-                        format_percent(observed),
-                        context,
-                    )
-                }
-                UsageAlertUnit::UsdPerHour => {
-                    let context = consumption
-                        .account_label
-                        .as_deref()
-                        .map(|acct| format!(" ({acct})"))
-                        .unwrap_or_default();
-                    (format_usd(rule.threshold), format_usd(observed), context)
-                }
-                _ => return Ok(()),
-            };
-            let Some((title, body)) =
-                agent_rate_card_copy(name, &threshold_text, &observed_text, &context)
-            else {
-                return Ok(());
-            };
-            durable_state_store.record_person_notice(StoredNotice {
+            if let Err(err) = durable_state_store.record_person_notice(StoredNotice {
                 card_id: format!("usage_alert_{now_ms}_{:016x}", rand::random::<u64>()),
                 owner_user_id: rule.owner_user_id.clone(),
                 session_id: session_id.to_owned(),
@@ -593,7 +593,10 @@ fn evaluate_agent_rule_with_profile(
                 created_at_ms: now_ms,
                 read: false,
                 folded: 0,
-            })?;
+            }) {
+                let _ = durable_state_store.reset_usage_alert_triggered(&rule.rule_id, now_ms);
+                return Err(err);
+            }
             record_inbox_change();
         }
     } else if rule.triggered {
@@ -623,35 +626,34 @@ pub(crate) fn evaluate_account_rule_with_profile(
         return Ok(());
     };
     if observed >= rule.threshold {
-        if durable_state_store.try_trigger_usage_alert(&rule.rule_id, rule.updated_at_ms, now_ms)? {
-            let label = if profile.label.trim().is_empty() {
-                profile.provider.as_str()
-            } else {
-                profile.label.as_str()
-            };
-            let Some((title, body)) = (match rule.unit {
-                UsageAlertUnit::WindowPercent => {
-                    let window = meter_label
-                        .as_deref()
-                        .map(|m| format!(" of {m}"))
-                        .unwrap_or_else(|| " of its usage window".to_owned());
-                    account_window_card_copy(
-                        label,
-                        &format_percent(rule.threshold),
-                        &format_percent(observed),
-                        &window,
-                    )
-                }
-                UsageAlertUnit::SpendUsd => account_spend_card_copy(
+        let label = if profile.label.trim().is_empty() {
+            profile.provider.as_str()
+        } else {
+            profile.label.as_str()
+        };
+        let Some((title, body)) = (match rule.unit {
+            UsageAlertUnit::WindowPercent => {
+                let Some(window) = account_window_fragment_copy(meter_label.as_deref()) else {
+                    return Ok(());
+                };
+                account_window_card_copy(
                     label,
-                    &format_usd(rule.threshold),
-                    &format_usd(observed),
-                ),
-                _ => return Ok(()),
-            }) else {
-                return Ok(());
-            };
-            durable_state_store.record_person_notice(StoredNotice {
+                    &format_percent(rule.threshold),
+                    &format_percent(observed),
+                    &window,
+                )
+            }
+            UsageAlertUnit::SpendUsd => account_spend_card_copy(
+                label,
+                &format_usd(rule.threshold),
+                &format_usd(observed),
+            ),
+            _ => return Ok(()),
+        }) else {
+            return Ok(());
+        };
+        if durable_state_store.try_trigger_usage_alert(&rule.rule_id, rule.updated_at_ms, now_ms)? {
+            if let Err(err) = durable_state_store.record_person_notice(StoredNotice {
                 card_id: format!("usage_alert_acct_{now_ms}_{:016x}", rand::random::<u64>()),
                 owner_user_id: rule.owner_user_id.clone(),
                 session_id: String::new(),
@@ -666,7 +668,10 @@ pub(crate) fn evaluate_account_rule_with_profile(
                 created_at_ms: now_ms,
                 read: false,
                 folded: 0,
-            })?;
+            }) {
+                let _ = durable_state_store.reset_usage_alert_triggered(&rule.rule_id, now_ms);
+                return Err(err);
+            }
             record_inbox_change();
         }
     } else if rule.triggered {
@@ -749,6 +754,30 @@ fn registered_copy(key: &str) -> Option<&'static str> {
         );
     }
     copy
+}
+
+fn agent_rate_context_copy(meter: Option<&str>, acct: Option<&str>) -> Option<String> {
+    match (meter, acct) {
+        (Some(meter), Some(acct)) => Some(
+            registered_copy("usage_alert_context_meter_on_account")?
+                .replace("{meter}", meter)
+                .replace("{acct}", acct),
+        ),
+        (Some(meter), None) => {
+            Some(registered_copy("usage_alert_context_meter")?.replace("{meter}", meter))
+        }
+        (None, Some(acct)) => {
+            Some(registered_copy("usage_alert_context_account")?.replace("{acct}", acct))
+        }
+        (None, None) => Some(String::new()),
+    }
+}
+
+fn account_window_fragment_copy(meter: Option<&str>) -> Option<String> {
+    match meter {
+        Some(meter) => Some(registered_copy("usage_alert_window_named")?.replace("{meter}", meter)),
+        None => Some(registered_copy("usage_alert_window_unnamed")?.to_owned()),
+    }
 }
 
 fn agent_rate_card_copy(
