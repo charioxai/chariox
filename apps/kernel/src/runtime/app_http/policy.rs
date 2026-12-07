@@ -322,21 +322,7 @@ impl Rules {
         headers: &[(String, String)],
         reach: Reach,
     ) -> Result<ApprovedTarget> {
-        if raw.is_empty() || raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
-            return Err(HttpError::Invalid);
-        }
-        let url = Url::parse(raw).map_err(|_| HttpError::Invalid)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(HttpError::Invalid);
-        }
-        if let Some(url::Host::Domain(host)) = url.host() {
-            super::dns::absolute_name(host)?;
-        }
+        let url = checked_url(raw)?;
         let (declared_method, method) = declared_method(method)?;
         let origin = url.origin().ascii_serialization();
         if !self
@@ -374,7 +360,45 @@ impl Rules {
         })
     }
 }
+/// An http(s) URL with a host and no credentials or fragment.
+fn checked_url(raw: &str) -> Result<Url> {
+    if raw.is_empty() || raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
+        return Err(HttpError::Invalid);
+    }
+    let url = Url::parse(raw).map_err(|_| HttpError::Invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(HttpError::Invalid);
+    }
+    if let Some(url::Host::Domain(host)) = url.host() {
+        super::dns::absolute_name(host)?;
+    }
+    Ok(url)
+}
+
 impl ApprovedTarget {
+    /// One remote image a person asked an App view to show: a plain GET that
+    /// asks for an image and nothing else, with no App header, credential,
+    /// cookie or referrer. It may follow one https redirect to any host; DNS
+    /// and the connected socket still have to be public addresses.
+    pub(super) fn person_image(raw: &str) -> Result<Self> {
+        let mut headers = HeaderMap::new();
+        headers.insert(hyper::header::ACCEPT, HeaderValue::from_static("image/*"));
+        Ok(Self {
+            url: checked_url(raw)?,
+            method: Method::GET,
+            headers,
+            catalog: None,
+            body: None,
+            authorization: None,
+            redirect_hosts: vec!["*".into()],
+            sends_authorization: false,
+        })
+    }
     pub(super) fn with_authorization(mut self, authorization: Zeroizing<String>) -> Self {
         self.authorization = Some(authorization);
         self

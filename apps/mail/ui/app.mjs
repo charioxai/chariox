@@ -101,6 +101,8 @@ const state = {
   accountAppearance: storedUi.accountAppearance || {},
   identitiesByAccount: {},
   remoteImagePolicy: createRemoteImagePolicy([]),
+  // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
+  loadedImages: new Map(),
   lastUndoToken: null,
 };
 
@@ -137,6 +139,7 @@ function setStatus(text) {
 }
 
 let toastTimer = null;
+const imageLoadsInFlight = new Set();
 function showToast(text, { undoToken = null } = {}) {
   const bar = el('toast-bar');
   const txt = el('toast-text');
@@ -502,6 +505,32 @@ const reader = createReaderView({
     },
     onToggleStar(messageId, starred) {
       void runFlag([messageId], { starred });
+    },
+    async onLoadRemoteImages(urls) {
+      const wanted = urls.filter((url) => !state.loadedImages.has(url) && !imageLoadsInFlight.has(url));
+      if (!wanted.length) return;
+      for (const url of wanted) imageLoadsInFlight.add(url);
+      try {
+        let pending = wanted;
+        while (pending.length) {
+          const asked = pending.slice(0, 100);
+          const res = await callBackend('chariox.images.load', { urls: asked });
+          const deferred = [];
+          for (const image of res?.images ?? []) {
+            if (image.status === 'deferred') deferred.push(image.url);
+            else state.loadedImages.set(image.url, image);
+          }
+          // The kernel answers in replies of bounded size; ask again for what did not fit.
+          if (deferred.length === asked.length) break;
+          pending = [...deferred, ...pending.slice(100)];
+          reader.render(state);
+        }
+      } catch (err) {
+        showToast(err?.message || 'Images could not be loaded');
+      } finally {
+        for (const url of wanted) imageLoadsInFlight.delete(url);
+      }
+      reader.render(state);
     },
     onLoadImagesOnce(messageId) {
       state.remoteImagePolicy.loadOnce(messageId);

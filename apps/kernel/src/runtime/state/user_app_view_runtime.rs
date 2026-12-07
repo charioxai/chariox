@@ -638,6 +638,25 @@ impl KernelRuntimeState {
         if method == "chariox.panel" {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
         }
+        if method == "chariox.images.load" {
+            // Only the person's click loads remote images; an agent reads the view as it is.
+            if caller.agent().is_some() {
+                return Err(ClassifiedViewCallError {
+                    error: super::app_view_runtime::view_error(
+                        "OWNER_ONLY",
+                        "Only the person viewing the App can load its remote images",
+                    ),
+                    disposition: ViewCallErrorDisposition::NotAdmitted,
+                });
+            }
+            return self
+                .load_user_app_view_images(binding, input)
+                .await
+                .map_err(|error| ClassifiedViewCallError {
+                    error,
+                    disposition: ViewCallErrorDisposition::DomainRefusal,
+                });
+        }
         if matches!(
             method,
             "chariox.oauth.start" | "chariox.oauth.status" | "chariox.oauth.cancel"
@@ -661,6 +680,47 @@ impl KernelRuntimeState {
         }
         self.invoke_app_view_tool_classified(caller, binding, method, input, tracked)
             .await
+    }
+
+    /// Row 961: the remote images of what the view shows, fetched by the kernel
+    /// and answered as data: URLs (see `app_http::image_load`).
+    async fn load_user_app_view_images(
+        &self,
+        binding: &AppViewBinding,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use crate::runtime::app_http::image_load;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ImagesInput {
+            urls: Vec<String>,
+        }
+        let parsed: ImagesInput = serde_json::from_value(input).map_err(|_| {
+            super::app_view_runtime::view_error(
+                "INVALID_INPUT",
+                "urls must be a list of image addresses",
+            )
+        })?;
+        if parsed.urls.is_empty() || parsed.urls.len() > image_load::MAX_IMAGES {
+            return Err(super::app_view_runtime::view_error(
+                "INVALID_INPUT",
+                &format!("urls holds 1 to {} image addresses", image_load::MAX_IMAGES),
+            ));
+        }
+        let images = image_load::load_images(
+            self.app_control().lifecycle().http_limits(),
+            &binding.owner,
+            &binding.installation,
+            &parsed.urls,
+        )
+        .await
+        .map_err(|_| {
+            super::app_view_runtime::view_error(
+                "NETWORK_UNAVAILABLE",
+                "This kernel cannot reach the network to load images",
+            )
+        })?;
+        Ok(serde_json::json!({ "images": images }))
     }
 
     async fn call_user_app_view_oauth(

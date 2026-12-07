@@ -173,9 +173,25 @@ export function parseSearchQuery(rawQuery = '') {
  * Builds strict CSP + sanitized `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
  * document for HTML emails.
  */
-export function buildSafeHtmlCsp({ allowRemoteImages = false } = {}) {
-  const imgSrc = allowRemoteImages ? 'data: cid: https: http:' : 'data: cid:';
-  return `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;`;
+export function buildSafeHtmlCsp() {
+  // Remote images never load in the frame itself: the kernel fetches them on the
+  // person's click and they arrive as data: URLs (chariox.images.load).
+  return "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;";
+}
+
+/** The distinct remote image addresses a message keeps blocked, in document order. */
+export function blockedImageUrls(rawHtml) {
+  const urls = [];
+  const re = /<img\b[^>]*?\s(?:data-blocked-src|src)\s*=\s*(["'])(https?:\/\/[^"']+)\1/gi;
+  for (const match of String(rawHtml || '').matchAll(re)) {
+    const url = decodeHtmlEntities(match[2]);
+    if (!urls.includes(url)) urls.push(url);
+  }
+  return urls;
+}
+
+function decodeHtmlEntities(value) {
+  return value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 }
 
 export function extractLinksFromHtml(rawHtml) {
@@ -228,7 +244,7 @@ export function isDeceptiveLink(visibleText, href) {
   return true;
 }
 
-export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false } = {}) {
+export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {}) {
   let html = String(rawHtml || '')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
@@ -244,26 +260,20 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
       return `${prefix} data-external-href="${escapeHtml(val)}"`;
     });
 
+  // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.
+  html = html.replace(
+    /(<img\b[^>]*?\s)src\s*=\s*(["'])(https?:\/\/[^"']+)\2/gi,
+    (_m, prefix, quote, url) => `${prefix}data-blocked-src=${quote}${url}${quote}`,
+  );
   let blockedCount = 0;
-  if (allowRemoteImages) {
-    html = html.replace(
-      /(<img\b[^>]*?\s)data-blocked-src\s*=\s*(["'])(https?:\/\/[^"']+)\2/gi,
-      (_m, prefix, quote, url) => `${prefix}src=${quote}${url}${quote}`,
-    );
-  } else {
-    html = html.replace(
-      /(<img\b[^>]*?\s)src\s*=\s*(["'])(https?:\/\/[^"']+)\2/gi,
-      (_m, prefix, quote, url) => {
-        blockedCount += 1;
-        return `${prefix}data-blocked-src=${quote}${url}${quote}`;
-      },
-    );
-    const preBlocked = (html.match(/\sdata-blocked-src\s*=/gi) ?? []).length;
-    if (preBlocked > blockedCount) blockedCount = preBlocked;
-    // A sized <img> without a source paints as a broken image. Show each blocked image as a
-    // neutral box of its own size instead; the stored HTML keeps data-blocked-src for Load once.
-    html = html.replace(/<img\b([^>]*\sdata-blocked-src\s*=[^>]*)>/gi, (_m, attrs) => blockedImagePlaceholder(attrs));
-  }
+  html = html.replace(/<img\b([^>]*\sdata-blocked-src\s*=[^>]*)>/gi, (_m, attrs) => {
+    const loaded = loadedImages?.get(decodeHtmlEntities(imageAttribute(attrs, 'data-blocked-src')));
+    if (loaded?.status === 'loaded' && /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i.test(loaded.data_url)) {
+      return `<img src="${loaded.data_url}"${attrs.replace(/\sdata-blocked-src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, '')}>`;
+    }
+    blockedCount += 1;
+    return blockedImagePlaceholder(attrs, loaded?.status === 'too_large' ? 'Image too large to load' : '');
+  });
   return { html, blockedCount };
 }
 
@@ -272,24 +282,25 @@ function imageAttribute(attrs, name) {
   return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
 }
 
-function blockedImagePlaceholder(attrs) {
+function blockedImagePlaceholder(attrs, notice = '') {
   const size = (name) => {
     const value = Number.parseInt(imageAttribute(attrs, name), 10);
     return Number.isFinite(value) && value > 0 ? `${name}:${Math.min(value, 2000)}px;` : '';
   };
-  const alt = imageAttribute(attrs, 'alt');
+  const alt = notice || imageAttribute(attrs, 'alt');
   const label = alt ? ` role="img" aria-label="${escapeHtml(alt)}" title="${escapeHtml(alt)}"` : ' aria-hidden="true"';
-  return `<span class="chx-blocked-img"${label} style="${size('width')}${size('height')}"></span>`;
+  const text = notice ? `<span class="chx-blocked-img-note">${escapeHtml(notice)}</span>` : '';
+  return `<span class="chx-blocked-img"${label} style="${size('width')}${size('height')}">${text}</span>`;
 }
 
 export function buildReaderIframeSpec(rawHtml, {
-  allowRemoteImages = false,
+  loadedImages = null,
   readerTheme = 'light',
   fixedWidth = false,
   zoomPercent = 100,
 } = {}) {
-  const csp = buildSafeHtmlCsp({ allowRemoteImages });
-  const { html, blockedCount } = sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages });
+  const csp = buildSafeHtmlCsp();
+  const { html, blockedCount } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
   const isDark = readerTheme === 'dark';
   const bg = isDark ? '#121212' : '#ffffff';
   const fg = isDark ? '#f2f2f2' : '#111111';
@@ -308,7 +319,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '<style>',
     `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
-    `.chx-blocked-img{display:inline-block;min-width:16px;min-height:16px;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;}`,
+    `.chx-blocked-img{display:inline-block;min-width:16px;min-height:16px;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
     '</style></head>',

@@ -8,6 +8,7 @@ import {
   buildFolderTree,
   buildOutboxReconcileInput,
   buildReaderIframeSpec,
+  blockedImageUrls,
   buildSafeHtmlCsp,
   chunkBytesForStaging,
   composeBodyWithSignatureAndQuote,
@@ -30,7 +31,7 @@ import { MailOutboxService } from '../runtime/outbox.mjs';
 describe('HTML iframe sandbox & strict CSP generation', () => {
   it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
     const html = '<p>Hello</p><script>alert(1)</script><img src="https://tracker.test/pixel.png" onerror="evil()" /><a href="javascript:alert(2)">click</a>';
-    const spec = buildReaderIframeSpec(html, { allowRemoteImages: false, readerTheme: 'dark' });
+    const spec = buildReaderIframeSpec(html, { readerTheme: 'dark' });
 
     assert.equal(spec.sandbox, '');
     assert.equal(spec.referrerPolicy, 'no-referrer');
@@ -46,23 +47,33 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.ok(spec.srcdoc.includes('class="chx-blocked-img"'));
     assert.ok(!spec.srcdoc.includes('tracker.test'), 'a blocked image URL never reaches the frame');
     // Re-sanitizing already-blocked HTML must stay idempotent (never double-prefix)
-    const again = buildReaderIframeSpec(spec.srcdoc, { allowRemoteImages: false });
+    const again = buildReaderIframeSpec(spec.srcdoc, {});
     assert.ok(!again.srcdoc.includes('data-blocked-data-blocked-src'));
   });
 
-  it('restores blocked remote image URLs and widens img-src only when explicitly allowed', () => {
-    const preSanitized = '<p>Newsletter</p><img data-blocked-src="https://cdn.example.com/hero.jpg" alt="hero">';
-    const blockedSpec = buildReaderIframeSpec(preSanitized, { allowRemoteImages: false });
-    assert.equal(blockedSpec.blockedCount, 1);
-    assert.ok(blockedSpec.csp.includes('img-src data: cid:;'));
-
-    const allowedSpec = buildReaderIframeSpec(preSanitized, { allowRemoteImages: true });
-    assert.equal(allowedSpec.blockedCount, 0);
-    assert.equal(
-      buildSafeHtmlCsp({ allowRemoteImages: true }),
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid: https: http:; font-src data:;",
-    );
-    assert.ok(allowedSpec.srcdoc.includes('src="https://cdn.example.com/hero.jpg"'));
+  it('shows only kernel-loaded images, as data: URLs, and never widens img-src', () => {
+    const preSanitized = '<p>Newsletter</p><img data-blocked-src="https://cdn.example.com/hero.jpg?a=1&amp;b=2" alt="hero"><img src="https://cdn.example.com/big.png" width="600" height="300" alt="banner"><img data-blocked-src="https://cdn.example.com/evil.png" alt="x">';
+    assert.deepEqual(blockedImageUrls(preSanitized), [
+      'https://cdn.example.com/hero.jpg?a=1&b=2',
+      'https://cdn.example.com/big.png',
+      'https://cdn.example.com/evil.png',
+    ]);
+    const blockedSpec = buildReaderIframeSpec(preSanitized, {});
+    assert.equal(blockedSpec.blockedCount, 3);
+    const loadedImages = new Map([
+      ['https://cdn.example.com/hero.jpg?a=1&b=2', { status: 'loaded', data_url: 'data:image/jpeg;base64,/9j/AAAA' }],
+      ['https://cdn.example.com/big.png', { status: 'too_large', limit_bytes: 690000 }],
+      ['https://cdn.example.com/evil.png', { status: 'loaded', data_url: 'javascript:alert(1)' }],
+    ]);
+    const spec = buildReaderIframeSpec(preSanitized, { loadedImages });
+    assert.equal(spec.csp, buildSafeHtmlCsp());
+    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;");
+    assert.ok(spec.srcdoc.includes('<img src="data:image/jpeg;base64,/9j/AAAA" alt="hero">'));
+    assert.ok(spec.srcdoc.includes('aria-label="Image too large to load"'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img-note">Image too large to load</span>'));
+    assert.ok(!spec.srcdoc.includes('javascript:'), 'only a data:image URL is ever used as a source');
+    assert.ok(!/src="https?:/.test(spec.srcdoc), 'no remote address reaches the frame');
+    assert.equal(spec.blockedCount, 2);
   });
 });
 
@@ -71,16 +82,23 @@ describe('Blocked remote images (row 961)', () => {
     // The two remote images of Google's "new sign-in" security alert, as the runtime stores them.
     const stored = '<img data-blocked-src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png" width="74" height="24" alt="Google">'
       + '<img width="20" height="20" style="border-radius: 50%" data-blocked-src="https://lh3.googleusercontent.com/a/x=s96-c" alt="">';
-    const spec = buildReaderIframeSpec(stored, { allowRemoteImages: false });
+    const spec = buildReaderIframeSpec(stored, {});
     assert.equal(spec.blockedCount, 2);
     assert.ok(!/<img\b/i.test(spec.srcdoc), 'no sourceless <img> is left to paint as broken');
     assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" role="img" aria-label="Google" title="Google" style="width:74px;height:24px;"></span>'));
     assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" aria-hidden="true" style="width:20px;height:20px;"></span>'));
     assert.ok(spec.srcdoc.includes('.chx-blocked-img{display:inline-block;'));
 
-    const loaded = buildReaderIframeSpec(stored, { allowRemoteImages: true });
+    const logo = 'https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png';
+    const avatar = 'https://lh3.googleusercontent.com/a/x=s96-c';
+    const loaded = buildReaderIframeSpec(stored, {
+      loadedImages: new Map([
+        [logo, { status: 'loaded', data_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+        [avatar, { status: 'loaded', data_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+      ]),
+    });
     assert.equal(loaded.blockedCount, 0);
-    assert.ok(loaded.srcdoc.includes('src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png"'));
+    assert.ok(loaded.srcdoc.includes('<img src="data:image/png;base64,iVBORw0KGgo=" width="74" height="24" alt="Google">'));
     assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img"'));
   });
 });
@@ -344,7 +362,7 @@ describe('Structured search, folder tree, port validation, signature & threading
 describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, SQLite prefs, links)', () => {
   it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
     const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
-    const spec = buildReaderIframeSpec(html, { allowRemoteImages: false, readerTheme: 'light' });
+    const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
     assert.ok(!/\shref="/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable href attributes');
     assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
 
