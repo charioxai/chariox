@@ -257,7 +257,7 @@ impl KernelRuntimeState {
         // `REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION` if none exists yet.
         let materialization = crate::account_profile::ProviderAccountMaterialization {
             profile: crate::account_profile::ProviderAccountReplicaMetadata {
-                provider_account_id: profile.provider_account_id.clone(),
+                provider_account_id: None,
                 // Cloud-owner aliases are local registry details, not lease owners.
                 owner_user_id: agent.owner_user_id().to_string(),
                 provider: profile.provider.clone(),
