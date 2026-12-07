@@ -593,6 +593,19 @@ export default {
       fs.writeFileSync('tmp/scratch.txt', 'ok-tmp');
       const privateRead = fs.readFileSync('data/private.txt', 'utf8');
 
+      // Row 960: SQLite (the Mail App's store) writes a temp file for a temp table or a
+      // statement journal; it must land in the App's private tmp, the only writable place.
+      const { DatabaseSync } = await import('node:sqlite');
+      const sqlite = new DatabaseSync('data/temp-check.db');
+      let sqliteTemp = 'ok';
+      try {
+        sqlite.exec("PRAGMA temp_store = FILE; CREATE TEMP TABLE scratch(b); PRAGMA temp.cache_size = 1; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO scratch SELECT randomblob(1024) FROM n;");
+      } catch (error) {
+        sqliteTemp = error.message;
+      }
+      sqlite.close();
+      const osTmpdir = (await import('node:os')).default.tmpdir();
+
       console.info('node-worker-exercised');
       return {
         stateValue: JSON.parse(rec.value),
@@ -618,6 +631,8 @@ export default {
         wsCommit,
         wsPush,
         privateRead,
+        sqliteTemp,
+        osTmpdir,
       };
     },
     slow_echo: async (input, ctx) => {
@@ -704,6 +719,17 @@ export default {
     assert_eq!(val["wsCommit"], json!({ "sha": "abc1234" }));
     assert_eq!(val["wsPush"], json!({ "pushed": true }));
     assert_eq!(val["privateRead"], json!("ok-data"));
+    assert_eq!(
+        val["sqliteTemp"],
+        json!("ok"),
+        "SQLite temp files fail: {val}"
+    );
+    assert!(
+        val["osTmpdir"]
+            .as_str()
+            .is_some_and(|dir| dir.ends_with("/tmp") && dir != "/tmp"),
+        "the App's temp directory is its private tmp: {val}"
+    );
 
     // 3. 64 concurrent in-flight calls
     let mut handles = Vec::new();
