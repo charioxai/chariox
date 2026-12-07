@@ -1,5 +1,8 @@
 use super::*;
-use crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal;
+use crate::runtime::state::agent_lifecycle_runtime::{
+    batch_message_tool_result, batch_recipient_failure, batch_recipient_idempotency_key,
+    batch_recipient_success, parse_send_target_mode, sender_turn_refusal, SendTargetMode,
+};
 use sha2::{Digest, Sha256};
 
 impl KernelRuntimeState {
@@ -210,6 +213,10 @@ impl KernelRuntimeState {
                 "messages to another room need Room agent tools",
             ));
         }
+        let target_mode = match parse_send_target_mode(&args) {
+            Ok(mode) => mode,
+            Err(error) => return Ok(agent_message_failure(error.to_string())),
+        };
         let message = args.message.trim();
         if message.is_empty() && args.attachments.is_empty() {
             return Ok(agent_message_failure(
@@ -226,18 +233,6 @@ impl KernelRuntimeState {
                 "idempotency_key must not be empty when provided",
             ));
         }
-        let agents = self.session_agents(session.id());
-        let target = match resolve_session_agent(&agents, &args.agent) {
-            Ok(target) => target,
-            Err(message) => {
-                return Ok(agent_message_failure(message));
-            }
-        };
-        if target.id() == sender.id() {
-            return Ok(agent_message_failure(
-                "send_agent_message requires a different target agent",
-            ));
-        }
         // Provider-run credentials outlive individual turns. A tool call that
         // arrives after its sender has settled must not start another agent.
         let Some(sender_prompt_id) =
@@ -250,6 +245,228 @@ impl KernelRuntimeState {
                 &sender_prompt_id,
             ))));
         }
+        match target_mode {
+            SendTargetMode::Single(agent_ref) => {
+                let agents = self.session_agents(session.id());
+                let target = match resolve_session_agent(&agents, &agent_ref) {
+                    Ok(target) => target,
+                    Err(message) => return Ok(agent_message_failure(message)),
+                };
+                if target.archived() {
+                    return Ok(agent_message_failure("agent is unavailable in this room"));
+                }
+                if target.id() == sender.id() {
+                    return Ok(agent_message_failure(
+                        "send_agent_message requires a different target agent",
+                    ));
+                }
+                self.send_legacy_agent_message_to_target(
+                    session,
+                    sender,
+                    &sender_prompt_id,
+                    target,
+                    message,
+                    &args.attachments,
+                    idempotency_key,
+                )
+                .await
+            }
+            SendTargetMode::NamedList(refs) => {
+                let agents = self.session_agents(session.id());
+                let mut seen_agents = std::collections::HashSet::new();
+                let mut seen_unresolved = std::collections::HashSet::new();
+                let mut recipients = Vec::new();
+                let mut delivered_count = 0usize;
+                let mut failed_count = 0usize;
+                for raw_ref in &refs {
+                    let trimmed = raw_ref.trim();
+                    if trimmed.is_empty() {
+                        failed_count += 1;
+                        recipients.push(batch_recipient_failure(
+                            None,
+                            Some(raw_ref),
+                            &DaemonError::LocalTransport {
+                                operation: "runtime_tool.send_agent_message",
+                                message: "agent reference must not be empty".into(),
+                            },
+                        ));
+                        continue;
+                    }
+                    let target = match resolve_session_agent(&agents, trimmed) {
+                        Ok(target) => target,
+                        Err(err_msg) => {
+                            let normalized = trimmed.trim_start_matches('@').to_ascii_lowercase();
+                            if !seen_unresolved.insert(normalized) {
+                                continue;
+                            }
+                            failed_count += 1;
+                            recipients.push(batch_recipient_failure(
+                                None,
+                                Some(raw_ref),
+                                &DaemonError::LocalTransport {
+                                    operation: "runtime_tool.send_agent_message",
+                                    message: err_msg,
+                                },
+                            ));
+                            continue;
+                        }
+                    };
+                    if !seen_agents.insert(target.id().to_owned()) {
+                        continue;
+                    }
+                    if target.archived() {
+                        failed_count += 1;
+                        recipients.push(batch_recipient_failure(
+                            Some(target),
+                            Some(raw_ref),
+                            &DaemonError::LocalTransport {
+                                operation: "runtime_tool.send_agent_message",
+                                message: "agent is unavailable in this room".into(),
+                            },
+                        ));
+                        continue;
+                    }
+                    if target.id() == sender.id() {
+                        failed_count += 1;
+                        recipients.push(batch_recipient_failure(
+                            Some(target),
+                            Some(raw_ref),
+                            &DaemonError::LocalTransport {
+                                operation: "runtime_tool.send_agent_message",
+                                message: "send_agent_message requires a different target agent"
+                                    .into(),
+                            },
+                        ));
+                        continue;
+                    }
+                    let per_target_key =
+                        batch_recipient_idempotency_key(idempotency_key, target.id());
+                    match self
+                        .send_legacy_agent_message_to_target(
+                            session,
+                            sender,
+                            &sender_prompt_id,
+                            target,
+                            message,
+                            &args.attachments,
+                            per_target_key.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(res) if res.ok => {
+                            delivered_count += 1;
+                            recipients.push(batch_recipient_success(
+                                target,
+                                Some(raw_ref),
+                                res.payload,
+                            ));
+                        }
+                        Ok(res) => {
+                            failed_count += 1;
+                            let err = DaemonError::LocalTransport {
+                                operation: "runtime_tool.send_agent_message",
+                                message: res.payload["error"]
+                                    .as_str()
+                                    .unwrap_or("message send failed")
+                                    .to_owned(),
+                            };
+                            recipients.push(batch_recipient_failure(
+                                Some(target),
+                                Some(raw_ref),
+                                &err,
+                            ));
+                        }
+                        Err(error) => {
+                            failed_count += 1;
+                            recipients.push(batch_recipient_failure(
+                                Some(target),
+                                Some(raw_ref),
+                                &error,
+                            ));
+                        }
+                    }
+                }
+                Ok(batch_message_tool_result(
+                    None,
+                    args.urgent,
+                    args.reply_requested,
+                    recipients,
+                    delivered_count,
+                    failed_count,
+                ))
+            }
+            SendTargetMode::Scope(scope) => {
+                let targets = match self.resolve_scoped_message_targets(
+                    session,
+                    sender,
+                    scope,
+                    args.room.as_deref(),
+                ) {
+                    Ok(targets) => targets,
+                    Err(error) => return Ok(agent_message_failure(error.to_string())),
+                };
+                let mut recipients = Vec::with_capacity(targets.len());
+                let mut delivered_count = 0usize;
+                let mut failed_count = 0usize;
+                for target in &targets {
+                    let per_target_key =
+                        batch_recipient_idempotency_key(idempotency_key, target.id());
+                    match self
+                        .send_legacy_agent_message_to_target(
+                            session,
+                            sender,
+                            &sender_prompt_id,
+                            target,
+                            message,
+                            &args.attachments,
+                            per_target_key.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(res) if res.ok => {
+                            delivered_count += 1;
+                            recipients.push(batch_recipient_success(target, None, res.payload));
+                        }
+                        Ok(res) => {
+                            failed_count += 1;
+                            let err = DaemonError::LocalTransport {
+                                operation: "runtime_tool.send_agent_message",
+                                message: res.payload["error"]
+                                    .as_str()
+                                    .unwrap_or("message send failed")
+                                    .to_owned(),
+                            };
+                            recipients.push(batch_recipient_failure(Some(target), None, &err));
+                        }
+                        Err(error) => {
+                            failed_count += 1;
+                            recipients.push(batch_recipient_failure(Some(target), None, &error));
+                        }
+                    }
+                }
+                Ok(batch_message_tool_result(
+                    Some(scope),
+                    args.urgent,
+                    args.reply_requested,
+                    recipients,
+                    delivered_count,
+                    failed_count,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_legacy_agent_message_to_target(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        sender_prompt_id: &str,
+        target: &crate::agent::AgentInstance,
+        message: &str,
+        attachments: &[crate::session::PromptAttachment],
+        idempotency_key: Option<&str>,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         self.owned
             .ensure_agent_before_deadline(session.id(), target.id())?;
         let durable_identity = idempotency_key.map(|key| {
@@ -262,7 +479,7 @@ impl KernelRuntimeState {
             let fingerprint = serde_json::to_vec(&serde_json::json!({
                 "target_agent_id": target.id(),
                 "message": message,
-                "attachments": &args.attachments,
+                "attachments": attachments,
             }))
             .map(|payload| format!("sha256:{:x}", Sha256::digest(payload)))
             .unwrap_or_default();
@@ -304,7 +521,7 @@ impl KernelRuntimeState {
         } else {
             format!("agent {sender_label} message:\n\n{message}")
         };
-        let attachment_count = args.attachments.len();
+        let attachment_count = attachments.len();
         let source_identity = serde_json::json!({
             "agent_id": sender.id(),
             "agent_alias": sender_label,
@@ -322,7 +539,7 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_hidden_system_context(hidden_context)
-        .with_attachments(args.attachments);
+        .with_attachments(attachments.to_vec());
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
@@ -333,7 +550,7 @@ impl KernelRuntimeState {
                 .acquire(&dispatch.provider_run_id)
                 .await;
             if let Some(refusal) =
-                self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+                self.stale_agent_message_sender(session.id(), sender.id(), sender_prompt_id)?
             {
                 return Ok(agent_message_failure(refusal));
             }
@@ -403,7 +620,7 @@ impl KernelRuntimeState {
             return Ok(result);
         }
         if let Some(refusal) =
-            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+            self.stale_agent_message_sender(session.id(), sender.id(), sender_prompt_id)?
         {
             return Ok(agent_message_failure(refusal));
         }
@@ -432,7 +649,7 @@ impl KernelRuntimeState {
             return Ok(result);
         }
         if let Some(refusal) =
-            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+            self.stale_agent_message_sender(session.id(), sender.id(), sender_prompt_id)?
         {
             return Ok(agent_message_failure(refusal));
         }

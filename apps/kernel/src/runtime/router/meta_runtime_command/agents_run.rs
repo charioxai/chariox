@@ -237,7 +237,9 @@ impl CommandRouter {
             state: self.runtime_state.clone(),
         };
         let brief = crate::transport::runtime_tools::SendAgentMessageArgs {
-            agent: waited.agent.clone(),
+            agent: Some(waited.agent.clone()),
+            agents: None,
+            scope: None,
             room: None,
             kernel: None,
             message: worker.brief.clone(),

@@ -3,6 +3,7 @@
 use super::*;
 use crate::provider::AgentPermissionLevel;
 
+mod batch;
 mod control;
 mod kernels;
 mod kernels_sender;

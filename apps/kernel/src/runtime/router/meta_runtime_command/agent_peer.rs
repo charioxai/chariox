@@ -36,9 +36,116 @@ impl<'a> PeerTarget<'a> {
     }
 }
 
+struct ParsedAgentMessageCommand<'a> {
+    agent: Option<String>,
+    agents: Option<Vec<String>>,
+    scope: Option<crate::transport::runtime_tools::SendAgentMessageScope>,
+    text: String,
+    room: Option<&'a str>,
+    kernel: Option<&'a str>,
+    reply_requested: bool,
+}
+
+fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageCommand<'_>> {
+    use crate::transport::runtime_tools::SendAgentMessageScope;
+    let mut room: Option<&str> = None;
+    let mut kernel: Option<&str> = None;
+    let mut reply_requested = false;
+    let mut to_list: Vec<String> = Vec::new();
+    let mut saw_to = false;
+    let mut scope: Option<SendAgentMessageScope> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--room" if room.is_none() => {
+                room = Some(iter.next()?.as_str());
+            }
+            "--kernel" | "--machine" if kernel.is_none() => {
+                kernel = Some(iter.next()?.as_str());
+            }
+            "--reply-requested" if !reply_requested => {
+                reply_requested = true;
+            }
+            "--to" => {
+                saw_to = true;
+                let value = iter.next()?;
+                let parts: Vec<String> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                to_list.extend(parts);
+            }
+            "--descendants" if scope.is_none() => {
+                scope = Some(SendAgentMessageScope::Descendants);
+            }
+            "--all-room" if scope.is_none() => {
+                scope = Some(SendAgentMessageScope::Room);
+            }
+            other if other.starts_with("--") => return None,
+            positional => positionals.push(positional),
+        }
+    }
+    if kernel.is_some() && room.is_none() {
+        return None;
+    }
+    if saw_to && scope.is_some() {
+        return None;
+    }
+    if scope.is_some() && kernel.is_some() {
+        return None;
+    }
+    if saw_to {
+        let [text] = positionals.as_slice() else {
+            return None;
+        };
+        return Some(ParsedAgentMessageCommand {
+            agent: None,
+            agents: Some(to_list),
+            scope: None,
+            text: (*text).to_owned(),
+            room,
+            kernel,
+            reply_requested,
+        });
+    }
+    if let Some(scope) = scope {
+        let [text] = positionals.as_slice() else {
+            return None;
+        };
+        return Some(ParsedAgentMessageCommand {
+            agent: None,
+            agents: None,
+            scope: Some(scope),
+            text: (*text).to_owned(),
+            room,
+            kernel,
+            reply_requested,
+        });
+    }
+    let [agent, text] = positionals.as_slice() else {
+        return None;
+    };
+    Some(ParsedAgentMessageCommand {
+        agent: Some((*agent).to_owned()),
+        agents: None,
+        scope: None,
+        text: (*text).to_owned(),
+        room,
+        kernel,
+        reply_requested,
+    })
+}
+
 impl CommandRouter {
-    /// `agent message <agent> <text> [--room R [--kernel K|--machine M]] [--reply-requested]` and
-    /// `agent steer <agent> <text> [--room R [--kernel K|--machine M]] [--reply-requested]`.
+    /// `agent message <agent> <text> [--room R [--kernel K|--machine M]] [--reply-requested]`,
+    /// `agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room R] [--reply-requested]`,
+    /// and the same forms for `agent steer`.
     pub(super) async fn dispatch_meta_agent_message_command(
         &self,
         provider_run: Option<&crate::provider::RuntimeProviderRun>,
@@ -52,16 +159,13 @@ impl CommandRouter {
             meta_command_failure_result(
                 command,
                 meta_command_error(if steer {
-                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested]; the text is one quoted argument"
+                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent steer (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested]; the text is one quoted argument"
                 } else {
-                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested]; the text is one quoted argument"
+                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested]; the text is one quoted argument"
                 }),
             )
         };
-        let [agent, text, options @ ..] = args else {
-            return usage();
-        };
-        let Some(target) = PeerTarget::parse(options, true) else {
+        let Some(parsed) = parse_agent_message_command(args) else {
             return usage();
         };
         let (Some(provider_run), Some(prompt)) =
@@ -74,17 +178,19 @@ impl CommandRouter {
         };
         // Another kernel's answer can be lost: the same call again in this turn is then the
         // same request, so it lands once and never reaches a later turn twice.
-        let idempotency_key = target.kernel.map(|kernel| {
+        let idempotency_key = parsed.kernel.map(|kernel| {
             use sha2::{Digest, Sha256};
             let call = serde_json::json!([
                 sender.id(),
                 prompt.id(),
                 kernel,
-                target.room,
-                agent,
-                text,
+                parsed.room,
+                &parsed.agent,
+                &parsed.agents,
+                parsed.scope.map(|scope| scope.as_str()),
+                &parsed.text,
                 steer,
-                target.reply_requested,
+                parsed.reply_requested,
             ]);
             Sha256::digest(call.to_string())[..16]
                 .iter()
@@ -92,13 +198,15 @@ impl CommandRouter {
                 .collect::<String>()
         });
         let message = serde_json::to_value(crate::transport::runtime_tools::SendAgentMessageArgs {
-            agent: agent.clone(),
-            room: target.room.map(str::to_owned),
-            kernel: target.kernel.map(str::to_owned),
-            message: text.clone(),
+            agent: parsed.agent,
+            agents: parsed.agents,
+            scope: parsed.scope,
+            room: parsed.room.map(str::to_owned),
+            kernel: parsed.kernel.map(str::to_owned),
+            message: parsed.text,
             origin_prompt_id: prompt.id().to_owned(),
             urgent: steer,
-            reply_requested: target.reply_requested,
+            reply_requested: parsed.reply_requested,
             attachments: Vec::new(),
             idempotency_key,
         });

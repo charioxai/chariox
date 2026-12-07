@@ -2,9 +2,32 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+pub const SEND_AGENT_MESSAGE_MAX_RECIPIENTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendAgentMessageScope {
+    Descendants,
+    Room,
+}
+
+impl SendAgentMessageScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Descendants => "descendants",
+            Self::Room => "room",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendAgentMessageArgs {
-    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SendAgentMessageScope>,
     /// Another room of the same owner on this kernel; the sender's room when absent.
     #[serde(default)]
     pub room: Option<String>,
@@ -88,26 +111,38 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: SEND_AGENT_MESSAGE_TOOL.to_string(),
-            description: "Send a visible, human-readable message to another existing agent in the current Chariox session. Include the origin_prompt_id supplied in this turn's hidden context. Address the target by its unique alias, agent ref, or agent id. Keep message as plain text, not a JSON envelope; send images and files as attachments. Without urgent, it is delivered in the receiver's next turn, whatever starts that turn. chariox.promote_agent_message, or sending again with the same idempotency_key and urgent true, makes a queued message urgent. No reply is requested unless reply_requested is true; to answer a request, send its sender a message beginning with Reply to message <sequence>: and your answer; never send a courtesy reply. A stopped receiver stays stopped. This tool never creates agents. Use chariox.list_session_agents first when the target is not already known.".to_string(),
+            description: "Send a visible message to an agent (`agent`), a named list (`agents`), or a `scope` (`descendants` or `room`). Include this turn's origin_prompt_id. Address targets by unique alias, agent ref, or agent id. Keep message as plain text, not JSON; send images/files as attachments. Without urgent, messages queue for each receiver's next turn. chariox.promote_agent_message, or resending with the same idempotency_key and urgent true, makes a queued message urgent. No reply unless reply_requested is true; answer with Reply to message <sequence>: with your answer; never send a courtesy reply. A stopped receiver stays stopped. Batch sends return one per-recipient result. Never creates agents; use chariox.list_session_agents first if unknown.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "required": ["agent", "message", "origin_prompt_id"],
+                "required": ["message", "origin_prompt_id"],
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "description": "Unique agent alias (with or without @), agent ref, or agent id in the current session, or in `room` when given."
+                        "description": "Single target alias (with/without @), agent ref, or agent id in this session or `room`."
+                    },
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": SEND_AGENT_MESSAGE_MAX_RECIPIENTS,
+                        "items": { "type": "string" },
+                        "description": "Named list of target aliases, refs, or ids (deduplicated; max 64)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["descendants", "room"],
+                        "description": "Send to all non-archived descendants of caller or all other active agents in `room` (default current)."
                     },
                     "room": {
                         "type": "string",
-                        "description": "Optional id of another room of the owner on this kernel; the owner's agents reach all its agents, a guest none."
+                        "description": "Optional id of another room of the owner on this kernel; the owner's agents reach its agents, a guest none."
                     },
                     "kernel": {
                         "type": "string",
-                        "description": "Optional id or name of another kernel of the same owner; `room` then names a room on that kernel. To answer a message from another kernel, use its sender_kernel_id, sender_room_id and sender_agent_id."
+                        "description": "Optional id or name of another kernel of the same owner; `room` names a room there. Reply with sender_kernel_id, sender_room_id and sender_agent_id."
                     },
                     "message": {
                         "type": "string",
-                        "description": "Natural-language text to send to the target agent. Do not wrap it in a JSON envelope."
+                        "description": "Plain-text message for recipients. Do not wrap it in a JSON envelope."
                     },
                     "origin_prompt_id": {
                         "type": "string",
@@ -115,7 +150,7 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                     },
                     "attachments": {
                         "type": "array",
-                        "description": "Optional images or files displayed above the message, using the same attachment format as a user prompt.",
+                        "description": "Optional images or files displayed above the message, using the user prompt attachment format.",
                         "items": {
                             "type": "object",
                             "required": ["url", "mime"],
@@ -134,17 +169,17 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                                 },
                                 "contents_base64": {
                                     "type": "string",
-                                    "description": "Optional base64-encoded attachment contents."
+                                    "description": "Optional base64-encoded contents."
                                 }
                             },
                             "additionalProperties": false
                         }
                     },
-                    "urgent": { "type": "boolean", "default": false, "description": "Steer the receiver's running turn, or start one if it is idle. When false, the message queues for the next turn and never starts or steers one." },
-                    "reply_requested": { "type": "boolean", "default": false, "description": "Request one correlated reply. Default messages require no courtesy response." },
+                    "urgent": { "type": "boolean", "default": false, "description": "Steer the receiver's running turn, or start one if idle. False queues for the next turn." },
+                    "reply_requested": { "type": "boolean", "default": false, "description": "Request one correlated reply. Default requires no courtesy response." },
                     "idempotency_key": {
                         "type": "string",
-                        "description": "Optional stable key for safely retrying the same send without creating another prompt."
+                        "description": "Optional stable key for safely retrying the same send once."
                     }
                 },
                 "additionalProperties": false

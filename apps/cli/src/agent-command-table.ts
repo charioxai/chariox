@@ -31,6 +31,20 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
   { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
+  {
+    name: "agent message",
+    brief: "Message one agent, a list, descendants, or a Room",
+    flags: [KERNEL, SESSION, { name: "--to", value: "AGENT,...", repeat: true }, { name: "--descendants", value: "AGENT" }, { name: "--all-room" }, SOCKET],
+    args: ["[AGENT]", "[MESSAGE]"],
+    summary: "deliver one message to a single AGENT, a comma-separated/repeated --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
+  },
+  {
+    name: "agent steer",
+    brief: "Urgently steer one agent, a list, descendants, or a Room",
+    flags: [KERNEL, SESSION, { name: "--to", value: "AGENT,...", repeat: true }, { name: "--descendants", value: "AGENT" }, { name: "--all-room" }, SOCKET],
+    args: ["[AGENT]", "[MESSAGE]"],
+    summary: "urgently steer each running turn (or start one if idle) for a single AGENT, a --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
+  },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, SOCKET],
     summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Returns the command exit code" },
   {
