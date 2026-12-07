@@ -94,7 +94,7 @@ const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 96 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
