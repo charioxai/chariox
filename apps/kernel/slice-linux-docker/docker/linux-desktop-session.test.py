@@ -60,6 +60,23 @@ class SessionTests(unittest.TestCase):
         self.assertIn('CHARIOX-BROWSER-EXIT signal=SIGABRT code=134', proc.stderr)
         self.assertNotIn('CHARIOX-BROWSER-EXIT code=0', proc.stderr)
 
+    def test_report_exit_ignores_earlier_helper_error_when_main_exits_cleanly(self):
+        import os, subprocess, sys
+        script = str(Path(__file__).with_name('linux-desktop-session.py'))
+        env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
+        main_proc = (
+            'import subprocess, sys, time; '
+            'p = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, \'-c\', \'import sys; sys.exit(9)\']); sys.exit(0)"]); '
+            'p.wait(); time.sleep(0.15); sys.exit(0)'
+        )
+        proc = subprocess.run(
+            [sys.executable, script, sys.executable, '-c', main_proc],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('CHARIOX-BROWSER-EXIT code=0', proc.stderr)
+        self.assertNotIn('CHARIOX-BROWSER-EXIT code=9', proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

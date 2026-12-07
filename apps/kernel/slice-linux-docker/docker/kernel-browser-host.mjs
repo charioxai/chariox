@@ -419,16 +419,18 @@ export class KernelBrowserHost {
       const persistedRapid = typeof saved.last_crash_at_ms === "number" && now - saved.last_crash_at_ms < 60_000
         && Number.isSafeInteger(saved.rapid_crashes) && saved.rapid_crashes > 0
         ? saved.rapid_crashes : 0;
-      const rapidCrashes = isCrashExit(crashExit) ? Math.max(inMemoryRapid, persistedRapid) + 1 : 0;
+      const isCrash = isCrashExit(crashExit);
+      const carryPersisted = !isCrash && crashExit === null && this.lastStartedAtMs === null && persistedRapid > 0;
+      const rapidCrashes = isCrash ? Math.max(inMemoryRapid, persistedRapid) + 1 : (carryPersisted ? persistedRapid : 0);
       this.rapidCrashes = rapidCrashes;
-      this.lastCrashAtMs = rapidCrashes > 0 ? now : null;
+      this.lastCrashAtMs = isCrash ? now : (carryPersisted ? saved.last_crash_at_ms : null);
       this.lastStartedAtMs = now;
       const quarantineIds = new Set();
-      if (rapidCrashes >= 3) {
+      if (isCrash && rapidCrashes >= 3) {
         for (const tab of restoreTabs) {
           if (typeof tab.tab_id === "string" && restorationUrl(tab.url) !== "about:blank") quarantineIds.add(tab.tab_id);
         }
-      } else if (rapidCrashes >= 2) {
+      } else if (isCrash && rapidCrashes >= 2) {
         const candidate = restoreTabs.find(tab => tab.tab_id === saved.active_tab_id && restorationUrl(tab.url) !== "about:blank")
           ?? [...restoreTabs].reverse().find(tab => restorationUrl(tab.url) !== "about:blank");
         if (candidate && typeof candidate.tab_id === "string") quarantineIds.add(candidate.tab_id);
@@ -441,9 +443,10 @@ export class KernelBrowserHost {
         assertNotCancelled(signal);
         const url = restorationUrl(tab.url);
         const quarantined = quarantineIds.has(tab.tab_id);
-        const defer = !quarantined && tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
+        const hasWebBotAuth = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
+        const defer = !quarantined && hasWebBotAuth;
         if (quarantined) this.quarantinedRestoreUrls.set(tab.tab_id, url);
-        if (defer) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
+        if (hasWebBotAuth) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-")) this.restoredOpeners.set(tab.tab_id, tab.opener_tab_id);
         await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
           signal,
@@ -1659,7 +1662,10 @@ export class KernelBrowserHost {
           await this.browser.manageTab({...binding,action:'activate'},{signal});
         }
       }
-      const navigated = await this.browser.navigate({ ...binding, url: navigationUrl(command.url) }, { signal });
+      const requestedUrl = navigationUrl(command.url);
+      // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
+      const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
+      const navigated = await this.browser.navigate({ ...binding, url: targetUrl }, { signal });
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
       this.quarantinedRestoreUrls.delete(tab.tab_id);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
@@ -1696,10 +1702,12 @@ export class KernelBrowserHost {
       const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
+      // Key modifiers use the CDP integer bitmask (Alt=1, Control=2, Meta=4, Shift=8).
       const key = command.input?.kind === 'key' ? command.input.key : null;
-      const modifiers = Array.isArray(command.input?.modifiers) ? command.input.modifiers : [];
+      const modifiers = command.input?.modifiers;
+      const hasAccelModifier = typeof modifiers === 'number' && (modifiers & 6) !== 0;
       const isReloadKey = key === 'BrowserReload' || key === 'F5'
-        || (typeof key === 'string' && key.toLowerCase() === 'r' && modifiers.some(m => m === 'Control' || m === 'Meta'));
+        || (typeof key === 'string' && key.toLowerCase() === 'r' && hasAccelModifier);
       if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
         await this.resumeQuarantinedRestore(tab.tab_id);
         return this.observe(await this.reconcile(), null, scope);

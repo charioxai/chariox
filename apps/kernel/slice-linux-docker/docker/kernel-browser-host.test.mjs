@@ -2506,13 +2506,44 @@ test('Row 954: rapid crash loop quarantines tabs while preserving their URLs in 
     assert.equal(savedStable.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','tabs.json keeps safe URL after stable reset');
     assert.equal(savedStable.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json keeps held-back URL after stable reset');
 
+    // Reloading via Ctrl+R (CDP bitmask modifiers: 2) resumes the held-back safe tab.
     const safeTab=after3.tabs.find(t=>t.tab_id===safe.tab_id);
-    const resumed=await host.request({op:'input',tab_id:safe.tab_id,generation:after3.generation,document_id:safeTab.document_id,input:{kind:'key',key:'F5'}});
-    assert.equal(resumed.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','reloading a held-back tab resumes its saved URL');
+    const resumed=await host.request({op:'input',tab_id:safe.tab_id,generation:after3.generation,document_id:safeTab.document_id,input:{kind:'key',key:'r',modifiers:2}});
+    assert.equal(resumed.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','Ctrl+R (modifiers bitmask 2) resumes a held-back tab');
     assert.equal(host.quarantinedRestoreUrls.has(safe.tab_id),false,'resumed tab leaves quarantine');
+
+    // Web client Reload button sends navigate with the tab's current url (about:blank), which must also resume the held-back active tab instead of dropping its URL.
+    const resumedByNav=await host.request({op:'navigate',tab_id:bad.tab_id,generation:resumed.generation,url:'about:blank'});
+    assert.equal(resumedByNav.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','navigate(about:blank) reload resumes held-back tab');
+    assert.equal(host.quarantinedRestoreUrls.has(bad.tab_id),false,'reload-resumed tab leaves quarantine');
   } finally {
     process.stderr.write=origWrite;
   }
+}));
+
+test('Row 954: persisted rapid_crashes survives a controller restart without quarantining on clean start, and preserves Web Bot Auth binding on quarantine', {timeout:10000}, () => using(async ({host,chromium,handlers}, root) => {
+  await writeFile(path.join(root,'tabs.json'),JSON.stringify({
+    generation:4,
+    active_tab_id:'host-tab-wba',
+    last_crash_at_ms:Date.now()-5000,
+    rapid_crashes:1,
+    tabs:[{tab_id:'host-tab-wba',url:'https://console.cloud.google.com/auth/clients',web_bot_auth:true,web_bot_auth_project_id:'proj-wba'}],
+  }));
+  // Clean controller start carries persisted rapid_crashes=1 without quarantining yet.
+  await host.request({op:'start'});
+  assert.equal(host.rapidCrashes,1,'controller restart carries persisted rapid crash count');
+  assert.equal(host.quarantinedRestoreUrls.size,0,'controller restart itself must not quarantine');
+  // One real crash within 60s raises the carried count to 2 -> quarantines while keeping web_bot_auth metadata in tabs.json.
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  await new Promise(r=>setTimeout(r,300));
+  const afterCrash=await host.request({op:'state'});
+  assert.equal(afterCrash.tabs.find(t=>t.tab_id==='host-tab-wba')?.url,'about:blank','2nd crash across controller restart quarantines active tab');
+  const saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
+  const savedTab=saved.tabs.find(t=>t.tab_id==='host-tab-wba');
+  assert.equal(savedTab?.url,'https://console.cloud.google.com/auth/clients');
+  assert.equal(savedTab?.web_bot_auth,true,'quarantined tab preserves web_bot_auth flag in tabs.json');
+  assert.equal(savedTab?.web_bot_auth_project_id,'proj-wba','quarantined tab preserves web_bot_auth_project_id in tabs.json');
 }));
 
 test('Row 954: clean window closes, launch failures and normal restarts never quarantine tabs', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {

@@ -94,7 +94,9 @@ def run(command):
             ended, adopted = reap(child.pid)
             if ended is not None:
                 code = ended
-            if adopted is not None:
+            # Only attribute adopted-child failures after a clean (code=0) Exec launcher handoff;
+            # transient helper exits while the main process is still running must not override a later clean exit.
+            if code == 0 and adopted is not None:
                 adopted_error = adopted
             # A successful Exec launcher may hand its GUI to adopted children.
             # Keep owning them until they exit or this supervisor is cancelled.
