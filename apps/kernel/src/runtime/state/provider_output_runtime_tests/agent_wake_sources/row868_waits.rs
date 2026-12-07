@@ -385,16 +385,12 @@ async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_4_a_left_behind_tree_is_one_wait_and_a_covered_commands_children_are_none() {
     let team = team_with("row868-net-tree", None, false).await;
-    let output = std::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg("nohup sh -c 'sleep 60; :' >/dev/null 2>&1 & echo $!")
-        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run)
-        .envs(
-            crate::provider::process_owner::current_marker()
-                .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
-        )
-        .output()
-        .expect("sh starts");
+        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run);
+    crate::provider::process_owner::stamp(&mut cmd);
+    let output = cmd.output().expect("sh starts");
     let top: u32 = String::from_utf8_lossy(&output.stdout)
         .trim()
         .parse()

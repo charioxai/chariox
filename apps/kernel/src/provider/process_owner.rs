@@ -42,25 +42,45 @@ pub(crate) fn boot_id() -> Option<&'static str> {
 pub(crate) fn boot_id() -> Option<&'static str> {
     static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BOOT.get_or_init(|| {
-        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-        // SAFETY: timeval is plain data initialized to zero before sysctl writes it.
-        let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<libc::timeval>();
-        // SAFETY: `boottime` is writable for `size` bytes.
-        let status = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::addr_of_mut!(boottime).cast(),
+        // `kern.bootsessionuuid` is immutable across NTP/sleep-wake clock shifts (unlike
+        // `KERN_BOOTTIME`), so in-place hot reloads keep the exact same kernel boot identity.
+        let name = c"kern.bootsessionuuid";
+        let mut size = 0usize;
+        // SAFETY: null output pointer only queries the required buffer length.
+        let sized = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                std::ptr::null_mut(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
             )
         };
-        if status != 0 || size != std::mem::size_of::<libc::timeval>() {
+        if sized != 0 || size == 0 || size > 256 {
             return None;
         }
-        Some(format!("{}.{}", boottime.tv_sec, boottime.tv_usec))
+        let mut buffer = vec![0u8; size];
+        let mut filled = buffer.len();
+        // SAFETY: `buffer` is writable for `filled` bytes.
+        let status = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut filled,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || filled == 0 {
+            return None;
+        }
+        buffer.truncate(filled);
+        while buffer.last() == Some(&0) {
+            buffer.pop();
+        }
+        let uuid = String::from_utf8(buffer).ok()?;
+        let trimmed = uuid.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
     .as_deref()
 }

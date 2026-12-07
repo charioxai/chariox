@@ -80,16 +80,10 @@ impl Background {
     /// A process still below the kernel: what a provider starts and keeps (its own process, its
     /// confinement wrapper, its helpers).
     fn attached(run: &str) -> Self {
-        let child = std::process::Command::new("sleep")
-            .arg("120")
-            .env("CHARIOX_PROVIDER_RUN_ID", run)
-            .envs(
-                crate::provider::process_owner::current_marker()
-                    .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
-            )
-            .process_group(0)
-            .spawn()
-            .expect("sleep starts");
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("120").env("CHARIOX_PROVIDER_RUN_ID", run);
+        crate::provider::process_owner::stamp(&mut cmd);
+        let child = cmd.process_group(0).spawn().expect("sleep starts");
         Self {
             pid: child.id(),
             child: Some(child),

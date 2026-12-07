@@ -181,6 +181,40 @@ pub(crate) fn parse_procargs2(raw: &[u8]) -> Option<ProcArgs> {
     })
 }
 
+/// Clamps a `KERN_PROCARGS2` read buffer capacity to XNU's `ARG_MAX + sizeof(int)` ceiling so
+/// `sysctl_procargsx` never rejects a large process environment with `EINVAL`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn clamp_procargs2_capacity(requested: usize, argmax: usize) -> usize {
+    let limit = argmax.saturating_add(std::mem::size_of::<libc::c_int>());
+    requested.min(limit).max(std::mem::size_of::<libc::c_int>())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_argmax() -> usize {
+    static ARGMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ARGMAX.get_or_init(|| {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut value: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: `value` is writable for `size` bytes.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 && size == std::mem::size_of::<libc::c_int>() && value > 0 {
+            value as usize
+        } else {
+            1024 * 1024
+        }
+    })
+}
+
 /// Reads `pid`'s arguments and environment via `KERN_PROCARGS2` on macOS (same-UID processes).
 #[cfg(target_os = "macos")]
 fn read_procargs2(pid: u32) -> Option<ProcArgs> {
@@ -201,7 +235,9 @@ fn read_procargs2(pid: u32) -> Option<ProcArgs> {
     if sized != 0 || size < 4 {
         return None;
     }
-    let mut capacity = size.saturating_add(size / 4).saturating_add(256);
+    let argmax = macos_argmax();
+    let mut capacity =
+        clamp_procargs2_capacity(size.saturating_add(size / 4).saturating_add(256), argmax);
     for _ in 0..3 {
         let mut buffer = vec![0u8; capacity];
         let mut filled = buffer.len();
@@ -221,7 +257,11 @@ fn read_procargs2(pid: u32) -> Option<ProcArgs> {
             return parse_procargs2(&buffer);
         }
         if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
-            capacity = capacity.saturating_mul(2).min(4 * 1024 * 1024);
+            let next = clamp_procargs2_capacity(capacity.saturating_mul(2), argmax);
+            if next <= capacity {
+                return None;
+            }
+            capacity = next;
             continue;
         }
         return None;
@@ -439,5 +479,15 @@ mod tests {
         let mut short_args = 2_i32.to_ne_bytes().to_vec();
         short_args.extend_from_slice(b"/bin/sh\0sh\0");
         assert!(parse_procargs2(&short_args).is_none());
+
+        // Large KERN_PROCARGS2 requests must clamp to ARG_MAX + sizeof(c_int) to avoid EINVAL.
+        let argmax = 1024 * 1024;
+        let max_valid = argmax + std::mem::size_of::<libc::c_int>();
+        assert_eq!(
+            clamp_procargs2_capacity(900 * 1024 + 900 * 256 + 256, argmax),
+            max_valid
+        );
+        assert_eq!(clamp_procargs2_capacity(4 * 1024 * 1024, argmax), max_valid);
+        assert_eq!(clamp_procargs2_capacity(8192, argmax), 8192);
     }
 }

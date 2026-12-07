@@ -332,14 +332,16 @@ async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>>
     #[cfg(target_os = "linux")]
     let notice = exit_notice(detail.pid);
     #[cfg(target_os = "macos")]
-    let notice = macos_exit_notice(detail.pid);
+    let notice = macos_exit_notice(detail.pid, detail.start_ticks);
     loop {
         if stop.load(Ordering::Acquire) {
             return None;
         }
         if !identity::running(detail.pid, detail.start_ticks) {
             #[cfg(target_os = "macos")]
-            if let Some(code) = notice.as_ref().and_then(read_macos_exit_code) {
+            if let Some(MacosExitEvent::Exited(Some(code))) =
+                notice.as_ref().map(read_macos_exit_event)
+            {
                 return Some(Some(code));
             }
             return Some(identity::exit_code(detail.pid, detail.start_ticks));
@@ -360,14 +362,19 @@ async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>>
         if let Some(notice) = notice.as_ref() {
             // Readable the moment the process exits, carrying NOTE_EXITSTATUS even if reaped.
             if let Ok(Ok(mut ready)) = tokio::time::timeout(POLL, notice.readable()).await {
-                ready.retain_ready();
                 if stop.load(Ordering::Acquire) {
                     return None;
                 }
-                if let Some(code) = read_macos_exit_code(notice) {
-                    return Some(Some(code));
+                match read_macos_exit_event(notice) {
+                    MacosExitEvent::Exited(Some(code)) => return Some(Some(code)),
+                    MacosExitEvent::Exited(None) => {
+                        return Some(identity::exit_code(detail.pid, detail.start_ticks));
+                    }
+                    MacosExitEvent::Spurious => {
+                        // Spurious readiness on a live process must clear readiness and keep waiting.
+                        ready.clear_ready();
+                    }
                 }
-                return Some(identity::exit_code(detail.pid, detail.start_ticks));
             }
             continue;
         }
@@ -375,9 +382,22 @@ async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>>
     }
 }
 
-/// A kqueue descriptor armed for `EVFILT_PROC` (`NOTE_EXIT | NOTE_EXITSTATUS`) on `pid`.
+/// Result of polling a macOS `EVFILT_PROC` kqueue descriptor.
 #[cfg(target_os = "macos")]
-fn macos_exit_notice(pid: u32) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+enum MacosExitEvent {
+    /// Kernel delivered `NOTE_EXIT`, with decoded `NOTE_EXITSTATUS` when present.
+    Exited(Option<i32>),
+    /// No event was queued (spurious readiness); caller must clear readiness and keep waiting.
+    Spurious,
+}
+
+/// A kqueue descriptor armed for `EVFILT_PROC` (`NOTE_EXIT | NOTE_EXITSTATUS`) on `pid`, verified
+/// against `start_ticks` after registration so a reused PID is never watched.
+#[cfg(target_os = "macos")]
+fn macos_exit_notice(
+    pid: u32,
+    start_ticks: u64,
+) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     use std::os::fd::{AsRawFd, FromRawFd};
     if pid <= 1 {
         return None;
@@ -403,26 +423,39 @@ fn macos_exit_notice(pid: u32) -> Option<tokio::io::unix::AsyncFd<std::os::fd::O
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `fd` is an open kqueue, `change` and `timeout` are valid pointers for 1 event.
-    let registered = unsafe {
-        libc::kevent(
-            fd.as_raw_fd(),
-            &change,
-            1,
-            std::ptr::null_mut(),
-            0,
-            &timeout,
-        )
+    let registered = loop {
+        // SAFETY: `fd` is an open kqueue, `change` and `timeout` are valid pointers for 1 event.
+        let rc = unsafe {
+            libc::kevent(
+                fd.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                &timeout,
+            )
+        };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
     };
     if registered < 0 {
+        return None;
+    }
+    // Confirm the PID still belongs to the process with `start_ticks` after arming kqueue.
+    if !identity::stat(pid).is_some_and(|stat| stat.start_ticks == start_ticks) {
         return None;
     }
     tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
 }
 
-/// Drains one ready `NOTE_EXIT` event from `notice` and decodes its `NOTE_EXITSTATUS`, if any.
+/// Drains one ready `NOTE_EXIT` event from `notice` (retrying `EINTR`) and decodes its
+/// `NOTE_EXITSTATUS`, distinguishing an actual exit from spurious readiness (`count == 0`).
 #[cfg(target_os = "macos")]
-fn read_macos_exit_code(notice: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> Option<i32> {
+fn read_macos_exit_event(
+    notice: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+) -> MacosExitEvent {
     use std::os::fd::AsRawFd;
     // SAFETY: kevent is plain data zero-initialized before the kernel fills it.
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
@@ -430,21 +463,27 @@ fn read_macos_exit_code(notice: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>)
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `notice` owns an open kqueue fd, `event` and `timeout` are valid for 1 slot.
-    let count = unsafe {
-        libc::kevent(
-            notice.as_raw_fd(),
-            std::ptr::null(),
-            0,
-            &mut event,
-            1,
-            &timeout,
-        )
-    };
-    if count > 0 && (event.fflags & libc::NOTE_EXITSTATUS) != 0 {
-        Some(identity::decode_status(event.data as i32))
-    } else {
-        None
+    loop {
+        // SAFETY: `notice` owns an open kqueue fd, `event` and `timeout` are valid for 1 slot.
+        let count = unsafe {
+            libc::kevent(
+                notice.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                &timeout,
+            )
+        };
+        if count < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if count > 0 {
+            let code = ((event.fflags & libc::NOTE_EXITSTATUS) != 0)
+                .then(|| identity::decode_status(event.data as i32));
+            return MacosExitEvent::Exited(code);
+        }
+        return MacosExitEvent::Spurious;
     }
 }
 
