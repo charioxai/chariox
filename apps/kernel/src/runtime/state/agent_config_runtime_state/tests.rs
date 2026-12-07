@@ -1494,6 +1494,8 @@ fn same_execution_profile(
         && a.effort() == b.effort()
 }
 
+#[path = "tests/claude_profile_reuse.rs"]
+mod claude_profile_reuse;
 #[path = "tests/profile_compaction.rs"]
 mod profile_compaction;
 #[path = "tests/queue_vault_unlock.rs"]

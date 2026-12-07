@@ -19,16 +19,11 @@ impl KernelRuntimeState {
             return Ok(update.account_profile.clone());
         };
         if provider == "claude" {
-            // Row 577 / Row 636: leased Claude agents use only the worker's tracked copy
-            // from `CopyProviderAccountToKernel`, never a materialized replica under the
-            // home profile id.
+            // Row 577 / Row 636: reuse any already-installed transferred copy on the worker
+            // (explicit `CopyProviderAccountToKernel`, managed-context transfer, or earlier
+            // lease copy) before starting a new copy; never create a duplicate home-id replica.
             return self
-                .ensure_claude_profile_on_worker(
-                    agent_id,
-                    &update.account_profile,
-                    &update.worker_kernel_id,
-                    config,
-                )
+                .ensure_claude_profile_for_remote_update(agent_id, update, config)
                 .await;
         }
         let agent = self.owned.agent_store.get_agent(agent_id)?;
@@ -191,22 +186,122 @@ impl KernelRuntimeState {
         // Row 577: the worker lost its copy. Forget the tracked copy and make it again.
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         if let Some(binding) = agent.remote_execution() {
-            self.owned
-                .provider_account_profiles
-                .update_materialization_status(
-                    &owner,
-                    "claude",
-                    agent.provider_account_profile(),
-                    ProviderAccountMaterializationStatus {
-                        target_kind: ProviderAccountMaterializationTargetKind::Copy,
-                        target_ref: binding.worker_kernel_id.clone(),
-                        state: ProviderAccountMaterializationState::Error,
-                        observed_at_ms: crate::session::unix_epoch_ms(),
-                        last_error: Some(WORKER_LOST_COPY.into()),
-                    },
-                )?;
+            self.mark_claude_worker_copy_lost(
+                &owner,
+                agent.provider_account_profile(),
+                &binding.worker_kernel_id,
+            )?;
         }
         self.ensure_agent_account_on_worker(agent_id).await
+    }
+
+    pub(super) fn mark_claude_worker_copy_lost(
+        &self,
+        owner: &str,
+        home_profile_selection: &str,
+        worker_kernel_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.owned
+            .provider_account_profiles
+            .update_materialization_status(
+                owner,
+                "claude",
+                home_profile_selection,
+                ProviderAccountMaterializationStatus {
+                    target_kind: ProviderAccountMaterializationTargetKind::Copy,
+                    target_ref: worker_kernel_id.to_string(),
+                    state: ProviderAccountMaterializationState::Error,
+                    observed_at_ms: crate::session::unix_epoch_ms(),
+                    last_error: Some(WORKER_LOST_COPY.into()),
+                },
+            )
+            .map(|_| ())
+    }
+
+    async fn ensure_claude_profile_for_remote_update(
+        &self,
+        agent_id: &str,
+        update: &owned::OwnedRemoteAgentProfileUpdate,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<String, DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
+        let registry = &self.owned.provider_account_profiles;
+        let mut materialization =
+            registry.export_materialization(&owner, "claude", &update.account_profile)?;
+        if materialization.profile.profile_id != update.account_profile {
+            return Err(DaemonError::LocalTransport {
+                operation: "materialize remote profile account",
+                message: "selected account identity changed; select the account again".into(),
+            });
+        }
+        // Cloud-owner aliases are local registry details, not lease owners.
+        materialization.profile.owner_user_id = agent.owner_user_id().to_string();
+        // Rule 8 / Row 274: never carry native Claude files on a per-request peer message.
+        // The worker checks only its already-installed transferred copies and replies with
+        // `REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION` if none exists yet.
+        materialization.files.clear();
+        let probe = self
+            .send_remote_profile_request(
+                config,
+                &update.worker_kernel_id,
+                RelayPeerRequest::EnsureRemoteProviderAccount {
+                    context: RemoteProviderAccountSyncContext {
+                        home_kernel_id: config.daemon_id.clone(),
+                        home_session_id: agent.session_id().to_string(),
+                        home_agent_id: agent_id.to_string(),
+                        execution_lease_id: update.execution_lease_id.clone(),
+                    },
+                    materialization,
+                },
+            )
+            .await;
+        match probe {
+            Ok(RelayPeerResponse::RemoteProviderAccountEnsured {
+                provider: confirmed_provider,
+                account_profile,
+            }) if confirmed_provider == "claude"
+                && !account_profile.trim().is_empty()
+                && account_profile != "default" =>
+            {
+                Ok(account_profile)
+            }
+            Ok(_) => Err(DaemonError::LocalTransport {
+                operation: "materialize remote profile account",
+                message: "worker did not confirm the selected provider account; profile unchanged"
+                    .into(),
+            }),
+            Err(error)
+                if super::remote_prompt_worker_submission_runtime::remote_prompt_error_is_account_missing(
+                    &error,
+                ) =>
+            {
+                // The worker has no transferred copy for this Claude account right now.
+                // If home still held a stale `Copy` status for that worker, mark it lost so
+                // `ensure_claude_profile_on_worker` allocates a fresh recovery copy instead
+                // of returning a stale synthesized `copy-...` id.
+                if let Ok(profile) = registry.get(&owner, "claude", &update.account_profile) {
+                    if profile.is_installed_at(
+                        ProviderAccountMaterializationTargetKind::Copy,
+                        &update.worker_kernel_id,
+                    ) {
+                        self.mark_claude_worker_copy_lost(
+                            &owner,
+                            &profile.profile_id,
+                            &update.worker_kernel_id,
+                        )?;
+                    }
+                }
+                self.ensure_claude_profile_on_worker(
+                    agent_id,
+                    &update.account_profile,
+                    &update.worker_kernel_id,
+                    config,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Row 577: a leased Claude agent runs from the worker's OWN copy of the account. The first

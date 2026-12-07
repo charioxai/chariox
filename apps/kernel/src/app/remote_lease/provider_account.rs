@@ -364,11 +364,22 @@ exit 2
         assert!(!refusal.contains("on that machine run"));
         assert!(!error.to_string().contains("bmV2ZXItbG9nLXRoaXM"));
 
-        let mut wrong_owner = materialization;
-        wrong_owner.profile.owner_user_id = "owner-b".to_string();
+        let wrong_owner = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-b".to_string(),
+                provider: "claude".to_string(),
+                profile_id: "work".to_string(),
+                label: "Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
         let mismatch = RemoteLeaseRuntime::new(&mut app)
             .ensure_remote_provider_account(context.clone(), wrong_owner)
-            .expect_err("a materialization of another owner must be refused");
+            .expect_err("a Claude materialization of another owner must be refused");
         assert!(
             mismatch
                 .to_string()
@@ -377,7 +388,7 @@ exit 2
         );
         assert!(app
             .provider_account_profile_registry()
-            .list("owner-b", Some("opencode"))
+            .list("owner-b", Some("claude"))
             .unwrap()
             .is_empty());
 
