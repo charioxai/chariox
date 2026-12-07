@@ -615,6 +615,7 @@ async fn an_accounts_answer_that_is_not_text_is_refused_by_name_and_not_handed_o
             server.write_all(&reply).await.unwrap();
         });
         assert_eq!(driver.await.unwrap().unwrap_err(), HttpError::AnswerNotText);
+        assert!(receive.headers.await.is_err(), "not even the head is handed on");
         while let Some(chunk) = receive.chunks.recv().await {
             assert!(chunk.is_err(), "no byte of the answer is handed on");
         }
