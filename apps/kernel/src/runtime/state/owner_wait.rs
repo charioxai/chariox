@@ -213,11 +213,17 @@ fn answer(
             OwnerAnswer::Chose(resolution.choice_id.unwrap_or_default())
         }
         Ok(resolution) => {
-            let expired = resolution.is_timed_out() && resolution.reply.is_none();
+            let expired = resolution.is_timed_out();
             OwnerAnswer::Unanswered {
-                why: match resolution.reply {
-                    Some(reason) => format!("it could not be answered: {reason}"),
-                    None => format!("nobody answered it within {} s", asked.elapsed().as_secs()),
+                why: if expired {
+                    format!("nobody answered it within {} s", asked.elapsed().as_secs())
+                } else {
+                    match resolution.reply {
+                        Some(reason) => format!("it could not be answered: {reason}"),
+                        None => {
+                            format!("nobody answered it within {} s", asked.elapsed().as_secs())
+                        }
+                    }
                 },
                 expired,
             }
@@ -302,6 +308,22 @@ mod tests {
                 assert!(why.contains("card replaced"), "{why}");
             }
             other => panic!("expected Unanswered {{ expired: false }}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_sweep_timeout_with_default_reply_still_sets_expired_true() {
+        let resolution = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        match answer(Ok(resolution), std::time::Instant::now()) {
+            OwnerAnswer::Unanswered { expired, why } => {
+                assert!(expired);
+                assert!(why.contains("nobody answered"), "{why}");
+            }
+            other => panic!("expected Unanswered {{ expired: true }}, got {other:?}"),
         }
     }
 }

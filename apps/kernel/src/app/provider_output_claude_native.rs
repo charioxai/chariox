@@ -1837,8 +1837,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         std::thread::spawn(move || {
             let input = match bridge.request_blocking(&session_id, interaction) {
                 Ok(resolution)
-                    if resolution.reply.as_deref() == Some("allow")
-                        || resolution.choice_id.as_deref() == Some("allow_once") =>
+                    if resolution.explicit_choice() == Some("allow_once")
+                        || (resolution.status == "answered"
+                            && resolution.reply.as_deref() == Some("allow")) =>
                 {
                     b"\r".to_vec()
                 }
@@ -1989,8 +1990,10 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             "Approved through Chariox."
                         } else if resolution.is_timed_out() {
                             "Timed out waiting for Chariox approval."
-                        } else {
+                        } else if resolution.explicit_choice().is_some() {
                             "Denied through Chariox."
+                        } else {
+                            "Approval card closed without an answer."
                         },
                     );
                 }
