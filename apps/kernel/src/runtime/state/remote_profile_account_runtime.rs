@@ -243,21 +243,32 @@ impl KernelRuntimeState {
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let registry = &self.owned.provider_account_profiles;
-        let mut materialization =
-            registry.export_materialization(&owner, "claude", home_profile_selection)?;
-        let resolved_profile_id = materialization.profile.profile_id.clone();
+        let profile = registry.get(&owner, "claude", home_profile_selection)?;
+        let resolved_profile_id = profile.profile_id.clone();
         if resolved_profile_id != home_profile_selection && home_profile_selection != "default" {
             return Err(DaemonError::LocalTransport {
                 operation: "materialize remote profile account",
                 message: "selected account identity changed; select the account again".into(),
             });
         }
-        // Cloud-owner aliases are local registry details, not lease owners.
-        materialization.profile.owner_user_id = agent.owner_user_id().to_string();
-        // Rule 8 / Row 274: never carry native Claude files on a per-request peer message.
+        // Rule 8 / Row 274: build metadata-only materialization (empty `files`) directly from
+        // `registry.get` without reading local credential files or macOS Keychain.
         // The worker checks only its already-installed transferred copies and replies with
         // `REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION` if none exists yet.
-        materialization.files.clear();
+        let materialization = crate::account_profile::ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: profile.provider_account_id.clone(),
+                // Cloud-owner aliases are local registry details, not lease owners.
+                owner_user_id: agent.owner_user_id().to_string(),
+                provider: profile.provider.clone(),
+                profile_id: resolved_profile_id.clone(),
+                label: profile.label.clone(),
+                origin: profile.origin,
+                is_default: profile.is_default,
+            },
+            files: Vec::new(),
+            generated_at_ms: crate::session::unix_epoch_ms(),
+        };
         let probe = self
             .send_remote_profile_request(
                 config,
@@ -393,7 +404,7 @@ impl KernelRuntimeState {
         // Row 636: before starting a new copy (which conflicts if the owner already ran
         // `CopyProviderAccountToKernel` or a managed-context transfer), ask the worker whether it
         // already holds a transferred copy of this account.
-        if self
+        match self
             .probe_worker_claude_account(
                 agent_id,
                 &binding.worker_kernel_id,
@@ -401,10 +412,18 @@ impl KernelRuntimeState {
                 &profile.profile_id,
                 &config,
             )
-            .await?
-            .is_some()
+            .await
         {
-            return Ok(());
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if remote_probe_error_may_be_stale_lease(&error) => {
+                // Defer to the immediately following SubmitLeasedPrompt / LaunchLeasedNativeProviderRun
+                // call, which authoritatively proves lease loss via `retained_leased_agent_caller`,
+                // refreshes the stale remote binding, and re-runs `ensure_agent_account_on_worker`
+                // on the fresh live lease (while still failing closed if genuinely unauthorized).
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
         self.ensure_claude_profile_on_worker(
             agent_id,
@@ -626,6 +645,20 @@ impl KernelRuntimeState {
 
 /// Row 577: what the home records when the worker answered that it no longer holds its copy.
 const WORKER_LOST_COPY: &str = "the worker no longer holds the account copy";
+
+/// Whether a probe error from `EnsureRemoteProviderAccount` may reflect a restarted worker that
+/// lost its in-memory `execution_lease_id` authorization state (before the subsequent leased prompt
+/// or native launch call authoritatively refreshes the binding via `retained_leased_agent_caller`).
+fn remote_probe_error_may_be_stale_lease(error: &DaemonError) -> bool {
+    super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding(
+        error,
+    ) || matches!(
+        error,
+        DaemonError::RelayTransport { code, message, .. }
+            if code == "unauthorized"
+                && message.contains("authenticated home kernel does not own the leased resource")
+    )
+}
 
 /// The copy operation for this account on this worker. A retry of one copy keeps its id, so a
 /// copy whose answer was lost is never sent twice; the copy that replaces one the worker lost is a

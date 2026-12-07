@@ -372,6 +372,97 @@ async fn ensure_agent_account_on_worker_reuses_explicit_worker_copy_without_dupl
 }
 
 #[tokio::test]
+async fn ensure_agent_account_on_worker_defers_stale_lease_errors_for_binding_refresh() {
+    for (code, message, should_defer) in [
+        (
+            "unauthorized",
+            "authenticated home kernel does not own the leased resource",
+            true,
+        ),
+        (
+            "execution_lease_not_found",
+            "execution lease `lease-1` was not found",
+            true,
+        ),
+        ("unauthorized", "relay authentication token rejected", false),
+    ] {
+        let (
+            app,
+            runtime,
+            _session_id,
+            agent_id,
+            home_profile_id,
+            target_config,
+            _home_public_key,
+            relay_state,
+            mut priority_rx,
+        ) = setup_remote_claude_profile_fixture().await;
+        app.lock()
+            .await
+            .agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                &agent_id,
+                "claude",
+                Some("claude-sonnet-4-6".to_string()),
+                None,
+                Some(home_profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("local agent profile should switch to claude");
+
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            async move { runtime.ensure_agent_account_on_worker(&agent_id).await }
+        });
+
+        let (req_id, req) =
+            recv_peer_request(&mut priority_rx, &target_config.relay_private_key).await;
+        assert!(
+            matches!(req, RelayPeerRequest::EnsureRemoteProviderAccount { .. }),
+            "expected EnsureRemoteProviderAccount probe, got {req:?}"
+        );
+        crate::transport::relay_client::resolve_pending_peer_error_for_test(
+            &relay_state,
+            req_id,
+            "worker-1".to_string(),
+            chariox_relay::protocol::RelayError {
+                code: code.to_string(),
+                message: message.to_string(),
+                retryable: false,
+            },
+        )
+        .await;
+
+        let outcome = task
+            .await
+            .expect("ensure_agent_account_on_worker task should join");
+        if should_defer {
+            assert!(
+                outcome.is_ok(),
+                "stale lease error ({code}: {message}) must defer so caller refreshes binding: {outcome:?}"
+            );
+            let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+            let profile = runtime
+                .owned
+                .provider_account_profiles
+                .get(owner, "claude", &home_profile_id)
+                .expect("claude profile should exist");
+            assert!(
+                !profile
+                    .is_installed_at(ProviderAccountMaterializationTargetKind::Copy, "worker-1"),
+                "deferred stale-lease probe must not fabricate Copy = Materialized status"
+            );
+        } else {
+            assert!(
+                outcome.is_err(),
+                "unrelated authorization failure ({code}: {message}) must fail closed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_profile_update_reuses_explicit_worker_copy_without_home_copy_status() {
     assert_reuses_worker_transferred_claude_copy("copy-explicit-worker-copy").await;
 }
