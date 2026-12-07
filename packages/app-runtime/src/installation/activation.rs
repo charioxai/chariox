@@ -141,6 +141,9 @@ impl AuthoritySet {
                 atoms.insert("tcp-start-tls".into());
             }
         }
+        for capability in &capabilities.voice {
+            atoms.insert(format!("voice:{}", word(capability)));
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(
