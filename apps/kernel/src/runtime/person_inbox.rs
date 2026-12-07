@@ -298,34 +298,12 @@ impl OwnedInbox {
                 .sessions
                 .iter()
                 .find(|session| session.id() == notice.session_id);
-            let (session_id, agent_name) =
-                if notice.is_workflow_relink() || notice.is_kernel_notice() {
-                    (
-                        room.map_or(WORKFLOW_RELINK_ORIGIN, RuntimeSession::id),
-                        Some("The kernel".to_owned()),
-                    )
-                } else {
-                    (
-                        notice.session_id.as_str(),
-                        room.and_then(|session| session.agent_display_name(&notice.agent_id)),
-                    )
-                };
-            let (title, body, folded) = if notice.is_workflow_start_refusal() {
-                let body = notice
-                    .body
-                    .as_ref()
-                    .map(|body| format!("{body} Attempts: {}", u64::from(notice.folded) + 1));
-                (notice.title.clone(), body, 0)
-            } else {
-                (
-                    folded_title(notice, agent_name.as_deref()),
-                    folded_body(notice),
-                    notice.folded,
-                )
-            };
+            let agent_name = room.and_then(|session| session.agent_display_name(&notice.agent_id));
+            let title = folded_title(notice, agent_name.as_deref());
+            let body = folded_body(notice);
             Some(PersonInboxCard {
                 card_id: notice.card_id.clone(),
-                session_id: session_id.to_owned(),
+                session_id: notice.session_id.clone(),
                 snoozed_until_ms: snoozed(&notice.card_id),
                 body: PersonInboxCardBody::Notice(PersonInboxNotice {
                     card_type: card_type.to_owned(),
@@ -333,9 +311,7 @@ impl OwnedInbox {
                     agent_name,
                     title,
                     body,
-                    origin: if notice.is_workflow_relink()
-                        || notice.is_workflow_start_refusal()
-                        || provider_account::is_sign_in_notice(notice)
+                    origin: if provider_account::is_sign_in_notice(notice)
                         || notice.is_cloud_machine()
                     {
                         PersonInboxNoticeOrigin::Kernel
@@ -347,7 +323,7 @@ impl OwnedInbox {
                     priority: notice.priority,
                     created_at_ms: notice.created_at_ms,
                     read: notice.read,
-                    folded,
+                    folded: notice.folded,
                 }),
             })
         }));

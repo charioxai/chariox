@@ -382,7 +382,19 @@ async fn unregistered_kernel_notices_and_copied_account_advisories_do_not_appear
 
     assert!(
         inbox(&router).await.is_empty(),
-        "unregistered kernel notices and copied-account advisories must not appear in the Inbox"
+        "unregistered kernel notices and copied-account advisories must not appear in the owner Inbox"
+    );
+
+    let request = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+    let mut command = KernelCommand::from_local_request("guest-inbox", None, None, &request);
+    command.caller.user_id = Some("someone-else".into());
+    let guest_cards = match router.dispatch(command, request).await.unwrap() {
+        LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+        other => panic!("expected the Inbox, got {other:?}"),
+    };
+    assert!(
+        guest_cards.is_empty(),
+        "a guest never sees unregistered kernel notices or copied-account advisories"
     );
 }
 
