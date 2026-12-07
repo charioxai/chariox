@@ -51,10 +51,10 @@ function findLegacyWireWorkKeyViolations(relPath, source) {
     }
 
     if (readsWireWork && !isSqliteLine) {
-      if (/\b(?:task|settled|t)\.state\s*[!=]==?\s*['"]done['"]/.test(line)) {
+      if (/\b(?:task|settled|t)\??\.state\s*[!=]==?\s*['"]done['"]/.test(line)) {
         violations.push(`${relPath}:${index + 1}: wire work state compares against legacy "done" (use "completed")`)
       }
-      if (/\[['"]blocked['"],\s*['"]done['"]\]\.includes\((?:settled|task|t)\.state\)/.test(line)) {
+      if (/\[[^\]]*['"]done['"][^\]]*\]\.includes\(\s*(?:settled|task|t)\??\.state\s*\)/.test(line)) {
         violations.push(`${relPath}:${index + 1}: wire work state list checks legacy "done" (use "completed")`)
       }
       if (/timedWakes\[\d+\]\.task_id\b/.test(line)) {
@@ -77,6 +77,7 @@ test("drill scripts use protocol-1023 work_id and completed instead of legacy wi
   const files = [
     ...listMjs(join(repoRoot, "apps/cli/scripts")),
     ...listMjs(join(repoRoot, "scripts/drills")),
+    ...listMjs(join(repoRoot, "scripts/e2e-stack")),
   ]
   const violations = []
   for (const file of files) {
@@ -85,4 +86,20 @@ test("drill scripts use protocol-1023 work_id and completed instead of legacy wi
     violations.push(...findLegacyWireWorkKeyViolations(rel, readFileSync(file, "utf8")))
   }
   assert.deepEqual(violations, [], `legacy wire task/done keys found in drill scripts:\n${violations.join("\n")}`)
+})
+
+test("the guard catches optional-chaining and list forms of the legacy wire keys", () => {
+  const legacy = [
+    "const task=snapshot.agent_work?.find(task=>task.task_id===id)",
+    "if(status.ok&&task?.state!=='done')return false",
+    "row.ok=task?.state==='done'",
+    "const open=(session.agent_work ?? []).filter(task => !['done', 'cancelled'].includes(task.state))",
+    "const open=(session.agent_work ?? []).filter(task => !['cancelled', 'done'].includes(task?.state))",
+  ]
+  for (const line of legacy) {
+    const source = `const work=snapshot.agent_work\n${line}\n`
+    assert.notDeepEqual(findLegacyWireWorkKeyViolations("sample.mjs", source), [], line)
+  }
+  const current = "const task=snapshot.agent_work?.find(task=>task.work_id===id); if(task?.state!=='completed')return false"
+  assert.deepEqual(findLegacyWireWorkKeyViolations("sample.mjs", current), [])
 })
