@@ -31,6 +31,18 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(session.signal_child({'pid': 123, 'started': '456'}, signal.SIGTERM))
             kill.assert_called_once_with(123, signal.SIGTERM)
 
+    def test_report_exit_emits_signal_and_strips_env_from_child(self):
+        import os, subprocess, sys
+        script = str(Path(__file__).with_name('linux-desktop-session.py'))
+        env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
+        proc = subprocess.run(
+            [sys.executable, script, sys.executable, '-c',
+             'import os, signal; assert "CHARIOX_SUPERVISOR_REPORT_EXIT" not in os.environ; os.kill(os.getpid(), signal.SIGABRT)'],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 128 + signal.SIGABRT)
+        self.assertIn('CHARIOX-BROWSER-EXIT signal=SIGABRT code=134', proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

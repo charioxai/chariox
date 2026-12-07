@@ -52,17 +52,31 @@ pub(super) fn error_text(line: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+pub(super) fn is_warning_event(text: &str) -> bool {
+    text.starts_with("browser_exited ")
+        || text.starts_with("browser_cdp_closed ")
+        || text.starts_with("browser_launch_failed ")
+}
+
 /// Reads the controller's stderr until it closes.
 pub(super) fn forward(stderr: impl Read) {
     let mut last_error = None;
     for line in BufReader::new(stderr).lines() {
         let Ok(line) = line else { break };
         if let Some(text) = log_text(&line) {
-            crate::logging::info_with_fields(
-                "daemon.browser_controller",
-                "browser controller log",
-                serde_json::json!({ "event": text }),
-            );
+            if is_warning_event(&text) {
+                crate::logging::warn_with_fields(
+                    "daemon.browser_controller",
+                    "browser controller log",
+                    serde_json::json!({ "event": text }),
+                );
+            } else {
+                crate::logging::info_with_fields(
+                    "daemon.browser_controller",
+                    "browser controller log",
+                    serde_json::json!({ "event": text }),
+                );
+            }
         } else if let Some(text) = error_text(&line) {
             last_error = Some(text);
         }
@@ -78,7 +92,22 @@ pub(super) fn forward(stderr: impl Read) {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, log_text};
+    use super::{error_text, is_warning_event, log_text};
+
+    #[test]
+    fn unexpected_browser_exits_and_launch_failures_are_warnings() {
+        assert!(is_warning_event(
+            "browser_exited cause=browser_crashed_sigtrap signal=SIGTRAP code=133"
+        ));
+        assert!(is_warning_event("browser_cdp_closed reason=cdp_pipe_eof"));
+        assert!(is_warning_event(
+            "browser_launch_failed browser_startup_timeout"
+        ));
+        assert!(!is_warning_event("browser_stop recovering"));
+        assert!(!is_warning_event(
+            "browser_restore_quarantined scope=active"
+        ));
+    }
 
     #[test]
     fn only_marked_lines_are_logged() {

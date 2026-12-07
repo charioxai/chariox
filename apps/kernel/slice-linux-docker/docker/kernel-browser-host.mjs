@@ -22,7 +22,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
-import { hostErrorLabel, hostFailureMessage } from './kernel-browser-error-label.mjs';
+import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -181,6 +181,9 @@ export class KernelBrowserHost {
     this.personInputAt = new Map(); this.backgroundHolds = new Map();
     this.agentBusy = new Map(); this.spin = 0; this.spinner = null; this.groupLabels = null; this.keepTimer = null;
     this.restoring = false;
+    this.quarantinedRestoreUrls = new Map();
+    this.rapidCrashes = 0;
+    this.lastStartedAtMs = null;
     this.adoptedByInput = new WeakSet();
     this.keepaliveTarget = null;
     this.observedDocuments = new Map();
@@ -252,6 +255,10 @@ export class KernelBrowserHost {
     data.active_tab_id = this.pendingActive?.tab_id ?? active?.tab_id ?? null;
     data.card_frames = [...this.cardFrames];
     data.window_layout = this.resizeSettled ? { width: this.resizeSettled.width, height: this.resizeSettled.height } : null;
+    if (this.lastStartedAtMs !== null) {
+      data.started_at_ms = this.lastStartedAtMs;
+      data.rapid_crashes = this.rapidCrashes;
+    }
     const serialized = JSON.stringify(data);
     if (serialized === this.lastSaved) return;
     await writeFile(`${name}.new`, serialized, { mode: 0o600 });
@@ -263,12 +270,27 @@ export class KernelBrowserHost {
       && this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null
       && this.chromium?.connection?.isOpen?.() !== false && browser.connection?.isOpen?.() !== false;
   }
+  browserExitInfo(browser = this.browser) {
+    const connection = browser?.connection;
+    if (connection?.exitInfo) return connection.exitInfo;
+    if (this.chromium?.lastExit) return this.chromium.lastExit;
+    const child = this.chromium?.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      return classifyBrowserExit({ code: child.exitCode, signal: child.signalCode, cdpCloseReason: connection?.closeReason ?? null });
+    }
+    if (connection?.closeReason) return classifyBrowserExit({ cdpCloseReason: connection.closeReason });
+    return null;
+  }
+  browserLostMessage(base, exitInfo) {
+    const summary = browserExitSummary(exitInfo);
+    return summary ? `${base} (${summary})` : base;
+  }
   async start({ signal, allowStart = true } = {}) {
     assertNotCancelled(signal);
     if (this.starting) return this.starting;
     if (this.isBrowserLive()) return;
     if (!allowStart && !this.recovery.enabled) throw new BrowserActionError("browser_unavailable", "MP-11: user browser is stopped or unavailable; explicitly start/open the browser");
-    if (!allowStart && this.recovery.waiting()) throw new BrowserActionError("browser_unavailable", "MP-08: the browser was lost and restarts after a short wait");
+    if (!allowStart && this.recovery.waiting()) throw new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
     const recovering = this.recovery.enabled;
     this.recovery.enabled = true;
     this.recovery.disarm();
@@ -285,6 +307,11 @@ export class KernelBrowserHost {
       throw error;
     }
     finally { this.starting = null; this.restoring = false; }
+  }
+  noteBrowserStable() {
+    this.rapidCrashes = 0;
+    this.lastStartedAtMs = null;
+    if (this.tabs.size) void this.save().catch(() => {});
   }
   async startNow({ signal } = {}) {
     this.stopped = false;
@@ -315,6 +342,7 @@ export class KernelBrowserHost {
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
     this.tabs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
+    this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
     this.observed = ++this.observations;
     this.observedDocuments.clear();
@@ -371,14 +399,36 @@ export class KernelBrowserHost {
           await connection.send("Target.closeTarget", { targetId: target.targetId });
         }
       }
-      for (const tab of saved.tabs.slice(0, TAB_LIMIT)) {
+      const restoreTabs = saved.tabs.slice(0, TAB_LIMIT);
+      const persistedRapid = typeof saved.started_at_ms === "number" && Date.now() - saved.started_at_ms < 60_000
+        ? (Number.isSafeInteger(saved.rapid_crashes) && saved.rapid_crashes >= 0 ? saved.rapid_crashes : 0) + 1
+        : 0;
+      const rapidCrashes = Math.max(this.recovery?.attempts ?? 0, persistedRapid);
+      this.rapidCrashes = rapidCrashes;
+      this.lastStartedAtMs = Date.now();
+      const quarantineIds = new Set();
+      if (rapidCrashes >= 3) {
+        for (const tab of restoreTabs) {
+          if (typeof tab.tab_id === "string" && restorationUrl(tab.url) !== "about:blank") quarantineIds.add(tab.tab_id);
+        }
+      } else if (rapidCrashes >= 2) {
+        const candidate = restoreTabs.find(tab => tab.tab_id === saved.active_tab_id && restorationUrl(tab.url) !== "about:blank")
+          ?? [...restoreTabs].reverse().find(tab => restorationUrl(tab.url) !== "about:blank");
+        if (candidate && typeof candidate.tab_id === "string") quarantineIds.add(candidate.tab_id);
+      }
+      if (quarantineIds.size > 0) {
+        lifecycleLog(`browser_restore_quarantined scope=${rapidCrashes >= 3 ? "all" : "active"} count=${quarantineIds.size} rapid_crashes=${rapidCrashes}`);
+      }
+      for (const tab of restoreTabs) {
         if (typeof tab.tab_id !== "string" || !tab.tab_id.startsWith("host-tab-")) throw new Error("MD-2: invalid saved tab identity");
         assertNotCancelled(signal);
         const url = restorationUrl(tab.url);
-        const defer = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
+        const quarantined = quarantineIds.has(tab.tab_id);
+        const defer = !quarantined && tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
+        if (quarantined) this.quarantinedRestoreUrls.set(tab.tab_id, url);
         if (defer) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-")) this.restoredOpeners.set(tab.tab_id, tab.opener_tab_id);
-        await this.createTab(defer ? "about:blank" : url, tab.tab_id, {
+        await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
@@ -671,7 +721,14 @@ export class KernelBrowserHost {
       return { state: "stopped", generation: this.generation, tabs: [] };
     }
     lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
-    if (!recovering) this.recovery?.stop();
+    if (!recovering) {
+      this.recovery?.stop();
+      if (this.lastStartedAtMs !== null || this.rapidCrashes > 0) {
+        this.rapidCrashes = 0;
+        this.lastStartedAtMs = null;
+        if (this.tabs.size) await this.save().catch(() => {});
+      }
+    }
     this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
     await this.desktopDisplay.close();
     await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
@@ -717,6 +774,7 @@ export class KernelBrowserHost {
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
+        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash" } : {}),
       })), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
       // MP-11: whether Chromium's managed policies apply, or only the kernel's CDP lockdown layer.
       browser_lockdown: this.chromium?.policy ?? null }, this.protection.values);
@@ -835,6 +893,10 @@ export class KernelBrowserHost {
     }
     for (const target of [...this.backgroundHolds.keys()]) if (![...this.tabs.values()].some(tab => tab.target_id === target)) void this.releaseBackground(target);
     for (const id of [...this.personInputAt.keys()]) if (!this.tabs.has(id)) this.personInputAt.delete(id);
+    for (const id of [...this.quarantinedRestoreUrls.keys()]) {
+      const current = this.tabs.get(id);
+      if (!current || current.url !== "about:blank") this.quarantinedRestoreUrls.delete(id);
+    }
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
@@ -2003,7 +2065,8 @@ export class KernelBrowserHost {
       this.timing(hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
-        return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: 'MP-08: browser disconnected; interrupted action was not replayed' } };
+        const exitInfo = await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
+        return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
       if (error instanceof AgentToolRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(error) : null;

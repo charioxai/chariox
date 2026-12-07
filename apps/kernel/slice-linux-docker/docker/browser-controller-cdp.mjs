@@ -1887,8 +1887,9 @@ export class CdpConnection {
     this.eventListeners = new Set();
     this.disconnectEventSent = false;
     this.closed = false;
+    this.closeReason = null;
     socket.addEventListener("message", (event) => this.receive(event.data));
-    socket.addEventListener("close", () => this.failPending("browser_cdp_disconnected"));
+    socket.addEventListener("close", (event) => this.failPending("browser_cdp_disconnected", event?.reason ?? null));
     socket.addEventListener("error", () => this.failPending("browser_cdp_socket_error"));
   }
 
@@ -1960,14 +1961,17 @@ export class CdpConnection {
     return () => this.eventListeners.delete(listener);
   }
 
-  async close() {
+  async close(reason) {
+    if (reason && !this.closeReason) {
+      this.closeReason = reason;
+    }
     if (this.closed) {
       return;
     }
     this.closed = true;
-    this.failPending("browser_cdp_shutdown");
+    this.failPending("browser_cdp_shutdown", this.closeReason);
     if (this.socket.readyState === 0 || this.socket.readyState === 1) {
-      this.socket.close();
+      this.socket.close(this.closeReason);
     }
   }
 
@@ -2017,11 +2021,17 @@ export class CdpConnection {
     }
   }
 
-  failPending(code) {
+  failPending(code, reason = null) {
+    if (reason && !this.closeReason) {
+      this.closeReason = reason;
+    }
     this.closed = true;
     if (!this.disconnectEventSent) {
       this.disconnectEventSent = true;
-      this.notifyListeners({ method: "Chariox.browserDisconnected", params: { code } });
+      this.notifyListeners({
+        method: "Chariox.browserDisconnected",
+        params: { code, ...(this.closeReason ? { reason: this.closeReason } : {}) },
+      });
     }
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timeout);

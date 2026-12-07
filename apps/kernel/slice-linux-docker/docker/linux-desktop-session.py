@@ -72,6 +72,7 @@ def run(command):
     if os.getppid() != parent:
         return 128 + signal.SIGTERM
     # Forward only the existing readiness/CDP pipes; never inherit arbitrary FDs.
+    report_exit = os.environ.pop('CHARIOX_SUPERVISOR_REPORT_EXIT', None) == '1'
     descriptors = []
     for fd in [3, 4]:
         try:
@@ -83,11 +84,23 @@ def run(command):
     for fd in descriptors:
         os.close(fd)
     code = None
+    reported = False
     try:
         while not stopping:
             ended = reap(child.pid)
             if ended is not None:
                 code = ended
+                if report_exit and not reported:
+                    reported = True
+                    if code < 0:
+                        try:
+                            sig_name = signal.Signals(-code).name
+                        except ValueError:
+                            sig_name = f'SIG{-code}'
+                        sys.stderr.write(f'CHARIOX-BROWSER-EXIT signal={sig_name} code={128 - code}\n')
+                    else:
+                        sys.stderr.write(f'CHARIOX-BROWSER-EXIT code={code}\n')
+                    sys.stderr.flush()
             # A successful Exec launcher may hand its GUI to adopted children.
             # Keep owning them until they exit or this supervisor is cancelled.
             if code is not None and (code != 0 or not children()):

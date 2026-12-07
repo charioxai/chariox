@@ -2421,6 +2421,7 @@ test('MP-08/MP-10 interrupted old-browser actions settle without replay or stopp
   await askAfterBackoff(host);ended.resolve();
   const reply=await action;
   assert.equal(reply.ok,false);assert.equal(reply.error.code,'browser_unavailable');assert.match(reply.error.message,/disconnected.*not replayed/);
+  assert.match(reply.error.message,/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/);
   assert.equal(host.generation,opened.generation+1);assert(host.browser);assert.equal(chromium.child.signalCode,null);
   assert.equal(host.tabs.get(opened.tab_id).url,'https://www.wikipedia.org/');
 }));
@@ -2446,13 +2447,51 @@ test('MP-08/MP-10 a lost browser is not relaunched while nothing asks for it; th
   let starts=0;const start=chromium.start;chromium.start=async()=>{starts++;return start();};
   chromium.child.signalCode='SIGSEGV';
   for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
-  await assert.rejects(host.request({op:'state'}),{code:'browser_unavailable'},'a read inside the wait is refused');
+  await assert.rejects(host.request({op:'state'}),e=>e.code==='browser_unavailable'&&/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/.test(e.message),'a read inside the wait is refused with the real crash cause');
   await new Promise(r=>setTimeout(r,700));
   assert.equal(starts,0,'nobody is asking: no relaunch');
   assert.equal(host.recovery.enabled,true);
   const state=await host.request({op:'state'});
   assert.equal(starts,1,'a request is demand');
   assert.equal(state.generation,opened.generation+1);assert(state.tabs.some(tab=>tab.tab_id===opened.tab_id),'its tabs come back');
+}));
+
+test('Row 954: rapid crash loop quarantines the crashing active tab on second rapid crash and all tabs on third', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const bad=await host.request({op:'open',url:'https://console.cloud.google.com/auth/clients'});
+  const logged=[];
+  const origWrite=process.stderr.write.bind(process.stderr);
+  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
+  try {
+    // 1st rapid crash -> restores both URLs once (transient crash keeps tabs intact).
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,300));
+    const after1=await host.request({op:'state'});
+    assert.equal(after1.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/');
+    assert.equal(after1.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients');
+
+    // 2nd consecutive rapid crash (<60s) -> quarantines the active crashing tab to about:blank while keeping other tabs.
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,550));
+    const after2=await host.request({op:'state'});
+    assert.equal(after2.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','other tab still restored');
+    const quarantined=after2.tabs.find(t=>t.tab_id===bad.tab_id);
+    assert.equal(quarantined?.url,'about:blank','crashing active tab is not re-opened on crash loop');
+    assert.match(quarantined?.title??'',/held back after browser crash/i);
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
+
+    // 3rd consecutive rapid crash (<60s) -> quarantines all remaining tabs too.
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,1050));
+    const after3=await host.request({op:'state'});
+    assert.equal(after3.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'about:blank','remaining tab quarantined on 3rd rapid crash');
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=all count=1 rapid_crashes=3')),`expected all-tabs quarantine log, got ${JSON.stringify(logged)}`);
+  } finally {
+    process.stderr.write=origWrite;
+  }
 }));
 
 test('MP-08/MP-10 a cancelled viewer does not cancel shared browser recovery', () => using(async ({host,chromium}) => {

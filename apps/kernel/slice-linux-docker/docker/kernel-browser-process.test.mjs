@@ -247,3 +247,49 @@ setInterval(()=>{},1000);
   assert.match((await connection.send('Browser.getVersion',{},undefined,{timeoutMs:10_000})).product,/Chrome/);
  }finally{process.getuid=getuid;await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});}
 });
+
+test('Row 954: HostChromium logs sanitized exit signal and fatal location on unexpected crash but not on intentional stop',async()=>{
+ const {writeFile,chmod}=await import('node:fs/promises');
+ const root=await mkdtemp(tmpdir()+'/chariox-exit-reason-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-browser-');
+ const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
+ const logged=[];
+ process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
+ const browser=path.join(bin,'crashing-browser');
+ await writeFile(browser,`#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id,method}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ if(method==='Browser.close'){process.exit(0);}
+ if(method==='Crash.now'){process.stderr.write('[1:1:1207/150000:FATAL:chrome/browser/signin/dice.cc:42] Check failed: secret-canary https://secret.invalid\\n');process.kill(process.pid,'SIGABRT');}
+ out.write(JSON.stringify({id,result:{product:'Chrome/155.0.8059.79'}})+'\\0');}});
+setInterval(()=>{},1000);
+`);await chmod(browser,0o755);await chmod(bin,0o755);
+ process.getuid=()=>1000;
+ const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ host.desktop=null;
+ try{
+  // 1. Intentional stop never logs unexpected browser_exited.
+  const first=await host.start();
+  await host.stop(first);
+  assert.equal(logged.some(l=>l.includes('browser_exited')),false,'intentional stop must not log unexpected exit');
+
+  // 2. Unexpected crash logs cause, signal and Chromium source file:line without leaking secrets.
+  const second=await host.start();
+  await assert.rejects(second.send('Crash.now'));
+  const exitInfo=await host.awaitExitInfo(1000,second);
+  assert.equal(exitInfo?.cause,'browser_crashed_sigabrt');
+  assert.equal(exitInfo?.signal,'SIGABRT');
+  assert.equal(exitInfo?.fatalLocation,'chrome/browser/signin/dice.cc:42');
+  const exitLog=logged.find(l=>l.includes('CHARIOX-LOG browser_exited '));
+  assert.ok(exitLog,`expected CHARIOX-LOG browser_exited, got: ${JSON.stringify(logged)}`);
+  assert.match(exitLog,/cause=browser_crashed_sigabrt/);
+  assert.match(exitLog,/signal=SIGABRT/);
+  assert.match(exitLog,/fatal=chrome\/browser\/signin\/dice\.cc:42/);
+  assert.equal(exitLog.includes('secret-canary'),false,'never log raw stderr message');
+  assert.equal(exitLog.includes('secret.invalid'),false,'never log URLs from stderr');
+ }finally{
+  process.stderr.write=origWrite;process.getuid=getuid;
+  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+ }
+});
