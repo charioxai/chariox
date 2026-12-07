@@ -5,8 +5,8 @@
 //! the kernel fills with Vault values. The agent's own later reads of a file
 //! it asked for are its own action (UX-first rule), so nothing is scrubbed.
 use super::capture::{
-    capture_binding_schema, captured_handle, check_capture_request, committed, extract,
-    extract_pattern, service_host, stored_text, Captured, Extract,
+    capture_binding_schema, capture_handle, check_capture_request, committed, extract,
+    extract_pattern, service_host, stored_text, Captured, Extract, LEASED_NAME_REFUSAL,
 };
 use super::*;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
@@ -23,6 +23,8 @@ const MAX_PLACEHOLDERS: usize = 32;
 #[serde(deny_unknown_fields)]
 struct CaptureFileArgs {
     request_id: String,
+    #[serde(default)]
+    name: Option<String>,
     path: String,
     host: String,
     use_binding: crate::config::VaultUseBinding,
@@ -51,6 +53,7 @@ pub(crate) fn capture_file_spec() -> RuntimeToolSpec {
         input_schema: serde_json::json!({"type":"object","required":["request_id","path","host","use_binding"],"properties":{
             "use_binding": capture_binding_schema(),
             "request_id":{"type":"string","minLength":1,"maxLength":128},
+            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-google); an entry with that name is never replaced: your own earlier capture answers created:false (remove it with chariox.vault.remove_capture to capture a new value), any other entry is refused"},
             "path":{"type":"string","description":"File inside your workspace, relative to it"},
             "host":{"type":"string","description":"Host of the service the secret is for, such as api.example.com"},
             "label":{"type":"string","maxLength":200},
@@ -93,7 +96,10 @@ impl KernelRuntimeState {
         let host = service_host(&args.host)?;
         let pattern = extract_pattern(&args.extract)?;
         let actor = context.actor();
-        let handle = captured_handle(&actor, &args.request_id);
+        let handle = capture_handle(&actor, &args.request_id, args.name.as_deref())?;
+        if args.name.is_some() && context.home.is_some() {
+            return Err(error(LEASED_NAME_REFUSAL));
+        }
         let _claim = self.owned.vault_capture_claims.claim(&handle).await?;
         self.recheck_vault_command_context(&context)?;
         match &context.home {
