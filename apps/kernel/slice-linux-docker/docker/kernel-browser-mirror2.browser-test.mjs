@@ -572,25 +572,28 @@ for (const device_scale_factor of [1, 2]) {
     assert(decoded.pixels.every((v, i) => i % 4 !== 3 || v === 0), "transparent video over CSS pattern keeps full alpha");
   }, { "/alpha.webm": alphaWebm }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
-  const headedEnv = { ...process.env };
-  delete headedEnv.CHARIOX_KERNEL_BROWSER_HEADLESS;
-  test(`Row 448: headed full-page transparent video over patterned canvas does not flood mirror credits (DPR${device_scale_factor})`, () => mirrored(alphaPattern, async (page) => {
-    for (let i = 0; i < 40 && await page.evaluate('document.querySelector("#t").readyState') < 2; i++) await settle(50);
-    assert(await page.evaluate('document.querySelector("#t").readyState') >= 2, "fixture: the transparent video has a frame");
-    const { next } = await page.subscribe({ device_scale_factor });
-    const first = await next(1200);
-    assert.equal(first.reset, true);
-    assert.equal(first.tiles.length, 0, "headed over-budget regions travel via region leases, not stills");
-    const started = Date.now();
-    let packets = 0, resets = 0;
-    while (Date.now() - started < 1200) {
-      const pkt = await next(800);
-      packets++;
-      if (pkt.reset) resets++;
+  test(`Row 448: headed full-page transparent video over patterned canvas does not flood mirror credits (DPR${device_scale_factor})`, async (t) => {
+    if (process.platform !== "linux" || process.env.CHARIOX_KERNEL_BROWSER_HEADLESS === "1") {
+      return t.skip("headed Linux owned desktop required");
     }
-    assert.equal(resets, 0, "no mirror reset churn");
-    assert(packets <= 4, `mirror long-poll waited instead of flooding (${packets} packets in 1.2s)`);
-  }, { "/alpha.webm": alphaWebm }, {}, headedEnv));
+    await mirrored(alphaPattern, async (page) => {
+      for (let i = 0; i < 40 && await page.evaluate('document.querySelector("#t").readyState') < 2; i++) await settle(50);
+      assert(await page.evaluate('document.querySelector("#t").readyState') >= 2, "fixture: the transparent video has a frame");
+      const { next } = await page.subscribe({ device_scale_factor });
+      const first = await next(1200);
+      assert.equal(first.reset, true);
+      assert.equal(first.tiles.length, 0, "headed over-budget regions travel via region leases, not stills");
+      const started = Date.now();
+      let packets = 0, resets = 0;
+      while (Date.now() - started < 1200) {
+        const pkt = await next(800);
+        packets++;
+        if (pkt.reset) resets++;
+      }
+      assert.equal(resets, 0, "no mirror reset churn");
+      assert(packets <= 4, `mirror long-poll waited instead of flooding (${packets} packets in 1.2s)`);
+    }, { "/alpha.webm": alphaWebm });
+  });
 }
 
 // YM-C1 review: a WebGL canvas's buffer reads clear once composited (preserveDrawingBuffer false, the default), exactly as if
