@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::runtime_transport::command_cache::{
-    is_receipt_capacity_error, CommandFingerprint, CommandReservation, CommandResultCache,
-    ReceiptStatus,
+    is_receipt_capacity_error, CommandConflictDetail, CommandFingerprint, CommandReservation,
+    CommandResultCache, ReceiptStatus,
 };
 
 /// A refusal or failure the request itself ended with.
@@ -20,12 +20,13 @@ pub(crate) struct Failure {
     pub(crate) retryable: bool,
 }
 
+#[derive(Debug)]
 pub(crate) enum Settled {
     Done(Result<Value, Failure>),
     /// The reservation exists without a receipt: the request may or may not have run.
     OutcomeUnknown,
     /// The command id was used for a different request.
-    Conflict,
+    Conflict(CommandConflictDetail),
     /// The ledger is full or unreadable; nothing was run.
     Unavailable(String),
 }
@@ -171,7 +172,7 @@ impl GatewayLedger {
                 Ok(cached) => decode(*cached.response_value()),
                 Err(_) => Settled::OutcomeUnknown,
             },
-            Ok(CommandReservation::Conflict) => Settled::Conflict,
+            Ok(CommandReservation::Conflict(detail)) => Settled::Conflict(detail),
             Err(error) if is_receipt_capacity_error(&error) => Settled::Unavailable(
                 "the gateway ledger is full; its receipts expire 15 minutes after their request, so retry in a few minutes".into(),
             ),
@@ -458,16 +459,25 @@ mod tests {
             matches!(ledger.run("same-id", fingerprint(&retry), async { panic!("cold retry must not execute") }).await,
             Settled::Done(Ok(value)) if value == result)
         );
-        assert!(matches!(
-            ledger
-                .run(
-                    "same-id",
-                    fingerprint(&steer("after-reconnect", "different text")),
-                    async { panic!("conflict must not execute") }
-                )
-                .await,
-            Settled::Conflict
-        ));
+        let conflict = ledger
+            .run(
+                "same-id",
+                fingerprint(&steer("after-reconnect", "different text")),
+                async { panic!("conflict must not execute") },
+            )
+            .await;
+        match conflict {
+            Settled::Conflict(detail) => {
+                assert!(!detail.prior_command_type.is_empty());
+                assert!(detail.prior_at_ms > 0);
+                let msg = detail.format_message("same-id");
+                assert!(
+                    msg.contains("retry with a fresh unique command_id"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Settled::Conflict, got {other:?}"),
+        }
         drop(ledger);
     }
 
@@ -603,7 +613,7 @@ mod tests {
                 async { panic!("an older reservation must fence this retry") },
             )
             .await;
-        assert!(matches!(retry, Settled::Conflict));
+        assert!(matches!(retry, Settled::Conflict(_)));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -753,7 +763,7 @@ mod tests {
         let conflict = ledger
             .run("k1", fingerprint(&different), async { Ok(json!({})) })
             .await;
-        assert!(matches!(conflict, Settled::Conflict));
+        assert!(matches!(conflict, Settled::Conflict(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

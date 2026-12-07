@@ -1798,7 +1798,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         });
                         return;
                     }
-                    CommandReservation::Conflict => {
+                    CommandReservation::Conflict(detail) => {
                         runtime.transport_health.record_duplicate_command_conflict();
                         let _ = try_send_outgoing_frame(
                             outgoing_tx,
@@ -1811,10 +1811,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                                 response: Box::new(None),
                                 error: Some(KernelTransportError {
                                     code: "duplicate_command_conflict".to_string(),
-                                    message: format!(
-                                        "command_id `{}` was already used for a different request",
-                                        command.command_id
-                                    ),
+                                    message: detail.format_message(&command.command_id),
                                     retryable: false,
                                 }),
                             },

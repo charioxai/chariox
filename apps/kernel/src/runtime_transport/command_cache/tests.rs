@@ -304,17 +304,49 @@ async fn persistent_command_cache_rejects_conflicting_reuse_after_reload() {
     cache
         .insert_completed_for_test(
             "command-1".to_string(),
-            first,
+            first.clone(),
             Some(serde_json::json!({"ok": true})),
         )
         .await;
 
     let restored = CommandResultCache::new_with_persistent_path(path.clone())
         .expect("persistent cache should reload");
+    match restored.reserve("command-1", &second).await {
+        CommandReservation::Conflict(detail) => {
+            assert_eq!(detail.prior_command_type, "test");
+            assert!(!detail.in_flight);
+            assert!(detail.prior_at_ms > 0);
+            let msg = detail.format_message("command-1");
+            assert!(msg.contains("`test`"), "{msg}");
+            assert!(msg.contains("recorded at ") && msg.contains("Z)"), "{msg}");
+            assert!(
+                msg.contains("retry with a fresh unique command_id"),
+                "{msg}"
+            );
+        }
+        _ => panic!("expected CommandReservation::Conflict"),
+    }
+
+    // In-flight conflict also names the earlier command kind, start time, and next step.
     assert!(matches!(
-        restored.reserve("command-1", &second).await,
-        CommandReservation::Conflict
+        restored.reserve("in-flight-1", &first).await,
+        CommandReservation::Dispatch
     ));
+    match restored.reserve("in-flight-1", &second).await {
+        CommandReservation::Conflict(detail) => {
+            assert_eq!(detail.prior_command_type, "test");
+            assert!(detail.in_flight);
+            assert!(detail.prior_at_ms > 0);
+            let msg = detail.format_message("in-flight-1");
+            assert!(msg.contains("`test`"), "{msg}");
+            assert!(msg.contains("started at ") && msg.contains("Z)"), "{msg}");
+            assert!(
+                msg.contains("retry with a fresh unique command_id"),
+                "{msg}"
+            );
+        }
+        _ => panic!("expected in-flight CommandReservation::Conflict"),
+    }
 
     let _ = fs::remove_file(path);
 }
