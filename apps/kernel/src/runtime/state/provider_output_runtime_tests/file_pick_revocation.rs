@@ -524,6 +524,126 @@ async fn open_app_external_files_admits_usable_grants_and_enforces_owner_and_lim
 }
 
 #[tokio::test]
+async fn open_app_external_files_rejects_missing_user_selected_capability_and_revoked_publisher() {
+    use crate::durable_state::app_publishers::AppPublisherMutation;
+    use crate::local::{
+        AppExternalFileInput, AppFileGestureKind, AppRequestErrorCode, LocalDaemonRequest,
+        LocalDaemonResponse, OpenAppExternalFilesRequest,
+    };
+    use crate::runtime::command::KernelCommand;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use chariox_app_package::ExternalFileAccess;
+    use chariox_app_runtime::publisher_trust::TrustDecision;
+
+    let worktree = crate::test_support::TestWorktree::new("open-external-files-capability");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let store = app.durable_state_store();
+
+    // 1. Active signed installation WITHOUT `externalFiles: ["user_selected"]` (folder-only).
+    install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "docs-no-user-selected",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserFolder],
+    );
+    // 2. Active signed installation WITH `externalFiles: ["user_selected"]`, later publisher-revoked.
+    let (_bytes, publisher) = install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "docs-revoked-pub",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserSelected],
+    );
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let make_drop = |inst: &str| {
+        LocalDaemonRequest::OpenAppExternalFiles(OpenAppExternalFilesRequest {
+            installation_id: inst.into(),
+            session_id: None,
+            gesture: AppFileGestureKind::Drop,
+            files: vec![AppExternalFileInput {
+                name: "secret.txt".into(),
+                contents_base64: STANDARD.encode(b"must not persist"),
+                mime_type: Some("text/plain".into()),
+            }],
+        })
+    };
+
+    // Missing `user_selected` capability must fail closed with Conflict and write 0 grants.
+    let no_cap_req = make_drop("docs-no-user-selected");
+    let no_cap_cmd = KernelCommand::from_local_request("cmd-no-cap", None, None, &no_cap_req);
+    assert_eq!(
+        runtime
+            .execute_app_control_request(&no_cap_cmd, &no_cap_req)
+            .await,
+        Some(LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::Conflict,
+        })
+    );
+    let persisted_no_cap: i64 = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM app_file_grants WHERE installation_id = 'docs-no-user-selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        persisted_no_cap, 0,
+        "rejected drop must persist 0 file grants"
+    );
+
+    // Revoke publisher trust for `docs-revoked-pub`; admission must fail closed with Conflict.
+    store
+        .mutate_app_publisher(
+            &owner,
+            AppPublisherMutation::Revoke {
+                publisher_id: publisher.publisher_id,
+                key_id: publisher.key_id,
+                expected_revision: 1,
+                decision: TrustDecision {
+                    decision_id: "revoke-open-external".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+                now_ms: 50,
+            },
+        )
+        .unwrap();
+    let revoked_req = make_drop("docs-revoked-pub");
+    let revoked_cmd =
+        KernelCommand::from_local_request("cmd-revoked-pub", None, None, &revoked_req);
+    assert_eq!(
+        runtime
+            .execute_app_control_request(&revoked_cmd, &revoked_req)
+            .await,
+        Some(LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::Conflict,
+        })
+    );
+    let persisted_revoked: i64 = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM app_file_grants WHERE installation_id = 'docs-revoked-pub'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        persisted_revoked, 0,
+        "publisher-revoked drop must persist 0 file grants"
+    );
+}
+
+#[tokio::test]
 async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_path() {
     use crate::local::{
         AppFolderAccessMode, AppFolderGrantStatus, AppFolderRequestPresentation,

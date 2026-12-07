@@ -5,6 +5,7 @@
 //! App view or an agent cannot answer. Protocol 394: the owner revokes
 //! requests and grants the App has not used (`RevokeAppFileGrants`).
 use super::KernelRuntimeState;
+use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::durable_state::app_file_exports::{FileExport, FileExportCommand, FileExportReply};
 use crate::durable_state::app_file_grants::{
     FileGrantCommand, FilePick, GrantedFile, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
@@ -15,6 +16,7 @@ use crate::local::{
 };
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chariox_app_package::ExternalFileAccess;
 
 const PAGE: usize = 64;
 
@@ -399,24 +401,42 @@ impl KernelRuntimeState {
         let permit = self.app_control().try_admit()?;
         let pick = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            store.app_file_grant(FileGrantCommand::OpenExternal {
-                owner,
-                installation: inst,
-                generation,
-                files,
-                now_ms: crate::session::unix_epoch_ms(),
-            })
+            let caps = store
+                .active_app_connection_capabilities(&owner, &inst)
+                .map_err(|err| match err {
+                    ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
+                    ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
+                        AppRequestErrorCode::Conflict
+                    }
+                    ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
+                        AppRequestErrorCode::StorageUnavailable
+                    }
+                })?;
+            if !caps
+                .external_files
+                .contains(&ExternalFileAccess::UserSelected)
+            {
+                return Err(AppRequestErrorCode::Conflict);
+            }
+            store
+                .app_file_grant(FileGrantCommand::OpenExternal {
+                    owner,
+                    installation: inst,
+                    generation,
+                    files,
+                    now_ms: crate::session::unix_epoch_ms(),
+                })
+                .map_err(|code| match code {
+                    "INVALID_ARGUMENT" => AppRequestErrorCode::InvalidRequest,
+                    "LIMIT_EXCEEDED" => AppRequestErrorCode::LimitExceeded,
+                    "NOT_FOUND" => AppRequestErrorCode::NotFound,
+                    "CONFLICT" => AppRequestErrorCode::Conflict,
+                    _ => AppRequestErrorCode::StorageUnavailable,
+                })?
+                .ok_or(AppRequestErrorCode::StorageUnavailable)
         })
         .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|code| match code {
-            "INVALID_ARGUMENT" => AppRequestErrorCode::InvalidRequest,
-            "LIMIT_EXCEEDED" => AppRequestErrorCode::LimitExceeded,
-            "NOT_FOUND" => AppRequestErrorCode::NotFound,
-            "CONFLICT" => AppRequestErrorCode::Conflict,
-            _ => AppRequestErrorCode::StorageUnavailable,
-        })?
-        .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
         Ok(LocalDaemonResponse::AppExternalFilesOpened {
             installation_id: installation,
             operation_id: pick.operation_id,

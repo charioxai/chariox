@@ -876,7 +876,11 @@ const host = Object.freeze({
     const until = Date.now() + Math.max(0, Number(waitMs ?? 0));
     let pendingId = String(operationId);
     const onAbort = () => cleanupCall('host.pick_folder_cancel', { operationId: pendingId });
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
       while (true) {
         const picked = parsePickedFolder(
@@ -899,7 +903,11 @@ const host = Object.freeze({
     const onAbort = () => {
       if (pendingId) cleanupCall('host.pick_folder_cancel', { operationId: pendingId });
     };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
       while (true) {
         if (stateVal.state === 'granted') {
