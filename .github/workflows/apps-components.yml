@@ -23,6 +23,7 @@ on:
       - 'docker/publication/Dockerfile'
       - 'fixtures/**'
       - 'scripts/ci/delegated.sh'
+      - 'scripts/ci/run-kernel-test.sh'
       - 'scripts/generate-protocol-versions.mjs'
       - 'scripts/lib/protocol-hash-pins.mjs'
       - 'scripts/lib/protocol-versions.mjs'
@@ -58,6 +59,7 @@ on:
       - 'docker/publication/Dockerfile'
       - 'fixtures/**'
       - 'scripts/ci/delegated.sh'
+      - 'scripts/ci/run-kernel-test.sh'
       - 'scripts/generate-protocol-versions.mjs'
       - 'scripts/lib/protocol-hash-pins.mjs'
       - 'scripts/lib/protocol-versions.mjs'
@@ -95,9 +97,8 @@ jobs:
         # libtest and the native CLI compile different kernel artifacts.
         check: [components, native-cli]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -110,8 +111,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: app-components-${{ matrix.check }}
       - name: Stage trusted Node.js binary on PATH
         if: matrix.check == 'components'
         shell: bash
@@ -219,13 +218,6 @@ jobs:
           # Compile once. A compile failure stops immediately; independent
           # fixture failures must not hide the other selected kernel results.
           cargo test --locked -p chariox-kernel --lib --no-run
-          run_kernel_test() {
-            if [ "${RUNNER_OS:-}" = "Linux" ]; then
-              scripts/ci/delegated.sh "$@"
-            else
-              "$@"
-            fi
-          }
           app_kernel_failures=0
           for app_kernel_filter in \
             config::tests::runtime_identity::for_tests_resolves_temporary_aliases_before_opening_private_app_uploads \
@@ -268,7 +260,7 @@ jobs:
             durable_state:: \
             queued_event_prompt_derives_reply_and_context_capabilities_independently \
           ; do
-            if ! run_kernel_test cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
+            if ! scripts/ci/run-kernel-test.sh cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
               app_kernel_failures=1
             fi
           done
@@ -278,29 +270,15 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: --no-run
-          run_kernel_test() {
-            if [ "${RUNNER_OS:-}" = "Linux" ]; then
-              scripts/ci/delegated.sh "$@"
-            else
-              "$@"
-            fi
-          }
-          run_kernel_test cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1
+          scripts/ci/run-kernel-test.sh cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1
       - name: Check shared protocol snapshots and terminal catalog
         if: matrix.check == 'components'
         shell: bash
         env:
           RUST_MIN_STACK: '16777216'
         run: |
-          run_kernel_test() {
-            if [ "${RUNNER_OS:-}" = "Linux" ]; then
-              scripts/ci/delegated.sh "$@"
-            else
-              "$@"
-            fi
-          }
-          run_kernel_test cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1
-          run_kernel_test cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1
+          scripts/ci/run-kernel-test.sh cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1
+          scripts/ci/run-kernel-test.sh cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1
       - name: Remove staged trusted Node.js directory
         if: always() && matrix.check == 'components'
         shell: bash
