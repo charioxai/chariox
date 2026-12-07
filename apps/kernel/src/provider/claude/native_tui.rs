@@ -326,6 +326,7 @@ pub(super) fn prepare_claude_native_tui_files(
         }
         _ => {}
     }
+    super::project_rules::apply_project_rules_precedence_settings(request, &mut settings);
     let settings =
         serde_json::to_string_pretty(&settings).map_err(|error| DaemonError::LocalTransport {
             operation: "prepare claude native settings",
@@ -1881,5 +1882,120 @@ mod tests {
         assert_eq!(fast_settings["fastMode"], true);
         assert_eq!(standard_settings["fastMode"], false);
         assert!(inherited_settings.get("fastMode").is_none());
+    }
+
+    #[test]
+    fn native_settings_silence_claude_git_reminders_when_project_instructions_exist() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-claude-project-rules-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let user_config = root.join("claude-config");
+        fs::create_dir_all(&user_config).unwrap();
+
+        let request_for = |cwd: &Path, config_dir: &Path, sub_agent: bool| {
+            let mut request = LaunchProviderRequest::new(
+                "session-rules",
+                "claude",
+                "claude",
+                "default",
+                "sonnet",
+            )
+            .with_working_directory(cwd.to_path_buf())
+            .with_sub_agent(sub_agent);
+            request.provider_account_env.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                config_dir.display().to_string(),
+            );
+            request
+        };
+        let settings_for = |request: &LaunchProviderRequest| -> serde_json::Value {
+            let files = prepare_claude_native_tui_files(request).unwrap();
+            serde_json::from_str(&fs::read_to_string(files.settings_file).unwrap()).unwrap()
+        };
+
+        // 1. Git repo with AGENTS.md silences Claude's built-in git reminders from root and subdir.
+        let repo = root.join("repo-with-agents");
+        let subdir = repo.join("apps/web");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Rules\nNo Co-Authored-By.\n").unwrap();
+        for cwd in [&repo, &subdir] {
+            let settings = settings_for(&request_for(cwd, &user_config, false));
+            assert_eq!(settings["includeGitInstructions"], false, "{cwd:?}");
+            assert_eq!(
+                settings["attribution"],
+                serde_json::json!({ "commit": "", "pr": "" }),
+                "{cwd:?}"
+            );
+        }
+
+        // 2. Non-git directory with CLAUDE.md or .claude/rules/*.md also silences reminders.
+        let plain_claude = root.join("plain-claude-md");
+        fs::create_dir_all(&plain_claude).unwrap();
+        fs::write(plain_claude.join("CLAUDE.md"), "No trailers.\n").unwrap();
+        let plain_settings = settings_for(&request_for(&plain_claude, &user_config, false));
+        assert_eq!(plain_settings["includeGitInstructions"], false);
+        assert_eq!(
+            plain_settings["attribution"],
+            serde_json::json!({ "commit": "", "pr": "" })
+        );
+
+        let rules_dir_proj = root.join("plain-rules-dir");
+        fs::create_dir_all(rules_dir_proj.join(".claude/rules/git")).unwrap();
+        fs::write(
+            rules_dir_proj.join(".claude/rules/git/commits.md"),
+            "One subject line.\n",
+        )
+        .unwrap();
+        let rules_settings = settings_for(&request_for(&rules_dir_proj, &user_config, false));
+        assert_eq!(rules_settings["includeGitInstructions"], false);
+        assert_eq!(
+            rules_settings["attribution"],
+            serde_json::json!({ "commit": "", "pr": "" })
+        );
+
+        // 3. Git repo without project instructions stops at git root (ignores parent AGENTS.md).
+        let outer = root.join("outer-with-agents");
+        let clean_repo = outer.join("clean-repo");
+        fs::create_dir_all(clean_repo.join(".git")).unwrap();
+        fs::write(outer.join("AGENTS.md"), "Unrelated parent rules.\n").unwrap();
+        let clean_settings = settings_for(&request_for(&clean_repo, &user_config, false));
+        assert!(clean_settings.get("includeGitInstructions").is_none());
+        assert!(clean_settings.get("attribution").is_none());
+
+        // 4. Explicit user profile settings are preserved instead of overwritten by --settings.
+        let custom_user_config = root.join("custom-claude-config");
+        fs::create_dir_all(&custom_user_config).unwrap();
+        fs::write(
+            custom_user_config.join("settings.json"),
+            r#"{"includeGitInstructions": true, "attribution": {"commit": "Signed-off-by: Owner"}}"#,
+        )
+        .unwrap();
+        let user_override = settings_for(&request_for(&repo, &custom_user_config, false));
+        assert!(user_override.get("includeGitInstructions").is_none());
+        assert!(user_override.get("attribution").is_none());
+
+        // 5. Project .claude/settings.json attribution is preserved for top-level agents,
+        //    but sub-agents pass --setting-sources user (skipping project settings) so they
+        //    still silence default attribution via --settings.
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"attribution": {"commit": "Custom-Trailer: yes"}}"#,
+        )
+        .unwrap();
+        let top_level = settings_for(&request_for(&repo, &user_config, false));
+        assert_eq!(top_level["includeGitInstructions"], false);
+        assert!(top_level.get("attribution").is_none());
+
+        let sub_agent = settings_for(&request_for(&repo, &user_config, true));
+        assert_eq!(sub_agent["includeGitInstructions"], false);
+        assert_eq!(
+            sub_agent["attribution"],
+            serde_json::json!({ "commit": "", "pr": "" })
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1727,6 +1727,42 @@ mod tests {
         }
     }
 
+    /// Row 649: repository/project instructions override provider harness reminders
+    /// (such as commit rules or trailers) for every provider and both top-level and sub-agents.
+    #[test]
+    fn every_agent_reads_that_project_rules_override_provider_reminders() {
+        let _dir = temp_prompt_root("project-rules-precedence");
+        let root = _dir.to_path_buf();
+        let registry = PromptTemplateRegistry::new(root.clone());
+        registry.materialize_bundled_defaults().unwrap();
+        let service = PromptAssemblyService::new(registry);
+        for (provider, model) in [
+            ("claude", "sonnet"),
+            ("codex", "gpt-6.2-sol"),
+            ("opencode", "opencode-go/glm-5.3"),
+        ] {
+            for sub_agent in [false, true] {
+                let base = service
+                    .assemble_provider_turn(
+                        &provider_run(provider, model, sub_agent),
+                        "Commit the fix",
+                        None,
+                        Vec::new(),
+                        PromptAssemblyMode::NormalProviderTurn,
+                    )
+                    .unwrap()
+                    .hidden_base;
+                let lower = base.to_lowercase();
+                for expected in ["agents.md", "claude.md", "override", "commit"] {
+                    assert!(
+                        lower.contains(expected),
+                        "{provider} sub_agent={sub_agent}: missing `{expected}` in hidden_base"
+                    );
+                }
+            }
+        }
+    }
+
     // MP-08: an agent knows the pane draws pictures, so a chart is written to a file and referenced, not drawn as text.
     #[test]
     fn mp08_runtime_instructions_say_the_pane_renders_images() {

@@ -15,6 +15,7 @@ mod catalog;
 mod launch_args;
 mod mcp_config;
 mod native_tui;
+mod project_rules;
 mod project_trust;
 mod state_file;
 mod state_path;
