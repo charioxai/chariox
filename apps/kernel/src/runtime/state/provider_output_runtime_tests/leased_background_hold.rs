@@ -770,7 +770,14 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
     let events = child_finished(&leased.team);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].payload["success"], false);
-    assert_eq!(events[0].payload["outcome"]["kind"], "other", "{events:?}");
+    assert_eq!(
+        events[0].payload["outcome"]["kind"], "cancelled",
+        "{events:?}"
+    );
+    assert_eq!(
+        events[0].payload["public_answer"]["outcome"]["kind"], "other",
+        "{events:?}"
+    );
     assert!(
         events[0]
             .payload
