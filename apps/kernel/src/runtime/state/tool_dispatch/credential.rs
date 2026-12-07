@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use chariox_relay::protocol::ClientTarget;
 
 use crate::error::DaemonError;
-use crate::runtime::state::KernelRuntimeState;
+use crate::runtime::state::{KernelRuntimeState, PendingInteractionResolution};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 mod credential_support;
@@ -69,7 +71,7 @@ impl KernelRuntimeState {
             }
             crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL => {
                 self.ensure_agent_can_manage_user_vault(provider_run)?;
-                let _vault_unlock = self
+                let mut vault_unlock = self
                     .ensure_vault_unlocked_for_provider_run(
                         provider_run,
                         "runtime_tool_request_credential_secret",
@@ -223,21 +225,36 @@ impl KernelRuntimeState {
                         }
                     }
                 } else {
+                    let (waiting_reg, handed_over) =
+                        super::super::WaitingToolCallRegistration::capture(
+                            super::super::WaitingToolCallKind::BlockingSecret {
+                                credential: credential.clone(),
+                                overwrite: args.overwrite,
+                            },
+                            "credential_secret_capture",
+                            timeout_sec,
+                        );
+                    vault_unlock.disarm_when(Arc::clone(&handed_over));
                     let resolution_rx = self
-                        .create_runtime_interaction(
+                        .create_runtime_interaction_with_handover(
                             crate::runtime::state::InteractionSurface::named(
                                 "credential_secret_capture",
                             ),
                             &session_id,
                             interaction,
+                            waiting_reg,
                         )
                         .await?;
                     if let Some(timeout_sec) = timeout_sec {
                         let state = self.clone();
                         let timeout_session_id = session_id.clone();
                         let timeout_interaction_id = interaction_id.clone();
+                        let timeout_handed_over = Arc::clone(&handed_over);
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(timeout_sec)).await;
+                            if timeout_handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
                             let _ = state
                                 .timeout_runtime_interaction(
                                     &timeout_session_id,
@@ -246,21 +263,56 @@ impl KernelRuntimeState {
                                 .await;
                         });
                     }
-                    let resolution =
-                        resolution_rx
-                            .await
-                            .map_err(|error| DaemonError::LocalTransport {
+                    let resolution = match resolution_rx.await {
+                        Ok(resolution) => resolution,
+                        Err(_) if handed_over.load(std::sync::atomic::Ordering::SeqCst) => {
+                            return std::future::pending().await;
+                        }
+                        Err(_)
+                            if self
+                                .owned
+                                .kernel_stopping
+                                .load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            PendingInteractionResolution {
+                                status: super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                                choice_id: None,
+                                reply: Some(
+                                    super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
+                                        .into(),
+                                ),
+                            }
+                        }
+                        Err(error) => {
+                            return Err(DaemonError::LocalTransport {
                                 operation: "runtime_tool_request_credential_secret",
                                 message: format!(
-                                "credential secret interaction dropped before resolution: {error}"
-                            ),
-                            })?;
+                                    "credential secret interaction dropped before resolution: {error}"
+                                ),
+                            });
+                        }
+                    };
                     crate::provider::ProviderNativeInteractionResolution {
                         status: resolution.status.to_string(),
                         choice_id: resolution.choice_id,
                         reply: resolution.reply,
                     }
                 };
+                if resolution.status
+                    == super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS
+                {
+                    return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                        ok: true,
+                        payload: serde_json::json!({
+                            "credential_id": credential.id,
+                            "status": super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                            "message": resolution.reply.unwrap_or_else(|| {
+                                super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
+                                    .to_string()
+                            }),
+                        }),
+                    });
+                }
                 if resolution.status == "timed_out" {
                     return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                         ok: true,
@@ -961,14 +1013,48 @@ impl KernelRuntimeState {
                     .await;
             });
         }
-        let resolution = resolution_rx
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "runtime_tool_request_credential_secret",
-                message: format!(
-                    "credential secret interaction dropped before resolution: {error}"
-                ),
-            })?;
+        let resolution = match resolution_rx.await {
+            Ok(resolution) => resolution,
+            Err(_)
+                if self
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                PendingInteractionResolution {
+                    status:
+                        super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                    choice_id: None,
+                    reply: Some(
+                        super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
+                            .into(),
+                    ),
+                }
+            }
+            Err(error) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: "runtime_tool_request_credential_secret",
+                    message: format!(
+                        "credential secret interaction dropped before resolution: {error}"
+                    ),
+                });
+            }
+        };
+        if resolution.status
+            == super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS
+        {
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                ok: true,
+                payload: serde_json::json!({
+                    "credential_id": credential.id,
+                    "status": super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                    "message": resolution.reply.unwrap_or_else(|| {
+                        super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
+                            .to_string()
+                    }),
+                }),
+            });
+        }
         if resolution.status == "timed_out" {
             return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                 ok: true,

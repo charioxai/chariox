@@ -89,6 +89,9 @@ pub(super) struct PendingInteraction {
     /// A Vault passphrase was answered and is being checked: the card stays open
     /// without a responder until its waiter shows the refusal or closes it.
     pub(super) checking_answer: Arc<std::sync::atomic::AtomicBool>,
+    /// Row 692: waiting blocking card tool call whose open MCP HTTP connection can be handed over
+    /// across a planned hot reload (`SIGUSR2`).
+    pub(super) waiting_tool_call: Option<super::WaitingToolCallRegistration>,
 }
 
 /// Internal ownership of the originating prompt/run, including forwarded worker runs.
@@ -137,6 +140,7 @@ impl PendingInteraction {
             holder_tenure: 0,
             responder: Arc::new(StdMutex::new(None)),
             checking_answer: Default::default(),
+            waiting_tool_call: None,
         }
     }
 

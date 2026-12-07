@@ -239,7 +239,20 @@ impl KernelRuntimeOwnedState {
                 run.state() == crate::provider::ProviderRunState::Running
                     && run.session_id() == pending.session_id
                     && run.agent_instance_id() == Some(lifetime.agent_id.as_str())
-            });
+            }) || {
+                #[cfg(unix)]
+                {
+                    crate::hot_reload::is_handed_over_run_for_agent(
+                        run_id,
+                        &pending.session_id,
+                        &lifetime.agent_id,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
             if !local_live {
                 return false;
             }
@@ -303,13 +316,20 @@ impl KernelRuntimeOwnedState {
 
     /// A turn keeps a durable mark when its question or startup permission loses its responder.
     /// Record it before withdrawing the card so restart recovery can settle the interrupted turn.
-    fn mark_turns_waiting_on_native_decisions(&self, session_id: &str) -> Result<(), DaemonError> {
+    /// Cards handed over across a planned hot reload (`handed_over_ids`) keep their live wait and
+    /// must not mark their turn as stopped.
+    fn mark_turns_waiting_on_native_decisions(
+        &self,
+        session_id: &str,
+        handed_over_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<(), DaemonError> {
         use crate::session::{NativeInteractionOrigin, RuntimeInteractionKind};
 
         let session = self.session_store.get_session(session_id)?;
         let waiting = session
             .active_interactions()
             .iter()
+            .filter(|interaction| !handed_over_ids.contains(interaction.id()))
             .filter(|interaction| {
                 self.pending_interactions
                     .write()
@@ -378,9 +398,6 @@ impl KernelRuntimeOwnedState {
         agent_id: Option<&str>,
         reason: InteractionWithdrawal,
     ) -> Result<(), DaemonError> {
-        if matches!(reason, InteractionWithdrawal::KernelShutdown) {
-            self.mark_turns_waiting_on_native_decisions(session_id)?;
-        }
         let candidates = self
             .pending_interactions
             .write()
@@ -400,11 +417,39 @@ impl KernelRuntimeOwnedState {
             })
             .map(|(id, pending)| (id.clone(), pending.clone()))
             .collect::<Vec<_>>();
+        let mut handed_over_ids = std::collections::BTreeSet::new();
+        #[cfg(unix)]
+        if matches!(reason, InteractionWithdrawal::KernelShutdown)
+            && crate::hot_reload::handing_over()
+        {
+            for (id, pending) in &candidates {
+                if let Some(registration) = pending.waiting_tool_call.as_ref() {
+                    if self.hand_over_waiting_tool_call_locked(id, pending, registration) {
+                        handed_over_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+        if matches!(reason, InteractionWithdrawal::KernelShutdown) {
+            self.mark_turns_waiting_on_native_decisions(session_id, &handed_over_ids)?;
+        }
+        let kernel_shutdown = matches!(reason, InteractionWithdrawal::KernelShutdown);
         for (id, pending) in candidates {
-            let handing_over = matches!(reason, InteractionWithdrawal::KernelShutdown)
-                && pending.codex_approval_transfer.is_some()
-                && crate::hot_reload::handing_over();
-            self.withdraw_agent_interaction(&id, &pending, handing_over)?;
+            if handed_over_ids.contains(&id) {
+                continue;
+            }
+            let handing_over_codex =
+                kernel_shutdown && pending.codex_approval_transfer.is_some() && {
+                    #[cfg(unix)]
+                    {
+                        crate::hot_reload::handing_over()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                };
+            self.withdraw_agent_interaction(&id, &pending, handing_over_codex, kernel_shutdown)?;
         }
         Ok(())
     }
@@ -415,7 +460,7 @@ impl KernelRuntimeOwnedState {
         id: &str,
         pending: &super::super::PendingInteraction,
     ) -> Result<(), DaemonError> {
-        self.withdraw_agent_interaction(id, pending, false)
+        self.withdraw_agent_interaction(id, pending, false, false)
     }
 
     fn withdraw_agent_interaction(
@@ -423,6 +468,7 @@ impl KernelRuntimeOwnedState {
         id: &str,
         pending: &super::super::PendingInteraction,
         handing_over: bool,
+        kernel_shutdown: bool,
     ) -> Result<(), DaemonError> {
         if pending.async_task_id.is_some() {
             self.durable_state_store.agent_lifecycle(
@@ -440,8 +486,11 @@ impl KernelRuntimeOwnedState {
         }
         let activity_mutation = self.begin_managed_activity_mutation();
         let mut sessions = self.session_store.write();
+        let mut removed_is_choice = false;
         if let Ok(mut session) = sessions.get_session(&pending.session_id) {
             if let Some(interaction) = session.remove_active_interaction(id) {
+                removed_is_choice =
+                    interaction.kind() == crate::session::RuntimeInteractionKind::Choice;
                 self.publish_outside_interaction(
                     &pending.session_id,
                     &interaction,
@@ -481,11 +530,27 @@ impl KernelRuntimeOwnedState {
                         goal: pending.goal_approval.clone(),
                     });
             }
-            let _ = sender.send(super::super::PendingInteractionResolution {
-                status: "timed_out",
-                choice_id: None,
-                reply: None,
-            });
+            // Row 692: a card interrupted by a kernel restart must never report `timed_out`
+            // (which falsely implies the person did nothing before the deadline).
+            let report_restart_interrupted = kernel_shutdown
+                && !handing_over
+                && (pending.waiting_tool_call.is_some()
+                    || removed_is_choice
+                    || id.starts_with("card-action-"));
+            let resolution = if report_restart_interrupted {
+                super::super::PendingInteractionResolution {
+                    status: super::RESTART_INTERRUPTED_STATUS,
+                    choice_id: None,
+                    reply: Some(super::RESTART_INTERRUPTED_MESSAGE.into()),
+                }
+            } else {
+                super::super::PendingInteractionResolution {
+                    status: "timed_out",
+                    choice_id: None,
+                    reply: None,
+                }
+            };
+            let _ = sender.send(resolution);
         }
         self.terminal_stream
             .notify_terminal_projection_change(&pending.session_id);

@@ -13,6 +13,7 @@ pub(crate) struct ActionCard {
     owned: KernelRuntimeOwnedState,
     lifetime: super::PendingInteraction,
     decided: Option<tokio::sync::oneshot::Receiver<PendingInteractionResolution>>,
+    handed_over: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ActionCard {
@@ -30,12 +31,32 @@ impl ActionCard {
                 operation: "runtime_tool_request_popup",
                 message: "the card was already decided".into(),
             })?;
-        let resolution = receiver
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "runtime_tool_request_popup",
-                message: format!("action card dropped before a decision: {error}"),
-            })?;
+        let resolution = match receiver.await {
+            Ok(resolution) => resolution,
+            Err(_) if self.handed_over.load(std::sync::atomic::Ordering::SeqCst) => {
+                return std::future::pending().await;
+            }
+            Err(_)
+                if self
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                PendingInteractionResolution {
+                    status: super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                    choice_id: None,
+                    reply: Some(
+                        super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE.into(),
+                    ),
+                }
+            }
+            Err(error) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: "runtime_tool_request_popup",
+                    message: format!("action card dropped before a decision: {error}"),
+                });
+            }
+        };
         self.decided = None;
         Ok(resolution)
     }
@@ -43,7 +64,7 @@ impl ActionCard {
 
 impl Drop for ActionCard {
     fn drop(&mut self) {
-        if self.decided.is_some() {
+        if self.decided.is_some() && !self.handed_over.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = self
                 .owned
                 .timeout_runtime_interaction(&self.session_id, &self.interaction_id);
@@ -126,12 +147,21 @@ impl KernelRuntimeState {
                 ),
         ))
         .with_timeout_sec(timeout_sec);
+        let (waiting_reg, handed_over) = super::WaitingToolCallRegistration::capture(
+            super::WaitingToolCallKind::ActionCard {
+                owner_user_id: agent.owner_user_id().to_owned(),
+                request: Box::new(request.clone()),
+            },
+            "card_action",
+            Some(timeout_sec),
+        );
         let receiver = self
-            .create_kernel_operation_interaction(
+            .create_kernel_operation_interaction_with_handover(
                 crate::runtime::state::InteractionSurface::named("card_action"),
                 run.session_id(),
                 agent.owner_user_id(),
                 interaction,
+                waiting_reg,
             )
             .await?;
         let lifetime = self
@@ -143,8 +173,12 @@ impl KernelRuntimeState {
             .ok_or_else(|| refused("asking prompt ended before the action card was registered"))?;
         let state = self.clone();
         let (session, id) = (run.session_id().to_owned(), interaction_id.clone());
+        let timeout_handed_over = Arc::clone(&handed_over);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(timeout_sec)).await;
+            if timeout_handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let _ = state.timeout_runtime_interaction(&session, &id).await;
         });
         Ok(ActionCard {
@@ -154,6 +188,7 @@ impl KernelRuntimeState {
             owned: self.owned.clone(),
             lifetime,
             decided: Some(receiver),
+            handed_over,
         })
     }
 }

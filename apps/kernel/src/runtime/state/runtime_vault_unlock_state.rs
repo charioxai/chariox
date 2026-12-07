@@ -16,6 +16,10 @@ pub(crate) struct VaultUnlockGuard {
     lock_on_drop_generation: Option<u64>,
     /// Where the owner unlocked, when the Vault was opened by someone else's window while this call waited.
     unlocked_via: Option<crate::local::VaultUnlockSurface>,
+    /// When set to `true` (a waiting blocking secret card handed over across hot reload), dropping
+    /// this guard leaves the single-use unlock open so `hot_reload::finish()` can transfer it to
+    /// the successor kernel instead of locking the Vault on `mcp_task.abort()`.
+    skip_lock_on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The answer to a Vault management request: the Vault status, what was done, and where
@@ -56,6 +60,7 @@ impl VaultUnlockGuard {
             observed_generation: Some(unlock_generation),
             lock_on_drop_generation: Some(unlock_generation),
             unlocked_via: None,
+            skip_lock_on_drop: None,
         }
     }
 
@@ -65,6 +70,7 @@ impl VaultUnlockGuard {
             observed_generation: Some(unlock_generation),
             lock_on_drop_generation: None,
             unlocked_via: None,
+            skip_lock_on_drop: None,
         }
     }
 
@@ -94,7 +100,14 @@ impl VaultUnlockGuard {
             observed_generation: None,
             lock_on_drop_generation: None,
             unlocked_via: None,
+            skip_lock_on_drop: None,
         }
+    }
+
+    /// Skips relocking on drop whenever `flag` is `true` (e.g. a waiting blocking secret card
+    /// handed over across hot reload before `mcp_task.abort()` drops the suspended future).
+    pub(super) fn disarm_when(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.skip_lock_on_drop = Some(flag);
     }
 
     pub(super) fn unlocked_via(&self) -> Option<crate::local::VaultUnlockSurface> {
@@ -173,6 +186,13 @@ impl VaultUnlockGuard {
 
 impl Drop for VaultUnlockGuard {
     fn drop(&mut self) {
+        if self
+            .skip_lock_on_drop
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
         if let (Some(path), Some(expected)) = (self.path.as_ref(), self.lock_on_drop_generation) {
             if crate::secret::lock_chariox_encrypted_vault_if_generation(path, expected)
                 .unwrap_or(false)
@@ -187,10 +207,18 @@ pub(super) struct CloseInteractionOnDrop {
     pub(super) state: KernelRuntimeState,
     pub(super) session_id: String,
     pub(super) interaction_id: String,
+    pub(super) handed_over: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Drop for CloseInteractionOnDrop {
     fn drop(&mut self) {
+        if self
+            .handed_over
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return;
+        }
         // No-op once the interaction was answered or timed out.
         let _ = self
             .state
@@ -469,6 +497,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: session_id.to_string(),
             interaction_id: interaction_id.clone(),
+            handed_over: None,
         };
         self.wait_for_vault_resolution(
             session_id,

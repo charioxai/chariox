@@ -104,6 +104,12 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     );
     let watched = parts(&mut document, "watched", &mut unreadable, watched_part);
     let local_jobs = parts(&mut document, "local_jobs", &mut unreadable, local_job_part);
+    let waiting_tool_calls = parts(
+        &mut document,
+        "waiting_tool_calls",
+        &mut unreadable,
+        waiting_tool_call_part,
+    );
     let admission = parts(&mut document, "admission", &mut unreadable, no_part);
     let agent_covered = covers(&mut document, &mut unreadable);
     let leases = parts(&mut document, "leases", &mut unreadable, lease_part);
@@ -123,6 +129,7 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     handover.released_jobs = released_jobs;
     handover.watched = watched;
     handover.local_jobs = local_jobs;
+    handover.waiting_tool_calls = waiting_tool_calls;
     handover.admission = admission;
     handover.agent_covered = agent_covered;
     handover.leases = leases;
@@ -386,6 +393,22 @@ fn local_job_part(part: &Value) -> Salvaged {
     }
 }
 
+fn waiting_tool_call_part(part: &Value) -> Salvaged {
+    Salvaged {
+        name: text(part, &["interaction_id"])
+            .unwrap_or_default()
+            .to_string(),
+        pids: Vec::new(),
+        fds: number(part, &["socket_fd"])
+            .into_iter()
+            .map(|n| n as i32)
+            .collect(),
+        witnesses: Vec::new(),
+        cgroups: Vec::new(),
+        released: Vec::new(),
+    }
+}
+
 /// What a document that was refused as a whole still names, as far as it can be parsed at
 /// all: every terminal, agent turn, released workload, watched process, job and secret
 /// descriptor it holds ends as after a restart.
@@ -394,7 +417,7 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
         return Vec::new();
     };
     const REASON: &str = "the handover document was refused as a whole";
-    let lists: [(&'static str, Salvage); 7] = [
+    let lists: [(&'static str, Salvage); 8] = [
         ("terminals", terminal_part),
         ("providers", provider_part),
         ("retiring", provider_part),
@@ -402,6 +425,7 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
         ("watched", watched_part),
         ("local_jobs", local_job_part),
         ("pending_ends", pending_end_part),
+        ("waiting_tool_calls", waiting_tool_call_part),
     ];
     let mut unreadable = Vec::new();
     for (list, salvage) in lists {

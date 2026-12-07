@@ -1362,3 +1362,91 @@ fn mp08_mp10_mp11_browser_artifact_native_image_attachment() {
         assert_eq!(content[1]["text"], metadata.to_string());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connection_fd_guard_closes_handover_state_before_io_drops() {
+    use std::os::fd::AsRawFd as _;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    struct DropOrderCheckingIo {
+        handover: Arc<super::McpConnectionHandover>,
+        closed_before_io_drop: Arc<AtomicBool>,
+    }
+
+    impl hyper::rt::Read for DropOrderCheckingIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for DropOrderCheckingIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for DropOrderCheckingIo {
+        fn drop(&mut self) {
+            // If ConnectionFdGuard dropped first, handover state is already Closed and
+            // dup_for_handover() must refuse to duplicate the fd.
+            let closed = self.handover.dup_for_handover().is_none();
+            self.closed_before_io_drop.store(closed, Ordering::SeqCst);
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback listener binds");
+    let addr = listener.local_addr().expect("local addr");
+    let client = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("client connects");
+    let (server, _) = listener.accept().await.expect("server accepts");
+    let handover = Arc::new(super::McpConnectionHandover::new(server.as_raw_fd()));
+    let closed_before_io_drop = Arc::new(AtomicBool::new(false));
+    let io = DropOrderCheckingIo {
+        handover: Arc::clone(&handover),
+        closed_before_io_drop: Arc::clone(&closed_before_io_drop),
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+    let service = hyper::service::service_fn(|_req| async {
+        Ok::<_, std::convert::Infallible>(super::empty_response(StatusCode::OK))
+    });
+
+    let task = tokio::spawn(super::serve_mcp_http_connection(
+        io,
+        service,
+        Arc::clone(&handover),
+        shutdown_rx,
+    ));
+    tokio::task::yield_now().await;
+    task.abort();
+    let _ = task.await;
+    drop(shutdown_tx);
+    drop(server);
+    drop(client);
+
+    assert!(
+        closed_before_io_drop.load(Ordering::SeqCst),
+        "ConnectionFdGuard must drop and mark McpConnectionState::Closed BEFORE the connection IO drops its fd"
+    );
+}

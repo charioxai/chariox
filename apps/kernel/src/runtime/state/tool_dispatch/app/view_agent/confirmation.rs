@@ -160,6 +160,7 @@ impl KernelRuntimeState {
             state: self.clone(),
             session_id: session_id.to_owned(),
             interaction_id: id.clone(),
+            handed_over: None,
         };
         let state = self.clone();
         let (timeout_session, timeout_id) = (session_id.to_owned(), id);
