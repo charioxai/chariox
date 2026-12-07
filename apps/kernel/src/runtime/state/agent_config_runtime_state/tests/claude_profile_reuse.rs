@@ -306,7 +306,7 @@ async fn ensure_agent_account_on_worker_reuses_explicit_worker_copy_without_dupl
             Some("claude-sonnet-4-6".to_string()),
             None,
             Some(home_profile_id.clone()),
-            crate::agent::ProviderResumeState::default(),
+            crate::provider::ProviderResumeState::default(),
         )
         .expect("local agent profile should switch to claude");
 
