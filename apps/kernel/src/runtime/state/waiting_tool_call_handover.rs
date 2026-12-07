@@ -22,7 +22,7 @@ pub(crate) enum WaitingToolCallKind {
         replaced: Option<String>,
     },
     BlockingSecret {
-        credential: crate::config::UserCredentialConfig,
+        credential: Box<crate::config::UserCredentialConfig>,
         overwrite: bool,
     },
     ActionCard {
@@ -625,7 +625,7 @@ async fn finish_adopted_waiting_tool_call(
                 .upsert_observed_vault_credential(
                     &service,
                     &registry,
-                    credential.clone(),
+                    (**credential).clone(),
                     secret.as_str(),
                     *overwrite,
                 )

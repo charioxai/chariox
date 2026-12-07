@@ -601,7 +601,7 @@ async fn cold_restart_blocking_secret_card_reports_interrupted_by_restart_never_
     };
     let (waiting_reg, _handed_over) = WaitingToolCallRegistration::capture(
         WaitingToolCallKind::BlockingSecret {
-            credential,
+            credential: Box::new(credential),
             overwrite: true,
         },
         "credential_secret_capture",

@@ -28,6 +28,7 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::state) fn register_runtime_interaction_with_handover(
         &self,
         request: super::card_registry::InteractionRequest,

@@ -228,7 +228,7 @@ impl KernelRuntimeState {
                     let (waiting_reg, handed_over) =
                         super::super::WaitingToolCallRegistration::capture(
                             super::super::WaitingToolCallKind::BlockingSecret {
-                                credential: credential.clone(),
+                                credential: Box::new(credential.clone()),
                                 overwrite: args.overwrite,
                             },
                             "credential_secret_capture",

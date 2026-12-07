@@ -96,8 +96,10 @@ pub use antigravity::{
     logout_antigravity, plan_antigravity_launch, resolve_antigravity_executable,
     shutdown_antigravity_account_catalogs,
 };
+pub(crate) use antigravity_runtime::AntigravityRuntimeState;
+#[cfg(test)]
 pub(crate) use antigravity_runtime::{
-    cleanup_antigravity_steer_hook_dir, AntigravityRuntimeState, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    cleanup_antigravity_steer_hook_dir, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
