@@ -148,7 +148,7 @@ async fn read_image(mut receive: ReceivePort, stop: &watch::Sender<bool>) -> Ima
         }
     };
     if !(200..300).contains(&head.status) {
-        return refuse("not_found");
+        return refuse("server_refused");
     }
     let header = |name: &str| {
         head.headers
@@ -232,7 +232,11 @@ mod tests {
                 "image/*",
                 "the request asks for an image and carries no App header"
             );
-            assert_eq!(target.headers().len(), 1);
+            assert_eq!(
+                target.headers().get("user-agent").unwrap(),
+                "Mozilla/5.0 (compatible; Chariox image loader)"
+            );
+            assert_eq!(target.headers().len(), 2);
             Box::pin(async move {
                 let (_upload, head, sender) = exchange.fixture_parts();
                 let _ = head.send(Ok(ResponseHead {
@@ -298,7 +302,7 @@ mod tests {
         assert_eq!(
             missing,
             ImageOutcome::Failed {
-                reason: "not_found"
+                reason: "server_refused"
             }
         );
         for url in [

@@ -388,6 +388,12 @@ impl ApprovedTarget {
     pub(super) fn person_image(raw: &str) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(hyper::header::ACCEPT, HeaderValue::from_static("image/*"));
+        // Image hosts refuse a request with no User-Agent (Wikimedia answers 403); this one
+        // names no person, kernel or App.
+        headers.insert(
+            hyper::header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (compatible; Chariox image loader)"),
+        );
         Ok(Self {
             url: checked_url(raw)?,
             method: Method::GET,
