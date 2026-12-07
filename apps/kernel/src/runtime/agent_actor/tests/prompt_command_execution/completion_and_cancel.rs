@@ -156,6 +156,7 @@ async fn prompt_cancel_uses_owned_runtime_state_without_app_lock_for_structured_
         attachment_id,
         target_agent_id: None,
         expected_prompt_id: Some(prompt.id().to_string()),
+        expected_stop_ends: None,
     };
     let local_request = LocalDaemonRequest::CancelActivePrompt(request.clone());
     let command = crate::runtime::command::KernelCommand::from_local_request(
@@ -417,6 +418,7 @@ async fn prompt_cancel_uses_owned_runtime_state_for_pty_prompt_without_app_lock(
         attachment_id,
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     };
     let local_request = LocalDaemonRequest::CancelActivePrompt(request.clone());
     let command = crate::runtime::command::KernelCommand::from_local_request(

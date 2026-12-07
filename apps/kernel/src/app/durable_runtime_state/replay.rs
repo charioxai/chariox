@@ -275,6 +275,15 @@ impl<'a> ReplayState<'a> {
             self.prompt_state_owner.restore_session_state(&session);
             self.sessions.restore_session(session);
         }
+        for held in snapshot.ended_turns {
+            if restored_session_ids.contains(&held.session_id) {
+                self.prompt_state_owner.hold_ended_turn(
+                    &held.session_id,
+                    &held.agent_id,
+                    Some(held.ended_turn),
+                );
+            }
+        }
         let restored_slices = snapshot
             .slices
             .into_iter()
@@ -485,6 +494,13 @@ impl<'a> ReplayState<'a> {
                     }
                     Err(error) => return Err(error),
                 }
+                // The agent's state and worker run as this commit left them, in its place.
+                let committed = prompt_state.committed_agent_fields();
+                if !committed.is_empty() {
+                    self.agents
+                        .apply_committed_agent_fields(&prompt_state.agent_id, &committed)?;
+                    self.refresh_restored_agent_session_projection(&prompt_state.session_id)?;
+                }
                 self.sessions.note_session_activity(
                     &prompt_state.session_id,
                     prompt_state.last_activity_at_ms,
@@ -506,6 +522,12 @@ impl<'a> ReplayState<'a> {
                     prompt_state.queued_prompts,
                 )?;
                 self.prompt_state_owner.restore_session_state(&session);
+                // Startup settles it unless its settlement was published.
+                self.prompt_state_owner.hold_ended_turn(
+                    &prompt_state.session_id,
+                    &prompt_state.agent_id,
+                    prompt_state.ended_turn,
+                );
                 self.update_session_projection(session);
             }
             "workflow.runtime.updated" => {}
@@ -676,7 +698,7 @@ impl<'a> ReplayState<'a> {
             | "agent.extension_revoked"
             | "agent.runtime_profile_updated"
             | "agent.updated" => {
-                let agent: AgentInstance = decode_durable_payload_field(
+                let mut agent: AgentInstance = decode_durable_payload_field(
                     event,
                     "agent",
                     "durable_state.restore_agent_update",
@@ -684,6 +706,22 @@ impl<'a> ReplayState<'a> {
                 let session_id = agent.session_id().to_string();
                 if self.sessions.get_session(&session_id).is_err() {
                     return Ok(());
+                }
+                if let Ok(held) = self.agents.get_agent(agent.id()) {
+                    // The record was read whole, maybe before a prompt commit it lands after:
+                    // only prompt commits restore the state and the worker run.
+                    let recorded_run = agent
+                        .remote_execution()
+                        .and_then(|binding| binding.active_worker_provider_run_id.clone());
+                    agent.keep_prompt_owned_fields(&held);
+                    if event
+                        .payload
+                        .get("source")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::agent::REMOTE_WORKER_RUN_CHANGED)
+                    {
+                        agent.set_remote_execution_active_worker_provider_run_id(recorded_run);
+                    }
                 }
                 self.mark_agent_external_provider_sessions_attached(&agent);
                 self.agents.restore_agent(agent);

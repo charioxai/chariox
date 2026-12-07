@@ -19,7 +19,6 @@ const results = [];
 try {
   for (const [name, test, artifacts] of [
     ['kernel-browser-host', 'runtime::router::tests::kernel_browser::kernel_browser_linux_integration_drill', ['MD4-PASS.txt', 'screenshot.png']],
-    ['integrated-app-browser', 'runtime::router::tests::user_app_views::user_app_view_kernel_browser_integration_drill', ['MDINT-PASS.txt', 'MDINT-APP.png']],
   ]) {
     const root = path.join(scratch, name);
     for (const part of ['home/chariox', 'tmp', 'logs']) mkdirSync(path.join(root, part), { recursive: true, mode: 0o700 });

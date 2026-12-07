@@ -475,6 +475,9 @@ impl RuntimeProviderRun {
     pub fn pty_target(&self) -> Option<&str> {
         self.pty_target.as_deref()
     }
+    pub(crate) fn clear_pty_target(&mut self) {
+        self.pty_target = None;
+    }
     pub fn pty_program(&self) -> Option<&str> {
         self.pty_program.as_deref()
     }
@@ -967,6 +970,36 @@ impl RuntimeProviderRun {
         }
     }
 
+    /// A handed-over Claude process keeps the files its launch laid out in `root` (its hooks
+    /// write and read them, its settings name them): the run names those in place of the ones its
+    /// own launch laid out under the same names in another directory, in its environment and its
+    /// arguments, the confinement's mounts among them, so a process the run starts again in place
+    /// of the handed-over one reaches them too.
+    #[cfg(unix)]
+    pub(crate) fn adopt_handed_over_hook_files(&mut self, root: &Path) {
+        let Some(planned) = self
+            .pty_env
+            .get(CLAUDE_HOOK_CONTEXT_FILE_ENV)
+            .and_then(|file| Path::new(file).parent())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        // A confined launch mounts the directory by its resolved path.
+        let mut moves = vec![(planned.clone(), root.to_path_buf())];
+        if let (Ok(planned), Ok(root)) = (planned.canonicalize(), root.canonicalize()) {
+            moves.push((planned, root));
+        }
+        for value in self.pty_env.values_mut().chain(self.pty_args.iter_mut()) {
+            if let Some(handed_over) = moves
+                .iter()
+                .find_map(|(planned, root)| rebased(value, planned, root))
+            {
+                *value = handed_over;
+            }
+        }
+    }
+
     /// What a hot reload hands to the next program so that a surviving run authenticates its
     /// tool calls before a recovered prompt claims it: the run as its tool calls read it (who it
     /// is for, its token, its tool servers and capabilities), nothing about its process: not the
@@ -1131,6 +1164,22 @@ impl RuntimeProviderRun {
             self.projected_for_home_agent_with_id(projected_id, session_id, agent_id);
         (worker_provider_run_id, projected_run)
     }
+}
+
+/// The Claude launch names the hook files it lays out in one directory; this one names the
+/// directory.
+#[cfg(unix)]
+const CLAUDE_HOOK_CONTEXT_FILE_ENV: &str = "CHARIOX_CLAUDE_NATIVE_CONTEXT";
+
+/// `value` as the same path under `to`, when it is `from` or a path in it.
+#[cfg(unix)]
+fn rebased(value: &str, from: &Path, to: &Path) -> Option<String> {
+    let inside = Path::new(value).strip_prefix(from).ok()?;
+    Some(if inside.as_os_str().is_empty() {
+        to.display().to_string()
+    } else {
+        to.join(inside).display().to_string()
+    })
 }
 
 fn provider_preparation_base_path(launch_result: &ProviderLaunchResult) -> Option<String> {

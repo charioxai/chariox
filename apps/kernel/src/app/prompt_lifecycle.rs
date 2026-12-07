@@ -353,7 +353,7 @@ pub(crate) struct KernelPromptOwnerSubmission {
     pub(crate) outcome: PromptSubmissionOutcome,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KernelPromptDispatch {
     pub(crate) session_id: String,
     pub(crate) provider_run_id: String,
@@ -799,6 +799,7 @@ impl DaemonApp {
                                     prompt_id: retry_prompt_id,
                                     result: Ok(acknowledgement),
                                     settlement_retry_attempt,
+                                    failure_reported: false,
                                 },
                             );
                     }

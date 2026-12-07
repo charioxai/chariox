@@ -12,6 +12,7 @@ pub(crate) enum AppViewAssetsError {
 }
 
 impl AppViewAssetsError {
+    #[cfg(test)]
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NotFound => "App installation not found for this user. Use /app list to check the installation id.",
@@ -44,12 +45,11 @@ pub(crate) struct AppViewAssets {
     pub(crate) generation: u64,
     /// Entry path relative to `ui/`.
     pub(crate) entry: String,
-    /// The manifest's default agent panel placement, if it declares one.
-    pub(crate) panel: Option<chariox_app_package::AgentPanel>,
     pub(crate) assets: Vec<AppViewAsset>,
 }
 
 impl DurableKernelStateStore {
+    #[cfg(test)]
     pub(crate) fn app_view_assets(
         &self,
         owner: &str,
@@ -91,7 +91,6 @@ impl DurableKernelStateStore {
             .active_app_release(owner, installation)
             .map_err(AppViewAssetsError::Release)?;
         let verified = release.verify().map_err(AppViewAssetsError::Release)?;
-        let panel = verified.manifest().ui.agent_panel.clone();
         let entry = verified
             .manifest()
             .ui
@@ -118,7 +117,6 @@ impl DurableKernelStateStore {
         Ok(AppViewAssets {
             generation: release.generation(),
             entry,
-            panel,
             assets,
         })
     }
@@ -148,17 +146,6 @@ mod tests {
     use super::*;
     use chariox_app_package::{verify, VerificationPolicy};
     use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
-
-    #[test]
-    fn app_view_asset_budget_matches_the_browser_host() {
-        let browser = include_str!("../../slice-linux-docker/docker/browser-controller-apps.mjs");
-        assert_eq!(MAX_VIEW_BYTES % (1024 * 1024), 0);
-        assert!(browser.lines().any(|line| line
-            == format!(
-                "const MAX_ASSET_BYTES = {} * 1024 * 1024;",
-                MAX_VIEW_BYTES / (1024 * 1024)
-            )));
-    }
 
     #[test]
     fn serves_only_signed_ui_files_of_the_owners_active_release() {

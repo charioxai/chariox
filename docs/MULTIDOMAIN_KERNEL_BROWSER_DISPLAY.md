@@ -58,24 +58,32 @@ namespaces. A host that cannot provision or use the account returns
 and AppArmor profiles remain required on hosts restricting unprivileged user
 namespaces; disabling Chromium's sandbox is never a recovery step.
 
-OpenH264, x264 and libavcodec/libavutil are also loaded at runtime. The codec uses
-public `AVCodecContext`, `AVFrame`, `AVPacket` and `AVHWFramesContext` fields:
-FFmpeg majors 58, 59, 60 and 61 do **not** share those struct layouts. Only the
-major used at compilation is accepted. Missing codec libraries produce a diagnostic
-with the required soname and instructions to install it or rebuild for the host
-distribution; renaming a newer library is unsafe. In particular, a Jammy release
-build requires `libavcodec.so.58` always (the output-guard decoder, including with
-the default OpenH264 encoder) and `libx264.so.163` only when x264 is selected.
-Debian 12/Ubuntu 24.04's newer codec majors cannot substitute for them.
-`install-browser-dependencies.sh` installs the browser/display dependencies, but
-does not provision this codec ABI: `libavcodec58` is not available in every supported
-host archive. On Jammy install `libavcodec58`; on other distributions provision
-the matching runtime libraries or rebuild the native codec for that distribution. Codec
-availability does not gate window inventory or resize. The default encoder needs
-OpenH264 2.6 ABI 8 (`CHARIOX_BROWSER_DISPLAY_OPENH264` can name its absolute path);
-x264 remains opt-in. libyuv and libwebp are static (SharpYUV only where WebP ships
-that archive); `CHARIOX_NATIVE_DISPLAY_INCLUDE` and `CHARIOX_NATIVE_DISPLAY_LIB`
-are build-only search paths.
+OpenH264 and FFmpeg (`libavcodec`/`libavutil`) are loaded at runtime, never
+linked into the kernel and never resolved from the host's FFmpeg packages.
+Because `codec.c` accesses public `AVCodecContext`, `AVFrame`, `AVPacket` and
+`AVHWFramesContext` fields whose layouts change across FFmpeg majors, every
+Linux release ships its own pinned, LGPL-clean minimal FFmpeg libraries
+(`libavcodec.so.61` and `libavutil.so.59`, built from pinned FFmpeg 7.1.6 with
+`apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh`, H.264 decoder
+only, no `--enable-gpl` / `--enable-nonfree` / `libx264`, `DT_RPATH=$ORIGIN`)
+beside the kernel in `<prefix>/lib/chariox/display-codecs/` (or beside the
+executable in a flat release directory). The kernel resolves those libraries
+from its own executable location (or an explicit absolute
+`CHARIOX_BROWSER_DISPLAY_CODEC_DIR` override) and never falls back to host
+library search paths. A missing bundled file fails clearly naming the exact
+release path; `--display-native-codec-probe` prints the loaded library paths
+and versions. `install-browser-dependencies.sh` installs only desktop and
+Chromium dependencies and does not depend on host FFmpeg packages. Codec
+availability does not gate window inventory or resize. The default encoder uses
+Cisco's unmodified OpenH264 2.6 ABI 8 binary downloaded directly from Cisco by
+SHA-256 hash into kernel-owned state (`install-display-codec.py` +
+`display-codec-pin.json`, passed via absolute `CHARIOX_BROWSER_DISPLAY_OPENH264`)
+so Cisco's H.264 patent license applies without redistributing the binary;
+GPL `libx264` is omitted from releases and remains an explicit developer/operator
+opt-in (`CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=libx264`). libyuv and libwebp
+are static (SharpYUV only where WebP ships that archive);
+`CHARIOX_NATIVE_DISPLAY_INCLUDE` and `CHARIOX_NATIVE_DISPLAY_LIB` are
+build-only search paths.
 
 A kernel whose latency, bytes or idle traffic is measured is built with the
 repository's pinned Rust toolchain (`rustc 1.99.1`) and with both search paths set:

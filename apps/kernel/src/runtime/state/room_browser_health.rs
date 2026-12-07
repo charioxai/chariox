@@ -171,6 +171,16 @@ impl KernelRuntimeState {
                 ) {
                     return;
                 }
+                // The kernel's codec probe may answer after the Room is Ready: project what this controller says.
+                self.observe_room_controller_display_diagnostic(
+                    session_id,
+                    admission.room_generation,
+                    reconciliation.process.diagnostic_code.as_deref().filter(|code| {
+                        crate::runtime::browser_controller_process::is_native_display_diagnostic(
+                            code,
+                        )
+                    }),
+                );
                 None
             }
             Err(error) if error.to_string().contains("browser_debugger_unavailable") => {
@@ -277,6 +287,42 @@ impl KernelRuntimeState {
         );
         let _ = sessions.transition_room_environment(session_id, EnvironmentLifecycle::Degraded);
         true
+    }
+
+    /// The same generation fence as the receipt's other projections, under the session owner.
+    fn observe_room_controller_display_diagnostic(
+        &self,
+        session_id: &str,
+        room_generation: u64,
+        channel: Option<&str>,
+    ) {
+        let mut sessions = self.owned.session_store.write();
+        let Ok(snapshot) = sessions.room_environment_snapshot(session_id) else {
+            return;
+        };
+        if snapshot.runtime_generation != room_generation
+            || !matches!(
+                snapshot.lifecycle,
+                EnvironmentLifecycle::Ready | EnvironmentLifecycle::Degraded
+            )
+        {
+            return;
+        }
+        let current = snapshot
+            .health
+            .iter()
+            .find(|health| health.component == EnvironmentComponent::BrowserController)
+            .and_then(|health| health.diagnostic_code.as_deref());
+        if let Some(diagnostic) =
+            super::browser_controller_runtime_state::controller_display_diagnostic(current, channel)
+        {
+            let _ = sessions.update_room_environment_component_health(
+                session_id,
+                EnvironmentComponent::BrowserController,
+                EnvironmentComponentHealthState::Ready,
+                diagnostic,
+            );
+        }
     }
 
     pub(crate) fn observe_room_browser_health(

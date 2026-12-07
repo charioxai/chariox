@@ -91,6 +91,252 @@ fn project_lifecycle_archives_idle_sessions_and_restore_parks_them() {
     assert!(restored.1[0].active_provider_run_id().is_none());
 }
 
+/// One project with Rooms A, B, C; B has a second agent. A is ended by hand before the archive.
+struct ArchivedProjectRooms {
+    _workspace: crate::test_support::TestWorktree,
+    _worktrees: Vec<crate::test_support::TestWorktree>,
+    project_id: String,
+    hand_ended: crate::session::RuntimeSession,
+    archive_ended: Vec<crate::session::RuntimeSession>,
+}
+
+impl ArchivedProjectRooms {
+    fn create(harness: &LocalRouterTestHarness, label: &str) -> Self {
+        let workspace = crate::test_support::TestWorktree::new(label);
+        let worktrees = (0..3)
+            .map(|index| crate::test_support::TestWorktree::new(&format!("{label}-{index}")))
+            .collect::<Vec<_>>();
+        let mut project_id = None::<String>;
+        let mut rooms = Vec::new();
+        for worktree in &worktrees {
+            let selection = match &project_id {
+                None => SessionProjectSelection::New { name: None },
+                Some(project_id) => SessionProjectSelection::Existing {
+                    project_id: project_id.clone(),
+                },
+            };
+            let LocalDaemonResponse::SessionCreated { session, .. } = harness
+                .dispatch(LocalDaemonRequest::CreateSession(
+                    CreateSessionRequest::new(
+                        workspace.path().display().to_string(),
+                        worktree.path().display().to_string(),
+                    )
+                    .with_project_selection(selection),
+                ))
+                .expect("project Room should be created")
+            else {
+                panic!("expected a new Room");
+            };
+            project_id.get_or_insert_with(|| session.project_id().to_string());
+            rooms.push(session);
+        }
+        let request = serde_json::from_value(serde_json::json!({"SpawnAgents": {
+            "session_id": rooms[1].id(),
+            "agents": [{"alias": "second", "provider": "dev-stub"}],
+            "no_subscribe": true
+        }}))
+        .unwrap();
+        harness
+            .dispatch(request)
+            .expect("Room B gets a second agent");
+        let hand_ended = rooms.remove(0);
+        harness
+            .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+                session_id: hand_ended.id().to_string(),
+            }))
+            .expect("Room A ends by hand before the archive");
+        let archive_ended = rooms
+            .into_iter()
+            .map(|room| session_state(harness, room.id()))
+            .collect();
+        Self {
+            _workspace: workspace,
+            _worktrees: worktrees,
+            project_id: project_id.expect("the project exists"),
+            hand_ended,
+            archive_ended,
+        }
+    }
+
+    fn archive(
+        &self,
+        harness: &LocalRouterTestHarness,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        harness.dispatch(LocalDaemonRequest::ArchiveProject(ArchiveProjectRequest {
+            project_id: self.project_id.clone(),
+        }))
+    }
+
+    fn restore(&self, harness: &LocalRouterTestHarness) -> Vec<crate::session::RuntimeSession> {
+        match harness
+            .dispatch(LocalDaemonRequest::RestoreProject(RestoreProjectRequest {
+                project_id: self.project_id.clone(),
+            }))
+            .expect("archived project should restore")
+        {
+            LocalDaemonResponse::ProjectRestored { sessions, .. } => sessions,
+            other => panic!("unexpected local response: {other:?}"),
+        }
+    }
+
+    /// Only the Rooms the archive ended come back, each with its own agents; A stays ended.
+    fn assert_restored_only_archive_ended(
+        &self,
+        harness: &LocalRouterTestHarness,
+        restored: &[crate::session::RuntimeSession],
+    ) {
+        let ids = |rooms: &[crate::session::RuntimeSession]| {
+            rooms
+                .iter()
+                .map(|room| room.id().to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(ids(restored), ids(&self.archive_ended));
+        assert!(restored
+            .iter()
+            .all(|room| room.status() == crate::session::SessionStatus::Parked));
+        for room in &self.archive_ended {
+            let LocalDaemonResponse::AgentsListed { agents } = harness
+                .dispatch(LocalDaemonRequest::ListAgents(ListAgentsRequest {
+                    session_id: room.id().to_string(),
+                }))
+                .expect("a restored Room lists its agents")
+            else {
+                panic!("expected the restored Room's agents");
+            };
+            let agent_ids = |agents: &[crate::agent::AgentInstance]| {
+                agents
+                    .iter()
+                    .map(|agent| agent.id().to_string())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(agent_ids(&agents), agent_ids(room.agents()));
+        }
+        assert_eq!(
+            session_state(harness, self.hand_ended.id()).status(),
+            crate::session::SessionStatus::Ended,
+            "a Room ended by hand before the archive stays ended"
+        );
+        let LocalDaemonResponse::SessionsListed { sessions } = harness
+            .dispatch(LocalDaemonRequest::ListSessions(ListSessionsRequest))
+            .expect("list should succeed")
+        else {
+            panic!("expected the Room list");
+        };
+        let live = sessions
+            .iter()
+            .filter(|room| {
+                room.project_id() == self.project_id
+                    && room.status() != crate::session::SessionStatus::Ended
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids(&live),
+            ids(restored),
+            "every client sees the restored set"
+        );
+    }
+}
+
+fn session_state(
+    harness: &LocalRouterTestHarness,
+    session_id: &str,
+) -> crate::session::RuntimeSession {
+    match harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session_id.to_string(),
+            },
+        ))
+        .expect("session state should load")
+    {
+        LocalDaemonResponse::SessionState { session, .. } => session,
+        other => panic!("unexpected local response: {other:?}"),
+    }
+}
+
+#[test]
+fn project_restore_reopens_only_the_rooms_its_archive_ended() {
+    let harness = LocalRouterTestHarness::new();
+    let rooms = ArchivedProjectRooms::create(&harness, "restore-only-archive-ended");
+    rooms
+        .archive(&harness)
+        .expect("idle project should archive");
+    let restored = rooms.restore(&harness);
+    rooms.assert_restored_only_archive_ended(&harness, &restored);
+
+    // The mark is spent: a restored Room later ended by hand stays ended after the next archive.
+    let (later_hand_ended, still_live) = (&rooms.archive_ended[0], &rooms.archive_ended[1]);
+    harness
+        .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+            session_id: later_hand_ended.id().to_string(),
+        }))
+        .expect("a restored Room ends by hand");
+    rooms.archive(&harness).expect("the project archives again");
+    let restored = rooms.restore(&harness);
+    assert_eq!(
+        restored.iter().map(|room| room.id()).collect::<Vec<_>>(),
+        vec![still_live.id()]
+    );
+    assert_eq!(
+        session_state(&harness, later_hand_ended.id()).status(),
+        crate::session::SessionStatus::Ended
+    );
+}
+
+#[test]
+fn project_restore_after_a_kernel_restart_reopens_only_the_rooms_its_archive_ended() {
+    let config = DaemonConfig::for_tests();
+    let rooms = {
+        let harness = LocalRouterTestHarness::with_config(config.clone());
+        let rooms = ArchivedProjectRooms::create(&harness, "restore-restart-archive-ended");
+        rooms
+            .archive(&harness)
+            .expect("idle project should archive");
+        rooms
+    };
+    let harness = LocalRouterTestHarness::with_config(config);
+    let restored = rooms.restore(&harness);
+    rooms.assert_restored_only_archive_ended(&harness, &restored);
+}
+
+#[test]
+fn project_restore_after_a_partial_archive_reopens_every_room_an_archive_ended() {
+    let config = DaemonConfig::for_tests();
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let rooms = ArchivedProjectRooms::create(&harness, "restore-partial-archive");
+    // The archive ends Rooms in id order: the later one fails after the earlier one ended.
+    let (first, failing) = {
+        let mut ended = rooms.archive_ended.iter().collect::<Vec<_>>();
+        ended.sort_by_key(|room| room.id().to_string());
+        (ended[0].id().to_string(), ended[1].id().to_string())
+    };
+    let connection = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_one_archive_end BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'session.ended' AND NEW.subject_id = '{failing}'
+             BEGIN SELECT RAISE(FAIL, 'injected durable mutation failure'); END;"
+        ))
+        .unwrap();
+    rooms
+        .archive(&harness)
+        .expect_err("the archive stops at the Room whose end fails");
+    assert_eq!(
+        session_state(&harness, &first).status(),
+        crate::session::SessionStatus::Ended
+    );
+    connection
+        .execute_batch("DROP TRIGGER fail_one_archive_end;")
+        .unwrap();
+    rooms
+        .archive(&harness)
+        .expect("the retry archives the project");
+    let restored = rooms.restore(&harness);
+    rooms.assert_restored_only_archive_ended(&harness, &restored);
+}
+
 #[test]
 fn archived_room_refuses_a_late_attach_and_keeps_its_agent() {
     let worktree = crate::test_support::TestWorktree::new("session-control-archive-late-attach");
@@ -1607,12 +1853,17 @@ fn retirement_keeps_default_project_after_last_room_ends_and_kernel_restarts() {
                 project.status(),
                 crate::session::RuntimeProjectStatus::Active
             );
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0].id(), session.id());
-            assert_eq!(sessions[0].status(), crate::session::SessionStatus::Parked);
+            assert!(
+                sessions.is_empty(),
+                "a Room ended by hand is not reopened by a project restore"
+            );
         }
         other => panic!("unexpected restore: {other:?}"),
     }
+    assert_eq!(
+        session_state(&harness, session.id()).status(),
+        crate::session::SessionStatus::Ended
+    );
 }
 
 fn seed_codex_catalog(harness: &LocalRouterTestHarness) {

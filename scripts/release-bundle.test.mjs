@@ -24,8 +24,12 @@ async function put(path, contents, mode = 0o644) {
 // Built executables, the repository files a bundle carries and a release key.
 async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
-  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'])
+  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
+  if (target === 'linux-x64') {
+    for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'])
+      await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
+  }
   const source = join(root, 'source-root');
   for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
   for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor']) await put(join(source, 'deploy/local-linux', name), name);
@@ -71,9 +75,19 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(manifest.macosSigning, null);
   assert.equal(manifest.runtime, undefined);
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
+  assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/COPYING.LGPLv2.1'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
+  assert.equal(mode('lib/chariox/display-codecs/libavcodec.so.61'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libavutil.so.59'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/COPYING.LGPLv2.1'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
+  assert.equal(mode('bin/chariox-app-node-worker'), '0555');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
     ['0755', '0755', '0644', '0755']);
@@ -124,6 +138,17 @@ test('assembly refuses inputs that are not the release it names', async (context
   await rm(executable('bin/chariox-app-wasm-worker'));
   await symlink(executable('bin/chariox-relay'), executable('bin/chariox-app-wasm-worker'));
   await refused({}, /bin\/chariox-app-wasm-worker must be a regular file/);
+  await rm(executable('bin/chariox-app-wasm-worker'));
+  await put(executable('bin/chariox-app-wasm-worker'), '#!/bin/sh\necho chariox-app-wasm-worker\n', 0o755);
+  await rm(executable('lib/chariox/display-codecs/libavcodec.so.61'));
+  await refused({}, /lib\/chariox\/display-codecs\/libavcodec\.so\.61 is missing/);
+  await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), 'CODEC-libavcodec.so.61\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'));
+  await refused({}, /lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1 is missing/);
+  await put(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'), 'CODEC-COPYING.LGPLv2.1\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
+  await refused({}, /lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt is missing/);
+  await put(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), 'CODEC-FFMPEG-NOTICE.txt\n', 0o644);
 
   await mkdir(options.output, { recursive: true });
   await assert.rejects(assemble(options), /already exists/);
@@ -133,7 +158,7 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
   const { root, options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'darwin-arm64' });
   await assert.rejects(assemble(options), /needs --macos-signing-receipt/);
   const files = [];
-  for (const path of ['bin/chariox', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
+  for (const path of ['bin/chariox', 'bin/chariox-app-node-worker', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
     files.push({ path, role: 'executable', sha256: sha256(await readFile(join(options.executables, path))) });
   const receipt = { schema: 'chariox.macos-release-signing.v1', identity: 'Developer ID Application: Example (TEAM123456)', teamId: 'TEAM123456',
     files, notarization: { submissionId: 'submission-1', status: 'Accepted' } };
@@ -154,6 +179,7 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
     receiptSha256: sha256(await readFile(receiptPath)) });
   assert.ok(!manifest.files.some(file => file.path.startsWith('deploy/') || file.path === 'install.sh' || file.path.includes('chariox-app-storage')));
   assert.equal(manifest.files.find(file => file.path === 'bin/chariox-app-wasm-worker').mode, '0555');
+  assert.equal(manifest.files.find(file => file.path === 'bin/chariox-app-node-worker').mode, '0555');
   await signBundle(options.output, releaseKeyPath);
   assert.equal((await verifyBundle(options.output, releasePublic)).platform, 'darwin-arm64');
 });
@@ -292,4 +318,31 @@ test('MP-07 generic Setup is included in the signed distribution inventory when 
   assert.ok(manifest.files.some(entry => entry.path === 'bin/chariox-setup'));
   await put(join(options.output, 'bin/chariox-setup'), '#!/bin/sh\necho modified\n', 0o755);
   await assert.rejects(verifyBundle(options.output, releasePublic), /does not match/);
+});
+
+test('built-in App archives and publisher pins are included in share/chariox/apps and signed', async context => {
+  const { options, releaseKeyPath, releasePublic } = await fixture(context);
+  const appsDir = join(options.output, '..', 'builtin-apps');
+  await put(join(appsDir, 'com.chariox.mail.chariox-app'), 'signed-archive-bytes');
+  await assert.rejects(assemble({ ...options, builtinAppsDir: appsDir }), /missing com\.chariox\.mail\.publisher\.json/);
+  await put(join(appsDir, 'com.chariox.mail.publisher.json'), '{"publisher_id":"com.chariox"}\n');
+  await assemble({ ...options, builtinAppsDir: appsDir });
+  await signBundle(options.output, releaseKeyPath);
+  await verifyBundle(options.output, releasePublic);
+  const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json')));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.chariox-app'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.publisher.json'));
+});
+
+test('release-bundle workflow isolates package installs and esbuild from release signing keys', async () => {
+  const workflow = await readFile(join(repository, '.github/workflows/release-bundle.yml'), 'utf8');
+  const steps = workflow.split(/\n\s+- name: /);
+  for (const step of steps) {
+    const hasSecret = /secrets\.CHARIOX_RELEASE_KEY|secrets\.CHARIOX_BUILTIN_APP_KEY/.test(step);
+    const runsThirdPartyInstall = /pnpm install|npm --prefix apps\/mail ci|--bundle-only/.test(step);
+    assert.equal(hasSecret && runsThirdPartyInstall, false, 'signing secrets must never share a step with package installs or esbuild');
+  }
+  assert.match(workflow, /--ignore-scripts/);
+  assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
+  assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
 });

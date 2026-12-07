@@ -368,14 +368,9 @@ impl RefusedPrimary {
                 )
                 .unwrap();
         }
-        let (active, queued) = self
-            .runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, &self.agent_id);
         self.runtime
             .owned
-            .mirror_prompt_owner_agent_state(&self.session_id, &self.agent_id, active, queued)
+            .mirror_prompt_owner_agent_state(&self.session_id, &self.agent_id)
             .unwrap();
     }
 

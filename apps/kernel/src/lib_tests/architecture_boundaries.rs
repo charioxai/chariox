@@ -181,8 +181,16 @@ fn runtime_command_paths_do_not_lock_daemon_app() {
 }
 
 fn scan_runtime_command_path(relative: &Path) -> bool {
-    // This subtree is compiled only by kernel_access's cfg(test) module.
-    if relative.starts_with("runtime/state/kernel_access/test_support") {
+    // These files are compiled only by cfg(test) modules.
+    if relative.starts_with("runtime/state/kernel_access/test_support")
+        || matches!(
+            relative.to_str(),
+            Some(
+                "runtime/state/remote_prompt_dispatch_runtime/inline_acknowledgement.rs"
+                    | "runtime/state/remote_prompt_dispatch_runtime/rejection_settlement.rs"
+            )
+        )
+    {
         return false;
     }
     if relative.components().any(|component| {

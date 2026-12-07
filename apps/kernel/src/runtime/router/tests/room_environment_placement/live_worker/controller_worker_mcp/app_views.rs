@@ -60,17 +60,6 @@ async fn check_leased_app_view_tools() {
                 "missing App view tool {name}"
             );
         }
-        fixture.home.runtime_state.app_control().views().register(
-            &fixture.rooms[0],
-            "home-only-view",
-            crate::runtime::app_views::AppViewBinding {
-                owner: owner.clone(),
-                installation: "installed".into(),
-                generation: 3,
-                panel: Default::default(),
-                logical_tab: None,
-            },
-        );
         let result = worker
             .runtime_state
             .dispatch_authenticated_runtime_tool_call(&token, "chariox.app_view_catalog", json!({}))
@@ -79,7 +68,10 @@ async fn check_leased_app_view_tools() {
         assert!(result.ok, "{:?}", result.payload);
         assert_eq!(result.payload["views"][0]["view"], "installed");
         assert_eq!(result.payload["views"][0]["app"], "installed");
-        assert_eq!(result.payload["views"][0]["generation"], 3);
+        assert_eq!(
+            result.payload["views"][0]["unavailable"]["code"],
+            "view_unavailable"
+        );
         let result = worker
             .runtime_state
             .dispatch_authenticated_runtime_tool_call(

@@ -1095,6 +1095,24 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.end_session_for(session_id, "runtime_end_session")
+            .await
+    }
+
+    /// The archive's end carries its own reason: the same durable write marks the Room for the project's restore.
+    pub(super) async fn end_session_for_project_archive(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.end_session_for(session_id, crate::durable_state::PROJECT_ARCHIVE_END_REASON)
+            .await
+    }
+
+    async fn end_session_for(
+        &self,
+        session_id: &str,
+        reason: &'static str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let owned = &self.owned;
         let durable_session = owned.session_end_snapshot(session_id)?;
         self.owned.durable_state_store.outside_publish(
@@ -1106,7 +1124,7 @@ impl KernelRuntimeState {
             "session ended",
             crate::local::EventRefs::default(),
         )?;
-        self.append_session_durable_event("session.ended", &durable_session, "runtime_end_session")
+        self.append_session_durable_event("session.ended", &durable_session, reason)
             .await?;
         self.stop_managed_environment_for_session_lifecycle(session_id)
             .await;
@@ -2548,10 +2566,15 @@ mod tests {
             "Work",
             crate::session::PromptStatus::Running,
         );
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", Some(prompt.clone()), Default::default())
-            .unwrap();
+        // The Room's turn as each mirror stores it.
+        let store = |active: Option<crate::session::PromptQueueItem>| {
+            let writes = runtime.owned.prompt_state_owner.lock_prompt_state_writes();
+            runtime
+                .owned
+                .commit_prompt_state_copy(&writes, &id, "agent", active, Default::default())
+                .unwrap();
+        };
+        store(Some(prompt.clone()));
         let started = runtime
             .owned
             .session_store
@@ -2560,10 +2583,7 @@ mod tests {
             .last_activity_at_ms();
         assert!(started > before);
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", Some(prompt), Default::default())
-            .unwrap();
+        store(Some(prompt));
         assert_eq!(
             runtime
                 .owned
@@ -2573,10 +2593,7 @@ mod tests {
                 .last_activity_at_ms(),
             started
         );
-        runtime
-            .owned
-            .mirror_prompt_owner_agent_state(&id, "agent", None, Default::default())
-            .unwrap();
+        store(None);
         let ended = runtime
             .owned
             .session_store

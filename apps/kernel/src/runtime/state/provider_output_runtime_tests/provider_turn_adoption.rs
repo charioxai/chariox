@@ -224,6 +224,59 @@ async fn claudes_own_turn_never_displaces_a_running_kernel_prompt() {
     assert_eq!(tasks.len(), 1, "no second task: {tasks:?}");
 }
 
+/// Row 868: Claude reports its running turn on every batch. A wait the turn declared is its own
+/// until the agent's next turn starts, however many batches the turn still has.
+#[tokio::test]
+async fn a_wait_claudes_own_turn_declares_lasts_until_the_agents_next_turn() {
+    let team = idle_child("own-turn-declared-wait", false).await;
+    apply(&team, own_turn_start()).await;
+    let adopted = active_prompt(&team).expect("Claude's own turn is the agent's running turn");
+    let store = &team.runtime.owned.durable_state_store;
+    let task = store
+        .agent_turn_task(&team.room, &team.child, adopted.id())
+        .unwrap()
+        .expect("the adopted turn has a task");
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let declared = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.events.timer",
+            serde_json::json!({
+                "work_id": task.task_id,
+                "origin_prompt_id": adopted.id(),
+                "label": "review from Bob",
+                "delay_ms": 3_600_000,
+                "declare": true,
+            }),
+        )
+        .await
+        .unwrap();
+    let wake = declared.payload["wake_id"].as_str().unwrap().to_string();
+    let state = || store.agent_wake(&wake).unwrap().unwrap().state;
+
+    apply(&team, own_turn_start()).await;
+    assert_eq!(
+        state(),
+        "scheduled",
+        "a later batch of the turn that declared the wait kept it"
+    );
+    apply(&team, own_turn_end()).await;
+    settle_after_quiet(&team).await;
+    assert_eq!(state(), "scheduled", "the agent waits on it after its turn");
+
+    apply(&team, own_turn_start()).await;
+    assert_eq!(state(), "cancelled", "the agent's next turn ended it");
+}
+
 /// The quiet window after which the pump settles a completed turn, then that settlement.
 async fn settle_after_quiet(team: &Team) {
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;

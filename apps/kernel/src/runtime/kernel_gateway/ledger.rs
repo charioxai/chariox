@@ -326,6 +326,9 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
         "Heartbeat",
         "ReadKernelFile",
         "WriteKernelFile",
+        // A chunk the kernel already holds changes nothing, so a retried upload chunk is harmless.
+        "ReadPersonAsset",
+        "WritePersonAsset",
     ]
     .iter()
     .any(|prefix| variant.starts_with(prefix))

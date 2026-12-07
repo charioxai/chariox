@@ -1373,12 +1373,17 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
+                let catalog_wait = if context.at_turn_end {
+                    super::agent_model_resolution::CatalogWait::HeldOnly
+                } else {
+                    super::agent_model_resolution::CatalogWait::Discover
+                };
                 self.resolve_updated_agent_selection(
                     caller_user_id,
                     &original,
                     &target,
                     selections,
-                    super::agent_model_resolution::CatalogWait::Discover,
+                    catalog_wait,
                 )
                 .await?
             } else {
@@ -1395,20 +1400,28 @@ impl KernelRuntimeState {
                 .await?;
             }
 
-            let update = self.owned.update_agent_profile(
+            let mut terminated_run_ids = Vec::new();
+            let update_result = self.owned.update_agent_profile(
                 session_id,
                 agent_id,
                 caller_user_id,
                 selections,
-            )?;
-            for provider_run_id in update.terminated_run_ids {
-                let (_, process_key) = self
-                    .finish_provider_process_retirement(&provider_run_id)
-                    .await
-                    .unwrap_or((false, None));
-                self.owned
-                    .remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+                &mut terminated_run_ids,
+            );
+            if !terminated_run_ids.is_empty() {
+                // Every run recorded here is already ended in provider_store and detached
+                // from the session; retire its PTY off the request path immediately so
+                // neither an error inside update_agent_profile nor a later fallible step
+                // can orphan the live process or its tracking entry, while app-lock
+                // contention from other providers still cannot stall an idle update.
+                let state = self.clone();
+                tokio::spawn(async move {
+                    state
+                        .remove_terminated_provider_processes(terminated_run_ids)
+                        .await;
+                });
             }
+            let update = update_result?;
             let mut agent = update.agent;
             if let Some(remote_update) = update.remote_update {
                 self.confirm_remote_agent_profile(agent_id, &remote_update)
@@ -1426,6 +1439,7 @@ impl KernelRuntimeState {
                     .await?;
             } else {
                 agent = self.owned.persist_current_local_agent_profile(agent.id())?;
+                let _ = self.owned.session_snapshot(session_id)?;
                 if agent.usage_limit_stop().is_none() {
                     self.sync_usage_limit_interaction(&agent).await?;
                 }

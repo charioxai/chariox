@@ -173,7 +173,7 @@ const colors = ["blue", "red", "yellow", "green", "pink", "purple", "cyan", "ora
 const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % colors.length];
 
 export class ChromeTabGroups {
-  constructor(connection, onChange) { this.connection = connection; this.session = null; this.signature = "[]"; this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
+  constructor(connection, onChange) { this.connection = connection; this.session = null; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
   async load(directory) {
     const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
@@ -231,8 +231,19 @@ export class ChromeTabGroups {
   }
   /** CDP target id of the active Tab in the tabbed window, or null. */
   active(){return this.evaluate("charioxTabs.active()",'active');}
-  personSelection(){return this.evaluate("charioxTabs.personSelection()");}
-  openingInput(target,agent){return this.evaluate(`charioxTabs.openingInput(${JSON.stringify(target)},${Boolean(agent)})`);}
+  personSelection(){this.agentOpeners.clear();return this.evaluate("charioxTabs.personSelection()");}
+  openingInput(target,agent){
+    const now=Date.now();
+    if(agent){
+      this.agentOpeners.set(target,now+6000);
+      if(this.agentOpeners.size>64)this.agentOpeners.delete(this.agentOpeners.keys().next().value);
+      return this.evaluate(`charioxTabs.openingInput(${JSON.stringify(target)},true)`);
+    }
+    const expiry=this.agentOpeners.get(target);
+    if(!expiry||now>expiry){this.agentOpeners.delete(target);return Promise.resolve();}
+    this.agentOpeners.delete(target);
+    return this.evaluate(`charioxTabs.openingInput(${JSON.stringify(target)},false)`);
+  }
   favicon(target){return this.evaluate(`charioxTabs.favicon(${JSON.stringify(target)})`);}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}
   /** A target-specific read is geometry only, never active-Tab authority. */
@@ -241,7 +252,7 @@ export class ChromeTabGroups {
   nativeStateGuard(){return this.nativeState.guard();}
   cachedActive(){return this.nativeState.cachedActive();}
   cachedViewport(){return this.nativeState.cachedViewport();}
-  close(){this.nativeState.close();}
+  close(){this.agentOpeners.clear();this.nativeState.close();}
   /** groups: [{target_ids, label, mark?}] — one native group per agent label. */
   async sync(groups) {
     // The title carries the agent's live mark ("● Mara", a spinner while it acts); the colour stays the agent's own.

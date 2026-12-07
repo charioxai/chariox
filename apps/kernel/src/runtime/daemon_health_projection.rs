@@ -122,6 +122,12 @@ pub(crate) async fn build_daemon_health_projection(
             without_channel,
         );
     }
+    // Row 497: present once the kernel's codec probe found that its native video codec does not load (no video).
+    if crate::runtime::browser_controller_process::native_codec::native_codec_unavailable() {
+        projection
+            .sample_counts
+            .insert("browser_native_codec_unavailable".into(), 1);
+    }
     projection
 }
 

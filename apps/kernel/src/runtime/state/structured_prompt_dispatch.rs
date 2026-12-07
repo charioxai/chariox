@@ -153,6 +153,9 @@ impl KernelRuntimeState {
                 operation: "submit structured prompt",
                 message: reason.to_string(),
             })?;
+        if !owned.bind_agent_event_submission(dispatch)? {
+            return Ok(false);
+        }
         if marks_dispatching {
             owned.mark_active_prompt_delivery(
                 &dispatch.session_id,
@@ -163,7 +166,6 @@ impl KernelRuntimeState {
                 current.provider_session_id().map(str::to_string),
             )?;
         }
-        owned.bind_agent_event_submission(dispatch)?;
         let result = owned.provider_store.enqueue_structured_prompt_submit(
             dispatch.session_id.clone(),
             dispatch.provider_run_id.clone(),

@@ -73,6 +73,11 @@ impl Owned {
             .filter(|owned| same_process(owned.identity.pid, &owned.identity))
             .map(|owned| owned.identity.pid)
     }
+
+    /// Drops `pid` so a damaged handover can never target the kernel itself.
+    pub fn without_pid(&mut self, pid: u32) {
+        self.processes.retain(|owned| owned.identity.pid != pid);
+    }
 }
 /// A child started this soon after its parent is part of its launcher
 /// (process ages have one-second resolution).
@@ -123,7 +128,8 @@ const NOTHING_LEFT_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 #[cfg(unix)]
 const MARKER_NAME: &str = "CHARIOX_RESOURCE_DOMAIN";
 
-#[cfg(unix)]
+// Linux tells a workload's processes by its cgroup; only the watchdog tests mark them there.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 pub(super) fn new_marker() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
@@ -406,12 +412,23 @@ impl ProcessTree {
         self.ids.retain(|pid, _| self.owned.contains_key(pid));
         #[cfg(target_os = "linux")]
         if let Some(group) = self.cgroup.clone() {
-            for pid in group.pids().map_err(|error| match shortage(&error) {
-                Some(errno) => SamplingError::Short(errno),
-                None => SamplingError::Unusable(format!(
-                    "owned process cgroup membership unavailable: {error}"
-                )),
-            })? {
+            // A vanished cgroup cannot hold any process (Linux rejects `rmdir`
+            // with EBUSY while populated). Treating `NotFound` as empty keeps
+            // the monitor from racing to SIGKILL the wrapping shell before it
+            // reports its own exit 125 admission failure.
+            let pids = match group.pids() {
+                Ok(pids) => pids,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => {
+                    return Err(match shortage(&error) {
+                        Some(errno) => SamplingError::Short(errno),
+                        None => SamplingError::Unusable(format!(
+                            "owned process cgroup membership unavailable: {error}"
+                        )),
+                    });
+                }
+            };
+            for pid in pids {
                 if pid > 1 && !self.owned.contains_key(&pid) && group.owns(pid) {
                     if let Ok((identity, _)) = inspect(pid) {
                         if group.owns(pid) && same_process(pid, &identity) {
@@ -978,6 +995,19 @@ impl From<SamplingError> for String {
     }
 }
 
+/// A table read a test fails with `errno`: a shortage (or a missing `ps`
+/// after an initial snapshot, which the real sampler retains) keeps the
+/// watch running; any other failure is a table the watch cannot use.
+fn injected_failure(errno: i32) -> SamplingError {
+    let error = std::io::Error::from_raw_os_error(errno);
+    match shortage(&error) {
+        Some(errno) => SamplingError::Short(errno),
+        #[cfg(unix)]
+        None if errno == libc::ENOENT => SamplingError::Short(errno),
+        None => SamplingError::Unusable(error.to_string()),
+    }
+}
+
 /// Sampling can retry when the kernel gets descriptors, files or memory back.
 fn shortage(error: &std::io::Error) -> Option<i32> {
     #[cfg(unix)]
@@ -1160,7 +1190,7 @@ fn fresh_rows(root: u32) -> Result<Vec<Row>, String> {
 
 pub(super) fn process_rows(root: u32) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
     if let Some(errno) = table_failure::injected(root) {
-        return Err(SamplingError::Short(errno));
+        return Err(injected_failure(errno));
     }
     #[cfg(test)]
     if let Some(rows) = TEST_SAMPLER.with(|sampler| sampler.borrow().as_ref().map(Sampler::rows)) {
@@ -1247,23 +1277,30 @@ pub(super) mod table_failure {
 
 #[cfg(test)]
 pub(super) mod table_failure {
-    static ERRNO: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    static ERRNO: std::sync::Mutex<std::collections::BTreeMap<u32, (i32, usize)>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
     pub(super) fn injected(root: u32) -> Option<i32> {
-        ERRNO
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&root)
-            .copied()
+        let mut faults = ERRNO.lock().unwrap_or_else(|e| e.into_inner());
+        let (errno, hits) = faults.get_mut(&root)?;
+        *hits += 1;
+        Some(*errno)
     }
 
     pub(in crate::runtime::process_resources) fn set(root: u32, errno: Option<i32>) {
         let mut faults = ERRNO.lock().unwrap_or_else(|e| e.into_inner());
         match errno {
-            Some(errno) => faults.insert(root, errno),
+            Some(errno) => faults.insert(root, (errno, 0)),
             None => faults.remove(&root),
         };
+    }
+
+    pub(in crate::runtime::process_resources) fn hits(root: u32) -> usize {
+        ERRNO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&root)
+            .map_or(0, |(_, hits)| *hits)
     }
 }
 

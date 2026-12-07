@@ -179,13 +179,6 @@
     {
       "path": "apps/kernel/src/pty/manager.rs",
       "kind": "rust-group",
-      "text": "let _ = unsafe { libc::kill(-process_group, libc::SIGKILL) };",
-      "count": 1,
-      "reason": "MP-11 reviewed (mp11a signal-guards G-14, P3): the child's own private group, signalled around its reap; the window is the reap itself."
-    },
-    {
-      "path": "apps/kernel/src/pty/manager.rs",
-      "kind": "rust-group",
       "text": "if unsafe { libc::killpg(group, signal) } != 0 {",
       "count": 1,
       "reason": "MP-11 reviewed (mp11a signal-guards G-14, P3): foreground group of the PTY, re-read just before the interrupt."
@@ -203,6 +196,34 @@
       "text": "libc::kill(-(self.root as i32), libc::SIGKILL);",
       "count": 1,
       "reason": "MP-11 verified group send: the root's start identity is recorded while it is an unreaped child and every live member is proven ours by start identity before the send."
+    },
+    {
+      "path": "apps/kernel/src/runtime/containment.rs",
+      "kind": "rust-group",
+      "text": "unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };",
+      "count": 2,
+      "reason": "MP-11 reviewed: the leader is our held unreaped child whose start time and group leadership are verified before signalling its own group."
+    },
+    {
+      "path": "apps/kernel/src/runtime/process_health.rs",
+      "kind": "rust-group",
+      "text": "libc::kill(-target, libc::SIGKILL) == 0",
+      "count": 1,
+      "reason": "MP-11 reviewed: non-Linux fallback signals the caller's own unreaped child group only when pid > 1 and getpgid(target) == target."
+    },
+    {
+      "path": "apps/kernel/src/runtime/state/agent_process_group.rs",
+      "kind": "rust-group",
+      "text": "let sent = unsafe { libc::kill(-(pid as libc::pid_t), signal) } == 0;",
+      "count": 1,
+      "reason": "MP-11 reviewed: macOS session signal after held_leader(pid, birth) proves the setsid leader is our unreaped child."
+    },
+    {
+      "path": "apps/kernel/src/runtime/state/agent_process_group.rs",
+      "kind": "rust-group",
+      "text": "unsafe { libc::kill(-(leader.id() as libc::pid_t), libc::SIGKILL) };",
+      "count": 1,
+      "reason": "MP-11 reviewed: unit test fallback cleanup signalling its own unreaped setsid child before bounded_wait."
     }
   ]
 }

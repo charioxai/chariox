@@ -72,6 +72,7 @@ mod turn_outcome;
 mod usage_limit_reset;
 pub use public_run::PublicProviderRun;
 mod service;
+mod spawn_gate;
 pub(crate) mod startup_diagnostic;
 pub(crate) mod state_confinement;
 mod termination;
@@ -240,6 +241,9 @@ pub(crate) use runtime_run::{
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};
 pub(crate) use service::{ProviderRunLivenessReconciliation, ProviderRuntimeBinding};
+#[doc(hidden)]
+pub use service::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
+pub(crate) use spawn_gate::ProviderSpawnGate;
 pub(crate) use termination::{
     provider_exit_before_delivery_message, provider_launch_failure_diagnostic,
     sanitize_provider_diagnostic,

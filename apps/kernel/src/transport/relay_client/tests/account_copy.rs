@@ -9,6 +9,8 @@ use chariox_relay::auth::{
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+#[path = "account_copy_antigravity.rs"]
+mod antigravity;
 #[path = "account_copy_codex.rs"]
 mod codex;
 #[path = "account_copy_opencode.rs"]

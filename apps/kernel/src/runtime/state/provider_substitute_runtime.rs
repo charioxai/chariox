@@ -28,7 +28,7 @@ impl KernelRuntimeState {
             || !failed_run.client_interface().is_chariox()
             || failed_run
                 .turn_substitute()
-                .is_some_and(|turn| turn.prompt_id != active_prompt.id())
+                .is_some_and(|turn| !turn.serves(active_prompt))
         {
             return Ok(SubstituteRerun::NotApplicable);
         }
@@ -63,6 +63,7 @@ impl KernelRuntimeState {
             None,
             None,
         )?;
+        self.clear_failed_provider_resume_state_from_message(failed_run, attempt.message)?;
         self.record_failed_provider_attempt(attempt).await?;
         loop {
             let substitute = &agent.substitutes()[index];

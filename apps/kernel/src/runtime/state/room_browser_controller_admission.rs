@@ -12,18 +12,10 @@ impl KernelRuntimeState {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(SliceRecord, Option<SliceEnvironmentUseGuard>), DaemonError> {
         debug_assert!(!background_probe || matches!(command, Command::Reconcile { .. }));
-        // Cancellation bypasses the slot held by its original action. App
-        // bridge polls/answers only drain a queue and may share a route slot.
+        // Cancellation bypasses the slot held by its original action.
         let guard = if matches!(command, Command::CancelAction { .. }) {
             None
-        } else if background_probe || matches!(
-            command,
-            Command::AppView {
-                request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Respond { .. }
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
-            }
-        ) {
+        } else if background_probe {
             self.owned.slice_store.check_shared_environment_use(
                 slice_id,
                 Some(session_id),

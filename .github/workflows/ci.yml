@@ -245,6 +245,16 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install trusted system Node binary
+        # app-node-worker and node_v2 require a root-owned 0755 Node 22 binary
+        # whose entire ancestor directory chain is non-group/world-writable
+        # (/opt/hostedtoolcache and /usr/local/bin are group-writable on ubuntu-latest).
+        run: |
+          sudo rm -f /usr/local/bin/node /usr/bin/node
+          sudo install -m 0755 -o root -g root "$(readlink -f "$(command -v node)")" /usr/bin/node
+          stat -c '%u:%g %a %n' / /usr /usr/bin /usr/bin/node
+          /usr/bin/node --version
+
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
@@ -255,7 +265,13 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libavcodec-dev libavutil-dev libyuv-dev libwebp-dev
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+
+      - name: Build pinned LGPL FFmpeg display codec libraries
+        run: |
+          bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include:/usr/include" >> "$GITHUB_ENV"
+          echo "CHARIOX_BROWSER_DISPLAY_CODEC_DIR=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
 
       - name: Allow unprivileged user namespaces for Bubblewrap
         # Ubuntu 24.04 runners set kernel.apparmor_restrict_unprivileged_userns=1, which blocks
@@ -269,11 +285,13 @@ jobs:
 
       - name: Performance drills
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        run: node scripts/performance-drills.mjs
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh node scripts/performance-drills.mjs
 
       - name: Client protocol conformance gate
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        run: cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
 
       - name: Release session project assignment regression
         if: matrix.suite == 'workspace' && matrix.part == 'release'
@@ -287,7 +305,6 @@ jobs:
           node --test scripts/clippy-changed-lines-gate.test.mjs
           node scripts/clippy-changed-lines-gate.mjs
         env:
-          CHARIOX_NATIVE_DISPLAY_INCLUDE: /usr/include
           CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
 
       - name: Install official provider test harnesses
@@ -299,15 +316,17 @@ jobs:
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
-          python3 scripts/ci/run-rust-tests.py workspace
+          scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
           --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
 
       - name: Test kernel library shard
         if: matrix.suite == 'kernel'
-        run: python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
         env:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
@@ -317,10 +336,9 @@ jobs:
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
         # worker (unsafe FFI, sessions, C harnesses on a real Xvfb).
         run: |
-          cargo test -p chariox-kernel --lib --features native-display display_native
+          scripts/ci/delegated.sh cargo test -p chariox-kernel-display --lib --features native-display display_native
           node --test apps/browser-display/native-capture-*.test.mjs scripts/native-display-runtime.test.mjs scripts/native-codec-runtime.test.mjs
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'
           CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: libx264
-          CHARIOX_NATIVE_DISPLAY_INCLUDE: /usr/include
           CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu

@@ -149,7 +149,12 @@ async fn cancel_run(socket: &mut Socket, session: &str, run: &str) {
             .await
             {
                 Ok(_) => break,
-                Err(error) if error["code"] == "no_active_prompt" => {
+                Err(error)
+                    if matches!(
+                        error["code"].as_str(),
+                        Some("no_active_prompt" | "no_active_provider_run")
+                    ) =>
+                {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(error) => panic!("workflow cancellation failed: {error}"),

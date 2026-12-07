@@ -37,7 +37,6 @@ fn the_room_computer_switches_are_gone_and_a_leased_desktop_grant_answers_plainl
                 installation_id: "app".into(),
                 generation: "7".into(),
                 origin: "https://app.a.invalid".into(),
-                browser: None,
             }],
         })
         .unwrap(),
@@ -81,6 +80,6 @@ fn mp11_leased_computer_protocol_507_115_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&expected).unwrap())
         ),
-        "37d86a3cf1a7829454ac3a1447d6aa090bd04d377c9651b6081e4a9fd0d04341"
+        "4baac243d8c98bcbf11dd7da55378be4db4ed773c39927a38dffdc76c76f3002"
     );
 }

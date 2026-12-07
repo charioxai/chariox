@@ -65,6 +65,15 @@ impl DaemonConfig {
             .unwrap_or_else(|| default_durable_state_path(&default_config_dir(), &self.daemon_id))
     }
 
+    /// The person's files (`crate::person_assets`), beside the durable state that holds the person document.
+    pub fn person_asset_root(&self) -> PathBuf {
+        self.durable_state_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_config_dir)
+            .join("person-assets")
+    }
+
     pub fn account_profile_registry_path(&self) -> PathBuf {
         self.private_runtime_state_root()
             .join("provider-accounts.json")

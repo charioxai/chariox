@@ -20,6 +20,67 @@ pub(crate) fn is_outside_event_request(request: &LocalDaemonRequest) -> bool {
 }
 /// The longest one wait holds a request; a longer `timeout_ms` is refused, and the CLI refuses a longer `--timeout` before sending it.
 pub(crate) const MAX_WAIT_MS: u64 = 540_000;
+const OUTSIDE_WAIT_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// Tracks in-flight outside event waits through their final socket write so
+/// shutdown wakes and drains active waits promptly without sleeping when idle.
+#[derive(Clone, Default)]
+pub(crate) struct OutsideWaitTracker {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    drained: Arc<tokio::sync::Notify>,
+    stopping: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutsideWaitGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    drained: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for OutsideWaitGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+impl OutsideWaitTracker {
+    pub(crate) fn track(&self) -> OutsideWaitGuard {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        OutsideWaitGuard {
+            active: Arc::clone(&self.active),
+            drained: Arc::clone(&self.drained),
+        }
+    }
+
+    pub(crate) fn notify_stopping(&self) {
+        self.stopping.notify_waiters();
+    }
+
+    pub(crate) async fn wait_until_drained(&self, timeout: Duration) {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drained.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
 /// Notification sources reach a grant's own part only, through the gateway.
 pub(crate) fn source_not_available() -> DaemonError {
     crate::durable_state::agent_lifecycle::outside::refused("source not available")
@@ -243,6 +304,9 @@ impl KernelRuntimeState {
             Err(oldest_cursor) => Ok(LocalDaemonResponse::EventsCursorExpired { oldest_cursor }),
         }
     }
+    pub(crate) fn track_outside_wait(&self) -> OutsideWaitGuard {
+        self.owned.outside_waits.track()
+    }
     pub(crate) async fn outside_wait(
         &self,
         id: &str,
@@ -255,6 +319,7 @@ impl KernelRuntimeState {
                 "a wait lasts at most 540 s: send timeout_ms of 540000 or less",
             ));
         }
+        let _active = self.track_outside_wait();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms);
         loop {
             if lifetime.is_some_and(|lifetime| !lifetime.is_live()) {
@@ -311,10 +376,18 @@ impl KernelRuntimeState {
                 }
                 _ => return Ok(response),
             }
-            tokio::time::sleep_until(
-                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
-            )
-            .await;
+            let wake = self.owned.outside_waits.stopping.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if self.kernel_access_stopping() {
+                continue;
+            }
+            tokio::select! {
+                () = wake => {}
+                () = tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+                ) => {}
+            }
         }
     }
 }
@@ -343,6 +416,9 @@ impl KernelRuntimeOwnedState {
         interaction: &crate::session::RuntimeInteraction,
         phase: InteractionPhase<'_>,
     ) -> Result<(), DaemonError> {
+        if !interaction.is_card() {
+            return Ok(());
+        }
         // A decision an ancestor agent holds is not listed to the user; it is listed when it
         // reaches the user, in the room agent's panel.
         if matches!(&phase, InteractionPhase::Pending(pending) if pending.holder != super::DecisionHolder::User)
@@ -467,8 +543,16 @@ impl InteractionPhase<'_> {
 }
 
 impl KernelRuntimeState {
+    /// The stop's first step, before anything it awaits: a provider launched
+    /// while the stop waits here, or in a later stage the shutdown deadline cuts
+    /// off, would never reach the cleanup that ends providers.
+    pub(crate) async fn begin_shutdown(&self) {
+        self.owned.provider_store.stop_launches_for_shutdown();
+        self.finish_outside_waits_on_shutdown().await;
+    }
+
     pub(crate) async fn finish_outside_waits_on_shutdown(&self) {
-        let ended = self.end_kernel_access_for_shutdown().unwrap_or_else(|_| {
+        let _ = self.end_kernel_access_for_shutdown().unwrap_or_else(|_| {
             crate::logging::error_with_fields(
                 "kernel.events",
                 "could not commit grant endings during shutdown",
@@ -476,10 +560,12 @@ impl KernelRuntimeState {
             );
             0
         });
+        self.owned.outside_waits.notify_stopping();
         // The socket boundary keeps admitted waits alive through their final write.
-        if ended > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        self.owned
+            .outside_waits
+            .wait_until_drained(OUTSIDE_WAIT_SHUTDOWN_GRACE)
+            .await;
     }
     pub(crate) fn outside_ended_response(
         &self,

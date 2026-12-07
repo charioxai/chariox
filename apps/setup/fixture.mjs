@@ -19,6 +19,7 @@ export async function setupFixture(root, { version = "0.3.0", platform = "linux-
   await put("bin/chariox", '#!/bin/sh\nexit 0\n', 0o755)
   await put("bin/chariox-setup", '#!/bin/sh\nexit 0\n', 0o755)
   await put("bin/chariox-app-wasm-worker", "synthetic WASM worker; never executed\n", 0o555)
+  await put("bin/chariox-app-node-worker", "synthetic Node worker; never executed\n", 0o555)
   await put(`${SLICE_CONTEXT}/apps/kernel/slice-linux-docker/runtime-source-roots.txt`, "apps/kernel\n")
   await put(`${SLICE_CONTEXT}/${SLICE_PROVISIONER}`, "#!/bin/sh\n", 0o755)
   await put(`${SLICE_CONTEXT}/${SLICE_DOCKERFILE}`, "FROM scratch\nCOPY apps/kernel /kernel\n")

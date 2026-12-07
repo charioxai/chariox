@@ -99,4 +99,34 @@ mod tests {
             "request_too_large"
         );
     }
+    #[test]
+    fn a_full_person_asset_write_fits_the_small_request_bound_without_an_exemption() {
+        use base64::Engine as _;
+        let chunk = vec![7u8; crate::local::PERSON_ASSET_CHUNK_BYTES as usize];
+        let request = serde_json::json!({
+            "command_id": "write-person-asset-1",
+            "request": {
+                "WritePersonAsset": {
+                    "sha256": "ab".repeat(32),
+                    "size": u64::MAX,
+                    "offset": u64::MAX,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&chunk),
+                }
+            }
+        });
+        let json = serde_json::to_vec(&request).unwrap();
+        let message = super::super::parse_relay_client_request(&json).unwrap();
+        assert!(
+            json.len().saturating_add(16) <= SMALL_REQUEST_BYTES,
+            "full WritePersonAsset request is {} bytes, over SMALL_REQUEST_BYTES ({SMALL_REQUEST_BYTES})",
+            json.len()
+        );
+        assert!(validate_kind(&message, json.len()).is_ok());
+        assert_eq!(
+            validate_kind(&message, SMALL_REQUEST_BYTES - 15)
+                .unwrap_err()
+                .code,
+            "request_too_large"
+        );
+    }
 }

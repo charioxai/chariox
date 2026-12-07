@@ -16,7 +16,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&record.room_id)?;
         let execs = &self.owned.room_execs;
         let input = command_input(&record.request, environment, &record.job_id)?;
-        let exec_id = execs.open_job_as(
+        let exec_id = execs.open_enveloped_job_as(
             &record.room_id,
             session.owner_user_id(),
             &record.cwd,
@@ -25,6 +25,7 @@ impl KernelRuntimeState {
             Some(self.clone()),
             Some(record.agent_id.clone()),
             record.agent_run_id.clone(),
+            Some(input.as_bytes().to_vec()),
         )?;
         let owned = LocalExec {
             service: execs.clone(),
@@ -33,13 +34,6 @@ impl KernelRuntimeState {
         };
         record.exec_id = Some(exec_id.clone());
         save_record(self, record)?;
-        let next = execs.write(
-            &record.room_id,
-            &exec_id,
-            0,
-            &base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
-        )?;
-        execs.close_stdin(&record.room_id, &exec_id, next)?;
         self.follow_local_job(
             record,
             output,

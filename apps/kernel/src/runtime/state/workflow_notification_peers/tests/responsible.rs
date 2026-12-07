@@ -219,8 +219,9 @@ fn an_agent_on_another_kernel_is_told_of_a_failed_run_and_released_by_a_hand_ove
         let prompts = prompts_of_agent(&drill);
         assert_eq!(prompts.len(), 1, "{prompts:?} {}", trigger_report(&drill));
         assert!(
-            prompts[0]
-                .starts_with("reviewer · Run #1 failed — a step needs help: resend the diff."),
+            prompts[0].starts_with(
+                "reviewer · Run #1 (run-1) failed — a step needs help: resend the diff."
+            ),
             "{}",
             prompts[0]
         );

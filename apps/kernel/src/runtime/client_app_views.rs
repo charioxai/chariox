@@ -1,16 +1,36 @@
-//! MP-08/09/10/11: bounded delivery leases, without a worker or managed activity fence.
+//! MP-08/09/10/11: bounded asset-delivery leases (`client-app-*`) and owner-authenticated
+//! Desktop App Vault fill bound to the live native user view (`user-app-*`).
 use crate::{
-    durable_state::DurableKernelStateStore,
+    config::{UserCredentialSourceConfig, UserCredentialVaultConfig},
+    credential::CharioxCredentialRegistry,
+    durable_state::{app_bindings::AppBindingError, DurableKernelStateStore},
     local::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
+        VaultPassphrase,
     },
+    runtime::client_app_view_handoff::{
+        ClientAppViewHandoffCoordinator, HandoffStore, OpenGate, OpenWaiter,
+    },
+    runtime::{
+        app_views::{AppViewBinding, AppViews},
+        client_app_view_vault::{
+            AppViewVaultError, AppViewVaultScope, ClientAppViewVaultRegistry, OwnerVaultFillRequest,
+        },
+        user_app_views::UserAppViews,
+    },
+    secret::{is_chariox_vault_locked_error, RuntimeSecretService},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
-use chariox_app_runtime::release_store::{ReleaseStore, VerifiedReleaseLease};
+use chariox_app_runtime::{
+    installation::{InstallationError, VerifiedStageError},
+    publisher_trust::PublisherTrustError,
+    release_store::{ReleaseStore, VerifiedReleaseLease},
+};
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -34,27 +54,226 @@ impl Drop for Delivery {
         self.expiration.abort();
     }
 }
-#[derive(Clone, Default)]
-pub(crate) struct ClientAppViews(Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>);
+type ChangeNotifier = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct HandoffSlot {
+    db_path: Option<PathBuf>,
+    on_change: Option<ChangeNotifier>,
+    state: Result<ClientAppViewHandoffCoordinator, String>,
+}
+
+/// Shared handle to the migration-exempt handoff coordinator. If durable SQLite
+/// open failed at startup (e.g. transient filesystem error), callers can retry
+/// opening the durable store on demand without silently falling back to memory.
+#[derive(Clone)]
+pub(crate) struct HandoffSlotHandle(Arc<Mutex<HandoffSlot>>);
+
+impl HandoffSlotHandle {
+    pub(crate) fn from_result(
+        db_path: Option<PathBuf>,
+        on_change: Option<ChangeNotifier>,
+        state: Result<ClientAppViewHandoffCoordinator, String>,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(HandoffSlot {
+            db_path,
+            on_change,
+            state,
+        })))
+    }
+
+    pub(crate) fn get_or_reopen(&self) -> Result<ClientAppViewHandoffCoordinator, String> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| "handoff slot lock poisoned".to_owned())?;
+        if let Ok(coordinator) = &slot.state {
+            return Ok(coordinator.clone());
+        }
+        if let Some(path) = slot.db_path.clone() {
+            match HandoffStore::open(&path) {
+                Ok(store) => {
+                    let mut coordinator = ClientAppViewHandoffCoordinator::new(store);
+                    if let Some(notifier) = slot.on_change.clone() {
+                        coordinator = coordinator.with_change_notifier(notifier);
+                    }
+                    slot.state = Ok(coordinator.clone());
+                    return Ok(coordinator);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    slot.state = Err(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+        slot.state.clone()
+    }
+
+    pub(crate) fn get_existing(&self) -> Option<ClientAppViewHandoffCoordinator> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.state.as_ref().ok().cloned())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ClientAppViews {
+    deliveries: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
+    views: AppViews,
+    user_views: UserAppViews,
+    vault: ClientAppViewVaultRegistry,
+    handoff: HandoffSlotHandle,
+}
+
+impl Default for ClientAppViews {
+    fn default() -> Self {
+        let handoff = HandoffStore::open_in_memory()
+            .map(ClientAppViewHandoffCoordinator::new)
+            .map_err(|err| err.to_string());
+        Self {
+            deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            views: AppViews::default(),
+            user_views: UserAppViews::default(),
+            vault: ClientAppViewVaultRegistry::new(),
+            handoff: HandoffSlotHandle::from_result(None, None, handoff),
+        }
+    }
+}
 
 impl ClientAppViews {
+    pub(crate) fn with_vault_views(
+        mut self,
+        views: AppViews,
+        user_views: UserAppViews,
+        vault: ClientAppViewVaultRegistry,
+    ) -> Self {
+        self.views = views;
+        self.user_views = user_views;
+        self.vault = vault;
+        self
+    }
+
+    /// Opens the durable migration-exempt handoff store beside the kernel DB.
+    /// Never silently falls back to volatile in-memory storage on failure.
+    #[cfg(test)]
+    pub(crate) fn open_durable(db_path: &Path) -> Self {
+        Self::open_durable_with_notifier(db_path, None)
+    }
+
+    pub(crate) fn open_durable_with_notifier(
+        db_path: &Path,
+        on_change: Option<ChangeNotifier>,
+    ) -> Self {
+        let handoff = HandoffStore::open(db_path)
+            .map(|store| {
+                let coordinator = ClientAppViewHandoffCoordinator::new(store);
+                match on_change.clone() {
+                    Some(notifier) => coordinator.with_change_notifier(notifier),
+                    None => coordinator,
+                }
+            })
+            .map_err(|err| err.to_string());
+        Self {
+            deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            views: AppViews::default(),
+            user_views: UserAppViews::default(),
+            vault: ClientAppViewVaultRegistry::new(),
+            handoff: HandoffSlotHandle::from_result(
+                Some(db_path.to_path_buf()),
+                on_change,
+                handoff,
+            ),
+        }
+    }
+
+    pub(crate) fn handoff_handle(&self) -> HandoffSlotHandle {
+        self.handoff.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handoff(&self) -> ClientAppViewHandoffCoordinator {
+        self.handoff
+            .get_or_reopen()
+            .expect("test handoff coordinator available")
+    }
+
+    pub(crate) fn open_or_held(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        installation: &str,
+    ) -> Result<Result<Response, OpenWaiter>, Error> {
+        if installation.is_empty() || installation.len() > 128 {
+            return Err(Error::InvalidRequest);
+        }
+        let handoff = self
+            .handoff
+            .get_or_reopen()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let release = store
+            .active_app_release(owner, installation)
+            .map_err(Error::from)?;
+        handoff
+            .register_installation(owner, installation, release.generation())
+            .map_err(|_| Error::StorageUnavailable)?;
+        if let OpenGate::Held { waiter, .. } = handoff
+            .check_open_admission(owner, installation)
+            .map_err(|_| Error::StorageUnavailable)?
+        {
+            return Ok(Err(waiter));
+        }
+        self.open_verified(store, &handoff, owner, installation, release)
+    }
+
     pub(crate) fn handle(
+        &self,
+        store: &DurableKernelStateStore,
+        vault_config: &UserCredentialVaultConfig,
+        owner: &str,
+        request: Request,
+    ) -> Result<Response, Error> {
+        match request {
+            Request::Open { installation_id } => self.open(store, owner, &installation_id),
+            Request::RegisterVaultField {
+                view_id,
+                field_name,
+                field_kind,
+            } => self.register_vault_field(store, owner, view_id, field_name, field_kind),
+            Request::FillVaultField {
+                view_id,
+                field_handle,
+                vault_credential_id,
+                filling_agent_id,
+            } => self.fill_vault_field(
+                store,
+                vault_config,
+                owner,
+                view_id,
+                field_handle,
+                vault_credential_id,
+                filling_agent_id,
+            ),
+            request => self.handle_delivery(store, owner, request),
+        }
+    }
+
+    fn handle_delivery(
         &self,
         store: &DurableKernelStateStore,
         owner: &str,
         request: Request,
     ) -> Result<Response, Error> {
-        if let Request::Open { installation_id } = request {
-            return self.open(store, owner, &installation_id);
-        }
         let id = match &request {
             Request::Read { view_id, .. }
             | Request::Check { view_id }
             | Request::Close { view_id } => view_id,
-            Request::Open { .. } => unreachable!(),
+            Request::Open { .. }
+            | Request::RegisterVaultField { .. }
+            | Request::FillVaultField { .. } => unreachable!(),
         };
         let view = self
-            .0
+            .deliveries
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .get(id)
@@ -99,6 +318,157 @@ impl ClientAppViews {
         }
     }
 
+    fn register_vault_field(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        view_id: String,
+        field_name: String,
+        field_kind: crate::local::ClientAppViewVaultFieldKind,
+    ) -> Result<Response, Error> {
+        let (binding, _) = self
+            .user_views
+            .get(owner, &view_id)
+            .ok_or(Error::NotFound)?;
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        let scope = AppViewVaultScope {
+            owner_id: owner.to_owned(),
+            installation_id: binding.installation.clone(),
+            view_id: view_id.clone(),
+            generation: binding.generation,
+        };
+        let registered = self
+            .vault
+            .register_field_handle(&scope, &field_name, field_kind)
+            .map_err(map_vault_error)?;
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        self.user_views
+            .renew(owner, &view_id, tokio::time::Instant::now());
+        Ok(Response::VaultFieldRegistered {
+            view_id,
+            installation_id: registered.installation_id,
+            generation: registered.generation.to_string(),
+            field_handle: registered.field_handle,
+            field_name: registered.field_name,
+            field_kind: registered.field_kind,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_vault_field(
+        &self,
+        store: &DurableKernelStateStore,
+        vault_config: &UserCredentialVaultConfig,
+        owner: &str,
+        view_id: String,
+        field_handle: String,
+        vault_credential_id: String,
+        filling_agent_id: Option<String>,
+    ) -> Result<Response, Error> {
+        if let Some(agent_id) = filling_agent_id.as_deref() {
+            if agent_id.trim().is_empty()
+                || agent_id.len() > 128
+                || agent_id.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        let (binding, _) = self
+            .user_views
+            .get(owner, &view_id)
+            .ok_or(Error::NotFound)?;
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        let scope = AppViewVaultScope {
+            owner_id: owner.to_owned(),
+            installation_id: binding.installation.clone(),
+            view_id: view_id.clone(),
+            generation: binding.generation,
+        };
+        // Fail closed before reading the Vault if the handle does not match this view/generation.
+        self.vault
+            .validate_handle_for_scope(&scope, &field_handle)
+            .map_err(map_vault_error)?;
+        let activity_note = match filling_agent_id.as_deref() {
+            Some(agent_id) => format!(
+                "Filled into App view {} for agent {agent_id}",
+                binding.installation
+            ),
+            None => format!("Filled into App view {}", binding.installation),
+        };
+        let secret =
+            resolve_owner_vault_secret(vault_config, &vault_credential_id, &activity_note)?;
+        let delivery = self
+            .vault
+            .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+                owner_id: owner,
+                field_handle: &field_handle,
+                vault_credential_id: &vault_credential_id,
+                resolved_secret_value: secret.as_str(),
+                filling_agent_id: filling_agent_id.as_deref(),
+            })
+            .map_err(map_vault_error)?;
+        // Recheck active binding/lease so a concurrent Close/uninstall/revocation cannot leak a fill.
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        self.user_views
+            .renew(owner, &view_id, tokio::time::Instant::now());
+        let payload = delivery.owner_chrome_payload;
+        Ok(Response::VaultFieldFilled {
+            view_id,
+            installation_id: payload.installation_id.clone(),
+            generation: payload.generation.to_string(),
+            field_handle: payload.field_handle.clone(),
+            field_name: payload.field_name.clone(),
+            secret_value: VaultPassphrase::new(payload.secret_value()),
+            claimed_agent_input: payload.attribution.claimed_agent_input,
+            filling_agent_id: payload.attribution.filling_agent_id,
+        })
+    }
+
+    fn close_user_view_session(&self, owner: &str, view_id: &str) {
+        self.user_views.close(owner, view_id);
+        self.views.forget_session(view_id);
+        self.views.keep_pumping(view_id);
+    }
+
+    fn check_user_view_vault_binding(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        view_id: &str,
+        binding: &AppViewBinding,
+    ) -> Result<(), Error> {
+        let live_view = self.user_views.get(owner, view_id).filter(|(b, _)| {
+            b.installation == binding.installation && b.generation == binding.generation
+        });
+        let lease_expired = self
+            .user_views
+            .lease_deadline(view_id)
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+        if live_view.is_none() || lease_expired {
+            self.close_user_view_session(owner, view_id);
+            self.vault
+                .close_view(owner, &binding.installation, view_id, true);
+            return Err(Error::Conflict);
+        }
+        match store.check_owned_app_binding(owner, &binding.installation) {
+            Ok(active) if active.generation == binding.generation => Ok(()),
+            // Transient durable-state/SQLite failures must never tear down live views
+            // or drop Vault model-masking state for the installation.
+            Err(ref err) if is_binding_storage_error(err) => Err(Error::StorageUnavailable),
+            Err(_) => {
+                self.close_user_view_session(owner, view_id);
+                self.vault.close_installation(owner, &binding.installation);
+                Err(Error::Conflict)
+            }
+            Ok(_) => {
+                self.close_user_view_session(owner, view_id);
+                self.vault
+                    .close_view(owner, &binding.installation, view_id, true);
+                Err(Error::Conflict)
+            }
+        }
+    }
+
     fn check(
         &self,
         store: &DurableKernelStateStore,
@@ -108,7 +478,7 @@ impl ClientAppViews {
     ) -> Result<(), Error> {
         let current = store.check_owned_app_binding(owner, &view.descriptor.installation_id);
         let present = self
-            .0
+            .deliveries
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .contains_key(id);
@@ -125,9 +495,19 @@ impl ClientAppViews {
         Ok(())
     }
 
+    /// Ends only the 60-second asset-delivery lease (`client-app-*`); never clears Vault
+    /// handles/masking for live Desktop user views (`user-app-*`).
     fn remove(&self, id: &str) {
-        if let Ok(mut views) = self.0.lock() {
-            views.remove(id);
+        let removed = self
+            .deliveries
+            .lock()
+            .ok()
+            .and_then(|mut views| views.remove(id));
+        if let Some(view) = removed {
+            if let Some(handoff) = self.handoff.get_existing() {
+                let _ =
+                    handoff.unregister_open_view(&view.owner, &view.descriptor.installation_id, id);
+            }
         }
     }
 
@@ -137,12 +517,20 @@ impl ClientAppViews {
         owner: &str,
         installation: &str,
     ) -> Result<Response, Error> {
-        if installation.is_empty() || installation.len() > 128 {
-            return Err(Error::InvalidRequest);
+        match self.open_or_held(store, owner, installation)? {
+            Ok(response) => Ok(response),
+            Err(_) => Err(Error::Conflict),
         }
-        let release = store
-            .active_app_release(owner, installation)
-            .map_err(Error::from)?;
+    }
+
+    fn open_verified(
+        &self,
+        store: &DurableKernelStateStore,
+        handoff: &ClientAppViewHandoffCoordinator,
+        owner: &str,
+        installation: &str,
+        release: crate::durable_state::app_active_release::ActiveRelease,
+    ) -> Result<Result<Response, OpenWaiter>, Error> {
         let verified = release.verify().map_err(Error::from)?;
         let VerifiedAppPackage::Wasm(package) = &verified else {
             return Err(Error::InvalidRequest);
@@ -179,12 +567,23 @@ impl ClientAppViews {
             },
         };
         let expired_id = id.clone();
-        let weak = Arc::downgrade(&self.0);
+        let expired_owner = owner.to_owned();
+        let expired_installation = installation.to_owned();
+        let weak = Arc::downgrade(&self.deliveries);
+        let handoff_for_expiry = handoff.clone();
         let expiration = tokio::spawn(async move {
             tokio::time::sleep(LEASE_DURATION).await;
             if let Some(views) = weak.upgrade() {
-                if let Ok(mut views) = views.lock() {
-                    views.remove(&expired_id);
+                let removed = views
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&expired_id));
+                if removed.is_some() {
+                    let _ = handoff_for_expiry.unregister_open_view(
+                        &expired_owner,
+                        &expired_installation,
+                        &expired_id,
+                    );
                 }
             }
         });
@@ -198,18 +597,125 @@ impl ClientAppViews {
             expires: Instant::now() + LEASE_DURATION,
             expiration: expiration.abort_handle(),
         });
-        {
-            let mut views = self.0.lock().map_err(|_| Error::StorageUnavailable)?;
-            views.retain(|_, view| view.expires > Instant::now());
+        let swept: Vec<(String, String, String)> = {
+            let now = Instant::now();
+            let mut views = self
+                .deliveries
+                .lock()
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut expired = Vec::new();
+            views.retain(|view_id, existing| {
+                if existing.expires > now {
+                    true
+                } else {
+                    expired.push((
+                        existing.owner.clone(),
+                        existing.descriptor.installation_id.clone(),
+                        view_id.clone(),
+                    ));
+                    false
+                }
+            });
             if views.len() >= 128 || views.values().filter(|view| view.owner == owner).count() >= 32
             {
+                drop(views);
+                for (exp_owner, exp_inst, exp_id) in expired {
+                    let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
+                }
                 return Err(Error::LimitExceeded);
             }
+            if let Err(err) = handoff.register_open_view(owner, installation, &id) {
+                let storage_error = matches!(
+                    err,
+                    crate::runtime::client_app_view_handoff::HandoffError::Storage(_)
+                );
+                let waiter = if storage_error {
+                    None
+                } else {
+                    match handoff.check_open_admission(owner, installation) {
+                        Ok(OpenGate::Held { waiter, .. }) => Some(waiter),
+                        _ => None,
+                    }
+                };
+                drop(views);
+                for (exp_owner, exp_inst, exp_id) in expired {
+                    let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
+                }
+                return match waiter {
+                    Some(waiter) => Ok(Err(waiter)),
+                    None if storage_error => Err(Error::StorageUnavailable),
+                    None => Err(Error::Conflict),
+                };
+            }
             views.insert(id.clone(), view.clone());
+            expired
+        };
+        for (exp_owner, exp_inst, exp_id) in swept {
+            let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
         }
         self.check(store, owner, &id, &view)?;
-        Ok(Response::Opened(Box::new(descriptor)))
+        Ok(Ok(Response::Opened(Box::new(descriptor))))
     }
+}
+
+fn is_binding_storage_error(err: &AppBindingError) -> bool {
+    matches!(
+        err,
+        AppBindingError::Storage(_)
+            | AppBindingError::Verified(VerifiedStageError::Installation(
+                InstallationError::Database(_),
+            ))
+            | AppBindingError::Verified(VerifiedStageError::Trust(PublisherTrustError::Database(
+                _
+            ),))
+    )
+}
+
+fn map_vault_error(err: AppViewVaultError) -> Error {
+    match err {
+        AppViewVaultError::InvalidField(_) | AppViewVaultError::InvalidSecret => {
+            Error::InvalidRequest
+        }
+        AppViewVaultError::HandleLimitExceeded { .. } => Error::LimitExceeded,
+        AppViewVaultError::UnknownFieldHandle => Error::NotFound,
+        AppViewVaultError::StaleGeneration { .. } => Error::Conflict,
+        AppViewVaultError::ForeignOwner => Error::Unauthorized,
+    }
+}
+
+fn resolve_owner_vault_secret(
+    vault_config: &UserCredentialVaultConfig,
+    vault_credential_id: &str,
+    activity_note: &str,
+) -> Result<zeroize::Zeroizing<String>, Error> {
+    if vault_credential_id.trim().is_empty()
+        || vault_credential_id.len() > 128
+        || vault_credential_id.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    let registry = CharioxCredentialRegistry::user().map_err(|_| Error::StorageUnavailable)?;
+    let entry = registry
+        .get(vault_credential_id)
+        .map_err(|_| Error::StorageUnavailable)?
+        .ok_or(Error::NotFound)?;
+    let UserCredentialSourceConfig::Vault { key } = &entry.source else {
+        return Err(Error::InvalidRequest);
+    };
+    let service = RuntimeSecretService::with_vault_config(vec![entry.clone()], vault_config)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let value = service
+        .vault_secret_for_dictation(key)
+        .map_err(|err| {
+            if is_chariox_vault_locked_error(&err) {
+                Error::Unauthorized
+            } else {
+                Error::StorageUnavailable
+            }
+        })?
+        .ok_or(Error::NotFound)?;
+    let _ = service.record_vault_activity(vault_credential_id, activity_note);
+    Ok(value)
 }
 
 #[cfg(test)]

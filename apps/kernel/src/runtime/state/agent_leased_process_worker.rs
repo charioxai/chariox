@@ -203,8 +203,8 @@ impl KernelRuntimeState {
                 .await
                 .map(Some);
         }
-        if !cfg!(target_os = "linux") {
-            return Err(ledger::error("leased watched processes require Linux ownership verification on the execution worker"));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(ledger::error("leased watched processes need Linux or macOS ownership verification on the execution worker"));
         }
         if wake.kind != "process"
             || wake.command.is_empty()
@@ -233,16 +233,7 @@ impl KernelRuntimeState {
                 "leased process requires the leased agent's own build run",
             ));
         }
-        let root = run
-            .working_directory()
-            .and_then(|p| p.canonicalize().ok())
-            .ok_or_else(|| ledger::error("worker workspace unavailable"))?;
-        let directory = root
-            .join(cwd.as_deref().unwrap_or("."))
-            .canonicalize()
-            .ok()
-            .filter(|p| p.starts_with(&root) && p.is_dir())
-            .ok_or_else(|| ledger::error("cwd must be inside the leased workspace"))?;
+        let directory = super::agent_process_watch::leased_process_cwd(&run, cwd.as_deref())?;
         let mut approval_wake = wake.clone();
         approval_wake.room_id = room.clone();
         approval_wake.agent_id = agent.clone();

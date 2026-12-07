@@ -16,5 +16,6 @@ packages/app-package
 packages/app-runtime
 packages/app-wit
 packages/app-wasm-worker
+packages/app-node-worker
 packages/app-sdk-rust
 packages/app-sdk-tools

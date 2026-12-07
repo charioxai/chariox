@@ -24,6 +24,7 @@ pub(crate) mod runtime_tools;
 pub(crate) mod secure_display;
 pub(crate) mod selkies_stream;
 pub(crate) mod terminal_output_wire;
+pub(crate) mod ui_surface_feed;
 
 use crate::app::provider_output::{ProviderOutputPump, ProviderOutputPumpRequest};
 use crate::app::DaemonApp;

@@ -127,31 +127,22 @@ impl KernelRuntimeState {
                             all(target_os = "linux", target_env = "gnu")
                         ))]
                         {
-                            let (_, view) =
-                                self.app_control()
-                                    .user_views()
-                                    .get(&owner, view_id)
-                                    .ok_or_else(|| {
-                                        capture_refusal("[capture:kernel-app-view-admission]",
-                                    DaemonError::UserDomainRefused {
-                                        reason: crate::error::UserDomainRefusalReason::NotGranted,
-                                    },
-                                )
-                                    })?;
-                            let browser = view.browser.ok_or_else(|| {
-                                capture_error(
-                                    "Native App views are captured by the trusted client renderer [capture:kernel-visible_region_capture-7]",
-                                )
-                            })?;
-                            if browser.generation != *generation {
-                                return Err(capture_refusal(
-                                    "[capture:kernel-app-view-generation]",
-                                    DaemonError::UserDomainRefused {
-                                        reason: crate::error::UserDomainRefusalReason::StaleEpoch,
-                                    },
-                                ));
-                            }
-                            (browser.tab_id, browser.generation)
+                            let _ = generation;
+                            self.app_control()
+                                .user_views()
+                                .get(&owner, view_id)
+                                .ok_or_else(|| {
+                                    capture_refusal(
+                                        "[capture:kernel-app-view-admission]",
+                                        DaemonError::UserDomainRefused {
+                                            reason:
+                                                crate::error::UserDomainRefusalReason::NotGranted,
+                                        },
+                                    )
+                                })?;
+                            return Err(capture_error(
+                                "Native App views are captured by the trusted client renderer [capture:kernel-visible_region_capture-7]",
+                            ));
                         }
                         #[cfg(not(any(
                             target_os = "macos",
@@ -204,31 +195,9 @@ impl KernelRuntimeState {
                             "Host frame exceeds limit [capture:kernel-visible_region_capture-13]",
                         )
                     })?;
-                let bytes = base64::engine::general_purpose::STANDARD
+                base64::engine::general_purpose::STANDARD
                     .decode(encoded)
-                    .map_err(|_| capture_error("Invalid host frame encoding [capture:kernel-visible_region_capture-14]"))?;
-                // Close/revocation wins over an in-flight App capture.
-                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                if let ScreenshotSurface::UserAppView {
-                    view_id,
-                    generation,
-                } = &request.surface
-                {
-                    let owner = command_caller_user_id(command);
-                    if !self
-                        .app_control()
-                        .user_views()
-                        .get(&owner, view_id)
-                        .is_some_and(|(_, v)| {
-                            v.browser.is_some_and(|b| b.generation == *generation)
-                        })
-                    {
-                        return Err(capture_error(
-                            "App closed during capture [capture:kernel-visible_region_capture-15]",
-                        ));
-                    }
-                }
-                bytes
+                    .map_err(|_| capture_error("Invalid host frame encoding [capture:kernel-visible_region_capture-14]"))?
             }
         };
         let region = request.region;

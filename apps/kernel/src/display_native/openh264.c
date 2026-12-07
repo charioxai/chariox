@@ -1,34 +1,73 @@
 /* MP-08/MP-10 (owner 2026-10-09, as Selkies): OpenH264 is the default native
  * encoder, loaded at runtime (Cisco's binary), never linked into the kernel.
  * Kept apart from codec.c: x264.h and the OpenH264 API share NAL_* names. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "openh264/codec_api.h"
 #include "openh264/codec_ver.h"
 
+int cx_codec_release_dir(char *out,size_t size);
 static int (*create_encoder)(ISVCEncoder **);
 static void (*destroy_encoder)(ISVCEncoder *);
 static void (*codec_version)(OpenH264Version *);
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static int ready;
+static char loaded_info[PATH_MAX+64];
 static void load(void) {
-    /* The vendored 2.6 headers are ABI 8 (libopenh264-2.6.x-linux64.8.so); an
-     * absolute CHARIOX_BROWSER_DISPLAY_OPENH264 names that binary directly. */
-    const char *path=getenv("CHARIOX_BROWSER_DISPLAY_OPENH264");
-    void *library=dlopen(path&&path[0]=='/'?path:"libopenh264.so.8",RTLD_NOW|RTLD_LOCAL);
-    if (!library) return;
+    /* The vendored 2.6 headers are ABI 8 (libopenh264-2.6.x-linux64.8.so). Load
+     * strictly from CHARIOX_BROWSER_DISPLAY_OPENH264 (absolute path) or the
+     * release's bundled codec directory; never search host library paths. */
+    const char *env=getenv("CHARIOX_BROWSER_DISPLAY_OPENH264");
+    char candidate[PATH_MAX];
+    if (env&&env[0]) {
+        if (env[0]!='/') {
+            fprintf(stderr,"MD-DISPLAY: native codec unavailable: CHARIOX_BROWSER_DISPLAY_OPENH264 must be an absolute path\n");
+            return;
+        }
+        int written=snprintf(candidate,sizeof(candidate),"%s",env);
+        if (written<=0||(size_t)written>=sizeof(candidate)) return;
+    } else {
+        char dir[PATH_MAX];
+        if (cx_codec_release_dir(dir,sizeof(dir))!=0) {
+            fprintf(stderr,"MD-DISPLAY: native codec unavailable: could not resolve release codec directory for libopenh264.so.8\n");
+            return;
+        }
+        int written=snprintf(candidate,sizeof(candidate),"%s/libopenh264.so.8",dir);
+        if (written<=0||(size_t)written>=sizeof(candidate)) return;
+    }
+    void *library=dlopen(candidate,RTLD_NOW|RTLD_LOCAL);
+    if (!library) {
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing OpenH264 ABI 8 library %s (%s); run kernel display codec setup or set CHARIOX_BROWSER_DISPLAY_OPENH264\n",candidate,dlerror()?:"not found");
+        return;
+    }
     *(void **)&create_encoder=dlsym(library,"WelsCreateSVCEncoder");
     *(void **)&destroy_encoder=dlsym(library,"WelsDestroySVCEncoder");
     *(void **)&codec_version=dlsym(library,"WelsGetCodecVersionEx");
-    if (!create_encoder||!destroy_encoder||!codec_version) return;
+    if (!create_encoder||!destroy_encoder||!codec_version) {
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: OpenH264 library %s is missing required symbols\n",candidate);
+        return;
+    }
     OpenH264Version version={0};codec_version(&version);
-    ready=version.uMajor==OPENH264_MAJOR&&version.uMinor==OPENH264_MINOR;
+    if (version.uMajor!=OPENH264_MAJOR||version.uMinor!=OPENH264_MINOR) {
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: OpenH264 library %s is %u.%u.%u, requires %d.%d\n",candidate,version.uMajor,version.uMinor,version.uRevision,OPENH264_MAJOR,OPENH264_MINOR);
+        return;
+    }
+    Dl_info info;memset(&info,0,sizeof(info));
+    const char *actual=(dladdr((void *)codec_version,&info)&&info.dli_fname)?info.dli_fname:candidate;
+    snprintf(loaded_info,sizeof(loaded_info),"%s (%u.%u.%u)",actual,version.uMajor,version.uMinor,version.uRevision);
+    ready=1;
 }
 int cx_openh264_available(void) {pthread_once(&once,load);return ready;}
+const char *cx_openh264_info(void) {pthread_once(&once,load);return loaded_info[0]?loaded_info:"unavailable";}
 
 /* MP-08/MP-10: OpenH264's bitrate RC starts an IDR at a fixed QP from its
  * bits-per-pixel table and moves a P frame's QP a few steps at a time, so a
@@ -43,12 +82,13 @@ int cx_openh264_available(void) {pthread_once(&once,load);return ready;}
  * white or old tiles until then) leaves the budget to the first changed frame after it: a cap, not a spend.
  * A page settles in steps (first paint, then fonts and images reflow it), so the first mostly changed
  * frame within a second of the key gets one more budget instead of a new key. */
-struct Encoder {ISVCEncoder *e;SEncParamExt p;uint8_t *previous;double fill,*model;int qp,max_qp,fresh;};
+struct Encoder {ISVCEncoder *e;SEncParamExt p;uint8_t *previous;double fill,*model;int qp,max_qp,fresh,motion;};
 void cx_openh264_close(void *encoder) {
     struct Encoder *h=encoder;
     if (h) {(*h->e)->Uninitialize(h->e);destroy_encoder(h->e);free(h->previous);free(h);}
 }
-#define CX_QP_MIN 24
+#define CX_QP_MIN 20
+#define CX_MOTION_QP_MIN 30
 #define CX_QP_MAX 51
 #define CX_IDR_FRAMES 5
 /* A refinement frame (nothing changed) lowers the QP this much while the VBV has room. */
@@ -121,7 +161,8 @@ void *cx_openh264_open(int width,int height,int bitrate,int threads,int max_qp,d
     SEncParamExt *p=&h->p;
     int quiet=WELS_LOG_QUIET; /* The worker's stderr carries no codec traces. */
     if ((*e)->SetOption(e,ENCODER_OPTION_TRACE_LEVEL,&quiet)||(*e)->GetDefaultParams(e,p)) {cx_openh264_close(h);return NULL;}
-    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
+    /* Match x264 ultrafast (no background detection, AQ, or in-loop deblocking) so 60fps canvas regions stay low-CPU on both encoder and viewer decode; exact repair certifies settled frames. */
+    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iComplexityMode=LOW_COMPLEXITY;p->bEnableBackgroundDetection=false;p->bEnableAdaptiveQuant=false;p->iLoopFilterDisableIdc=1;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
     p->iTemporalLayerNum=1;p->iSpatialLayerNum=1;p->uiIntraPeriod=0;p->iNumRefFrame=1;p->eSpsPpsIdStrategy=CONSTANT_ID;
     p->bPrefixNalAddingCtrl=false;p->bEnableSSEI=false;p->iEntropyCodingModeFlag=0;p->iPaddingFlag=0;
     p->bEnableFrameSkip=false;p->iMaxBitrate=UNSPECIFIED_BIT_RATE;p->bEnableSceneChangeDetect=false;p->bEnableLongTermReference=false;
@@ -164,17 +205,22 @@ int cx_openh264_encode(void *encoder,uint8_t *const planes[3],const int strides[
     h->fill=sequence?fmin(1.5*frame_bits(h),h->fill+frame_bits(h)):CX_IDR_FRAMES*frame_bits(h);
     if (!sequence) h->fresh=2;
     else if (changed&&h->fresh&&sequence<=60&&(intra||h->fresh==2)) {h->fresh--;h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
+    else if (changed*5>=blocks*2&&h->fill>=frame_bits(h)) {h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
     int qp;
     if (!changed) {
+        h->motion=0;
         /* Refinement of an unchanged picture: its cost is the coarse reference, not its activity, so it
          * steps down only while the VBV has room and otherwise holds the QP (a nearly empty frame). */
         qp=h->fill>0?h->qp-CX_REFINE_STEP:h->qp;
         if (qp<CX_QP_MIN) qp=CX_QP_MIN;
     } else {
+        if (h->motion<100) h->motion++;
+        int qp_min=!intra&&h->motion>4?CX_MOTION_QP_MIN:CX_QP_MIN;
         /* Refining a coarse reference costs more than its activity: an inter
          * frame's QP falls by one per frame. */
-        qp=intra?CX_QP_MIN:h->qp-1<CX_QP_MIN?CX_QP_MIN:h->qp-1;
+        qp=intra?CX_QP_MIN:h->qp-1<qp_min?qp_min:h->qp-1;
         while (qp<h->max_qp&&rate*busy*scale(qp)>h->fill) qp++;
+        if (h->motion>4&&qp>qp_min&&qp<h->max_qp&&abs(qp-h->qp)<2) qp=h->qp;
     }
     if (qp>h->max_qp) qp=h->max_qp;
     if (qp!=h->qp) {

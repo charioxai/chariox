@@ -744,18 +744,62 @@ impl KernelRuntimeState {
             crate::durable_state::workflow_notifications::agent_lineage::operation_id(
                 trigger_id, &payload,
             )?;
-        let mut notification = self.record_notification_occurrence(
+        let notification = self.record_notification_occurrence(
             session_id,
             agent_id,
             &hold,
             &payload,
             &operation_id,
         )?;
+        // Row 599: the run end's one wake is claimed before admission. A start's receipt that
+        // claimed it first has woken the agent: the occurrence is delivered without a prompt,
+        // and its inbox row, written above, ends handled with its payload in the same commit.
+        if !self
+            .owned
+            .durable_state_store
+            .claim_run_end_wake_for_notification(receipt_id)?
+        {
+            return Ok(None);
+        }
+        let admitted = self
+            .admit_agent_notification(
+                session_id,
+                agent_id,
+                trigger_id,
+                receipt_id,
+                payload,
+                (notification, &operation_id),
+            )
+            .await;
+        if matches!(admitted, Ok(Some(_))) {
+            return admitted;
+        }
+        let released = self
+            .owned
+            .durable_state_store
+            .release_run_end_wake_for_notification(receipt_id);
+        admitted.and_then(|prompt| released.map(|()| prompt))
+    }
+
+    /// Admits the prompt of one accepted receipt whose wake this notification holds.
+    async fn admit_agent_notification(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        trigger_id: &str,
+        receipt_id: &str,
+        payload: serde_json::Value,
+        (mut notification, operation_id): (crate::session::QueuedNotification, &str),
+    ) -> Result<Option<String>, DaemonError> {
+        let deadline = payload
+            .get("deadline_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| store::error("notification deadline missing"))?;
         // The receipt names its operation first: whichever prompt-state commit carries the
         // occurrence, its own prompt or the one it joins, binds the receipt in that commit.
         self.owned
             .durable_state_store
-            .reserve_agent_notification_lineage(receipt_id, &operation_id)?;
+            .reserve_agent_notification_lineage(receipt_id, operation_id)?;
         // Several occurrences behind a busy agent cost one turn: this one joins the
         // notification prompt that already waits. The caller settles its receipt with that
         // prompt, so the occurrence keeps its own inbox row and acknowledgement.

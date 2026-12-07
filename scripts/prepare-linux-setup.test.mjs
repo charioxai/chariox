@@ -23,6 +23,11 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   for (const name of PLATFORMS["linux-x64"].bin) {
     await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
   }
+  for (const rel of PLATFORMS["linux-x64"].lib) {
+    const dest = join(executables, "lib", rel)
+    await mkdir(join(dest, ".."), { recursive: true })
+    await writeFile(dest, "stub-codec\n", { mode: 0o644 })
+  }
   const version = "0.1.0-staging.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"

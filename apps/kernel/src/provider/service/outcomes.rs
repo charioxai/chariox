@@ -55,7 +55,8 @@ impl ProviderRunStartedOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProviderRunParkedOutcome {
+#[doc(hidden)]
+pub struct ProviderRunParkedOutcome {
     pub(super) run: RuntimeProviderRun,
 }
 
@@ -70,7 +71,8 @@ impl ProviderRunParkedOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProviderRunResumedOutcome {
+#[doc(hidden)]
+pub struct ProviderRunResumedOutcome {
     pub(super) run: RuntimeProviderRun,
 }
 

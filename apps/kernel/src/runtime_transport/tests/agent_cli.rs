@@ -138,8 +138,11 @@ impl AgentCliKernel {
         let state = self.router.runtime_state();
         let execs = state.room_execs();
         let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
-        let exec_id = execs
-            .open_job_as(
+        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
+            .to_string()
+            + "\n";
+        execs
+            .open_enveloped_job_as(
                 &room.session_id,
                 &room.owner_user_id,
                 &room.workspace,
@@ -148,21 +151,9 @@ impl AgentCliKernel {
                 Some(state.clone()),
                 started_by.map(|(agent, _)| agent.to_string()),
                 started_by.map(|(_, run)| run.to_string()),
+                Some(input.into_bytes()),
             )
-            .unwrap();
-        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
-            .to_string()
-            + "\n";
-        let next = execs
-            .write(
-                &room.session_id,
-                &exec_id,
-                0,
-                &base64::engine::general_purpose::STANDARD.encode(input),
-            )
-            .unwrap();
-        execs.close_stdin(&room.session_id, &exec_id, next).unwrap();
-        exec_id
+            .unwrap()
     }
 
     /// What the job printed before `JOB_ENV_END`, read as `env` output, and the
@@ -1154,14 +1145,16 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
-        "echo JOB_ENV_END; exec sleep 60",
+        "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
     let state = kernel.router.runtime_state();
-    let job = state
+    let root = state
         .room_execs()
         .job_root(&exec_id)
         .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
@@ -1182,7 +1175,7 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
-        outside_wait_requests: ["wait".to_string()].into(),
+        outside_wait_requests: [("wait".to_string(), state.track_outside_wait())].into(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
@@ -1243,14 +1236,16 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
-        "echo JOB_ENV_END; exec sleep 60",
+        "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
     let state = kernel.router.runtime_state();
-    let job = state
+    let root = state
         .room_execs()
         .job_root(&exec_id)
         .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
@@ -1271,7 +1266,12 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
-        outside_wait_requests: ["wait-1".to_string(), "wait-2".into(), "wait-3".into()].into(),
+        outside_wait_requests: [
+            ("wait-1".to_string(), state.track_outside_wait()),
+            ("wait-2".into(), state.track_outside_wait()),
+            ("wait-3".into(), state.track_outside_wait()),
+        ]
+        .into(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
@@ -1325,7 +1325,13 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
         "the reply becomes the subscription's ending receipt: {answer}"
     );
     assert_eq!(
-        connection.lock().await.outside_wait_requests,
+        connection
+            .lock()
+            .await
+            .outside_wait_requests
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from(["wait-2".to_string(), "wait-3".to_string()]),
         "the other waits still wait for their answers"
     );
@@ -1349,6 +1355,83 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     assert!(
         connection.lock().await.outside_wait_requests.is_empty(),
         "a stopped writer leaves no wait to hold the connection open"
+    );
+    kernel.stop().await;
+}
+
+/// Row 74: shutdown still waits for an admitted wait's final socket write to flush,
+/// then finishes immediately instead of sleeping the full 500 ms grace period.
+#[tokio::test]
+async fn shutdown_waits_for_admitted_outside_wait_write_then_drains_promptly() {
+    use futures_util::SinkExt as _;
+
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let state = kernel.router.runtime_state();
+    let (holder, _) =
+        crate::runtime::kernel_access::process::inspect(std::process::id()).expect("current pid");
+    let grant = state.insert_access_grant_held_by_for_test(holder.clone(), &room.owner_user_id);
+    state
+        .outside_store()
+        .outside_mutate(
+            crate::durable_state::agent_lifecycle::outside::Mutation::Subscribe {
+                open_decisions: vec![],
+                baseline: vec![],
+                id: grant.clone(),
+                home: true,
+                targets: vec![],
+            },
+        )
+        .unwrap();
+    let connection = Arc::new(Mutex::new(ConnectionState {
+        same_computer: true,
+        local_terminal_id: "job-shutdown-connection".into(),
+        terminal_lifetime: Default::default(),
+        browser_terminal_contexts: Default::default(),
+        subscription: None,
+        watch_task: None,
+        outside_wait_requests: [("wait-shutdown".to_string(), state.track_outside_wait())].into(),
+    }));
+    let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(holder),
+        Arc::new(std::sync::Mutex::new(Some(grant))),
+        connection.clone(),
+    );
+    let reply = KernelOutgoingFrame::Response {
+        request_id: "wait-shutdown".into(),
+        kernel: None,
+        response: Box::new(Some(serde_json::json!({
+            "EventsListed": {"events": [], "next_cursor": 0, "oldest_cursor": 0, "timed_out": true}
+        }))),
+        error: None,
+    };
+
+    let shutdown_state = state.clone();
+    let started = std::time::Instant::now();
+    let shutdown = tokio::spawn(async move {
+        shutdown_state.finish_outside_waits_on_shutdown().await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown must keep waiting until the admitted wait writes its final reply"
+    );
+
+    let mut written = Vec::new();
+    let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
+    let sent = outbound
+        .send(
+            &mut writer,
+            crate::runtime_transport::outbound::Payload::Frame(reply),
+        )
+        .await;
+    assert!(sent, "final shutdown receipt is written to the socket");
+    shutdown.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "shutdown must finish promptly once the admitted wait flushes (took {elapsed:?})"
     );
     kernel.stop().await;
 }

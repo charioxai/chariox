@@ -800,6 +800,13 @@ impl RuntimeInteraction {
         }
     }
 
+    pub fn is_card(&self) -> bool {
+        matches!(
+            self.presentation,
+            RuntimeInteractionPresentation::Card { .. }
+        )
+    }
+
     pub fn is_pane_status(&self) -> bool {
         matches!(
             self.presentation,

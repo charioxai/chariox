@@ -108,6 +108,10 @@ impl KernelRuntimeOwnedState {
                 })
         };
         let agent = find(&request.agent_id)?;
+        let left_parent = agent
+            .parent_agent_id()
+            .filter(|old| request.parent_agent_id.as_deref() != Some(*old))
+            .map(str::to_owned);
         if let Some(parent_id) = request.parent_agent_id.as_deref() {
             let parent = find(parent_id)?;
             // A parent answers its children's decisions with its own authority, so the caller
@@ -124,6 +128,19 @@ impl KernelRuntimeOwnedState {
                 &self.agent_store.list_agents(),
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
+        }
+        // The old parent no longer controls the moved agent, so its claim on the agent's work
+        // ends with the move: nothing of it stays open or waits on an agent it gave up. The
+        // release comes before the new edge, so a failed release leaves the old edge and a retry
+        // releases again. It also records the move: a spawn receipt landing later ends the claim
+        // the release could not see yet (`room_dispatch_registration::spawn_receipt`).
+        if let Some(old) = left_parent {
+            self.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
+                    parent: old,
+                    delegate: request.agent_id.clone(),
+                },
+            )?;
         }
         use crate::durable_state::agent_lifecycle::{Operation, Outcome};
         let newest = self

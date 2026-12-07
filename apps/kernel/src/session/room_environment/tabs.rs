@@ -210,6 +210,7 @@ impl TabRegistry {
     /// Reattach kernel-held App intent after verified assets opened a new
     /// physical target. Retire the old binding and invalidate its document;
     /// ordinary user close/open reconciliation never calls this path.
+    #[cfg(test)]
     pub(crate) fn restore_app_tab(&mut self, saved: &EnvironmentTab, target: &str) -> bool {
         if self.tab_id_by_controller_target.get(target) == Some(&saved.tab_id) {
             return false;

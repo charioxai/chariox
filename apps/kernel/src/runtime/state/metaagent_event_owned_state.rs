@@ -724,18 +724,22 @@ impl KernelRuntimeOwnedState {
                 return Ok(dispatches);
             }
         }
-        // A limit that changed since the metaagent's last turn applies from this turn on. This
-        // delivery cannot launch a run, so an idle run off its limit leaves the event to the
-        // queue promotion, which moves the run as for any ordinary queued prompt.
+        // A limit or profile that changed since the metaagent's last turn applies from this turn
+        // on. This delivery cannot launch a run, so an idle run off its limit or marked stale
+        // leaves the event to queue promotion, which replaces the run as for any queued prompt.
         let session = self.session_store.get_session(session_id)?;
         let promote_at_limit = !paused
             && self
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, prompt.target_agent_id())
                 .is_none()
-            && self
+            && (self
                 .local_run_off_limit(session_id, prompt.target_agent_id())?
-                .is_some();
+                .is_some()
+                || self.local_run_settings_stale_for_next_turn(
+                    session_id,
+                    prompt.target_agent_id(),
+                )?);
         let prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: session_id.to_string(),
             prompt,
@@ -838,6 +842,22 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The same update, or why its record could not be written: a retry writes it again.
+    pub(super) fn write_metaagent_event_prompt_delivery_for_prompt(
+        &self,
+        prompt_id: &str,
+        status: crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus,
+        error: Option<String>,
+    ) -> Result<(), DaemonError> {
+        let Some(record) = self
+            .metaagent_events
+            .update_prompt_delivery_status_for_prompt(prompt_id, status, error)
+        else {
+            return Ok(());
+        };
+        self.append_metaagent_event_record("metaagent.event.delivery_updated", &record)
+    }
+
     pub(super) fn retry_pending_metaagent_event_prompts_for_provider_run(
         &self,
         run: &crate::provider::RuntimeProviderRun,
@@ -918,13 +938,7 @@ impl KernelRuntimeOwnedState {
         kind: &'static str,
         record: &crate::runtime::metaagent_event::MetaagentEventRecord,
     ) {
-        if let Err(error) = self.durable_state_store.append_event(
-            kind,
-            Some(record.event_id.clone()),
-            serde_json::json!({
-                "record": record,
-            }),
-        ) {
+        if let Err(error) = self.append_metaagent_event_record(kind, record) {
             crate::logging::warn_with_fields(
                 "metaagent.event",
                 "failed to persist metaagent event record",
@@ -936,6 +950,22 @@ impl KernelRuntimeOwnedState {
                 }),
             );
         }
+    }
+
+    fn append_metaagent_event_record(
+        &self,
+        kind: &'static str,
+        record: &crate::runtime::metaagent_event::MetaagentEventRecord,
+    ) -> Result<(), DaemonError> {
+        self.durable_state_store
+            .append_event(
+                kind,
+                Some(record.event_id.clone()),
+                serde_json::json!({
+                    "record": record,
+                }),
+            )
+            .map(|_| ())
     }
 
     pub(super) fn steer_active_metaagent_prompt(

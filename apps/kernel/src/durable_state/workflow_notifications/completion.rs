@@ -100,7 +100,7 @@ pub(super) fn deliver(
             .unwrap_or_default()
     };
     let identity = workflow_identity(kernel, &encoded.session_id, run.workflow_id());
-    let diagnostic = if ancestry.contains(&identity) {
+    let diagnostic = if loop_lineage(&ancestry).contains(&identity) {
         Some("workflow_notification_loop_dropped")
     } else if ancestry.len() >= 256 {
         Some("workflow_notification_ancestry_limit")

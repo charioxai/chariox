@@ -47,6 +47,7 @@ mod outside_events;
 mod own_machine_enrollment;
 mod owner_view;
 mod pane_feed;
+mod person_doc;
 mod person_inbox;
 mod project_environment;
 mod prompt_control;
@@ -68,6 +69,7 @@ mod session_control;
 mod slice;
 mod terminal_command_catalog;
 mod terminal_interaction;
+mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
 mod watcher;
@@ -112,6 +114,7 @@ pub use outside_events::*;
 pub use own_machine_enrollment::*;
 pub use owner_view::*;
 pub use pane_feed::*;
+pub use person_doc::*;
 pub use person_inbox::*;
 pub use project_environment::*;
 pub use prompt_control::*;
@@ -133,6 +136,7 @@ pub use session_control::*;
 pub use slice::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
+pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
 pub use watcher::*;
@@ -712,4 +716,36 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1024: exposes App inbox backpressure overflow counters (`overflow_rejected`,
+/// `last_overflow_at_ms`) on `AppInboxRouteSummary`.
+/// Local 1024 (Apps v2 L18): exposes signed `window_mode` and `links` on App installation/release
+/// summaries, adds `AppViewPrepareReady` / `GetAppViewOperation` and `UserAppViewsChanged.handoffs`
+/// for pre-quiescence update handoff, routes `CallUserAppView` mutation admission/settlement, and
+/// allows `InspectAppView` to resolve mounted `client_native` Desktop views.
+/// Local 1024: Desktop App Vault field registration and owner-authenticated fill delivery on
+/// `ClientAppView` (`RegisterVaultField` / `FillVaultField` -> `VaultFieldRegistered` / `VaultFieldFilled`).
+/// Local 1024 (row 534/536): `AgentUsageSnapshot` carries optional `consumption`
+/// (`AgentConsumptionSummary`: per-agent total & burn rate in subscription window % or credit currency + tokens/h)
+/// and `ProviderUsageAccount` carries optional `summary` (`AccountUsageSummary`: aggregated account usage & burn rate).
+/// Local 1024 (C0 UI actions): agents act on the person's UI. A shell tab opens a `ui_surface` relay subscription and registers on it
+/// (`RegisterUiSurface` -> `UiSurfaceRegistered`, `UpdateUiState`, `AnswerUiAction`, `UnregisterUiSurface`); the kernel
+/// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
+/// Local 1024 (person doc & assets): `SyncPersonDoc` -> `PersonDocSynced`, `person_doc` resource,
+/// `ReadPersonAsset` / `WritePersonAsset` chunked transfer, `PersonDocSynced.missing`.
+/// Local 1024 (relay peer unchanged, row 868): `AgentWaitKind::Declared` (a wait the agent declares on a timer) and
+/// `AgentLiveness.stop_ends` (what a Stop of the agent ends besides its turn); `CancelActivePrompt.expected_stop_ends`
+/// carries the Stop list the person approved; a Stop whose list changed, or that finds a turn started when it expected
+/// none, cancels nothing and answers `StopScopeChanged` with the current `stop_ends` (and `active_prompt_id` of a running turn).
+/// Local 1027 (the Mail stack, one number): adds generic TCP/TLS App account binding fields (`auth_kind`, `tcp_endpoints`,
+/// `vault_binding_id`) on `GrantAppAccountRequest`/`AppAccountSummary`, `StandingClass::SendMessage`
+/// (account-scoped standing permission), and read-only paginated `InspectAppConfirmationInput` ->
+/// `AppConfirmationInputChunk` for inspecting oversized `person_confirmed` payloads before Confirm.
+/// Also 1027: generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`,
+/// `GetAppOAuthStatus`) -> `AppOAuthFlow` for Vault-backed App accounts.
+/// Local 1032 (Host OAuth UI option (a), peer stays 460): adds optional `present_in_session_id` and
+/// `bind_on_complete` on `StartAppOAuthRequest`, `CancelAppOAuth` request, `binding_status`/`bound_account`
+/// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
+/// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
+/// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
+/// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

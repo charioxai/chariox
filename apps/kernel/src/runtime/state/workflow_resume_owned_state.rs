@@ -15,7 +15,24 @@ impl KernelRuntimeOwnedState {
             .with_workflow_runtime_transition_lock(|| {
                 let mut sessions = self.session_store.write();
                 let session_before_resume = sessions.get_session(session_id)?;
-                let original = sessions.resolve_workflow_run_ref(session_id, workflow_run_ref)?;
+                let (original, from_archive) =
+                    match sessions.resolve_workflow_run_ref(session_id, workflow_run_ref) {
+                        Ok(run) => (run, false),
+                        Err(DaemonError::WorkflowRunNotFound { .. }) => {
+                            let archived = durable_state_store
+                                .resolve_workflow_run(
+                                    session_before_resume.host_daemon_id(),
+                                    session_before_resume.id(),
+                                    workflow_run_ref,
+                                )?
+                                .ok_or_else(|| DaemonError::WorkflowRunNotFound {
+                                    session_id: session_id.to_string(),
+                                    workflow_run_id: workflow_run_ref.to_string(),
+                                })?;
+                            (archived, true)
+                        }
+                        Err(error) => return Err(error),
+                    };
                 self.ensure_workflow_run_has_control_provenance(&session_before_resume, &original)?;
                 // Classify an unsubmitted original entry before publishing the run
                 // as runnable to the owned pump. A concurrent pump admission
@@ -38,6 +55,16 @@ impl KernelRuntimeOwnedState {
                     })
                     .map(|node_run| node_run.id().to_string())
                     .collect::<std::collections::BTreeSet<_>>();
+                if from_archive {
+                    if resumable_node_ids.is_empty() {
+                        return Err(DaemonError::InvalidWorkflowRunState {
+                            workflow_run_id: original.id().to_string(),
+                            status: original.status(),
+                            operation: "resume workflow run",
+                        });
+                    }
+                    sessions.restore_workflow_run_for_resume(session_id, original)?;
+                }
                 let workflow_run = sessions.resume_workflow_run(session_id, workflow_run_ref)?;
                 let durable_session = sessions.get_session(session_id)?;
                 if let Err(error) = durable_state_store

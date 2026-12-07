@@ -78,6 +78,7 @@ async fn assert_queued_prompt(cancel: bool, replace: bool, include_run: bool, co
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: Some(target.clone()),
             expected_prompt_id: None,
+            expected_stop_ends: None,
         })
     } else {
         let mut request = f.request.clone();

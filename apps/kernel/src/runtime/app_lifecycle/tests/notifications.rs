@@ -978,3 +978,312 @@ fn an_idle_app_stays_discoverable_and_starts_on_demand_after_enrollment() {
         .unwrap();
     assert!(all_reaped(&observations));
 }
+
+#[test]
+fn install_job_busy_cannot_abort_handoff_while_recovery_is_paused_in_prepare_update() {
+    use crate::local::{ClientAppViewRequest, ClientAppViewResponse};
+    use crate::runtime::client_app_view_handoff::{
+        AdmissionDecision, MutationAdmissionRequest, OpenGate, OperationKey,
+        REASON_APP_UPDATE_PREPARING,
+    };
+    use std::sync::mpsc;
+
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    let (control, observations, id) = local_update::installed(&store, &runtime);
+    control.lifecycle().stop_blocking("alice", &id).unwrap();
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    control
+        .lifecycle()
+        .start_active_blocking("alice", &id, runtime.handle().clone())
+        .unwrap();
+    wait(|| control.active_app_lease("alice", &id).is_some());
+
+    let req = "handoff_ownership_race";
+    let update = local_update::stage_update(&store, &id, req, "1.1.0", 0);
+
+    // Pause the install job right after it arms the quiescent handoff barrier
+    // (`joined_existing == false`) and before it calls `start_first_blocking`.
+    let (armed_tx, armed_rx) = mpsc::channel();
+    let (resume_job_tx, resume_job_rx) = mpsc::channel();
+    let resume_job_rx = Arc::new(Mutex::new(resume_job_rx));
+    control
+        .installs()
+        .fixture_after_handoff_checkpoint(Some(Arc::new(move || {
+            let _ = armed_tx.send(());
+            let _ = resume_job_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15));
+        })));
+
+    let control_for_job = control.clone();
+    let job_task = runtime.spawn(async move {
+        control_for_job
+            .installs()
+            .run_start_job_for_test("alice", req)
+            .await
+    });
+    armed_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("install job must arm PreparingUpdate barrier");
+    control.installs().fixture_after_handoff_checkpoint(None);
+
+    // Hold a real ClientAppView::Open on that armed barrier.
+    let handoff = control.client_views().handoff();
+    let mut held_rx = handoff.subscribe_held_open_waiters("alice", &id);
+    let control_for_open = control.clone();
+    let id_for_open = id.clone();
+    let open_task = runtime.spawn(async move {
+        control_for_open
+            .client_view_request(
+                "alice",
+                ClientAppViewRequest::Open {
+                    installation_id: id_for_open,
+                },
+            )
+            .await
+    });
+    runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held_rx.wait_for(|count| *count >= 1),
+        )
+        .await
+        .expect("Open must reach held barrier")
+        .expect("held waiter watch open");
+    });
+
+    // Now recovery enters `start_first_blocking` for the same request, takes the
+    // per-installation start guard, claims ownership of the handoff, and pauses
+    // right at old-worker `prepare_update`.
+    let (entered_prepare_tx, entered_prepare_rx) = mpsc::channel();
+    let (release_prepare_tx, release_prepare_rx) = mpsc::channel();
+    let release_prepare_rx = Arc::new(Mutex::new(release_prepare_rx));
+    *control
+        .lifecycle()
+        .0
+        .prepare_update_checkpoint
+        .lock()
+        .unwrap() = Some(Arc::new(move || {
+        let _ = entered_prepare_tx.send(());
+        let _ = release_prepare_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15));
+    }));
+
+    let lifecycle_for_recovery = control.lifecycle().clone();
+    let handle_for_recovery = runtime.handle().clone();
+    let recovery_thread = std::thread::spawn(move || {
+        lifecycle_for_recovery.start_first_blocking("alice", req, handle_for_recovery)
+    });
+    entered_prepare_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("recovery must pause inside prepare_update");
+
+    // Resume the install job: its `start_first_blocking` hits Busy because recovery
+    // holds the start guard. It must NOT abort the handoff barrier recovery owns.
+    resume_job_tx.send(()).unwrap();
+    let job_outcome = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), job_task)
+            .await
+            .expect("install job must finish promptly on Busy")
+            .expect("install job task join")
+    });
+    assert_eq!(job_outcome, Err("busy"));
+
+    // While recovery is still paused in prepare_update, the barrier must stay armed,
+    // held Open must stay held, and unseen gen-1 mutations must stay refused.
+    assert!(
+        !open_task.is_finished(),
+        "competing Busy install job must not wake held Open while recovery owns the handoff"
+    );
+    assert!(matches!(
+        handoff.check_open_admission("alice", &id).unwrap(),
+        OpenGate::Held { .. }
+    ));
+    let refused = handoff
+        .admit_mutation(
+            &MutationAdmissionRequest {
+                key: OperationKey {
+                    owner_id: "alice".into(),
+                    scope_id: "scope-1".into(),
+                    installation_id: id.clone(),
+                    generation: 1,
+                    operation_id: "op-during-recovery-prepare".into(),
+                },
+                view_id: "view-1".into(),
+                method: "write".into(),
+                input_digest: "digest-1".into(),
+                prepare_save: false,
+                expected_state_revision: None,
+                draft_ref: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        refused,
+        AdmissionDecision::RefusedNotAdmitted { ref reason, .. }
+            if reason == REASON_APP_UPDATE_PREPARING
+    ));
+
+    // Release recovery from prepare_update; it drains the old worker, commits gen 2,
+    // and wakes the held Open on generation 2.
+    *control
+        .lifecycle()
+        .0
+        .prepare_update_checkpoint
+        .lock()
+        .unwrap() = None;
+    release_prepare_tx.send(()).unwrap();
+    assert!(recovery_thread.join().unwrap().is_ok());
+
+    let opened = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), open_task)
+            .await
+            .expect("held Open must wake once recovery commits generation 2")
+            .expect("open task join")
+    });
+    // `local_update::stage_update` uses a Node fixture package, so `open_verified`
+    // returns `InvalidRequest` once `open_or_held` wakes on committed generation 2;
+    // the coordinator's active generation and gen-1 fence confirm the swap committed.
+    match opened {
+        Ok(ClientAppViewResponse::Opened(desc)) => {
+            assert_eq!(desc.generation, update.token.generation.to_string());
+        }
+        Err(crate::local::AppRequestErrorCode::InvalidRequest) => {}
+        other => panic!("unexpected held Open outcome after generation 2 commit: {other:?}"),
+    }
+    assert!(matches!(
+        handoff.check_open_admission("alice", &id).unwrap(),
+        OpenGate::Allowed { generation } if generation == update.token.generation
+    ));
+    assert!(handoff.is_generation_fenced("alice", &id, 1).unwrap());
+    assert_eq!(
+        store.get_app_installation("alice", &id).unwrap().generation,
+        update.token.generation
+    );
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn fenced_writer_after_unknown_commit_wakes_held_open_with_storage_error() {
+    use crate::local::{AppRequestErrorCode, ClientAppViewRequest};
+
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    let (control, observations, id) = local_update::installed(&store, &runtime);
+    control.lifecycle().stop_blocking("alice", &id).unwrap();
+    {
+        let mut fixture = control.lifecycle().0.fixture.lock().unwrap();
+        let platform = fixture.as_mut().unwrap();
+        platform.lifecycle = Some(Mode::Lifecycle);
+        platform.fail_commit_unknown = false;
+    }
+    control
+        .lifecycle()
+        .start_active_blocking("alice", &id, runtime.handle().clone())
+        .unwrap();
+    wait(|| control.active_app_lease("alice", &id).is_some());
+
+    let req = "unknown_commit_fence";
+    let update = local_update::stage_update(&store, &id, req, "1.1.0", 0);
+    let handoff = control.client_views().handoff();
+    handoff.register_installation("alice", &id, 1).unwrap();
+    let (_notice, joined) = handoff
+        .begin_prepare_update_for_request(
+            "alice",
+            &id,
+            update.token.generation,
+            Some(req),
+            1_000,
+            None,
+        )
+        .unwrap();
+    assert!(!joined);
+
+    // Hold a real ClientAppView::Open before the unknown-commit failure happens.
+    let mut held_rx = handoff.subscribe_held_open_waiters("alice", &id);
+    let control_for_open = control.clone();
+    let id_for_open = id.clone();
+    let open_task = runtime.spawn(async move {
+        control_for_open
+            .client_view_request(
+                "alice",
+                ClientAppViewRequest::Open {
+                    installation_id: id_for_open,
+                },
+            )
+            .await
+    });
+    runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held_rx.wait_for(|count| *count >= 1),
+        )
+        .await
+        .expect("Open must reach held barrier before CommitUnknown")
+        .expect("held waiter watch open");
+    });
+
+    // Inject CommitUnknown at first_install::activate so owner::run executes the real
+    // fenced-writer exit path.
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_commit_unknown = true;
+    control
+        .lifecycle()
+        .start_first_blocking("alice", req, runtime.handle().clone())
+        .unwrap();
+
+    let held_result = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), open_task)
+            .await
+            .expect("held Open must wake promptly when writer is fenced")
+            .expect("open task join")
+    });
+    assert_eq!(
+        held_result,
+        Err(AppRequestErrorCode::StorageUnavailable),
+        "fenced writer must return StorageUnavailable to held Open instead of hanging"
+    );
+    assert!(
+        store.require_writer_healthy().is_err(),
+        "durable writer must remain fenced after indeterminate commit"
+    );
+
+    // Subsequent Open admission must stay fenced with StorageUnavailable (never reopen gen 1).
+    let followup = runtime.block_on(control.client_view_request(
+        "alice",
+        ClientAppViewRequest::Open {
+            installation_id: id.clone(),
+        },
+    ));
+    assert_eq!(
+        followup,
+        Err(AppRequestErrorCode::StorageUnavailable),
+        "generation admission must stay fenced after CommitUnknown"
+    );
+
+    let _ = control.lifecycle().shutdown_blocking();
+    assert!(all_reaped(&observations));
+}

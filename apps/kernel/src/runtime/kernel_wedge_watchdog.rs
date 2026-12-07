@@ -16,7 +16,7 @@
 //!
 //! It runs on its own thread: the runtime it watches may be what stopped advancing.
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -439,13 +439,37 @@ fn try_hot_reload(supervisor: &str, hold: Hold) -> ReloadEnd {
     }
 }
 
-/// A recovery attempt's id: its start time, so the newest reason is the one the next start tells.
+/// Strictly increasing recovery attempt ids for this process, independent of wall-clock time so a
+/// backward clock step never collides with or mis-orders a later attempt.
+struct AttemptSequence {
+    next: AtomicU64,
+}
+
+impl AttemptSequence {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(1),
+        }
+    }
+
+    fn next(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Keeps new attempts strictly ahead of any marker already seen on disk (for instance if a
+    /// leftover from an earlier start could not be removed).
+    fn advance_past(&self, seen: u64) {
+        if let Some(after) = seen.checked_add(1) {
+            self.next.fetch_max(after, Ordering::SeqCst);
+        }
+    }
+}
+
+static ATTEMPTS: AttemptSequence = AttemptSequence::new();
+
+/// A recovery attempt's unique ordered id: monotonic, never wall-clock time.
 fn attempt_id() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
-        })
+    ATTEMPTS.next()
 }
 
 /// What one attempt leaves for the next start.
@@ -581,15 +605,21 @@ pub(crate) fn report_self_restart(router: &CommandRouter) {
 
 /// Every attempt's leftovers go; the newest attempt's reason is the one told.
 fn take_marker(dir: &Path) -> Option<Reason> {
+    take_marker_with(dir, &ATTEMPTS)
+}
+
+fn take_marker_with(dir: &Path, attempts: &AttemptSequence) -> Option<Reason> {
     let mut newest: Option<Marker> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(MARKER_PREFIX))
-        {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
+        };
+        if !name.starts_with(MARKER_PREFIX) {
+            continue;
+        }
+        if let Some(attempt) = attempt_from_name(&name) {
+            attempts.advance_past(attempt);
         }
         let marker = (path
             .extension()
@@ -598,15 +628,25 @@ fn take_marker(dir: &Path) -> Option<Reason> {
         .flatten()
         .and_then(|body| serde_json::from_slice::<Marker>(&body).ok());
         let _ = std::fs::remove_file(&path);
-        if let Some(marker) = marker.filter(|marker| {
-            newest
+        if let Some(marker) = marker {
+            attempts.advance_past(marker.attempt);
+            if newest
                 .as_ref()
                 .is_none_or(|newest| marker.attempt > newest.attempt)
-        }) {
-            newest = Some(marker);
+            {
+                newest = Some(marker);
+            }
         }
     }
     newest.map(|marker| marker.reason)
+}
+
+fn attempt_from_name(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(MARKER_PREFIX)?;
+    let digits = rest
+        .strip_suffix(".json")
+        .or_else(|| rest.strip_suffix(".json.tmp"))?;
+    digits.parse().ok()
 }
 
 fn notify_owner_detached(
@@ -1156,5 +1196,52 @@ mod tests {
         assert!(body.contains("over 6 min"));
         assert!(!body.contains("closure"));
         assert!(degraded_body(&reason).contains("Restart the kernel"));
+    }
+
+    #[test]
+    fn consecutive_attempt_ids_are_strictly_increasing_and_unique() {
+        let ids: Vec<u64> = (0..100).map(|_| attempt_id()).collect();
+        for pair in ids.windows(2) {
+            assert!(
+                pair[1] > pair[0],
+                "consecutive recovery attempts must get strictly increasing unique ids: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delayed_discard_of_an_earlier_attempt_never_deletes_a_later_attempts_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_id = attempt_id();
+        let second_id = attempt_id();
+        assert!(second_id > first_id, "{first_id} vs {second_id}");
+        let earlier = record(&dir, first_id, 310_000);
+        let later = record(&dir, second_id, 620_000);
+        earlier.write();
+        later.write();
+        // A delayed discard of the earlier attempt must only remove its own marker.
+        earlier.discard();
+        assert!(!marker_path(dir.path(), first_id).exists());
+        assert!(marker_path(dir.path(), second_id).exists());
+        assert_eq!(
+            take_marker(dir.path()).map(|reason| reason.held_ms),
+            Some(620_000)
+        );
+    }
+
+    #[test]
+    fn reading_markers_advances_the_attempt_sequence_past_existing_markers_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempts = AttemptSequence::new();
+        record(&dir, 500, 310_000).write();
+        std::fs::write(staged_path(&marker_path(dir.path(), 505)), b"partial").unwrap();
+        assert_eq!(
+            take_marker_with(dir.path(), &attempts).map(|reason| reason.held_ms),
+            Some(310_000)
+        );
+        assert_eq!(attempts.next(), 506);
+        assert_eq!(attempts.next(), 507);
+        attempts.advance_past(u64::MAX);
+        assert_eq!(attempts.next(), 508);
     }
 }

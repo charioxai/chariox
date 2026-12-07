@@ -198,26 +198,146 @@ the general report-only policy. Other Cloud pages retain their own policies.
 
 ## Page-to-backend call (AV3-AV6 slice 1)
 
-`window.chariox.call(method, input)` is the page's only service surface, installed
-by the bootstrap before any App script as a frozen, non-configurable global. It
-returns a promise for the JSON result, or rejects with an `Error` carrying `code`.
+`window.chariox.call(method, input, options?)` is the page's only service surface,
+installed by the bootstrap before any App script as a frozen, non-configurable global.
+It returns a promise for the JSON result, or rejects with an `Error` carrying `code`.
 The call travels page -> host -> embedding client over two private MessagePorts:
 
 1. After the App frame loads, the host transfers one port to it (`chariox.app-view.port`,
    accepted once, only from the host window). Calls made earlier wait for it.
-2. The page sends `{type:"chariox.app-view.call", id, method, input}` on that port.
-   The host reads it with `readCall` (method 1-256 characters, input JSON of at most
-   1 MiB, at most 16 calls in flight, else an `INVALID_CALL` or `TOO_MANY_CALLS`
-   answer), renumbers it and relays it to the client port from the attach message.
-3. The client's `call(method, input)` runs under the client's own authority and
-   answers `{type:"chariox.app-view.result", id, ok, result | error:{code,message}}`.
+2. The page sends `{type:"chariox.app-view.call", id, method, input, options?}` on that
+   port. `options` is optional and may carry only four validated, bounded keys (camelCase
+   aliases are accepted on the guest API and normalized to canonical snake_case on the
+   wire; duplicate aliases, unknown keys such as `scope_id` or `prepare_save`, ASCII
+   control characters, or out-of-bounds values are rejected with `INVALID_CALL`):
+   - `handoff_replay` (`handoffReplay`): optional boolean.
+   - `operation_id` (`operationId`): optional non-empty string up to 128 characters.
+   - `expected_state_revision` (`expectedStateRevision`): optional string up to 256 characters.
+   - `draft_ref` (`draftRef`): optional object `{ref_id, total_bytes, sha256, entity_id, base_revision}`
+     (`ref_id` 1-128 safe characters matching `[A-Za-z0-9_.:-]`, `total_bytes` integer
+     `0..=2 MiB`, `sha256` 64 lowercase hex characters, `entity_id` 1-256 characters,
+     `base_revision` up to 256 characters).
+   The host reads the frame with `readCall` (method 1-256 characters, input JSON of at
+   most 1 MiB, bounded allow-listed `options` if present, at most 16 calls in flight,
+   else an `INVALID_CALL` or `TOO_MANY_CALLS` answer), renumbers it and relays it to the
+   client port from the attach message.
+3. The client's `call(method, input, options?)` runs under the client's own authority
+   (receiving `options` as the 3rd argument only when present, keeping 2-argument callers
+   compatible) and answers `{type:"chariox.app-view.result", id, ok, result | error:{code,message}}`.
    Only a code and a sentence the client names reach the page; any other failure
    becomes `CALL_FAILED` without detail. Stopping the host answers `VIEW_CLOSED`.
 
-The client holds the connection and the view lease; the page never does. Declared
-methods, input schemas and admission stay the kernel's: Web sends `CallUserAppView`
+The client holds the connection and the view lease; the page never does. The host and
+embedding client treat page-supplied `options` as untrusted hints verified by the kernel
+(never allowing the page to spoof host-owned fields like `scope_id` or `prepare_save`).
+Declared methods, input schemas and admission stay the kernel's: Web sends `CallUserAppView`
 over its existing link and the kernel refuses an unknown method or a wrong input.
-There is still no generation fence, state subscription or `action`/`view` surface.
+
+## Stage 1 Chrome, Deep-Link & Handoff Bridge (`window.chariox`)
+
+Over the same single private `MessagePort` (preserving `sandbox="allow-scripts"`,
+opaque `origin === "null"`, strict AV1 CSP, zero `allow-same-origin`, zero external
+network, and zero App HTML in trusted chrome), `bootstrap.mjs` exposes frozen,
+non-configurable guest APIs validated at both the guest boundary and the trusted host
+(`call-bridge.mjs` / `host.mjs` / `client.mjs`):
+
+- **Declarative window footer (`window.chariox.ui`):**
+  - `setFooter(items)` accepts up to 12 validated declarative items (`status`, `button`,
+    `toggle`, `separator`) with closed icon names, bounded plain text (ASCII control
+    characters stripped), and unique safe action IDs, sending `chariox.ui.setFooter`
+    over the private port (rejecting invalid payloads with `INVALID_FOOTER`).
+  - `onFooterAction(fn)` delivers frozen `{id, pressed?}` events from host
+    `chariox.app-view.footer-action` messages and returns an idempotent unsubscribe function.
+- **Agent Pane layout hints (`window.chariox.ui`):**
+  - `setAgentPane(hint)` / `setAgentPanel(hint)` validates placement/preset (`right`,
+    `left`, `bottom`, `floating`, `inline-prompt`, `hidden`), optional `open`, and
+    CSS pixel size (`120..1200`), sending `chariox.ui.setAgentPane` over the private
+    port (rejecting invalid hints with `INVALID_AGENT_PANE`). Trusted chrome enforces
+    user override precedence outside the iframe.
+- **Deep-link navigation (`window.chariox.onNavigate`):**
+  - `onNavigate(fn)` delivers frozen `{route, params}` payloads from host
+    `chariox.app-view.navigate` messages, buffering initial route(s) emitted before the
+    first listener registers and flushing them in order on attachment.
+- **External file grants (`window.chariox.ui.onExternalFiles`):**
+  - The host pushes validated `chariox.app-view.external-files` messages
+    (`{type, grant_ids, files}`) via `sendExternalFiles` (`1..=64` non-empty `grant_ids`
+    of `<= 128` chars, `0..=64` `{name, bytes}` entries where `name` is a sanitized leaf
+    basename `<= 255` chars that is not `.` or `..` and contains no `/`, `\`, or ASCII
+    control characters, and `bytes` is a non-negative safe integer; invalid payloads fail
+    with `INVALID_HOST_EVENT`).
+  - `onExternalFiles(fn)` delivers frozen `{grantIds, files}` payloads, buffering up to
+    16 events emitted before the first listener attaches and returning an idempotent
+    unsubscribe function.
+- **Pre-quiescence capture, chunked draft handoff & host-paced replay (`window.chariox.view`):**
+  - `beforeUpdate(fn)` registers up to 8 handlers (`TOO_MANY_HANDLERS` beyond 8) run
+    under the bounded deadline (`<= 5000 ms`) when the host sends
+    `chariox.app-view.before-update`, scrubbing Vault-filled fields and reporting
+    `chariox.view.prepareReady`.
+  - Drafts `<= 192 KiB` UTF-8 travel inline; drafts `> 192 KiB` and `<= 2 MiB` (such as
+    ~400 KiB Univer/Excalidraw drafts) are split into `<= 192 KiB` base64 chunks
+    (`chariox.app-view.handoff-draft-chunk`, `<= 144 KiB` raw UTF-8 per chunk) with
+    `{draft_id, total_bytes, sha256, chunk_count}` and reassembled + SHA-256 verified
+    in both directions (`DRAFT_INTEGRITY_ERROR` on tamper, truncation, or missing chunks).
+  - `initialDraft` (read-only getter) and `onHandoff(fn)` / `onHandoffRestore(fn)`
+    expose verified frozen restore payloads from `chariox.app-view.handoff-restore`.
+  - `onHandoffInput(fn)` and `onHandoffAbort(fn)` deliver host-paced queued inputs
+    (`chariox.app-view.handoff-input`) and aborts (`chariox.app-view.handoff-abort`,
+    clearing partial buffers).
+  - `handoffApplied(ack)` and `draftConflict(detail)` send validated acknowledgements
+    (`chariox.view.handoffApplied` / `chariox.view.draftConflict`), automatically
+    chunking updated `draftSnapshot` payloads `> 192 KiB`.
+- **Embedding client handle (`client.mjs`):**
+  - `mountAppView` preserves `{ready, close}` and adds serialized, pre-mount-buffered
+    host push helpers (`send`, `sendFooterAction`, `navigate`, `sendExternalFiles`,
+    `requestBeforeUpdate`, `restoreHandoff`, `sendHandoffInput`, `abortHandoff`) with
+    automatic chunking and cleanup on `close()`.
+
+### Automatic Form Fallback Draft Format (`__chariox_forms__`)
+
+When `chariox.app-view.before-update` runs and no registered `beforeUpdate` handler
+returns a non-null draft (multiple handlers returning drafts fail preparation with
+`MULTIPLE_DRAFTS` / `prepare_failed`), `bootstrap.mjs` captures unsubmitted DOM forms
+as `{ entityId: "__chariox_forms__", baseRevision: generation, draft: { forms } }`
+(serialized as JSON in `restore.draft`), or omits the draft if every form is untouched.
+
+- **Shared per-name positional indexing rule:** Within each `<form>`, iterate
+  `form.elements` in DOM order. Every element with a non-empty string `name` advances
+  its per-name index (`0, 1, 2, ...`), **including skipped controls** (`disabled`,
+  `password`, `file`, `hidden`, `submit`, `button`, `reset`, `image`, `fieldset`,
+  `output`, and Vault-marked controls carrying `__charioxVaultFilled`,
+  `data-chariox-vault-filled`, or `data-vault-handle`). Restorers must group
+  `form.elements` by non-empty `el.name` in DOM order the same way (including skipped
+  controls) and target `byName.get(entry.name)?.[entry.index]` so repeated controls
+  (including empty slots or controls following a disabled/hidden/Vault-marked
+  same-name control) restore to the exact DOM slot. Because `name` is always stored as
+  a JSON string value inside `entries` rather than an object property key, field names
+  such as `constructor`, `prototype`, and `__proto__` round-trip safely without
+  prototype pollution.
+- **Form payload shape:** Each captured form is `{ id: form.id || String(formIndex), entries: [...] }`, emitted whenever at least one captured control has non-empty/checked data or differs from its default (`defaultValue`, `defaultChecked`, `defaultSelected`, or default single-select index).
+- **Entry kinds and restore rules:**
+  - `kind: "value"` — `{ name, index, kind: "value", value }`: text, textarea, and
+    other string-valued controls (preserves empty `""` slots and cleared defaults).
+    Restore with `target.value = entry.value`.
+  - `kind: "checkbox"` / `kind: "radio"` — `{ name, index, kind, value, checked }`:
+    boolean checked state (including unchecked edits clearing `defaultChecked`).
+    Restore with `target.checked = entry.checked`.
+  - `kind: "select-multiple"` — `{ name, index, kind: "select-multiple", values }`:
+    array of selected option values (including `[]` when all defaults are deselected).
+    Restore by setting each option's `selected` from `entry.values` membership; this
+    automatic fallback therefore requires unique option values, and authors with
+    duplicate option values should register a custom `beforeUpdate` draft recording
+    stable option IDs or indices.
+  - `kind: "select-one"` — `{ name, index, kind: "select-one", value, selectedIndex }`:
+    single-select state with both `value` and integer `selectedIndex`. Restorers must
+    handle `kind: "select-one"` explicitly and restore via `selectedIndex` first:
+    - If `entry.selectedIndex === -1`, set `target.selectedIndex = -1` (cleared /
+      no-selection state). Do **not** restore by `value` alone, because assigning
+      `target.value = ""` conflates `selectedIndex: -1` with selecting an empty-valued
+      `<option value="">` at `selectedIndex: 0`.
+    - Otherwise, if `entry.selectedIndex` is a valid option index whose option matches
+      `entry.value`, assign `target.selectedIndex = entry.selectedIndex`; fall back to
+      `target.value = entry.value` only if the option list changed across generations.
+
 AV3 must bind the single App service port to the admitted descriptor's view,
 owner/Room, generation and declared operations; App messages cannot choose them.
 AV4 must accept only that port in real conversation chrome. An App can emit raw

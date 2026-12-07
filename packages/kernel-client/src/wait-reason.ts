@@ -65,6 +65,10 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
       const when = wait.due_at_ms === undefined ? age : `due ${clock(wait.due_at_ms, options)}`
       return label ? `timer '${label}' (${when})` : `timer (${when})`
     }
+    case "declared": {
+      const label = short(withoutNoun(wait.text, ["wait"]))
+      return wait.due_at_ms === undefined ? `${label} (${age})` : `${label} (expected ${clock(wait.due_at_ms, options)})`
+    }
     case "card": return `${wait.text} (${age})`
     case "tool": return `${wait.text} since ${clock(wait.since_ms, options)} (${age})`
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
@@ -73,7 +77,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
 }
 
 /**
- * "waiting: <reason> (<age>)", or "stalled: no provider activity for <age>" when the provider turn is silent.
+ * "Waiting on: <reason> (<age>)", or "stalled: no provider activity for <age>" when the provider turn is silent.
  * `undefined` when the liveness names nothing: an idle agent, or a provider turn that is only running.
  */
 export function waitReasonText(liveness: AgentLiveness | undefined, now: number, options: WaitReasonOptions = {}): string | undefined {
@@ -87,7 +91,7 @@ export function waitReasonText(liveness: AgentLiveness | undefined, now: number,
   if (!wait) return undefined
   // A tool the provider runs is work, not a wait: "running Bash since 09:41 (20m)".
   if (wait.first.kind === "tool" && wait.more === 0) return `running ${sentence(wait.first, now, options)}`
-  return `waiting: ${sentence(wait.first, now, options)}${wait.more > 0 ? `, and ${wait.more} more` : ""}`
+  return `Waiting on: ${sentence(wait.first, now, options)}${wait.more > 0 ? `, and ${wait.more} more` : ""}`
 }
 
 /**

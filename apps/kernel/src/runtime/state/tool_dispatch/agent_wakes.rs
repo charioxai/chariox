@@ -128,10 +128,19 @@ impl KernelRuntimeState {
                             })?,
                     ),
                 };
+                let declared = args["declare"].as_bool().unwrap_or(false);
+                if declared && interval.is_some() {
+                    return Err(ledger::error(
+                        "a declared wait wakes you once: pass delay_ms, not interval_ms",
+                    ));
+                }
                 let mut wake = new_wake(task, "timer", label(args)?, now);
                 wake.state = "scheduled".into();
                 wake.next_due_ms = Some(now + delay);
                 wake.interval_ms = interval;
+                if declared {
+                    wake.detail = serde_json::json!({"declared": true});
+                }
                 self.arm_wake_source(task, &wake)?;
                 let verified = self.await_wake_verification(&wake.id).await;
                 if verified.is_none() {
@@ -176,6 +185,34 @@ impl KernelRuntimeState {
                 self.arm_terminal_wake(task, wake, detail).await?
             }
             "chariox.events.process" => {
+                if let Some(pid) = args.get("pid").filter(|pid| !pid.is_null()) {
+                    if args.get("argv").is_some_and(|argv| !argv.is_null()) {
+                        return Err(ledger::error(
+                            "pass argv to start a command, or pid to hand over one you started, not both",
+                        ));
+                    }
+                    let pid = pid
+                        .as_u64()
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .ok_or_else(|| ledger::error("pid must be a process ID"))?;
+                    let Some(run) = run else {
+                        return Err(ledger::error(
+                            "a PID is handed over from a running turn of the agent that started it",
+                        ));
+                    };
+                    if self
+                        .owned
+                        .agent_store
+                        .get_agent(&task.agent_id)?
+                        .remote_execution()
+                        .is_some()
+                    {
+                        return Err(ledger::error(
+                            "this agent runs on a leased worker; start the command with argv instead",
+                        ));
+                    }
+                    return self.adopt_handed_over_process(task, run, pid, label(args)?);
+                }
                 // Row 470: a second watcher of the same command and label is the first one; its
                 // registration is the one to wait on, and a wait takes it over from its task.
                 if let Some(first) = self.process_already_watched(task, args)? {
@@ -219,8 +256,10 @@ impl KernelRuntimeState {
                         serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"execution":"leased_worker"}),
                     );
                 }
-                if !cfg!(target_os = "linux") {
-                    return Err(ledger::error("watched processes require Linux process-group ownership verification on this release"));
+                if !cfg!(any(target_os = "linux", target_os = "macos")) {
+                    return Err(ledger::error(
+                        "watched processes need Linux or macOS process ownership verification",
+                    ));
                 }
                 let Some(run) = run else {
                     return Err(ledger::error(
@@ -228,8 +267,10 @@ impl KernelRuntimeState {
                     ));
                 };
                 let run = self.watched_process_run(run.id())?;
-                let cwd =
-                    super::super::agent_process_watch::workspace_cwd(&run, args["cwd"].as_str())?;
+                let cwd = super::super::agent_process_watch::watched_process_cwd(
+                    &run,
+                    args["cwd"].as_str(),
+                )?;
                 let argv = super::super::agent_process_watch::command_argv(&args["argv"], false)?;
                 let match_text = match args["match_text"].as_str() {
                     Some(m) if m.is_empty() || m.len() > 200 => {
@@ -480,3 +521,6 @@ mod security_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod sibling_worktree_tests;

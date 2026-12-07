@@ -21,7 +21,7 @@ impl Drop for OwnedChild {
         }
     }
 }
-pub(super) fn run(
+pub(in crate::worker_process) fn run(
     program: &Path,
     args: &[&str],
     input: &[u8],

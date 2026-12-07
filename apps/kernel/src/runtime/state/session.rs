@@ -166,6 +166,12 @@ impl KernelRuntimeOwnedState {
         if self.durable_state_store.require_writer_healthy().is_err() {
             return session;
         }
+        // The stored Room does not keep its agent list current; readers resolve a prompt's agent
+        // from the published Room. An ended Room has already cleared `agent_store`, so keep its
+        // final agent list for slice detachment and agent-lane cleanup.
+        if session.status() != crate::session::SessionStatus::Ended {
+            session.set_agents(self.agent_store.get_session_agents(session.id()));
+        }
         self.project_session_runtime_view(&mut session);
         self.publish_projected_session(&session);
         session

@@ -9,12 +9,15 @@ use super::*;
 pub(super) enum PromptEnding {
     Cancelled,
     InterruptedByRestart(&'static str),
+    /// The turn ends as cancelled while its task, and a workflow node it runs, go on: a wait
+    /// handed off at restart keeps its node live for the wake.
+    HandedOff,
 }
 
 impl PromptEnding {
     pub(super) fn outcome(self) -> crate::provider::TurnOutcome {
         match self {
-            Self::Cancelled => crate::provider::TurnOutcome::cancelled(),
+            Self::Cancelled | Self::HandedOff => crate::provider::TurnOutcome::cancelled(),
             Self::InterruptedByRestart(reason) => {
                 crate::provider::TurnOutcome::interrupted_by_restart(reason)
             }
@@ -22,21 +25,217 @@ impl PromptEnding {
     }
 }
 
+/// What ends a turn, as its removal stores it (`KernelRuntimeOwnedState::end_turn`).
+#[derive(Debug, Default)]
+pub(super) struct TurnEnding {
+    pub(super) provider_run_id: Option<String>,
+    /// The turn ends failed with this outcome; without one it ends cancelled.
+    pub(super) failure: Option<crate::provider::TurnOutcome>,
+    /// What fails the turn's workflow step when neither a person's Stop nor the kernel's
+    /// delivery-failure mark decides its end.
+    pub(super) step_failure: Option<String>,
+    /// The step goes on: a wait handed off at restart keeps its node live for the wake.
+    pub(super) keeps_step: bool,
+    /// The provider thread the failure retires.
+    pub(super) failed_thread: Option<crate::durable_prompt_state::FailedProviderThread>,
+    pub(super) provider_termination: Option<crate::provider::ProviderRunTermination>,
+}
+
+impl TurnEnding {
+    /// How the turn's end ends its workflow step. A person's Stop (a Cancelling turn the kernel
+    /// did not mark) stops it; the kernel's failed-delivery mark fails it with the mark's reason;
+    /// otherwise the ending's `step_failure` fails it.
+    fn workflow_step(
+        &self,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Option<crate::durable_prompt_state::EndedWorkflowStep> {
+        if self.keeps_step
+            || prompt.workflow_run_id().is_none()
+            || prompt.workflow_node_run_id().is_none()
+        {
+            return None;
+        }
+        if prompt.status() == crate::session::PromptStatus::Cancelling
+            && !prompt.cancelling_for_delivery_failure()
+        {
+            return Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped);
+        }
+        prompt
+            .delivery_failure_reason()
+            .map(str::to_string)
+            .or_else(|| self.step_failure.clone())
+            .map(|reason| crate::durable_prompt_state::EndedWorkflowStep::Failed { reason })
+    }
+}
+
 impl KernelRuntimeOwnedState {
+    /// Ends the exact turn of a failed delivery whose settlement could not be written, as that
+    /// settlement would have, by the stored mark: a person's Stop ends it as cancelled and stops
+    /// its step; otherwise it ends with the delivery's `failure` and its step fails with `reason`.
+    pub(super) fn end_failed_delivery_turn_only(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        failure: Option<crate::provider::TurnOutcome>,
+        reason: &str,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let stopped_by_person = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|prompt| {
+                prompt.status() == crate::session::PromptStatus::Cancelling
+                    && !prompt.cancelling_for_delivery_failure()
+            });
+        self.end_turn(
+            session_id,
+            agent_id,
+            None,
+            crate::runtime::prompt_state::TurnTake::Any,
+            TurnEnding {
+                failure: failure.filter(|_| !stopped_by_person),
+                step_failure: Some(reason.to_string()),
+                ..TurnEnding::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn cancel_active_prompt_only(
         &self,
         session_id: &str,
         agent_id: &str,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
-        self.cancel_active_prompt_only_for_provider_run(session_id, agent_id, None)
+        self.end_active_prompt_only_for_provider_run(session_id, agent_id, None, None)
     }
 
-    pub(super) fn cancel_active_prompt_only_for_provider_run(
+    /// Ends the active turn whatever its status: failed with `failure`, else cancelled.
+    #[cfg(test)]
+    pub(super) fn end_active_prompt_only_for_provider_run(
         &self,
         session_id: &str,
         agent_id: &str,
         provider_run_id: Option<&str>,
+        failure: Option<crate::provider::TurnOutcome>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.end_turn(
+            session_id,
+            agent_id,
+            None,
+            crate::runtime::prompt_state::TurnTake::Any,
+            TurnEnding {
+                provider_run_id: provider_run_id.map(str::to_string),
+                failure,
+                ..TurnEnding::default()
+            },
+        )
+    }
+
+    /// The one transition that ends a turn. Its removal's append is the single commit point and
+    /// carries everything the rest needs: the turn, its outcome, its workflow step's end, the
+    /// thread it retires and its provider's ending. Until that append commits nothing else sees
+    /// the record, only the fenced slot; a rejected append puts the turn back and announces
+    /// nothing. After it commits, `publish_ended_turn` finishes the rest from the record; a
+    /// failure there, or a restart, leaves the same record to the settlement's retry.
+    pub(super) fn end_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        take: crate::runtime::prompt_state::TurnTake,
+        ending: TurnEnding,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        let removing = self.begin_managed_activity_mutation();
+        let (committed, finished, ended_turn) =
+            self.remove_turn(session_id, agent_id, prompt_id, take, ending)?;
+        removing.record();
+        // The step's end comes first after the commit, so nothing the turn's end does later
+        // holds its workflow up; `publish_ended_turn` repeats it as a no-op.
+        let finished_turn = self
+            .end_ended_workflow_step(session_id, agent_id, &ended_turn)
+            .and_then(|()| {
+                self.finish_prompt_owner_agent_state_commit(
+                    &committed,
+                    agent_id,
+                    finished,
+                    self.begin_managed_activity_mutation(),
+                    true,
+                )
+            })
+            .and_then(|()| self.publish_ended_turn(session_id, agent_id, ended_turn.prompt.id()));
+        if let Err(error) = finished_turn {
+            // The turn is held with its record: the settlement's retry finishes it.
+            self.retry_held_turn_settlement(
+                session_id,
+                agent_id,
+                ended_turn.prompt.id(),
+                ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                0,
+            );
+            return Err(error);
+        }
+        Ok(ended_turn.prompt)
+    }
+
+    /// Ends the workflow step the ended turn's record names, as the record says, then the step's
+    /// blocked task. Done again it changes nothing: a step already stopped or failed only has its
+    /// claim released, and an ended task is no longer blocked.
+    fn end_ended_workflow_step(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        ended_turn: &crate::durable_prompt_state::EndedTurnSettlement,
+    ) -> Result<(), DaemonError> {
+        if ended_turn.workflow_step.is_none() {
+            return Ok(());
+        }
+        // Only an ended run leaves the Room (for the archive): its step's end is already written.
+        let run_archived = ended_turn
+            .prompt
+            .workflow_run_id()
+            .is_some_and(|workflow_run_id| {
+                self.session_store
+                    .read()
+                    .resolve_workflow_run_ref(session_id, workflow_run_id)
+                    .is_err()
+            });
+        if !run_archived {
+            match &ended_turn.workflow_step {
+                Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped) => {
+                    self.workflow_cancel_prompt(session_id, &ended_turn.prompt)?
+                }
+                Some(crate::durable_prompt_state::EndedWorkflowStep::Failed { reason }) => {
+                    self.workflow_fail_provider_prompt_without_queue_advance(
+                        session_id,
+                        &ended_turn.prompt,
+                        ended_turn.provider_run_id.as_deref(),
+                        reason,
+                    )?;
+                }
+                None => {}
+            }
+        }
+        // Once the turn is off the Room no blocked-task sweep finds its step, so the task ends here.
+        self.end_blocked_task_of_ended_step(session_id, agent_id, ended_turn.prompt.id())
+    }
+
+    /// `end_turn`'s commit: the turn's removal and its record in one append, then the Room.
+    /// Returns the Room, whether the agent's prompt work finished, and the held record.
+    fn remove_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        take: crate::runtime::prompt_state::TurnTake,
+        ending: TurnEnding,
+    ) -> Result<
+        (
+            crate::session::RuntimeSession,
+            bool,
+            crate::durable_prompt_state::EndedTurnSettlement,
+        ),
+        DaemonError,
+    > {
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {
@@ -45,27 +244,243 @@ impl KernelRuntimeOwnedState {
             });
         }
         let session = self.session_store.get_session(session_id)?;
-        let cancelled = self
-            .prompt_state_owner
-            .cancel_active_prompt_only(&session, agent_id)
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
-        let provider_run_id = provider_run_id.map(str::to_string).or_else(|| {
+        let provider_run_id = ending.provider_run_id.clone().or_else(|| {
             self.provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         });
-        self.record_cancelled_prompt_settlement(
+        let removal = self
+            .prompt_state_owner
+            .begin_turn_removal(&session, agent_id, prompt_id, take, |taken| {
+                let mut prompt = taken.clone();
+                prompt.set_status(crate::session::PromptStatus::Cancelled);
+                crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt,
+                    provider_run_id,
+                    workflow_step: ending.workflow_step(taken),
+                    failure: ending.failure,
+                    failed_thread: ending.failed_thread,
+                    provider_termination: ending.provider_termination,
+                }
+            })
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            })?;
+        // The Room changes only after the append commits, so a rejected append leaves nothing to
+        // undo there.
+        self.session_store
+            .note_session_activity(session_id, crate::session::unix_epoch_ms())?;
+        let stored = self.session_store.get_session(session_id)?;
+        crate::durable_prompt_state::append_prompt_state_payload(
+            &self.durable_state_store,
+            removal.payload(&stored),
+        )?;
+        let (active_prompt, queued_prompts) = removal.parts();
+        let finished = active_prompt.is_none() && queued_prompts.is_empty();
+        // On the Room before the removal lets checkpoints in, so none reads the held turn with
+        // the turn still on the Room.
+        let mirrored = self.session_store.mirror_agent_prompt_state(
             session_id,
             agent_id,
-            &cancelled,
-            provider_run_id.as_deref(),
+            active_prompt,
+            queued_prompts,
         );
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
-        Ok(cancelled)
+        let ended_turn = removal.commit();
+        match mirrored {
+            Ok(room) => Ok((room, finished, ended_turn)),
+            Err(error) => {
+                // The removal is durable: the settlement's retry mirrors the Room again and
+                // finishes the turn from its record.
+                self.retry_held_turn_settlement(
+                    session_id,
+                    agent_id,
+                    ended_turn.prompt.id(),
+                    ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                    0,
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Finishes a turn whose removal is durable and whose settlement is not published yet (a
+    /// failure after the removal's commit, or a restart): what that removal still had to do,
+    /// then its outcome and completion, once. `None` when no such turn of `prompt_id` is held.
+    pub(super) fn settle_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<crate::durable_prompt_state::EndedTurnSettlement>, DaemonError> {
+        if self
+            .prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .is_none_or(|ended_turn| ended_turn.prompt.id() != prompt_id)
+        {
+            return Ok(None);
+        }
+        let activity_mutation = self.begin_managed_activity_mutation();
+        // The Room takes the owner's state again, in case its mirror failed after the commit.
+        let session = {
+            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+            let session = self.session_store.get_session(session_id)?;
+            let (active_prompt, queued_prompts) =
+                self.prompt_state_owner.state_parts(&session, agent_id);
+            self.session_store.mirror_agent_prompt_state(
+                session_id,
+                agent_id,
+                active_prompt,
+                queued_prompts,
+            )?
+        };
+        let finished = session.active_prompt_for_agent(agent_id).is_none()
+            && session
+                .queued_prompts_for_agent(agent_id)
+                .is_none_or(|queued| queued.is_empty());
+        self.finish_prompt_owner_agent_state_commit(
+            &session,
+            agent_id,
+            finished,
+            activity_mutation,
+            true,
+        )?;
+        let settled = self.publish_ended_turn(session_id, agent_id, prompt_id)?;
+        if settled.is_some() {
+            self.store_settled_prompt_state(session_id, agent_id, prompt_id);
+        }
+        Ok(settled)
+    }
+
+    /// A stored state written before the last exit carries the settlement of the turn it ended:
+    /// one whose outcome history already holds is let go; any other goes to the settlement's retry
+    /// (the reaper), which ends it as it would have, however long storage takes to recover. The
+    /// agent's queue waits for it (`PromptStateOwner::holds_ended_turn`).
+    pub(super) fn settle_ended_turns_after_restart(&self) {
+        for (session_id, agent_id, ended_turn) in self.prompt_state_owner.held_ended_turns() {
+            let prompt_id = ended_turn.prompt.id().to_string();
+            if matches!(
+                self.operational_history_store.load_prompt_settlement_event(
+                    &session_id,
+                    &agent_id,
+                    &prompt_id,
+                ),
+                Ok(Some(_))
+            ) {
+                if self
+                    .prompt_state_owner
+                    .release_ended_turn(&session_id, &agent_id, &prompt_id)
+                    .is_some()
+                {
+                    self.store_settled_prompt_state(&session_id, &agent_id, &prompt_id);
+                }
+                continue;
+            }
+            self.retry_held_turn_settlement(
+                &session_id,
+                &agent_id,
+                &prompt_id,
+                ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                0,
+            );
+        }
+    }
+
+    /// Finishes the held ended turn from its record, each part once: its workflow step's end,
+    /// the retirement of the thread it failed on, then its outcome and completion (unless history
+    /// already holds them), then lets it go. Each part is idempotent, so a retry after any
+    /// failure, or after a restart, repeats nothing already done.
+    pub(super) fn publish_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<crate::durable_prompt_state::EndedTurnSettlement>, DaemonError> {
+        let Some(ended_turn) = self
+            .prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .filter(|ended_turn| ended_turn.prompt.id() == prompt_id)
+        else {
+            return Ok(None);
+        };
+        self.end_ended_workflow_step(session_id, agent_id, &ended_turn)?;
+        if let Some(thread) = ended_turn.failed_thread.as_ref() {
+            // Retired before the turn's end is announced, so no later turn resumes it.
+            self.clear_provider_resume_state_for_identity(
+                session_id,
+                agent_id,
+                &thread.provider,
+                &thread.provider_session_id,
+                ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                "failed_provider_resume_state_cleared",
+            )?;
+        }
+        if self
+            .operational_history_store
+            .load_prompt_settlement_event(session_id, agent_id, prompt_id)?
+            .is_none()
+        {
+            let written = match ended_turn.failure.clone() {
+                Some(failure) => self.record_prompt_settlement(
+                    session_id,
+                    agent_id,
+                    &ended_turn.prompt,
+                    ended_turn.provider_run_id.as_deref(),
+                    failure.settlement_status(),
+                    Some(failure),
+                    ended_turn.provider_termination.clone(),
+                ),
+                None => self.record_cancelled_prompt_settlement(
+                    session_id,
+                    agent_id,
+                    &ended_turn.prompt,
+                    ended_turn.provider_run_id.as_deref(),
+                ),
+            }?;
+            if written == crate::history::PromptSettlementWrite::Skipped {
+                // With history capture off no turn's outcome survives a restart. The durable
+                // removal alone keeps the turn from running again, so it is let go all the same.
+                crate::logging::debug_with_fields(
+                    "daemon.history",
+                    "history capture is off; an ended turn's outcome is not stored",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                    }),
+                );
+            }
+        }
+        // Only one caller gets it, so its queue is promoted once.
+        let Some(ended_turn) = self
+            .prompt_state_owner
+            .release_ended_turn(session_id, agent_id, prompt_id)
+        else {
+            return Ok(None);
+        };
+        let _ = self.session_snapshot(session_id);
+        Ok(Some(ended_turn))
+    }
+
+    /// The record that ends a settled turn for replay: the agent's state stored without it.
+    /// Should this write fail, the next state written ends it, or the next start, which finds its
+    /// outcome in history.
+    fn store_settled_prompt_state(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+        if let Err(error) = self
+            .session_store
+            .get_session(session_id)
+            .and_then(|session| self.persist_prompt_session_state(&session, agent_id))
+        {
+            crate::logging::warn_with_fields(
+                "durable_state.recovery",
+                "could not store a settled turn's prompt state",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
 
     pub(super) fn finalize_local_prompt_cancellation_with_queued_advance(
@@ -141,31 +556,39 @@ impl KernelRuntimeOwnedState {
         // interrupted invocation's claim and activity have also settled.
         let activity_mutation = self.begin_managed_activity_mutation();
         let session = self.session_store.get_session(session_id)?;
-        let prompt = self
-            .prompt_state_owner
-            .finalize_active_prompt_cancellation_if_matches(
-                &session,
-                agent_id,
-                Some(expected_prompt_id),
-            )
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
         let cancellation_provider_run_id = provider_run_id.map(str::to_string).or_else(|| {
             self.provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         });
-        self.record_prompt_ending_settlement(
+        let failure = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .filter(|prompt| prompt.id() == expected_prompt_id)
+            .and_then(|prompt| self.prompt_ending_failure(session_id, agent_id, &prompt, ending));
+        let (_, _, ended_turn) = self.remove_turn(
             session_id,
             agent_id,
-            &prompt,
-            cancellation_provider_run_id.as_deref(),
-            ending,
-        );
+            Some(expected_prompt_id),
+            crate::runtime::prompt_state::TurnTake::Cancelling,
+            TurnEnding {
+                provider_run_id: cancellation_provider_run_id.clone(),
+                failure,
+                keeps_step: matches!(ending, PromptEnding::HandedOff),
+                ..TurnEnding::default()
+            },
+        )?;
+        let ended_step = ended_turn.workflow_step.is_some();
+        let prompt = ended_turn.prompt;
         if matches!(ending, PromptEnding::InterruptedByRestart(_)) {
-            self.agent_store
-                .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+            // After the removal's commit the turn's end goes on; the agent's shown state is not
+            // part of it.
+            if let Err(error) = self
+                .agent_store
+                .set_agent_state(agent_id, crate::agent::AgentState::Error)
+            {
+                tracing::warn!(%error, "an agent whose turn the restart ended is not shown as failed");
+            }
         }
         if let Some(substitute_run) = cancellation_provider_run_id
             .as_deref()
@@ -180,25 +603,6 @@ impl KernelRuntimeOwnedState {
             // The configured profile never saw this turn; its next turn gets it.
             self.prepare_turn_substitute_return_handoff(&substitute_run);
         }
-        let released_workflow_claim =
-            match (prompt.workflow_run_id(), prompt.workflow_node_run_id()) {
-                (Some(workflow_run_id), Some(workflow_node_run_id)) => self
-                    .release_workflow_node_workspace_claim(
-                        session_id,
-                        workflow_run_id,
-                        workflow_node_run_id,
-                    ),
-                _ => false,
-            };
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        let mirrored = self.session_store.mirror_agent_prompt_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
-        self.persist_prompt_session_state(&mirrored, agent_id)?;
         let released_provider_claim =
             if let Some(provider_run_id) = cancellation_provider_run_id.as_deref() {
                 self.clear_prompt_activity_at_with_activity_mutation(
@@ -209,6 +613,29 @@ impl KernelRuntimeOwnedState {
             } else {
                 activity_mutation.record();
                 false
+            };
+        // Published once the activity is settled (its step's end takes the activity lock); the
+        // held turn keeps the queue waiting until then.
+        if let Err(error) = self.publish_ended_turn(session_id, agent_id, prompt.id()) {
+            self.retry_held_turn_settlement(
+                session_id,
+                agent_id,
+                prompt.id(),
+                cancellation_provider_run_id.as_deref().unwrap_or_default(),
+                0,
+            );
+            return Err(error);
+        }
+        // Released once the step's end is written: by that end, or here for a step that goes on.
+        let released_workflow_claim = ended_step
+            || match (prompt.workflow_run_id(), prompt.workflow_node_run_id()) {
+                (Some(workflow_run_id), Some(workflow_node_run_id)) => self
+                    .release_workflow_node_workspace_claim(
+                        session_id,
+                        workflow_run_id,
+                        workflow_node_run_id,
+                    ),
+                _ => false,
             };
         let released_claim = released_provider_claim || released_workflow_claim;
         self.withdraw_stale_agent_interactions();
@@ -320,13 +747,9 @@ impl KernelRuntimeOwnedState {
                                 Some(next_prompt.id()),
                             )?;
                         if let Some(started_next) = started_next.as_ref() {
-                            let (active_prompt, queued_prompts) =
-                                self.prompt_state_owner.state_parts(&session, agent_id);
                             self.mirror_prompt_owner_agent_state_with_activity_mutation(
                                 session_id,
                                 agent_id,
-                                active_prompt,
-                                queued_prompts,
                                 activity_mutation,
                             )?;
                             let source_attachment_id = self.promoted_prompt_source_attachment_id(
@@ -376,10 +799,7 @@ impl KernelRuntimeOwnedState {
         if let Some(started_next) = started_next.as_ref() {
             self.workflow_mark_prompt_started(session_id, started_next)?;
         }
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&self.session_store.get_session(session_id)?, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         if started_next.is_none() {
             self.sync_focused_provider_run_if_idle(session_id)?;
         }
@@ -441,14 +861,14 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
-    ) {
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         self.record_prompt_ending_settlement(
             session_id,
             agent_id,
             prompt,
             provider_run_id,
             PromptEnding::Cancelled,
-        );
+        )
     }
 
     fn record_prompt_ending_settlement(
@@ -458,25 +878,53 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         ending: PromptEnding,
-    ) {
-        let (status, failure) = match ending {
-            PromptEnding::Cancelled => (
-                crate::git_observer::CompletedTurnSettlementStatus::Cancelled,
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
+        match self.prompt_ending_failure(session_id, agent_id, prompt, ending) {
+            Some(failure) => self.record_failed_prompt_settlement(
+                session_id,
+                agent_id,
+                prompt,
+                provider_run_id,
+                failure,
                 None,
             ),
-            PromptEnding::InterruptedByRestart(_) => (
-                crate::git_observer::CompletedTurnSettlementStatus::Failed,
-                Some(ending.outcome()),
+            None => self.record_prompt_settlement(
+                session_id,
+                agent_id,
+                prompt,
+                provider_run_id,
+                crate::git_observer::CompletedTurnSettlementStatus::Cancelled,
+                None,
+                None,
             ),
-        };
-        self.record_prompt_settlement(
-            session_id,
-            agent_id,
-            prompt,
-            provider_run_id,
-            status,
-            failure,
-        );
+        }
+    }
+
+    /// The failure a kernel-made ending settles its turn with: the kernel's failed-delivery mark
+    /// ends the turn with that failure, as it failed the step, whichever path (a later Stop,
+    /// restart recovery) finalizes it; a restart that could not resume it ends it interrupted.
+    fn prompt_ending_failure(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        ending: PromptEnding,
+    ) -> Option<crate::provider::TurnOutcome> {
+        if let Some(reason) = prompt
+            .delivery_failure_reason()
+            .filter(|_| !matches!(ending, PromptEnding::HandedOff))
+        {
+            let provider = self
+                .agent_store
+                .get_agent(agent_id)
+                .map(|agent| agent.provider().to_string())
+                .unwrap_or_default();
+            return Some(crate::provider::TurnOutcome::classify(
+                crate::provider::adapter_key_for_provider(&provider),
+                &self.scrub_room_provider_diagnostic(session_id, reason.to_string()),
+            ));
+        }
+        matches!(ending, PromptEnding::InterruptedByRestart(_)).then(|| ending.outcome())
     }
 
     /// A prompt the kernel could not deliver ends as a failed turn that says why,
@@ -488,7 +936,8 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         failure: crate::provider::TurnOutcome,
-    ) {
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         self.record_prompt_settlement(
             session_id,
             agent_id,
@@ -496,9 +945,11 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             crate::git_observer::CompletedTurnSettlementStatus::Failed,
             Some(failure),
-        );
+            provider_termination,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_prompt_settlement(
         &self,
         session_id: &str,
@@ -507,7 +958,8 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         status: crate::git_observer::CompletedTurnSettlementStatus,
         failure: Option<crate::provider::TurnOutcome>,
-    ) {
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         if let Some(run) = provider_run_id.and_then(|id| self.provider_store.get_run(id).ok()) {
             crate::app::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
         }
@@ -535,7 +987,8 @@ impl KernelRuntimeOwnedState {
             .archive
             .mode
             == crate::config::HistoryArchiveMode::External;
-        self.operational_history_store.record_prompt_settlement(
+        // Acknowledged: a held turn is let go only once history stored its outcome.
+        let appended = self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -545,6 +998,20 @@ impl KernelRuntimeOwnedState {
             status.as_str(),
             failure.as_ref(),
         );
+        if let Err(error) = &appended {
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to persist prompt settlement history event",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt.id(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        // The turn's own settlement is what a worker's projection sends home; it does not wait
+        // for the history row, so a cancellation whose row failed still reaches its home.
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -554,9 +1021,10 @@ impl KernelRuntimeOwnedState {
                 settled_at_ms,
                 Some(prompt.created_at_ms()),
                 status,
-                None,
+                provider_termination,
                 failure,
             );
+        appended
     }
 
     #[cfg(test)]
@@ -656,15 +1124,7 @@ impl KernelRuntimeOwnedState {
             attachment_id,
             true,
         );
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&session, target_agent_id);
-        self.mirror_prompt_owner_agent_state(
-            session_id,
-            target_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
         self.record_notice(
@@ -717,6 +1177,9 @@ impl KernelRuntimeState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.into(),
             })?;
+        // The Stop is written before its task is cancelled: a restart in between finds the turn
+        // Cancelling by its person and finishes the stop, not a settled task to hand off.
+        owned.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         use crate::durable_state::agent_lifecycle::Outcome;
         let mut provider_run_id = prompt
             .durable_delivery_provider_run_id()
@@ -749,7 +1212,6 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        let _ = owned.workflow_cancel_prompt(session_id, &prompt);
         let cancellation = owned.finalize_local_prompt_cancellation_deferring_queue_head(
             session_id,
             target_agent_id,

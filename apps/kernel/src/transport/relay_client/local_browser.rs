@@ -21,7 +21,8 @@ use super::*;
 
 mod admission;
 mod leases;
-mod rtc;
+pub(super) mod port_mapping;
+pub(super) mod rtc;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -93,9 +94,32 @@ pub(crate) struct LocalBrowserDirect {
         )>,
     >,
     rtc: rtc::RtcEndpoint,
+    ice_servers: std::sync::Mutex<Vec<chariox_relay::protocol::RelayIceServer>>,
 }
 
 impl LocalBrowserDirect {
+    pub(super) fn set_ice_servers(&self, servers: Vec<chariox_relay::protocol::RelayIceServer>) {
+        if let Ok(mut guard) = self.ice_servers.lock() {
+            *guard = servers;
+        }
+    }
+
+    pub(super) fn ice_servers(&self) -> Vec<chariox_relay::protocol::RelayIceServer> {
+        self.ice_servers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+    pub(super) fn warm_direct_endpoint(self: &Arc<Self>, relay_url: String) {
+        let direct = Arc::clone(self);
+        tokio::spawn(async move {
+            direct
+                .rtc
+                .warm_reflexive(Arc::downgrade(&direct), relay_url)
+                .await;
+        });
+    }
+
     pub(super) async fn wait_stopped(&self) {
         self.rtc.wait_stopped().await;
     }
@@ -153,6 +177,7 @@ impl LocalBrowserDirect {
             #[cfg(test)]
             frame_pause: tokio::sync::Mutex::new(None),
             rtc,
+            ice_servers: std::sync::Mutex::new(Vec::new()),
         });
         // A logout, re-pairing or key change cuts the queue before its own call returns; the poll below only backstops.
         let weak = Arc::downgrade(&direct);
@@ -183,6 +208,32 @@ impl LocalBrowserDirect {
     ) -> Result<serde_json::Value, RelayError> {
         self.issue_client_grant(identity, LocalDirectClient::Terminal)
             .await
+    }
+
+    /// Direct WebRTC grant for CLI and native provider TUIs: shares the exact
+    /// same `RtcEndpoint`, key-proof handshake, liveness, and relay lease renewal
+    /// path as browser direct sessions.
+    pub(super) async fn issue_terminal_rtc_grant(
+        self: &Arc<Self>,
+        identity: &RelayCallerIdentity,
+        offer: &str,
+    ) -> Result<serde_json::Value, RelayError> {
+        self.watch_authority_once();
+        let (grant, authority) = self.mint_grant(identity, LocalDirectClient::Terminal)?;
+        let (answer, epoch) = self
+            .rtc
+            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .await
+            .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
+        Ok(serde_json::json!({"LocalTerminalConnectIssued": {
+            "answer": answer,
+            "grant": grant.lease_id,
+            "kernel_id": self.router.relay_daemon_id(),
+            "endpoint_epoch": epoch,
+            "paired_origin": authority.origin,
+            "expires_at_ms": grant.expires_at_ms,
+            "expires_in_ms": grant.expires_at_ms.saturating_sub(crate::session::unix_epoch_ms()),
+        }}))
     }
 
     async fn issue_client_grant(

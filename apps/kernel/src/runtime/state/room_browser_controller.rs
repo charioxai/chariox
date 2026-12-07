@@ -218,10 +218,7 @@ impl KernelRuntimeState {
                 | Command::Navigate { .. }
                 | Command::ComputerInput { .. }
                 | Command::CancelDownload { .. }
-                | Command::ImportCookies { .. } | Command::AppView {
-                request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Open { .. }
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Reload { .. }
-            }
+                | Command::ImportCookies { .. }
         );
         let protection = &self.owned.room_secret_observations;
         let secret_guard = if super::room_secret_observation::command_secret(&command).is_some() {
@@ -346,17 +343,6 @@ impl KernelRuntimeState {
             Command::PopupRegion { .. } | Command::ReleasePopupRegion { .. } => {
                 Some("Browser observations")
             }
-            Command::AppView {
-                request:
-                    crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Open {
-                        projection:
-                            crate::runtime::browser_controller_app_view::AppViewProjection::Agent {
-                                ..
-                            },
-                        ..
-                    },
-            } => Some("App view agent actions"),
             _ => None,
         };
         if let Some(feature) = feature {
@@ -410,9 +396,6 @@ impl KernelRuntimeState {
                     crate::transport::room_browser_controller::RoomComputerInputAction::KeyboardHold { duration_ms, .. }
                     | crate::transport::room_browser_controller::RoomComputerInputAction::PointerHold { duration_ms, .. }, ..
                 } => Duration::from_millis(u64::from(*duration_ms) + 15_000),
-                Command::AppView { request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { deadline_ms, .. } } => {
-                    Duration::from_secs(15).saturating_add(Duration::from_millis(*deadline_ms))
-                }
                 _ => Duration::from_secs(15),
             };
             self.send_room_slice_peer_request(&config, target, request(command), timeout)
@@ -1065,9 +1048,6 @@ async fn execute_local(
                 setting,
             },
         ),
-        Command::AppView { request } => processes
-            .app_view(&session_id, &request)
-            .map(|result| Response::AppView { result }),
         Command::PollEvents {
             browser_generation,
             cursor,

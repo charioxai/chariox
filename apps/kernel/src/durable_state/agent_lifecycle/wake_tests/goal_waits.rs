@@ -193,3 +193,112 @@ fn a12_refused_checkin_preserves_the_wait_after_continuation() {
         assert_eq!(f.task().state, ExecutionState::Waiting);
     }
 }
+
+/// Review of #1889 (round 9): a goal waits on its timer and its recurring check-in schedule; a
+/// fire of the schedule is admitted (alone, or leading a message) and the person cancels the
+/// schedule before the send. The send boundary withdraws or cuts the fire and the goal waits
+/// again with the check-in it had: admission did not take it.
+#[test]
+fn a_goal_the_send_boundary_gives_back_its_wait_keeps_its_check_in() {
+    for with_message in [false, true] {
+        let f = Fixture::new();
+        let due = 55 * 60_000 + 10;
+        start(&f, due);
+        let beat = f.create("beat", "timer", Some(120_000), Some(120_000));
+        let sources = vec![
+            "completion-timer".to_string(),
+            "completion-beat".to_string(),
+        ];
+        f.apply(Operation::Yield {
+            task: "p".into(),
+            prompt: "p".into(),
+            registrations: sources.clone(),
+            cursor: 0,
+            deadline: Some(due),
+            reason: "Requested timer and check-in schedule remain armed".into(),
+            now: 20,
+        });
+        settle(&f, "p", 30, true);
+        let check = f.task().pending_prompt_id.unwrap();
+        begin(&f, &check, 31);
+        f.apply(Operation::EvaluateGoal {
+            task: "p".into(),
+            prompt: check,
+            result:
+                serde_json::json!({"status":"continue","reason":"Requested timer remains armed"})
+                    .to_string(),
+            now: 32,
+        });
+        let check_in = f.task().goal.as_ref().unwrap().next_check_in_ms.unwrap();
+        assert!(check_in > 120_000 && check_in < due);
+        f.apply(Operation::FireWakes { now: 120_000 });
+        let fire = f
+            .inbox()
+            .into_iter()
+            .find(|e| e.source_id == beat.id)
+            .unwrap();
+        let through = if with_message {
+            let Outcome::Event(message) = f.apply(Operation::Occur(occurrence(
+                "room",
+                "agent",
+                "peer",
+                "short-message",
+                "message",
+                serde_json::json!({"message": "please also check the build"}),
+            ))) else {
+                panic!("the message was not recorded")
+            };
+            message.sequence
+        } else {
+            0
+        };
+        let prompt = "fire-batch";
+        f.apply(Operation::Attempt {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: fire.sequence,
+            prompt: prompt.into(),
+            target: None,
+            work: None,
+            run: Some("run".into()),
+            now: 120_001,
+            through,
+        });
+        assert_eq!(
+            f.task().state,
+            ExecutionState::Working,
+            "the fire woke the goal"
+        );
+        f.apply(Operation::CancelOwnerWake {
+            id: beat.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        begin(&f, prompt, 120_002);
+        f.store
+            .agent_lifecycle(Operation::BindSubmission {
+                room: "room".into(),
+                agent: "agent".into(),
+                sequence: fire.sequence,
+                prompt: prompt.into(),
+                target: None,
+                run: "run".into(),
+                submit_epoch: 1,
+                before_send: true,
+                now: 120_003,
+            })
+            .unwrap();
+        let task = f
+            .store
+            .agent_tasks(Some("room"), Some("agent"))
+            .unwrap()
+            .into_iter()
+            .find(|t| t.task_id == "p")
+            .unwrap();
+        assert_eq!(
+            (&task.state, task.goal.as_ref().unwrap().next_check_in_ms),
+            (&ExecutionState::Waiting, Some(check_in)),
+            "with_message={with_message}: the goal waits again with its check-in: {task:?}"
+        );
+    }
+}

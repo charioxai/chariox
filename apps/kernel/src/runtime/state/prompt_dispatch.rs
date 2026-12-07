@@ -743,6 +743,11 @@ impl KernelRuntimeState {
                 prepared.prompt.target_agent_id(),
             )
             .await?;
+            self.resolve_prompt_agent_selection(
+                &prepared.session_id,
+                prepared.prompt.target_agent_id(),
+            )
+            .await?;
             authorize()?;
             // A submit that may queue never waits for a person: when the Vault is locked the
             // prompt waits in the queue on the Room's unlock card.
@@ -772,6 +777,14 @@ impl KernelRuntimeState {
                     prepared.prompt.target_agent_id(),
                 )
                 .await?;
+                if !prepared.force_queue {
+                    self.retire_stale_local_run_for_next_turn(
+                        &prepared.session_id,
+                        prepared.prompt.target_agent_id(),
+                        true,
+                    )
+                    .await?;
+                }
                 let refreshed = self
                     .with_external_command_authority(authority)
                     .refresh_project_prompt_provider(
@@ -824,18 +837,42 @@ impl KernelRuntimeState {
                 let session_id = prepared.session_id.clone();
                 let target_agent_id = prepared.prompt.target_agent_id().to_string();
                 let attachment_id = prepared.prompt.source_attachment_id().to_string();
-                let has_active = owned
+                let mut has_active = owned
                     .prompt_state_owner
                     .active_prompt_for_agent(
                         &owned.session_store.get_session(&session_id)?,
                         &target_agent_id,
                     )
                     .is_some();
+                if !has_active
+                    && !prepared.force_queue
+                    && owned
+                        .local_run_settings_stale_for_next_turn(&session_id, &target_agent_id)?
+                {
+                    self.retire_stale_local_run_for_next_turn(&session_id, &target_agent_id, false)
+                        .await?;
+                    has_active = owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(
+                            &owned.session_store.get_session(&session_id)?,
+                            &target_agent_id,
+                        )
+                        .is_some();
+                }
                 let has_run = owned
                     .provider_store
                     .get_run_for_agent(&session_id, &target_agent_id)
                     .is_some();
-                if !has_active && !has_run {
+                if has_active || has_run {
+                    authorize()?;
+                    if let Some(mut submission) = owned
+                        .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
+                    {
+                        self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)
+                            .await?;
+                        return Ok(submission);
+                    }
+                } else {
                     let is_remote_agent = owned
                         .agent_store
                         .get_agent(&target_agent_id)?

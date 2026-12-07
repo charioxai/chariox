@@ -3,7 +3,6 @@ import { createHash, createPrivateKey, createPublicKey, verify } from "node:cryp
 import test from "node:test";
 
 import { BrowserCdpClient } from "./browser-controller-cdp.mjs";
-import { AppTabs } from "./browser-controller-apps.mjs";
 import { createWebBotAuthSigner, signWebBotAuthRequest } from "./browser-controller-web-bot-auth.mjs";
 
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -189,55 +188,6 @@ test("opt-out retires signing without disabling Fetch or waiting on a pending co
   const unsigned = sent.find((entry) => entry.method === "Fetch.continueRequest" && entry.params.requestId === "after-optout");
   assert.equal(unsigned.params.headers, undefined, "the attached Fetch handler continues later requests unsigned");
   await browser.webBotAuth.clearAll();
-});
-
-test("an App tab keeps its exclusive Fetch handler when WBA is configured", async () => {
-  const sent = [];
-  const listeners = new Set();
-  const connection = {
-    isOpen: () => true,
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    async send(method, params, sessionId) { sent.push({ method, params, sessionId }); return {}; },
-    async emit(message) {
-      for (const listener of listeners) listener(message);
-      await new Promise((resolve) => setImmediate(resolve));
-    },
-  };
-  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
-  browser.connection = connection;
-  const appTabs = new AppTabs(browser);
-  browser.appTabs = appTabs;
-  appTabs.listen(connection);
-  appTabs.apps.set("app-session", {
-    targetId: "app-target",
-    origin: "https://app.demo.invalid",
-    entry: "index.html",
-    assets: new Map([["index.html", { contentType: "text/html", body: Buffer.from("app").toString("base64") }]]),
-  });
-  connection.subscribe((message) => browser.recordConnectionEvent(message));
-  browser.webBotAuth.sessionByTab.set("app-tab", "app-session");
-  browser.webBotAuth.unsignedSessions.add("app-session");
-
-  const config = signerInput();
-  const configured = await browser.configureWebBotAuth("app-tab", config, "app-target");
-  assert.equal(configured.configured, true);
-  assert.equal(typeof configured.kid, "string");
-  assert.equal(config.private_key, "", "ignored App signer seed is discarded");
-  assert.equal(browser.webBotAuth.bySession.size, 0, "WBA does not claim the App-owned Fetch session");
-  assert.equal(browser.webBotAuth.unsignedSessions.has("app-session"), false, "WBA does not auto-continue App-owned pauses");
-  assert.equal(sent.some((entry) => entry.method === "Fetch.enable"), false);
-
-  await connection.emit({ method: "Fetch.requestPaused", sessionId: "app-session", params: {
-    requestId: "app-document",
-    request: { method: "GET", url: "https://app.demo.invalid/", headers: {} },
-  } });
-  assert.deepEqual(sent.map((entry) => entry.method), ["Fetch.fulfillRequest"]);
-  await browser.configureWebBotAuth("app-tab", null, "app-target");
-  assert.equal(sent.some((entry) => entry.method === "Fetch.disable"), false, "WBA opt-out leaves App Fetch enabled");
-  await browser.configureWebBotAuth("app-tab", { disabled: true, policy_revision: 1 }, "app-target");
-  assert.equal(sent.some((entry) => entry.method === "Fetch.disable"), false, "disabled policy marker leaves App Fetch enabled");
-  assert.equal(browser.webBotAuth.bySession.size, 0, "disabled marker does not claim the App-owned Fetch session");
-  appTabs.unsubscribe?.();
 });
 
 test("project policy clears only disabled projects and continues their later requests unsigned", async () => {

@@ -12,6 +12,7 @@ pub(crate) mod outside_agent;
 mod outside_agent_tests;
 pub(crate) mod remote_install;
 mod run_attention;
+pub(crate) mod run_end_wake;
 pub(crate) mod run_finished;
 #[cfg(test)]
 mod run_finished_tests;
@@ -119,18 +120,36 @@ fn protect_envelope(
         serde_json::from_value(value).map_err(|_| error("notification encoding failed"))?;
     Ok(env)
 }
-/// The identity a subscription's target contributes to, and is checked against, an
-/// occurrence's ancestry: its workflow, or the agent it prompts.
-pub(crate) fn ancestry_identity(sub: &WorkflowNotificationSubscription) -> String {
+/// The part of an ancestry a loop check reads. An agent's deliberate start (`agent:<id>`)
+/// begins a new lineage, so only the automatic hops after the last one can loop; the whole
+/// ancestry still counts toward the 256 bound.
+pub(crate) fn loop_lineage(ancestry: &[String]) -> &[String] {
+    let start = ancestry
+        .iter()
+        .rposition(|identity| identity.starts_with(AGENT_START_PREFIX))
+        .map_or(0, |index| index + 1);
+    &ancestry[start..]
+}
+
+/// Prefix of the ancestry entry an agent's start adds.
+pub(crate) const AGENT_START_PREFIX: &str = "agent:";
+
+/// Transport of the envelope that carries an agent's notification lineage into its start.
+pub(crate) const AGENT_NOTIFICATION_TRANSPORT: &str = "agent_notification";
+
+/// The identity a subscription's target is checked against in an occurrence's ancestry: its
+/// workflow, or the outside agent's grant. Delivery to an agent is never a loop (row 599):
+/// what the agent does with it is its own start.
+fn loop_identity(sub: &WorkflowNotificationSubscription) -> Option<String> {
     match sub.target_kind {
-        crate::local::WorkflowNotificationTargetKind::WorkflowEndpoint => {
-            workflow_identity(&sub.target_kernel_id, &sub.session_id, &sub.workflow_id)
-        }
-        crate::local::WorkflowNotificationTargetKind::Agent => {
-            format!("agent:{}", sub.endpoint_id)
-        }
+        crate::local::WorkflowNotificationTargetKind::WorkflowEndpoint => Some(workflow_identity(
+            &sub.target_kernel_id,
+            &sub.session_id,
+            &sub.workflow_id,
+        )),
+        crate::local::WorkflowNotificationTargetKind::Agent => None,
         crate::local::WorkflowNotificationTargetKind::OutsideAgent => {
-            format!("grant:{}", sub.endpoint_id)
+            Some(format!("grant:{}", sub.endpoint_id))
         }
     }
 }
@@ -189,6 +208,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     )
     .map_err(sql)?;
     agent_lineage::initialize(db).map_err(sql)?;
+    run_end_wake::initialize(db).map_err(sql)?;
     subscription_settings::initialize(db).map_err(sql)?;
     watcher::initialize(db).map_err(sql)?;
     prune_occurrences(db).map_err(sql)?;
@@ -294,6 +314,22 @@ pub(crate) enum NotificationOperation {
         notification_prompt: String,
         active_prompt: String,
     },
+    /// Row 599: the router claims the run end's one wake before admitting this receipt's prompt.
+    ClaimRunEndWake {
+        receipt_id: String,
+        now: u64,
+    },
+    /// The router admitted no prompt for this receipt: its claim of the wake is let go.
+    ReleaseRunEndWake {
+        receipt_id: String,
+    },
+    /// The sweep claims the run end's one wake before writing its start's receipt.
+    ClaimRunEndReceipt {
+        room: String,
+        agent: String,
+        run: String,
+        now: u64,
+    },
     /// A local or remote attach made under an ephemeral external access grant.
     Granted {
         grant: String,
@@ -393,6 +429,14 @@ pub(crate) enum NotificationOperation {
         at: u64,
     },
     Watcher(watcher::WatcherOperation),
+    PublishOutgoingAppEvent {
+        owner_id: String,
+        installation_id: String,
+        event_name: String,
+        occurrence_id: String,
+        payload: serde_json::Value,
+        now_ms: u64,
+    },
 }
 #[derive(Debug)]
 pub(crate) enum NotificationOutcome {
@@ -407,6 +451,8 @@ pub(crate) enum NotificationOutcome {
     Parked(bool),
     LineageReserved,
     SteerBound,
+    /// Whether the claimant holds the run end's wake.
+    RunEndWake(bool),
     Protected(Option<WorkflowNotificationEnvelope>),
     Retired(Vec<(WorkflowNotificationSubscription, remote_install::Generation)>),
     Reconciles(Vec<remote_install::RemoteReconcile>),
@@ -425,6 +471,7 @@ pub(crate) enum NotificationOutcome {
         generation: u64,
     },
     Swept,
+    Published(bool),
 }
 pub(super) struct NotificationRequest {
     operation: NotificationOperation,
@@ -596,6 +643,25 @@ fn apply(
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
+        NotificationOperation::PublishOutgoingAppEvent {
+            owner_id,
+            installation_id,
+            event_name,
+            occurrence_id,
+            payload,
+            now_ms,
+        } => {
+            let published = app_event::emit_outgoing_in(
+                tx,
+                &owner_id,
+                &installation_id,
+                &event_name,
+                &occurrence_id,
+                &payload,
+                now_ms,
+            )?;
+            Ok(NotificationOutcome::Published(published))
+        }
         NotificationOperation::EmitOwnerAction {
             source_id,
             occurrence_id,
@@ -870,6 +936,23 @@ fn apply(
             agent_lineage::reserve_in(tx, &receipt_id, &operation_id).map_err(sql)?;
             Ok(NotificationOutcome::LineageReserved)
         }
+        NotificationOperation::ClaimRunEndWake { receipt_id, now } => {
+            run_end_wake::claim_for_notification(tx, &receipt_id, now)
+                .map(NotificationOutcome::RunEndWake)
+                .map_err(sql)
+        }
+        NotificationOperation::ReleaseRunEndWake { receipt_id } => {
+            run_end_wake::release_for_notification(tx, &receipt_id).map_err(sql)?;
+            Ok(NotificationOutcome::Swept)
+        }
+        NotificationOperation::ClaimRunEndReceipt {
+            room,
+            agent,
+            run,
+            now,
+        } => run_end_wake::claim_for_receipt(tx, &room, &agent, &run, now)
+            .map(NotificationOutcome::RunEndWake)
+            .map_err(sql),
         NotificationOperation::BindAgentSteer {
             session,
             notification_prompt,
@@ -1034,6 +1117,7 @@ fn apply(
         }
         NotificationOperation::Sweep { now } => {
             prune_occurrences(tx).map_err(sql)?;
+            run_end_wake::prune(tx, now).map_err(sql)?;
             // Routing goes on if expiry fails; the unread rows are retried by the next sweep.
             if let Err(error) =
                 crate::durable_state::agent_lifecycle::outside::expire_notifications(tx, now)
@@ -1253,8 +1337,9 @@ fn accept(
         return Err(error("notification envelope invalid"));
     }
     let parked = subscription_settings::parked_reason(tx, &sub.subscription_id)?.is_some();
-    let identity = ancestry_identity(sub);
-    if !parked && env.ancestry.contains(&identity) {
+    let loops =
+        loop_identity(sub).is_some_and(|identity| loop_lineage(&env.ancestry).contains(&identity));
+    if !parked && loops {
         subscription_settings::loop_stopped_in(tx, sub, env, now)?;
         tx.execute("INSERT INTO workflow_notification_occurrences VALUES (?1,?2,'workflow_notification_loop_dropped') ON CONFLICT(source_id,occurrence_id) DO UPDATE SET diagnostic=excluded.diagnostic",params![env.source_id,env.occurrence_id]).map_err(sql)?;
         tx.execute("UPDATE app_outbox SET state='failed' WHERE source_kind='workflow_completion' AND automation_id=?1 AND occurrence_id=?2",params![sub.subscription_id,env.occurrence_id]).map_err(sql)?;
@@ -1331,19 +1416,78 @@ impl DurableKernelStateStore {
                 row.get::<_, Option<String>>(0)
             })
             .map_err(sql)?;
-        let mut found = false;
-        let mut ancestry = Vec::new();
+        // A turn that joined several occurrences carries the longest of their lineages: the
+        // agent's start begins a new loop segment, so only the count toward the bound remains.
+        let mut longest: Option<Vec<String>> = None;
         for row in rows {
             if let Some(value) = row.map_err(sql)? {
-                found = true;
-                for identity in decode::<Vec<String>>(&value)? {
-                    if !ancestry.contains(&identity) {
-                        ancestry.push(identity);
-                    }
+                let ancestry = decode::<Vec<String>>(&value)?;
+                if longest
+                    .as_ref()
+                    .is_none_or(|kept| kept.len() < ancestry.len())
+                {
+                    longest = Some(ancestry);
                 }
             }
         }
-        Ok(found.then_some(ancestry))
+        Ok(longest)
+    }
+
+    /// Row 599: the subscriptions of `agent` in `room` that carry a notification of `run`'s end
+    /// not yet admitted as its prompt: the occurrence is in transit, neither paused nor parked.
+    pub(crate) fn agent_run_end_notifications_in_transit(
+        &self,
+        room: &str,
+        agent: &str,
+        run: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let db = self.lock_connection("workflow.notifications.run_end_in_transit")?;
+        run_end_wake::in_transit(&db, room, agent, run, crate::session::unix_epoch_ms())
+            .map_err(sql)
+    }
+
+    /// Row 599: true when the notification of `receipt_id` may wake its agent; false when the
+    /// start's receipt of the same run end already did, and the occurrence is now delivered.
+    pub(crate) fn claim_run_end_wake_for_notification(
+        &self,
+        receipt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.run_end_wake(NotificationOperation::ClaimRunEndWake {
+            receipt_id: receipt_id.into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+    }
+
+    pub(crate) fn release_run_end_wake_for_notification(
+        &self,
+        receipt_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.notify(NotificationOperation::ReleaseRunEndWake {
+            receipt_id: receipt_id.into(),
+        })
+        .map(drop)
+    }
+
+    /// Row 599: true when the start's receipt of `run`'s end may be written for `agent` now.
+    pub(crate) fn claim_run_end_wake_for_receipt(
+        &self,
+        room: &str,
+        agent: &str,
+        run: &str,
+    ) -> Result<bool, DaemonError> {
+        self.run_end_wake(NotificationOperation::ClaimRunEndReceipt {
+            room: room.into(),
+            agent: agent.into(),
+            run: run.into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+    }
+
+    fn run_end_wake(&self, operation: NotificationOperation) -> Result<bool, DaemonError> {
+        match self.notify(operation)? {
+            NotificationOutcome::RunEndWake(held) => Ok(held),
+            _ => Err(error("unexpected run end wake result")),
+        }
     }
 
     /// The prompt already admitted for a receipt that is still waiting for settlement.

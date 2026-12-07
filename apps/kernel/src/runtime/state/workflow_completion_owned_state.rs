@@ -153,7 +153,12 @@ impl KernelRuntimeOwnedState {
                 let persisted = match prompt_agent_id {
                     Some(agent_id) => self
                         .durable_state_store
-                        .persist_workflow_prompt_transition(&session, agent_id, reason),
+                        .persist_workflow_prompt_transition(
+                            &self.prompt_state_owner,
+                            &session,
+                            agent_id,
+                            reason,
+                        ),
                     None => self
                         .durable_state_store
                         .persist_workflow_runtime_transition(&session, reason),

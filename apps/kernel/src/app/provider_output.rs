@@ -818,14 +818,20 @@ impl<'a> ProviderOutputPumpContext<'a> {
                 if let Some(prompt) = prompt.filter(|prompt| {
                     prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
                 }) {
-                    if let Err(error) = self.app.operational_history_store().save_model_usage(
-                        session_id,
-                        agent_id,
-                        prompt.id(),
-                        provider_run_id,
-                        projected_provider_run.adapter_key(),
-                        &poll_result.model_usage,
-                    ) {
+                    if let Err(error) = self
+                        .app
+                        .operational_history_store()
+                        .save_model_usage_with_account(
+                            session_id,
+                            agent_id,
+                            prompt.id(),
+                            provider_run_id,
+                            projected_provider_run.adapter_key(),
+                            Some(projected_provider_run.account_profile()),
+                            crate::session::unix_epoch_ms(),
+                            &poll_result.model_usage,
+                        )
+                    {
                         tracing::warn!(session_id, agent_id, %error, "could not record model usage");
                     }
                 }
@@ -1296,12 +1302,11 @@ impl DaemonApp {
         session_id: &str,
         provider_run_id: &str,
         provider_run: &RuntimeProviderRun,
+        policy: &dyn crate::app::NativePromptHandoffPolicy,
     ) -> Result<(), DaemonError> {
-        ProviderOutputClaudeNativeBridge::new(self).finish_deferred_stop(
-            session_id,
-            provider_run_id,
-            provider_run,
-        )
+        ProviderOutputClaudeNativeBridge::new(self)
+            .with_prompt_handoff(policy)
+            .finish_deferred_stop(session_id, provider_run_id, provider_run)
     }
 
     pub(crate) fn settle_cancelled_claude_compaction_for_runtime(

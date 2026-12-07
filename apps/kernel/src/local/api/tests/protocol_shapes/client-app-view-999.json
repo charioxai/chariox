@@ -1,6 +1,6 @@
 {
-  "local": 1023,
-  "relayPeer": 460,
+  "local": 1024,
+  "relayPeer": 461,
   "requests": [
     {
       "ClientAppView": {
@@ -29,6 +29,25 @@
       "ClientAppView": {
         "Close": {
           "view_id": "v"
+        }
+      }
+    },
+    {
+      "ClientAppView": {
+        "RegisterVaultField": {
+          "view_id": "v",
+          "field_name": "pin",
+          "field_kind": "payment_secret"
+        }
+      }
+    },
+    {
+      "ClientAppView": {
+        "FillVaultField": {
+          "view_id": "v",
+          "field_handle": "avf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "vault_credential_id": "vault-pin",
+          "filling_agent_id": "agent-1"
         }
       }
     }
@@ -82,6 +101,32 @@
       "ClientAppView": {
         "Closed": {
           "view_id": "v"
+        }
+      }
+    },
+    {
+      "ClientAppView": {
+        "VaultFieldRegistered": {
+          "view_id": "v",
+          "installation_id": "installed",
+          "generation": "7",
+          "field_handle": "avf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "field_name": "pin",
+          "field_kind": "payment_secret"
+        }
+      }
+    },
+    {
+      "ClientAppView": {
+        "VaultFieldFilled": {
+          "view_id": "v",
+          "installation_id": "installed",
+          "generation": "7",
+          "field_handle": "avf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "field_name": "pin",
+          "secret_value": "synthetic-vault-fill",
+          "claimed_agent_input": true,
+          "filling_agent_id": "agent-1"
         }
       }
     }

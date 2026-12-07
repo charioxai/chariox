@@ -231,7 +231,9 @@ fn standing_config_in(dir: &std::path::Path) -> DaemonConfig {
 fn a_config_write_keeps_a_standing_holder_added_while_running() {
     let dir = std::env::temp_dir().join(format!("standing-add-{:x}", rand::random::<u64>()));
     let mut config = standing_config_in(&dir);
-    config.set_user_config_value("ui.theme", "dark").unwrap();
+    config
+        .set_user_config_value("ui.multi_agent_response_layout", "columns")
+        .unwrap();
     assert!(read_standing_holders(&config.user_config_path).is_empty());
     let payload = fs::read_to_string(&config.user_config_path).unwrap();
     fs::write(
@@ -239,9 +241,13 @@ fn a_config_write_keeps_a_standing_holder_added_while_running() {
         format!("{payload}\n{STANDING_ENTRY}"),
     )
     .unwrap();
-    config.set_user_config_value("ui.theme", "light").unwrap();
+    config
+        .set_user_config_value("ui.multi_agent_response_layout", "rows")
+        .unwrap();
     assert_eq!(read_standing_holders(&config.user_config_path).len(), 1);
-    config.unset_user_config_value("ui.theme").unwrap();
+    config
+        .unset_user_config_value("ui.multi_agent_response_layout")
+        .unwrap();
     assert_eq!(read_standing_holders(&config.user_config_path).len(), 1);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -256,7 +262,9 @@ fn a_config_write_does_not_bring_back_a_removed_standing_holder() {
     config.user_config = load_user_config_from_path(&path);
     assert_eq!(read_standing_holders(&path).len(), 1);
     fs::write(&path, "").unwrap();
-    config.set_user_config_value("ui.theme", "dark").unwrap();
+    config
+        .set_user_config_value("ui.multi_agent_response_layout", "columns")
+        .unwrap();
     assert!(read_standing_holders(&path).is_empty());
     assert!(!fs::read_to_string(&path)
         .unwrap()

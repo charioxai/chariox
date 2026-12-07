@@ -19,7 +19,7 @@ fn fail_start(f: &Fixture, sequence: u64, error: &str, now: u64) -> InboxEvent {
         work: None,
         through: sequence,
     });
-    let Outcome::Event(e) = f.apply(Operation::StartFailed {
+    let Outcome::StartFailed { mut events, .. } = f.apply(Operation::StartFailed {
         room: "room".into(),
         agent: "parent".into(),
         sequence,
@@ -27,9 +27,9 @@ fn fail_start(f: &Fixture, sequence: u64, error: &str, now: u64) -> InboxEvent {
         waits_on_owner: false,
         now,
     }) else {
-        panic!("event")
+        panic!("start failed")
     };
-    e
+    events.remove(0)
 }
 
 fn pending_message(f: &Fixture) -> InboxEvent {

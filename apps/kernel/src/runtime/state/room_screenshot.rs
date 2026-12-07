@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::*;

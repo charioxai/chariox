@@ -28,7 +28,6 @@ pub(in crate::runtime::state) struct OwnedRemoteAgentConfigUpdate {
 
 pub(in crate::runtime::state) struct OwnedAgentProfileUpdate {
     pub(in crate::runtime::state) agent: crate::agent::AgentInstance,
-    pub(in crate::runtime::state) terminated_run_ids: Vec<String>,
     pub(in crate::runtime::state) remote_update: Option<OwnedRemoteAgentProfileUpdate>,
 }
 

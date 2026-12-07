@@ -15,6 +15,58 @@ pub(super) fn generate_manifest(
     options: super::ManifestOptions,
     limits: &Limits,
 ) -> Result<ManifestV2> {
+    let needs_1_1 =
+        options.capabilities.event_routing.is_some() || options.capabilities.workspace.is_some();
+    let needs_1_2 = options.capabilities.tcp.is_some();
+    let is_node_entry = options.runtime_entry != "runtime/main.js"
+        && (options.runtime_entry.ends_with(".mjs") || options.runtime_entry.ends_with(".js"));
+    let (world, broker_contract, runtime, build) = if is_node_entry {
+        (
+            None,
+            Some(
+                if needs_1_2 {
+                    v2::BROKER_CONTRACT_1_2
+                } else if needs_1_1 {
+                    v2::BROKER_CONTRACT_1_1
+                } else {
+                    v2::BROKER_CONTRACT_1_0
+                }
+                .into(),
+            ),
+            v2::RuntimeV2::Node {
+                entry: options.runtime_entry,
+            },
+            v2::Build {
+                language: "typescript".into(),
+                toolchain: "node-lts@24".into(),
+                sdk_version: "0.1.0".into(),
+            },
+        )
+    } else {
+        (
+            Some(
+                if needs_1_1 {
+                    v2::APP_WORLD_1_1
+                } else {
+                    v2::APP_WORLD
+                }
+                .into(),
+            ),
+            None,
+            v2::RuntimeV2::Wasm {
+                component: if options.runtime_entry == "runtime/main.js" {
+                    "runtime/app.wasm".into()
+                } else {
+                    options.runtime_entry
+                },
+            },
+            v2::Build {
+                language: "rust".into(),
+                toolchain: "chariox-app-sdk-tools".into(),
+                sdk_version: "0.1.0".into(),
+            },
+        )
+    };
     let mut manifest = ManifestV2 {
         schema: v2::APP_SCHEMA_V2.into(),
         app_id: options.app_id,
@@ -24,32 +76,17 @@ pub(super) fn generate_manifest(
         publisher: options.publisher,
         app_contract_version: v2::APP_CONTRACT_VERSION_V2,
         resource_policy: crate::RESOURCE_POLICY.into(),
-        world: if options.capabilities.event_routing.is_some()
-            || options.capabilities.workspace.is_some()
-        {
-            v2::APP_WORLD_1_1
-        } else {
-            v2::APP_WORLD
-        }
-        .into(),
+        world,
+        broker_contract,
         required_features: Vec::new(),
         idempotent_tools: Vec::new(),
-        runtime: v2::RuntimeV2 {
-            engine: v2::RuntimeEngineV2::Wasm,
-            component: if options.runtime_entry == "runtime/main.js" {
-                "runtime/app.wasm".into()
-            } else {
-                options.runtime_entry
-            },
-        },
-        build: v2::Build {
-            language: "typescript".into(),
-            toolchain: "chariox-app-sdk-tools".into(),
-            sdk_version: "0.1.0".into(),
-        },
+        runtime,
+        build,
         ui: crate::Ui {
             entry: options.ui_entry,
             agent_panel: None,
+            window_mode: None,
+            links: Vec::new(),
         },
         tools: options.tools,
         events: options.events,
@@ -69,6 +106,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
     let mut policy = PolicyV2::new(
         BTreeSet::from([
             RequiredFeature::WasmComponent,
+            RequiredFeature::NodeV8,
             RequiredFeature::UiActions,
             RequiredFeature::AgentPanel,
             RequiredFeature::Connections,
@@ -76,6 +114,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::CredentialedHttp,
             RequiredFeature::EventRouting,
             RequiredFeature::Workspace,
+            RequiredFeature::TcpTls,
         ]),
         vec![
             SupportedWorld {

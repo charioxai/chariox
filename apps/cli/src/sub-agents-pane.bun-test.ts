@@ -47,7 +47,7 @@ test("row 524 a panel shows the wait reason and its age, and a stall", async () 
     await harness.renderOnce()
     const rows = harness.captureCharFrame().split("\n")
     const line = (name: string) => rows.find(row => row.includes(name))!
-    assert.match(line("builder"), /builder\s+waiting: cargo test \(12 min\)/)
+    assert.match(line("builder"), /builder\s+Waiting on: cargo test \(12 min\)/)
     assert.match(line("hung"), /hung\s+stalled: no provider activity for 1 h 30 min/)
     assert.match(line("rest"), /rest\s+idle/)
   } finally { harness.renderer.destroy() }

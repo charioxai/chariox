@@ -78,7 +78,10 @@ impl Remote {
         suffix: &str,
     ) -> Result<String, DaemonError> {
         let operation = match needs {
-            Some(needs) => RunCommandOperation::ExecOpenJob { command, needs },
+            Some(needs) => RunCommandOperation::ExecOpenJob {
+                command: crate::jobs::wrap_command_for_wire(command),
+                needs,
+            },
             None => RunCommandOperation::ExecOpen {
                 command,
                 directory: None,

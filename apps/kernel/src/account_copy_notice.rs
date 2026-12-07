@@ -39,6 +39,9 @@ pub(crate) fn renewable_login(provider: &str, value: &serde_json::Value) -> bool
             auth.get("type").and_then(serde_json::Value::as_str) == Some("oauth")
                 && nonempty(auth.get("refresh"))
         }),
+        "antigravity" => {
+            nonempty(value.get("refresh_token")) || nonempty(value.get("refreshToken"))
+        }
         _ => false,
     }
 }

@@ -1,17 +1,15 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::blob_store::{self as blob, BlobError, StoredBlob};
 use crate::error::DaemonError;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-#[path = "artifacts/blob.rs"]
-mod blob;
 pub(crate) mod inspect;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,8 +97,8 @@ impl OperationalArtifactStore {
         &self,
         request: StoreArtifactRequest,
     ) -> Result<ArtifactRecord, DaemonError> {
-        let (sha256, size_bytes, blob_path) = blob::store(&self.root, &request.source_path)?;
-        self.record(request, sha256, size_bytes, blob_path)
+        let stored = blob::store(&self.root, &request.source_path).map_err(blob_error)?;
+        self.record(request, stored)
     }
 
     pub(crate) fn store_open_file(
@@ -108,17 +106,19 @@ impl OperationalArtifactStore {
         mut request: StoreArtifactRequest<fs::File>,
         max_bytes: u64,
     ) -> Result<ArtifactRecord, DaemonError> {
-        let (sha256, size_bytes, blob_path) =
-            blob::store_open(&self.root, &mut request.source_path, max_bytes)?;
-        self.record(request, sha256, size_bytes, blob_path)
+        let stored = blob::store_open(&self.root, &mut request.source_path, max_bytes, None)
+            .map_err(blob_error)?;
+        self.record(request, stored)
     }
 
     fn record<S>(
         &self,
         request: StoreArtifactRequest<S>,
-        sha256: String,
-        size_bytes: u64,
-        blob_path: PathBuf,
+        StoredBlob {
+            sha256,
+            size: size_bytes,
+            path: blob_path,
+        }: StoredBlob,
     ) -> Result<ArtifactRecord, DaemonError> {
         let created_at_ms = unix_epoch_ms();
         // Equal bytes can belong to different Rooms or attachments. Only the
@@ -302,11 +302,7 @@ impl OperationalArtifactStore {
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
-        self.root
-            .join("blobs")
-            .join(&sha256[0..2])
-            .join(&sha256[2..4])
-            .join(sha256)
+        blob::blob_path(&self.root, sha256)
     }
 
     fn insert_record(
@@ -390,14 +386,6 @@ impl OperationalArtifactStore {
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut output, "{byte:02x}").expect("writing hex to string should not fail");
-    }
-    output
-}
-
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -410,6 +398,20 @@ fn unix_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn blob_error(error: BlobError) -> DaemonError {
+    match error {
+        BlobError::Io { operation, error } => artifact_error(operation, error),
+        // Artifacts are admitted by the hash of what was read, never against an expected one.
+        BlobError::DigestMismatch { actual, .. } => artifact_error(
+            "verify artifact blob",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("artifact bytes hash to {actual}"),
+            ),
+        ),
+    }
 }
 
 fn artifact_error(operation: &'static str, error: std::io::Error) -> DaemonError {

@@ -242,10 +242,12 @@ async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it()
         "the Room is not handed back to the parked process"
     );
     let (run, credentials) = (newer.run.clone(), newer.provider_credential_env.clone());
+    let spawn_gate = runtime.owned.provider_store.spawn_gate();
     let binding = tokio::task::spawn_blocking(move || {
         crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
             &run,
             &credentials,
+            &spawn_gate,
         )
     })
     .await

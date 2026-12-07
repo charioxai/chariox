@@ -9,13 +9,14 @@ use crate::transport::relay_peer::RelayPeerEvent;
 
 use super::RemoteLeaseRuntime;
 
-#[derive(Debug, Default)]
+// A hot reload hands it over with its leased agent, so the home's retry finds it there too.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LeasedProjectionDelivery {
     last_sequence: u64,
     unacknowledged: Option<RetainedProjection>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RetainedProjection {
     sequence: u64,
     provider_run_id: String,

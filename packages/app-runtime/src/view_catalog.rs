@@ -37,6 +37,35 @@ pub struct ViewCatalog {
 }
 
 impl ViewCatalog {
+    /// Builds an inspection catalog for a mounted `client_native` Desktop view
+    /// directly from the currently verified signed release declarations.
+    pub fn from_native_release(
+        declared: &[UiActionDeclaration],
+        state: Value,
+    ) -> Result<Self, &'static str> {
+        match state.get("ok").and_then(Value::as_bool) {
+            Some(true) if state.get("value").is_some() => {
+                if serde_json::to_vec(&state["value"])
+                    .map_err(|_| "Invalid App state")?
+                    .len()
+                    > 64 * 1024
+                {
+                    return Err("The App state exceeds 64 KiB");
+                }
+            }
+            Some(false)
+                if state.get("code").and_then(Value::as_str).is_some()
+                    && state.get("message").and_then(Value::as_str).is_some() => {}
+            _ => return Err("The App view returned invalid state; reload the view"),
+        }
+        Ok(Self {
+            actions: declared.to_vec(),
+            registrations: Vec::new(),
+            state,
+            warnings: Vec::new(),
+        })
+    }
+
     /// `declared` must come from the currently verified signed release.
     pub fn from_observation(
         declared: &[UiActionDeclaration],

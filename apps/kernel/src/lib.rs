@@ -7,8 +7,10 @@ pub mod agent_move;
 mod agent_release_notes;
 pub(crate) mod agent_temp;
 pub mod app;
+pub(crate) mod appearance;
 pub mod artifacts;
 pub mod attachment;
+pub(crate) mod blob_store;
 pub(crate) mod blocking_io;
 pub mod capability;
 pub mod config;
@@ -45,6 +47,8 @@ pub mod managed_context;
 pub mod mcp;
 pub(crate) mod outbound_dial;
 pub mod owner_managed_bootstrap;
+pub(crate) mod person_assets;
+pub mod person_doc;
 pub(crate) mod process_spawn;
 pub mod project_environment;
 pub(crate) mod prompt_assembly;
@@ -87,6 +91,7 @@ pub(crate) mod workspace_live_sync_journal;
 pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;
+pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 
 #[cfg(test)]
 mod lib_tests;
@@ -95,4 +100,28 @@ pub(crate) mod test_support;
 pub(crate) mod test_temp_dir;
 
 #[cfg(all(feature = "native-display", target_os = "linux"))]
-pub mod display_native;
+pub use chariox_kernel_display::display_native;
+
+/// `--display-native-codec-probe`: loads the codec in a child of this same kernel (`--display-native-codec-load`) with
+/// the browser worker's environment and stops it at its deadline; returns the exit status for the probe's caller.
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+pub fn probe_native_display_codec_bounded() -> i32 {
+    use crate::runtime::browser_controller_process::native_codec::{
+        run_native_codec_probe, NATIVE_CODEC_PROBE_DEADLINE,
+    };
+    use std::io::Write as _;
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => {
+            eprintln!("MD-DISPLAY: native codec probe could not run: {error}");
+            return 1;
+        }
+    };
+    let mut load = std::process::Command::new(executable);
+    load.arg("--display-native-codec-load");
+    let (status, stdout, stderr) =
+        run_native_codec_probe(load, std::env::vars_os(), NATIVE_CODEC_PROBE_DEADLINE);
+    let _ = std::io::stdout().write_all(&stdout);
+    let _ = std::io::stderr().write_all(&stderr);
+    status
+}

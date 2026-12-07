@@ -14,7 +14,7 @@ export async function withRegionScreenshot(input: {
 }): Promise<void> {
   const [kind, ...rest] = input.args
   const id = kind === "room" ? input.sessionId : rest.shift()
-  if(!id || !["room","tab","app"].includes(kind??"") || rest.length!==4 || !rest.every(n=>/^\d+$/.test(n)))throw new Error("usage: /attach region room | tab <id> | app <id> <x> <y> <width> <height>")
+  if(!id || !["room","tab"].includes(kind??"") || rest.length!==4 || !rest.every(n=>/^\d+$/.test(n)))throw new Error("usage: /attach region room | tab <id> <x> <y> <width> <height>")
   const [x,y,width,height]=rest.map(Number)
   if(![x,y,width,height].every(Number.isSafeInteger))throw new Error("Invalid capture coordinates")
   let surface: ScreenshotSurface, frameWidth: number, frameHeight: number
@@ -29,14 +29,8 @@ export async function withRegionScreenshot(input: {
     const response=await input.send<{KernelBrowser?:{result:{generation:number;viewport:{css_width:number;css_height:number};tabs:{tab_id:string}[]}}}>({KernelBrowser:{command:{op:"state"}}})
     const state=response.KernelBrowser?.result
     if(!state)throw new Error("Kernel browser is unavailable")
-    let tabId = id, generation = state.generation
-    if(kind === "app") {
-      const response=await input.send<{UserAppViewsListed?:{views:{view_id:string;browser?:{tab_id:string;generation:number}}[]}}>({ListUserAppViews:{}})
-      const browser=response.UserAppViewsListed?.views.find(view=>view.view_id===id)?.browser
-      if(!browser)throw new Error("App capture requires a kernel-hosted view; native TUI projection has no pixel surface")
-      surface={kind:"user_app_view",view_id:id,generation:browser.generation}
-      tabId=browser.tab_id;generation=browser.generation
-    } else surface={kind:"kernel_browser",tab_id:id,generation:state.generation}
+    const tabId = id, generation = state.generation
+    surface={kind:"kernel_browser",tab_id:id,generation:state.generation}
     // Display negotiation keeps a per-tab DPR even after the viewer closes.
     // The existing protected screenshot seam reports that tab's native pixels;
     // state.viewport describes CSS layout and cannot size a region attachment.

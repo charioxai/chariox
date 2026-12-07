@@ -230,20 +230,29 @@ impl AppWorkerLease {
 
     /// Deliver one accepted inbox occurrence to the App's incoming event
     /// handler. Retries keep the occurrence ID, so the App can deduplicate.
+    /// When `dispatch_deadline` is set, the request must be written to the
+    /// worker before that instant or fail with `DeliveryError::DispatchExpired`;
+    /// once dispatched, the full `timeout` applies to handler execution.
     pub(crate) async fn deliver_event(
         &self,
         item: &chariox_app_runtime::app_inbox::InboxItem,
         timeout: Duration,
+        dispatch_deadline: Option<tokio::time::Instant>,
     ) -> Result<(), DeliveryError> {
         self.0.available()?;
         self.touch();
-        let slot = self.0.peer.reserve(timeout).map_err(peer_error)?;
+        let mut slot = self.0.peer.reserve(timeout).map_err(peer_error)?;
+        if let Some(deadline) = dispatch_deadline {
+            slot = slot.with_dispatch_deadline(deadline);
+        }
         let (params, context) = event_request(item);
         match slot
             .request("events.deliver", params, Some(context))
             .await
-            .map_err(peer_error)?
-        {
+            .map_err(|error| match error {
+                PeerError::DispatchExpired => DeliveryError::DispatchExpired,
+                other => DeliveryError::Worker(peer_error(other)),
+            })? {
             Message::Response {
                 outcome: chariox_app_runtime::wire::Outcome::Success(_),
                 ..

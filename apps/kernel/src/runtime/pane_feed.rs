@@ -51,7 +51,7 @@ pub(crate) fn project_pane_feed(
     let cards = session
         .active_interactions()
         .iter()
-        .filter(|interaction| shown_in(interaction) == Some(agent_id))
+        .filter(|interaction| interaction.is_card() && shown_in(interaction) == Some(agent_id))
         .map(|interaction| pane_card(interaction, agent_id, &open_elsewhere))
         .collect::<Vec<_>>();
     let config = crate::session::effective_agent_execution_config(session, Some(agent));

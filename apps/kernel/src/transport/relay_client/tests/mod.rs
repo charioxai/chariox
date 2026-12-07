@@ -23,10 +23,18 @@ mod subscriptions;
 mod support;
 mod terminal_actors;
 mod token_rollover;
+mod worker_prompt_not_received;
 mod worker_steer_receipt_restart;
 
+mod binding_refresh_projection;
 mod lease_context_refresh;
 mod lease_dir_after_restart;
 mod lease_fresh_dir_after_restart;
+#[cfg(unix)]
+mod lease_hot_reload;
+#[cfg(unix)]
+mod lease_hot_reload_pending;
+#[cfg(unix)]
+mod lease_hot_reload_unclaimed;
 mod machine_rebind;
 mod skills_stale_lease;

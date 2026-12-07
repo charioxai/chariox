@@ -14,6 +14,17 @@ impl KernelRuntimeState {
         self.owned.agent_run_waiters.discard_paused_claim();
     }
 
+    /// Simulate a process exit with the blocking calls still running: an end a call held and
+    /// had not returned to its caller is lost with the call.
+    pub(crate) fn stop_with_worker_calls_for_test(&self) {
+        self.owned.agent_run_waiters.stop_with_calls();
+    }
+
+    /// The worker answer recovery a kernel runs when it starts.
+    pub(crate) async fn recover_worker_answers_for_test(&self) -> Result<(), DaemonError> {
+        self.recover_child_completions().await
+    }
+
     /// `agent`'s admitted turn begins, arms a timer it never waits on and is blocked; returns the
     /// task id.
     pub(crate) fn block_admitted_task_for_test(&self, room: &str, agent: &str) -> String {

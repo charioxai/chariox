@@ -183,7 +183,7 @@ impl TurnOutcome {
         match (self.kind, self.retryable) {
             (TurnOutcomeKind::Completed | TurnOutcomeKind::AnsweredInTurn | TurnOutcomeKind::Cancelled, _) => "",
             (TurnOutcomeKind::InterruptedByRestart, _) => {
-                "The kernel restarted while this turn was running; send the request again and the agent continues the same conversation."
+                "Check the agent's work, then send the request again; the agent continues the same conversation."
             }
             (TurnOutcomeKind::Overloaded, true) => {
                 "Try again in a moment or choose another model."
@@ -273,6 +273,67 @@ impl TurnOutcome {
         Self::of(kind, retryable, reason)
     }
 
+    /// Types a prompt admission failure (before a turn starts) into a public,
+    /// bounded, redacted `TurnOutcome`.
+    pub(crate) fn from_admission_error(
+        adapter_key: &str,
+        error: &crate::error::DaemonError,
+    ) -> Self {
+        use crate::error::{DaemonError, ProviderProfileRefusal};
+        match error {
+            DaemonError::ProviderProfileRefused { reason, .. } => {
+                let kind = match reason {
+                    ProviderProfileRefusal::UsageExhausted => TurnOutcomeKind::UsageLimit,
+                    ProviderProfileRefusal::Unavailable
+                    | ProviderProfileRefusal::Unverified
+                    | ProviderProfileRefusal::Unauthenticated => TurnOutcomeKind::SignInRequired,
+                };
+                Self::provider_failure_for_message(
+                    kind,
+                    false,
+                    &redact_local_paths(&error.to_string()),
+                )
+            }
+            DaemonError::ProviderRefusal { message } => {
+                Self::classify(adapter_key, &redact_local_paths(message))
+            }
+            DaemonError::ProviderProtocol { .. } => Self::provider_failure_for_message(
+                TurnOutcomeKind::Other,
+                false,
+                &crate::terminal::user_facing_dispatch_failure(error),
+            ),
+            DaemonError::ProviderExecutableNotFound { adapter_key, .. } => {
+                Self::provider_failure_for_message(
+                    TurnOutcomeKind::Other,
+                    false,
+                    &format!("Provider `{adapter_key}` executable is unavailable."),
+                )
+            }
+            DaemonError::PathOutsideWorktree { .. }
+            | DaemonError::FilesystemCapabilityFailed { .. }
+            | DaemonError::FileEditFailed { .. }
+            | DaemonError::GitCapabilityFailed { .. } => Self::provider_failure_for_message(
+                TurnOutcomeKind::Other,
+                false,
+                "The agent workspace is unavailable.",
+            ),
+            DaemonError::PtySpawn { .. } => Self::provider_failure_for_message(
+                TurnOutcomeKind::ProviderCrashed,
+                true,
+                "The provider process could not start.",
+            ),
+            DaemonError::LocalTransport { message, .. }
+            | DaemonError::RelayTransport { message, .. }
+            | DaemonError::ExternalRequestFailed { message, .. }
+            | DaemonError::NoRemoteKernelAvailable { message, .. }
+            | DaemonError::VaultUnlock { message, .. }
+            | DaemonError::MachineRequest { message, .. } => {
+                Self::classify(adapter_key, &redact_local_paths(message))
+            }
+            _ => Self::classify(adapter_key, &redact_local_paths(&error.to_string())),
+        }
+    }
+
     /// Types a harness error from the code its adapter framed (see
     /// `provider_coded_failure_text`), then from the words of the error.
     pub(crate) fn classify(adapter_key: &str, text: &str) -> Self {
@@ -322,6 +383,7 @@ impl TurnOutcome {
                 "invalid api key",
                 "not logged in",
                 "not signed in",
+                "not authenticated",
                 "log in again",
                 "sign in again",
                 "login required",
@@ -406,6 +468,80 @@ impl TurnOutcome {
     }
 }
 
+fn redact_local_paths(text: &str) -> String {
+    text.split_whitespace()
+        .map(redact_local_path_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn redact_local_path_token(token: &str) -> String {
+    if let Some(redacted) = redact_wrapped_local_path(token) {
+        return redacted;
+    }
+    for (eq_idx, _) in token.match_indices('=') {
+        if let Some(redacted) = redact_wrapped_local_path(&token[eq_idx + 1..]) {
+            return format!("{}={redacted}", &token[..eq_idx]);
+        }
+    }
+    token.to_owned()
+}
+
+fn redact_wrapped_local_path(token: &str) -> Option<String> {
+    const WRAP: &[char] = &[
+        '"', '\'', '`', '(', ')', '[', ']', '{', '}', ',', ';', ':', '.',
+    ];
+    let trimmed_start = token.trim_start_matches(WRAP);
+    let prefix_len = token.len() - trimmed_start.len();
+    let core = trimmed_start.trim_end_matches(WRAP);
+    let suffix_len = trimmed_start.len() - core.len();
+    if is_local_filesystem_path(core) {
+        let prefix = &token[..prefix_len];
+        let suffix = &token[token.len() - suffix_len..];
+        Some(format!("{prefix}[redacted]{suffix}"))
+    } else {
+        None
+    }
+}
+
+fn is_local_filesystem_path(value: &str) -> bool {
+    if value.contains("://") {
+        return false;
+    }
+    if value.starts_with("~/") {
+        return value.len() > 2;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    const UNIX_ROOTS: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/root/",
+        "/tmp/",
+        "/var/",
+        "/etc/",
+        "/opt/",
+        "/private/",
+        "/Volumes/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/proc/",
+        "/sys/",
+        "/run/",
+        "/mnt/",
+        "/srv/",
+    ];
+    UNIX_ROOTS.iter().any(|root| value.starts_with(root))
+}
+
 fn model_refusal(normalized: &str) -> bool {
     [
         "model refused",
@@ -449,6 +585,7 @@ fn rate_limit_clears(normalized: &str) -> bool {
     let exhausted = [
         "hit your",
         "usage limit",
+        "usage allowance",
         "session limit",
         "monthly limit",
         "quota",
@@ -622,6 +759,20 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_worker_admission_notice_says_once_to_check_the_work_before_sending_again() {
+        let notice = TurnOutcome::new(
+            TurnOutcomeKind::InterruptedByRestart,
+            false,
+            "Worker kernel k restarted while starting this turn, so it may have partly run.",
+        )
+        .notice();
+        assert_eq!(
+            notice,
+            "Worker kernel k restarted while starting this turn, so it may have partly run. Check the agent's work, then send the request again; the agent continues the same conversation."
+        );
+    }
+
+    #[test]
     fn provider_failure_notice_has_an_explanation_and_recovery() {
         let outcome = TurnOutcome::provider_failure(TurnOutcomeKind::Overloaded, true);
         assert_eq!(
@@ -656,5 +807,152 @@ mod tests {
         );
         let bounded = TurnOutcome::classify("claude", &long);
         assert_eq!(bounded.reason.chars().count(), 512);
+    }
+
+    #[test]
+    fn admission_errors_classify_and_redact_secrets_paths_and_length() {
+        use crate::error::{DaemonError, ProviderProfileRefusal};
+
+        let exhausted = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::ProviderProfileRefused {
+                reason: ProviderProfileRefusal::UsageExhausted,
+                provider: "codex".into(),
+                account_name: "Copied account 30fea6f9".into(),
+                requester: None,
+            },
+        );
+        assert_eq!(exhausted.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!exhausted.retryable);
+        assert!(exhausted
+            .reason
+            .contains("usage allowance and credits are exhausted"));
+
+        let unauth = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::ProviderProfileRefused {
+                reason: ProviderProfileRefusal::Unauthenticated,
+                provider: "codex".into(),
+                account_name: "default".into(),
+                requester: None,
+            },
+        );
+        assert_eq!(unauth.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!unauth.retryable);
+
+        let wrapped_usage = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "codex account `work`: usage allowance and credits are exhausted; select another account in Provider Accounts".into(),
+            },
+        );
+        assert_eq!(wrapped_usage.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!wrapped_usage.retryable);
+
+        let model_refused = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "unsupported model `bad-model`".into(),
+            },
+        );
+        assert_eq!(model_refused.kind, TurnOutcomeKind::ModelRefused);
+
+        let secret = "sk-ant-abcdefghijklmnop0123456789";
+        let leaky = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: format!(
+                    "please run /login: failed to read `/root/.chariox/codex/auth.json` with Authorization: Bearer {secret}"
+                ),
+            },
+        );
+        assert_eq!(leaky.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!leaky.reason.contains(secret), "{}", leaky.reason);
+        assert!(!leaky.reason.contains("/root/.chariox"), "{}", leaky.reason);
+        assert!(leaky.reason.contains("[redacted]"), "{}", leaky.reason);
+        assert!(leaky.reason.contains("/login"), "{}", leaky.reason);
+
+        let missing_bin = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::ProviderExecutableNotFound {
+                adapter_key: "codex".into(),
+                executable: "/Users/alice/.local/bin/codex".into(),
+            },
+        );
+        assert!(!missing_bin.reason.contains("/Users/alice"));
+        assert!(missing_bin.reason.contains("codex"));
+
+        let long = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "x".repeat(800),
+            },
+        );
+        assert_eq!(long.reason.chars().count(), 512);
+    }
+
+    #[test]
+    fn admission_errors_redact_local_paths_attached_after_equals() {
+        use crate::error::DaemonError;
+
+        let outcome = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "failed to read path=/root/.chariox/codex/auth.json --config=\"/Users/alice/.codex/config.toml\", setting=\"HOME=/home/bob/.local\" home=~/secret/file win=C:\\Users\\alice\\auth.json url=https://example.com/a action=/login".into(),
+            },
+        );
+        for leaked in [
+            "/root/.chariox",
+            "/Users/alice",
+            "/home/bob",
+            "~/secret/file",
+            "C:\\Users\\alice",
+        ] {
+            assert!(
+                !outcome.reason.contains(leaked),
+                "expected `{leaked}` to be redacted in `{}`",
+                outcome.reason
+            );
+        }
+        assert!(
+            outcome.reason.contains("path=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("--config=\"[redacted]\","),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("setting=\"HOME=[redacted]\""),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("home=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("win=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("url=https://example.com/a"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("action=/login"),
+            "{}",
+            outcome.reason
+        );
     }
 }

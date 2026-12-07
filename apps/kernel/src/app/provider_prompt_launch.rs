@@ -29,6 +29,7 @@ impl DaemonApp {
                 run.state(),
                 ProviderRunState::Starting | ProviderRunState::Running
             )
+            || run.settings_stale()
         {
             return Ok(None);
         }
@@ -80,7 +81,7 @@ impl DaemonApp {
         &mut self,
         run: PromptProviderRun,
     ) -> Result<String, DaemonError> {
-        let binding = run.handshake()();
+        let binding = run.handshake(self.providers.spawn_gate())();
         self.finish_prompt_provider_run(run, binding)
     }
 
@@ -130,11 +131,27 @@ impl DaemonApp {
             return Ok(PromptProviderRun::Ready(run.id().to_string()));
         }
         let account_owner = self.provider_account_authority_owner_for_agent(&agent)?;
-        self.provider_account_profiles.require_agent_authenticated(
-            &account_owner,
-            &agent,
-            "ensure prompt provider run for agent",
-        )?;
+        if let Some(provider_family) = crate::provider::canonical_provider_family(agent.provider())
+        {
+            self.provider_account_profiles
+                .require_account_for_model(
+                    &account_owner,
+                    provider_family,
+                    agent.provider_account_profile(),
+                    agent.model(),
+                    "ensure prompt provider run for agent",
+                )
+                .map_err(|error| {
+                    error.for_provider_profile_requester(
+                        crate::error::provider_profile_refusal::launch_requester(
+                            &agent,
+                            agent.provider(),
+                            Some(agent.provider_account_profile()),
+                            turn_substitute.is_some(),
+                        ),
+                    )
+                })?;
+        }
 
         if agent.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {
@@ -284,6 +301,7 @@ impl PromptProviderRun {
     /// The new process's provider handshake, which needs no app; a ready run has none.
     pub(crate) fn handshake(
         &self,
+        spawn_gate: crate::provider::ProviderSpawnGate,
     ) -> impl FnOnce() -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>
            + Send
            + 'static {
@@ -297,9 +315,11 @@ impl PromptProviderRun {
             let Some((run, credentials)) = started else {
                 return Ok(None);
             };
+            spawn_gate.refuse_if_closed()?;
             crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
                 &run,
                 &credentials,
+                &spawn_gate,
             )
         }
     }

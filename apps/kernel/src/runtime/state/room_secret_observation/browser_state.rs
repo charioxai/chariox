@@ -12,7 +12,7 @@ impl RoomSecretObservations {
         let mut paths = Vec::new();
         let mut page_values = Vec::new();
         for (collection, fields) in [
-            ("tabs", &["title", "url"][..]),
+            ("tabs", &["title", "url", "back_url", "forward_url"][..]),
             ("dialogs", &["message", "default_prompt", "origin"][..]),
             ("downloads", &["name", "path"][..]),
         ] {
@@ -33,10 +33,54 @@ impl RoomSecretObservations {
                 }
             }
         }
+        if let Some(value) = result.get("history_url") {
+            paths.push("/history_url".to_string());
+            page_values.push(value.clone());
+        }
         let cleaned: Vec<serde_json::Value> = self.scrub(room, page_values)?;
         for (path, value) in paths.into_iter().zip(cleaned) {
             *result.pointer_mut(&path).ok_or_else(protection_error)? = value;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTempDir;
+
+    #[test]
+    fn scrub_kernel_browser_state_redacts_history_urls() {
+        let root = TestTempDir::new("browser-state-history-scrub");
+        let store = RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new());
+        let secret = "vault-history-secret-token-98765";
+        store.register("room", secret).unwrap();
+        let reply = serde_json::json!({
+            "generation": 1,
+            "history_url": format!("https://example.com/back?token={secret}"),
+            "tabs": [{
+                "tab_id": "host-tab-1",
+                "title": "Current",
+                "url": "https://example.com/current",
+                "back_url": format!("https://example.com/prev?token={secret}"),
+                "forward_url": format!("https://example.com/next?token={secret}")
+            }]
+        });
+        let scrubbed = store.scrub_kernel_browser_state("room", reply).unwrap();
+        let text = scrubbed.to_string();
+        assert!(!text.contains(secret), "secret leaked: {text}");
+        assert_eq!(
+            scrubbed["history_url"],
+            "https://example.com/back?token=[redacted]"
+        );
+        assert_eq!(
+            scrubbed["tabs"][0]["back_url"],
+            "https://example.com/prev?token=[redacted]"
+        );
+        assert_eq!(
+            scrubbed["tabs"][0]["forward_url"],
+            "https://example.com/next?token=[redacted]"
+        );
     }
 }

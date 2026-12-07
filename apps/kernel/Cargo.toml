@@ -4,10 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-native-display = []
-
-[build-dependencies]
-cc = "1"
+native-display = ["chariox-kernel-display/native-display"]
 
 [dependencies]
 pulldown-cmark = { version = "0.13.6", default-features = false }
@@ -48,6 +45,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 chrono-tz = "0.10.4"
 croner = "3.0.1"
 chariox-relay = { path = "../relay" }
+chariox-kernel-display = { path = "display" }
 aes-gcm = "0.10.3"
 argon2 = "0.5.3"
 base64 = "0.22.1"

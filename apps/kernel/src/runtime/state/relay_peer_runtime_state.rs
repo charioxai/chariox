@@ -257,7 +257,16 @@ impl KernelRuntimeState {
                 service_tier,
                 service_tier_source,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                error.for_provider_profile_requester(
+                    crate::error::provider_profile_refusal::spawn_requester(
+                        None,
+                        &provider,
+                        Some(&account_profile),
+                    ),
+                )
+            })?;
         self.with_app_side_effect(move |app| {
             let mut runtime = RemoteLeaseRuntime::new(app);
             // Resolve the folder first: a worker with nowhere to put it refuses before the
@@ -648,6 +657,47 @@ impl KernelRuntimeState {
             let mut runtime = RemoteLeaseRuntime::new(app);
             runtime.consume_leased_agent_authorization(&leased_agent_id)?;
             runtime.leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
+        })
+        .await
+    }
+
+    /// The query of `query_relay_leased_prompt_receipt`, made final: a prompt the worker never
+    /// received is recorded as not received, under the lock its admission takes.
+    pub(crate) async fn reconcile_relay_leased_prompt_receipt(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+        execution_lease_id: &str,
+    ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
+        let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
+        let leased_agent_id = leased_agent_id.to_string();
+        let home_prompt_id = home_prompt_id.to_string();
+        let execution_lease_id = execution_lease_id.to_string();
+        // A leased agent this worker no longer holds runs nothing; its answer needs no provider lane.
+        let provider_run_id = match self
+            .with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app)
+                    .leased_prompt_receipt_provider_run_id(&leased_agent_id, &home_prompt_id)
+            })
+            .await
+        {
+            Err(DaemonError::LeasedAgentNotFound { .. }) => None,
+            provider_run_id => provider_run_id?,
+        };
+        let _provider_lane = match provider_run_id.as_deref() {
+            Some(provider_run_id) => {
+                Some(self.provider_runtime_lanes.acquire(provider_run_id).await)
+            }
+            None => None,
+        };
+        self.with_app_side_effect(move |app| {
+            let mut runtime = RemoteLeaseRuntime::new(app);
+            runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+            runtime.reconcile_leased_prompt_receipt(
+                &leased_agent_id,
+                &home_prompt_id,
+                &execution_lease_id,
+            )
         })
         .await
     }
@@ -1492,6 +1542,31 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<(), DaemonError> {
+        self.apply_remote_runtime_projection(authority, event, None)
+            .await
+            .map(drop)
+    }
+
+    /// The worker keeps a drained projection until the home acknowledges it. A kernel that has
+    /// begun to stop has interrupted its turns and would refuse the projection, so it leaves it
+    /// with the worker for its next program instead: false when it did, and nothing is to be
+    /// acknowledged.
+    pub(super) async fn project_drained_remote_runtime_projection(
+        &self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+    ) -> Result<bool, DaemonError> {
+        let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
+        self.apply_remote_runtime_projection(authority, event, Some(stopping))
+            .await
+    }
+
+    async fn apply_remote_runtime_projection(
+        &self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+        kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<bool, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1528,11 +1603,22 @@ impl KernelRuntimeState {
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
         let outcome = self
             .with_app_side_effect_blocking(move |app| {
-                RemoteLeaseRuntime::new(app).project_remote_runtime_projection(authority, event)
+                // Read under the app lock the stop's cleanup takes, so the turns are still there.
+                if kernel_stopping
+                    .is_some_and(|stopping| stopping.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return Ok(None);
+                }
+                RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection(authority, event)
+                    .map(Some)
             })
             .await?;
+        let Some(outcome) = outcome else {
+            return Ok(false);
+        };
         if !outcome.accepted {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(leased_agent_id) = self
             .owned
@@ -1593,15 +1679,23 @@ impl KernelRuntimeState {
         for completion in outcome.completions {
             self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
             if let Some(leased_agent_id) = leased_agent_id.as_deref() {
-                self.settle_leased_agent_task(
-                    &session_id,
-                    &agent_id,
-                    &completion.completed,
-                    leased_agent_id,
-                    &worker_provider_run_id,
-                    outcome.failure.as_ref(),
-                )
-                .await;
+                if let Err(error) = self
+                    .settle_leased_agent_task(
+                        &session_id,
+                        &agent_id,
+                        &completion.completed,
+                        leased_agent_id,
+                        &worker_provider_run_id,
+                        outcome.failure.as_ref(),
+                    )
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.agent_lifecycle",
+                        "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for sweep",
+                        serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
+                    );
+                }
             }
         }
         if let Some((provider, account_profile, state)) = provider_auth_observation {
@@ -1612,7 +1706,7 @@ impl KernelRuntimeState {
                 state,
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn apply_remote_slice_provider_auth_observation(

@@ -62,27 +62,32 @@ export class BrowserInputCapture {
 
   // MD-DISPLAY-02: keep a hidden RenderWidget alive while a display is attached.
   // Physical visibility remains observational; this never activates an OS tab.
-  async hold(connection, sessionId) {
+  async hold(connection, sessionId, { knownVisible = false } = {}) {
     let lease=this.displayLeases.get(sessionId);
-    if(lease?.closing){await lease.closed;return this.hold(connection,sessionId)}
+    if(lease?.closing){await lease.closed;return this.hold(connection,sessionId,{knownVisible})}
     if(!lease){
       const ready=Promise.withResolvers(),release=Promise.withResolvers();
-      lease={refs:0,active:0,ready:ready.promise,release:release.resolve,closing:false,waiters:[]};
+      lease={refs:0,active:0,isReady:false,ready:ready.promise,release:release.resolve,closing:false,waiters:[]};
       this.displayLeases.set(sessionId,lease);
       const settle=()=>{if(this.displayLeases.get(sessionId)===lease)this.displayLeases.delete(sessionId)};
       lease.closed=this.runTransient(connection,sessionId,async()=>{
-        ready.resolve();await release.promise;
+        lease.isReady=true;ready.resolve();await release.promise;
         if(lease.active)await new Promise(resolve=>lease.waiters.push(resolve));
-      }, true).then(settle,error=>{settle();ready.reject(error);throw error});
+      }, true, knownVisible).then(settle,error=>{settle();ready.reject(error);throw error});
       lease.closed.catch(()=>{});
     }
     lease.refs++;await lease.ready;let released=false;
     return async()=>{if(released)return;released=true;if(--lease.refs)return;lease.closing=true;lease.release();await lease.closed};
   }
-  run(connection,sessionId,operation,{resumeFocus=true}={}){return this.ordered(sessionId,()=>this.runHeld(connection,sessionId,operation,resumeFocus))}
-  async runHeld(connection,sessionId,operation,resumeFocus=true){
+  isHeld(sessionId){
     const lease=this.displayLeases.get(sessionId);
-    if(!lease)return this.runTransient(connection,sessionId,operation);
+    if(!lease||lease.closing||!lease.isReady)return false;
+    return !this.visibilityBySession.get(sessionId)?.focusSuspended;
+  }
+  run(connection,sessionId,operation,{resumeFocus=true,knownVisible=false}={}){return this.ordered(sessionId,()=>this.runHeld(connection,sessionId,operation,resumeFocus,knownVisible))}
+  async runHeld(connection,sessionId,operation,resumeFocus=true,knownVisible=false){
+    const lease=this.displayLeases.get(sessionId);
+    if(!lease)return this.runTransient(connection,sessionId,operation,false,knownVisible);
     if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus)}
     await lease.ready;
     if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus)}
@@ -97,8 +102,9 @@ export class BrowserInputCapture {
     }
     finally{if(!--lease.active)for(const wake of lease.waiters.splice(0))wake()}
   }
-  async runTransient(connection, sessionId, operation, keepAlive = false) {
-    const visible = await this.visibility(connection, sessionId, keepAlive);
+  async runTransient(connection, sessionId, operation, keepAlive = false, knownVisible = false) {
+    if (knownVisible && !keepAlive && !this.visibilityBySession.has(sessionId)) return operation();
+    const visible = knownVisible && !this.visibilityBySession.has(sessionId) ? true : await this.visibility(connection, sessionId, keepAlive);
     // A display can outlive physical foreground visibility. Acquire its
     // renderer wake-up at hold time, before any later background transition.
     if (visible && !keepAlive) return operation();

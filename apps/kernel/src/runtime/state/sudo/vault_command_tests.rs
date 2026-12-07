@@ -705,6 +705,7 @@ async fn r10_cancel_prompt_settles_vault_command_before_side_effect() {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: Some(turn.agent_id.clone()),
             expected_prompt_id: turn.prompt_id.clone(),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-vault",
@@ -1483,6 +1484,189 @@ async fn a_failed_capture_cut_inside_a_bound_value_returns_no_start_of_it() {
     assert!(
         !session.contains(&SECRET[..6]),
         "nothing of the value in the session"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_cgroup_parent_fixture() -> (
+    crate::test_support::TestTempDir,
+    crate::runtime::process_resources::DelegatedParentTestGuard,
+) {
+    let dir = crate::test_support::TestTempDir::new("vault-cgroup-parent");
+    std::fs::write(dir.path().join("cgroup.subtree_control"), "memory\n").unwrap();
+    let guard = crate::runtime::process_resources::override_delegated_parent_for_test(
+        dir.path().to_path_buf(),
+    );
+    (dir, guard)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn use_env_retries_when_its_process_cgroup_vanishes_before_admission() {
+    use std::sync::{Arc, Mutex};
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let _turn = elevated(&f);
+    unlock(&f);
+    let created = capture(&f, "key", printing(SECRET), json!({"kind": "stdout"}))
+        .await
+        .unwrap();
+    let handle = created["credential_id"].as_str().unwrap().to_string();
+    const STDIN_SECRET: &str = "vault-retry-stdin-secret-value-99";
+    let stdin_capture = call(
+        &f,
+        CAPTURE,
+        json!({"request_id":"stdin-retry", "host":"api.example.com", "argv":printing(STDIN_SECRET),
+            "use_binding":{"target":{"kind":"command_stdin","origin":"https://api.example.com"}}}),
+    )
+    .await
+    .unwrap();
+    let stdin_handle = stdin_capture["credential_id"].as_str().unwrap().to_string();
+    let (_cgroup_dir, _cgroup_guard) = delegated_cgroup_parent_fixture();
+    let seen: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::default();
+    let seen_hook = seen.clone();
+    let _hook =
+        crate::runtime::state::agent_process_watch::before_spawn_hook::install(move |cgroup| {
+            let path = cgroup
+                .expect("delegated cgroup required for vanished-cgroup reproduction")
+                .to_path_buf();
+            let mut recorded = seen_hook.lock().unwrap();
+            let first = recorded.is_empty();
+            recorded.push(path.clone());
+            if first {
+                // Simulate an external racing cleaner removing both the empty leaf
+                // and its empty unit before `/bin/sh` opens `$1/cgroup.procs`.
+                std::fs::remove_dir_all(&path).unwrap();
+                if let Some(unit) = path.parent() {
+                    let _ = std::fs::remove_dir(unit);
+                }
+            } else {
+                // On a temp directory fixture (not real cgroupfs), create an empty
+                // `cgroup.procs` as the kernel would on `mkdir` so the watch thread
+                // can read it before `/bin/sh` writes its PID.
+                let _ = std::fs::File::create(path.join("cgroup.procs"));
+            }
+        });
+    let used = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.example.com",
+            "argv": ["/bin/sh", "-c", "printf '%s:%s' \"$KEY\" \"$(cat)\""],
+            "env": {"KEY": handle},
+            "stdin": stdin_handle,
+        }),
+    )
+    .await
+    .unwrap();
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        used,
+        json!({
+            "status": "exited",
+            "exit_code": 0,
+            "stdout": format!("[vault:{handle}]:[vault:{stdin_handle}]"),
+            "stderr": "",
+            "truncated": false
+        }),
+        "vanished cgroup must be retried transparently before the command ran"
+    );
+    assert_eq!(recorded.len(), 2, "expected initial attempt plus one retry");
+    assert_ne!(recorded[0], recorded[1], "retry must use a fresh cgroup");
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn use_env_does_not_retry_when_the_command_itself_exits_125_with_the_notice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let _turn = elevated(&f);
+    unlock(&f);
+    let created = capture(&f, "key", printing(SECRET), json!({"kind": "stdout"}))
+        .await
+        .unwrap();
+    let handle = created["credential_id"].as_str().unwrap().to_string();
+    let (_cgroup_dir, _cgroup_guard) = delegated_cgroup_parent_fixture();
+    let runs = workspace(&f).join("runs");
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_hook = spawns.clone();
+    let _hook =
+        crate::runtime::state::agent_process_watch::before_spawn_hook::install(move |cgroup| {
+            let path = cgroup.expect("delegated cgroup required");
+            let _ = std::fs::File::create(path.join("cgroup.procs"));
+            spawns_hook.fetch_add(1, Ordering::SeqCst);
+        });
+    let notice = crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_NOTICE;
+    let used = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.example.com",
+            "argv": ["/bin/sh", "-c", format!("printf x >> '{}'; printf '%s\\n' '{notice}' >&2; exit 125", runs.display())],
+            "env": {"KEY": handle},
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(used["status"], "exited");
+    assert_eq!(used["exit_code"], 125);
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap(),
+        "x",
+        "a command that actually ran must never be retried"
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn use_env_bounds_cgroup_vanished_retries_and_surfaces_125_when_all_vanish() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let _turn = elevated(&f);
+    unlock(&f);
+    let created = capture(&f, "key", printing(SECRET), json!({"kind": "stdout"}))
+        .await
+        .unwrap();
+    let handle = created["credential_id"].as_str().unwrap().to_string();
+    let (_cgroup_dir, _cgroup_guard) = delegated_cgroup_parent_fixture();
+    let marker = workspace(&f).join("should-not-run");
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_hook = spawns.clone();
+    let _hook =
+        crate::runtime::state::agent_process_watch::before_spawn_hook::install(move |cgroup| {
+            let path = cgroup.expect("delegated cgroup required");
+            spawns_hook.fetch_add(1, Ordering::SeqCst);
+            std::fs::remove_dir_all(path).unwrap();
+        });
+    let used = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.example.com",
+            "argv": ["/bin/sh", "-c", format!("touch '{}'", marker.display())],
+            "env": {"KEY": handle},
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(used["status"], "exited");
+    assert_eq!(used["exit_code"], 125);
+    let stderr = used["stderr"].as_str().unwrap();
+    assert!(stderr.contains("The command did not run"), "{stderr}");
+    assert!(stderr.contains("safe to retry"), "{stderr}");
+    assert!(!marker.exists(), "command must not have run");
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        4,
+        "must retry vanished cgroup setup up to the bounded attempt limit before giving up"
     );
     f.state.shutdown_cleanup().await.unwrap();
 }

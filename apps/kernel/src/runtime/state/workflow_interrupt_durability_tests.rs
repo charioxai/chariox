@@ -960,16 +960,8 @@ fn idle_workflow_prompt_fixture() -> InterruptFixture {
             &fixture.target_unrelated_prompt_id,
         )
         .unwrap();
-    let (active, queued) = owned
-        .prompt_state_owner
-        .state_parts(&session, &fixture.target_agent_id);
     owned
-        .mirror_prompt_owner_agent_state(
-            &fixture.session_id,
-            &fixture.target_agent_id,
-            active,
-            queued,
-        )
+        .mirror_prompt_owner_agent_state(&fixture.session_id, &fixture.target_agent_id)
         .unwrap();
     fixture
 }

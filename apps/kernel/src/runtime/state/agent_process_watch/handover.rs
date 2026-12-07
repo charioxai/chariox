@@ -43,6 +43,11 @@ impl WatchedHandover {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
+
+    #[cfg(test)]
+    pub(in crate::runtime::state) fn wake_id_for_test(&self) -> &str {
+        &self.wake
+    }
 }
 
 /// Owns what the old supervisor must keep alive until exec.

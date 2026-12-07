@@ -16,9 +16,178 @@ use chariox_app_runtime::app_inbox::{
     Accepted, InboxCounts, InboxError, InboxItem, InboxRoute, InboxSource, IncomingCatalog,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[cfg(test)]
 mod tests;
+
+const MAX_PENDING_INBOX_SETTLEMENTS: usize = 256;
+
+#[derive(Clone, Debug)]
+enum PendingInboxSettlement {
+    Delivered { generation: u64 },
+    Failed { now_ms: u64, reason: String },
+    Postponed { until_ms: u64 },
+    Undeliverable { now_ms: u64 },
+    Expired,
+}
+
+impl PendingInboxSettlement {
+    fn into_operation(self, sequence: i64) -> AppInboxOperation {
+        match self {
+            Self::Delivered { generation } => AppInboxOperation::Delivered {
+                sequence,
+                generation,
+            },
+            Self::Failed { now_ms, reason } => AppInboxOperation::Failed {
+                sequence,
+                now_ms,
+                reason,
+            },
+            Self::Postponed { until_ms } => AppInboxOperation::Postponed { sequence, until_ms },
+            Self::Undeliverable { now_ms } => AppInboxOperation::Undeliverable { sequence, now_ms },
+            Self::Expired => AppInboxOperation::ExpireClaimed { sequence },
+        }
+    }
+
+    fn from_settle(settle: Settle, generation: u64, now_ms: u64, reason: &str) -> Self {
+        match settle {
+            Settle::Delivered => Self::Delivered { generation },
+            Settle::Postponed(until_ms) => Self::Postponed { until_ms },
+            Settle::Failed => Self::Failed {
+                now_ms,
+                reason: reason.to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingSettlementState {
+    entries: BTreeMap<i64, PendingInboxSettlement>,
+    reserved: usize,
+}
+
+/// RAII reservation of one retry slot in `PendingInboxSettlements` held across
+/// claim -> handler -> settlement so a claimed occurrence can never lose its
+/// settlement retry record when the queue is saturated.
+struct SettlementSlotGuard<'a> {
+    owner: &'a PendingInboxSettlements,
+    consumed: bool,
+}
+
+impl Drop for SettlementSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            let mut state = self.owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reserved = state.reserved.saturating_sub(1);
+        }
+    }
+}
+
+/// Bounded retry queue for claimed inbox occurrences whose durable settlement
+/// transiently failed (e.g. writer queue saturation). Retried on the next pump
+/// pass without re-invoking the App handler.
+#[derive(Default)]
+pub(super) struct PendingInboxSettlements {
+    state: Mutex<PendingSettlementState>,
+    #[cfg(test)]
+    fail_next_settlements: AtomicUsize,
+    #[cfg(test)]
+    still_accepted_delay_ms: AtomicU64,
+}
+
+impl PendingInboxSettlements {
+    fn try_reserve(&self) -> Option<SettlementSlotGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.len().saturating_add(state.reserved) >= MAX_PENDING_INBOX_SETTLEMENTS {
+            return None;
+        }
+        state.reserved += 1;
+        Some(SettlementSlotGuard {
+            owner: self,
+            consumed: false,
+        })
+    }
+
+    fn has_capacity(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.len().saturating_add(state.reserved) < MAX_PENDING_INBOX_SETTLEMENTS
+    }
+
+    fn record_failed_reserved(
+        &self,
+        mut guard: SettlementSlotGuard<'_>,
+        sequence: i64,
+        settlement: PendingInboxSettlement,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        guard.consumed = true;
+        state.entries.insert(sequence, settlement);
+    }
+
+    fn record_failed(&self, sequence: i64, settlement: PendingInboxSettlement) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.len() < MAX_PENDING_INBOX_SETTLEMENTS
+            || state.entries.contains_key(&sequence)
+        {
+            state.entries.insert(sequence, settlement);
+        }
+    }
+
+    fn remove(&self, sequence: i64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.remove(&sequence);
+    }
+
+    fn snapshot(&self) -> Vec<(i64, PendingInboxSettlement)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .entries
+            .iter()
+            .map(|(&seq, s)| (seq, s.clone()))
+            .collect()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn take_injected_settlement_failure(&self) -> bool {
+        loop {
+            let current = self.fail_next_settlements.load(Ordering::Acquire);
+            if current == 0 {
+                return false;
+            }
+            if self
+                .fail_next_settlements
+                .compare_exchange(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
 
 /// Where a generator-fed route's payload contract comes from.
 pub(super) enum RouteContract {
@@ -218,7 +387,7 @@ impl KernelRuntimeState {
         catalog
             .validate(&route.event_name, &payload)
             .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
-        let accepted = self
+        let accepted = match self
             .inbox(AppInboxOperation::Accept {
                 owner: owner.to_owned(),
                 installation: installation.to_owned(),
@@ -228,7 +397,16 @@ impl KernelRuntimeState {
                 generation,
                 now_ms: crate::session::unix_epoch_ms(),
             })
-            .await?;
+            .await
+        {
+            Ok(accepted) => accepted,
+            Err(AppRequestErrorCode::LimitExceeded) => {
+                // Wake the drain loop immediately so a full inbox starts clearing under backpressure.
+                self.request_app_wake_pump();
+                return Err(AppRequestErrorCode::LimitExceeded);
+            }
+            Err(error) => return Err(error),
+        };
         self.request_app_wake_pump();
         self.schedule_app_event_pump();
         Ok(matches!(
@@ -238,64 +416,154 @@ impl KernelRuntimeState {
     }
 
     /// One bounded delivery pass, run with the wake pass; true when it filled
-    /// its page and delivered something.
+    /// its page and delivered something, or still has failed settlements to retry.
     pub(super) async fn app_inbox_pass(
         &self,
         now_ms: u64,
     ) -> (bool, super::app_wake_pump_runtime::Installations) {
+        let pass_started = std::time::Instant::now();
+        let current_now_ms = || {
+            now_ms
+                .saturating_add(pass_started.elapsed().as_millis() as u64)
+                .max(crate::session::unix_epoch_ms())
+        };
+        // Retry any previously failed durable settlements first without re-invoking handlers.
+        let has_pending_settlements = self.flush_pending_app_inbox_settlements().await;
+        // Stop claiming new occurrences while the failed-settlement retry queue is saturated
+        // so a claimed row can never lose its settlement retry record.
+        if !self.owned.pending_app_inbox_settlements.has_capacity() {
+            return (true, Default::default());
+        }
         let store = self.owned.durable_state_store.clone();
+        let due_now_ms = current_now_ms();
         let due = tokio::task::spawn_blocking(move || {
             store.app_inbox(AppInboxOperation::Due {
-                now_ms,
+                now_ms: due_now_ms,
                 limit: PAGE,
             })
         })
         .await;
         let Ok(Ok(AppInboxOutcome::Due(due))) = due else {
-            return Default::default();
+            return (has_pending_settlements, Default::default());
         };
         if due.is_empty() {
-            return Default::default();
+            return (has_pending_settlements, Default::default());
         }
         let page = due.len();
         let mut delivered_count = 0;
+        let plan_now_ms = current_now_ms();
         let Ok((deliver, planned, at_live_limit)) = self
-            .plan_app_delivery(due, now_ms, |item: &InboxItem| {
+            .plan_app_delivery(due, plan_now_ms, |item: &InboxItem| {
                 (item.owner_id.clone(), item.installation_id.clone())
             })
             .await
         else {
-            return Default::default();
+            return (has_pending_settlements, Default::default());
         };
-        let mut records: Vec<_> = planned
+        let planned_records: Vec<_> = planned
             .into_iter()
             .map(|(item, settle)| {
-                record(item.sequence, settle, 0, now_ms, "the App could not start")
+                record(
+                    item.sequence,
+                    settle,
+                    0,
+                    plan_now_ms,
+                    "the App could not start",
+                )
             })
             .collect();
+        if !planned_records.is_empty() {
+            let store = self.owned.durable_state_store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for op in planned_records {
+                    let _ = store.app_inbox(op);
+                }
+            })
+            .await;
+        }
         let control = self.app_control().clone();
         for item in deliver {
             // The worker left since planning: wait for the next one.
             let Some(lease) = control.active_app_lease(&item.owner_id, &item.installation_id)
             else {
-                records.push(AppInboxOperation::Postponed {
+                let op = AppInboxOperation::Postponed {
                     sequence: item.sequence,
-                    until_ms: now_ms.saturating_add(START_WAIT_MS),
-                });
+                    until_ms: current_now_ms().saturating_add(START_WAIT_MS),
+                };
+                let store = self.owned.durable_state_store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.app_inbox(op);
+                })
+                .await;
                 continue;
             };
-            // Accepted under another generation: deliver only what the live
-            // one still declares with a matching schema.
+            // Validate generation/schema BEFORE claiming so a slow release load
+            // cannot hold an in-flight claim across the occurrence's deadline.
             if lease.catalog().generation() != item.accepted_generation
                 && !self.still_accepted(&item).await
             {
-                records.push(AppInboxOperation::Undeliverable {
-                    sequence: item.sequence,
-                    now_ms,
-                });
+                self.settle_app_inbox_item(
+                    item.sequence,
+                    PendingInboxSettlement::Undeliverable {
+                        now_ms: current_now_ms(),
+                    },
+                )
+                .await;
                 continue;
             }
-            let delivered = lease.deliver_event(&item, DELIVERY_TIMEOUT).await;
+            // Reserve retry capacity BEFORE claiming so settlement failure can never drop
+            // this occurrence's retry record.
+            let Some(settlement_slot) = self.owned.pending_app_inbox_settlements.try_reserve()
+            else {
+                break;
+            };
+            // Claim and check expiry with a fresh clock inside the durable writer
+            // immediately before invoking the handler.
+            let claim_store = self.owned.durable_state_store.clone();
+            let claim_sequence = item.sequence;
+            let claimed = tokio::task::spawn_blocking(move || {
+                claim_store.app_inbox(AppInboxOperation::ClaimDelivery {
+                    sequence: claim_sequence,
+                    base_now_ms: now_ms,
+                    base_instant: pass_started,
+                })
+            })
+            .await;
+            let Ok(Ok(AppInboxOutcome::Claimed(Some(expires_at_ms)))) = claimed else {
+                continue;
+            };
+            // Enforce the occurrence deadline at dispatch AND through the worker peer's queue;
+            // once dispatched to the worker, the full DELIVERY_TIMEOUT applies to execution.
+            let dispatch_now_ms = current_now_ms();
+            let Some(remaining_ms) = expires_at_ms
+                .checked_sub(dispatch_now_ms)
+                .filter(|&ms| ms > 0)
+            else {
+                self.settle_app_inbox_item_reserved(
+                    item.sequence,
+                    PendingInboxSettlement::Expired,
+                    settlement_slot,
+                )
+                .await;
+                continue;
+            };
+            let dispatch_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
+            let delivered = lease
+                .deliver_event(&item, DELIVERY_TIMEOUT, Some(dispatch_deadline))
+                .await;
+            if matches!(
+                delivered,
+                Err(crate::runtime::app_worker::DeliveryError::DispatchExpired)
+            ) {
+                self.settle_app_inbox_item_reserved(
+                    item.sequence,
+                    PendingInboxSettlement::Expired,
+                    settlement_slot,
+                )
+                .await;
+                continue;
+            }
             delivered_count += usize::from(delivered.is_ok());
             let update_pending = delivered.is_err()
                 && self
@@ -306,26 +574,112 @@ impl KernelRuntimeState {
                 .err()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let settle = after_delivery(delivered.is_ok(), update_pending, now_ms);
-            records.push(record(
-                item.sequence,
+            let settle_now_ms = current_now_ms();
+            let settle = after_delivery(delivered.is_ok(), update_pending, settle_now_ms);
+            let settlement = PendingInboxSettlement::from_settle(
                 settle,
                 lease.catalog().generation(),
-                now_ms,
+                settle_now_ms,
                 &reason,
-            ));
+            );
+            self.settle_app_inbox_item_reserved(item.sequence, settlement, settlement_slot)
+                .await;
+        }
+        (
+            page_wants_rerun(page, delivered_count)
+                || self.owned.pending_app_inbox_settlements.has_pending(),
+            at_live_limit,
+        )
+    }
+
+    async fn settle_app_inbox_item_reserved(
+        &self,
+        sequence: i64,
+        settlement: PendingInboxSettlement,
+        slot: SettlementSlotGuard<'_>,
+    ) -> bool {
+        #[cfg(test)]
+        if self
+            .owned
+            .pending_app_inbox_settlements
+            .take_injected_settlement_failure()
+        {
+            self.owned
+                .pending_app_inbox_settlements
+                .record_failed_reserved(slot, sequence, settlement);
+            return false;
         }
         let store = self.owned.durable_state_store.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for record in records {
-                let _ = store.app_inbox(record);
+        let op = settlement.clone().into_operation(sequence);
+        let result = tokio::task::spawn_blocking(move || store.app_inbox(op)).await;
+        match result {
+            Ok(Ok(_)) | Ok(Err(InboxError::NotFound)) => {
+                self.owned.pending_app_inbox_settlements.remove(sequence);
+                drop(slot);
+                true
             }
-        })
-        .await;
-        (page_wants_rerun(page, delivered_count), at_live_limit)
+            _ => {
+                self.owned
+                    .pending_app_inbox_settlements
+                    .record_failed_reserved(slot, sequence, settlement);
+                false
+            }
+        }
+    }
+
+    async fn settle_app_inbox_item(
+        &self,
+        sequence: i64,
+        settlement: PendingInboxSettlement,
+    ) -> bool {
+        #[cfg(test)]
+        if self
+            .owned
+            .pending_app_inbox_settlements
+            .take_injected_settlement_failure()
+        {
+            self.owned
+                .pending_app_inbox_settlements
+                .record_failed(sequence, settlement);
+            return false;
+        }
+        let store = self.owned.durable_state_store.clone();
+        let op = settlement.clone().into_operation(sequence);
+        let result = tokio::task::spawn_blocking(move || store.app_inbox(op)).await;
+        match result {
+            Ok(Ok(_)) | Ok(Err(InboxError::NotFound)) => {
+                self.owned.pending_app_inbox_settlements.remove(sequence);
+                true
+            }
+            _ => {
+                self.owned
+                    .pending_app_inbox_settlements
+                    .record_failed(sequence, settlement);
+                false
+            }
+        }
+    }
+
+    async fn flush_pending_app_inbox_settlements(&self) -> bool {
+        let pending = self.owned.pending_app_inbox_settlements.snapshot();
+        for (sequence, settlement) in pending {
+            let _ = self.settle_app_inbox_item(sequence, settlement).await;
+        }
+        self.owned.pending_app_inbox_settlements.has_pending()
     }
 
     async fn still_accepted(&self, item: &InboxItem) -> bool {
+        #[cfg(test)]
+        {
+            let delay_ms = self
+                .owned
+                .pending_app_inbox_settlements
+                .still_accepted_delay_ms
+                .load(Ordering::Acquire);
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+        }
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (item.owner_id.clone(), item.installation_id.clone());
         let Ok(Ok((_, catalog))) = tokio::task::spawn_blocking(move || {
@@ -419,6 +773,8 @@ fn summary((route, counts): (InboxRoute, InboxCounts)) -> AppInboxRouteSummary {
         delivered: counts.delivered,
         failed: counts.failed,
         expired: counts.expired,
+        overflow_rejected: counts.overflow_rejected,
+        last_overflow_at_ms: counts.last_overflow_at_ms,
     }
 }
 
@@ -426,8 +782,10 @@ fn inbox_error(error: InboxError) -> AppRequestErrorCode {
     match error {
         InboxError::NotFound => AppRequestErrorCode::NotFound,
         InboxError::Conflict => AppRequestErrorCode::Conflict,
-        InboxError::Limit => AppRequestErrorCode::LimitExceeded,
-        InboxError::Invalid | InboxError::Schema => AppRequestErrorCode::InvalidRequest,
+        InboxError::Limit | InboxError::Full => AppRequestErrorCode::LimitExceeded,
+        InboxError::Invalid | InboxError::Schema | InboxError::PayloadTooLarge => {
+            AppRequestErrorCode::InvalidRequest
+        }
         InboxError::Database(_) | InboxError::Corrupt => AppRequestErrorCode::StorageUnavailable,
     }
 }

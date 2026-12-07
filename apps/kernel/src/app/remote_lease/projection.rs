@@ -1213,7 +1213,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let agent_id = home_agent_id.as_str();
         let provider_run_id = provider_run_id.as_str();
 
-        let _ = self.app.sessions.get_session(session_id)?;
+        let session = self.app.sessions.get_session(session_id)?;
         let mut outcome = RemoteRuntimeProjectionOutcome::default();
         // A held task's run speaks with no prompt active: it only reports output and the end
         // of the provider's own follow-up turn.
@@ -1420,16 +1420,43 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
         let matching_completions = deduplicated_completions;
         if let Some((prompt, adapter)) = active_prompt.as_ref().zip(worker_adapter.as_deref()) {
+            let owner_user_id = crate::account_profile::provider_account_authority_owner_user_id(
+                &self.app.config,
+                session.owner_user_id(),
+            );
+            let raw_profile = self
+                .app
+                .agents()
+                .get_agent(agent_id)
+                .ok()
+                .and_then(|agent| agent.account_profile().map(str::to_string));
+            let account_profile = self
+                .app
+                .provider_account_profiles
+                .get(
+                    &owner_user_id,
+                    adapter,
+                    raw_profile.as_deref().unwrap_or("default"),
+                )
+                .ok()
+                .map(|profile| profile.profile_id)
+                .or(raw_profile);
             for completion in &matching_completions {
                 if completion.home_prompt_id.as_deref() == Some(prompt.id()) {
-                    if let Err(error) = self.app.operational_history_store().save_model_usage(
-                        session_id,
-                        agent_id,
-                        prompt.id(),
-                        &projected_provider_run_id,
-                        adapter,
-                        &completion.model_usage,
-                    ) {
+                    if let Err(error) = self
+                        .app
+                        .operational_history_store()
+                        .save_model_usage_with_account(
+                            session_id,
+                            agent_id,
+                            prompt.id(),
+                            &projected_provider_run_id,
+                            adapter,
+                            account_profile.as_deref(),
+                            completion.completed_at_ms,
+                            &completion.model_usage,
+                        )
+                    {
                         tracing::warn!(session_id, agent_id, %error, "could not record leased model usage");
                     }
                 }

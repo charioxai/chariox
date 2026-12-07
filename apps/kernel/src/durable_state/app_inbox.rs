@@ -58,6 +58,14 @@ pub(crate) enum AppInboxOperation {
         now_ms: u64,
         limit: usize,
     },
+    ClaimDelivery {
+        sequence: i64,
+        base_now_ms: u64,
+        base_instant: std::time::Instant,
+    },
+    ExpireClaimed {
+        sequence: i64,
+    },
     Delivered {
         sequence: i64,
         generation: u64,
@@ -90,6 +98,7 @@ pub(crate) enum AppInboxOutcome {
     Route(Option<InboxRoute>),
     Accepted(Accepted),
     Due(Vec<InboxItem>),
+    Claimed(Option<u64>),
     Recorded(Option<InboxState>),
 }
 
@@ -210,8 +219,22 @@ fn apply(
                 return Err(InboxError::Conflict);
             }
             let tx = connection.transaction()?;
-            let accepted =
-                app_inbox::accept_in(&tx, &route, &occurrence_id, &payload, generation, now_ms)?;
+            let accepted = match app_inbox::accept_in(
+                &tx,
+                &route,
+                &occurrence_id,
+                &payload,
+                generation,
+                now_ms,
+            ) {
+                Ok(accepted) => accepted,
+                Err(InboxError::Full) => {
+                    // Persist expired-row cleanup and overflow rejection visibility even on backpressure.
+                    tx.commit()?;
+                    return Err(InboxError::Full);
+                }
+                Err(error) => return Err(error),
+            };
             if matches!(accepted, Accepted::New(_)) {
                 publish_to_followers_in(&tx, &route, &occurrence_id, &payload, now_ms);
             }
@@ -223,6 +246,27 @@ fn apply(
             let due = app_inbox::due(&tx, now_ms, limit)?;
             tx.commit()?;
             Ok(AppInboxOutcome::Due(due))
+        }
+        AppInboxOperation::ClaimDelivery {
+            sequence,
+            base_now_ms,
+            base_instant,
+        } => {
+            // Sample a fresh clock at claim execution time inside the durable writer
+            // so time spent waiting in the writer queue is included in the expiry check.
+            // `claim_delivery_in` returns `expires_at_ms` directly via RETURNING and
+            // propagates any read/decode error before commit, rolling back `in_flight=1`.
+            let writer_now_ms = base_now_ms
+                .saturating_add(base_instant.elapsed().as_millis() as u64)
+                .max(crate::session::unix_epoch_ms());
+            let tx = connection.transaction()?;
+            let expires_at_ms = app_inbox::claim_delivery_in(&tx, sequence, writer_now_ms)?;
+            tx.commit()?;
+            Ok(AppInboxOutcome::Claimed(expires_at_ms))
+        }
+        AppInboxOperation::ExpireClaimed { sequence } => {
+            app_inbox::expire_claimed_in(connection, sequence)
+                .map(|()| AppInboxOutcome::Recorded(Some(InboxState::Expired)))
         }
         AppInboxOperation::Delivered {
             sequence,

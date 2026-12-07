@@ -262,6 +262,7 @@ fn route_lists_hide_removed_counts_and_reuse_inherits_every_outcome() {
         delivered: 1,
         failed: 1,
         expired: 1,
+        ..Default::default()
     };
     assert_eq!(app_inbox::counts(&db, &original).unwrap(), expected);
     app_inbox::remove_route_in(&db, "owner", "installed", "mail").unwrap();

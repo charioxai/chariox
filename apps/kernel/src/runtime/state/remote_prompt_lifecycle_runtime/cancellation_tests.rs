@@ -1369,7 +1369,8 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
         submit
             .await
             .expect("submit task should join")
-            .expect("fake worker should ACK"),
+            .expect("fake worker should ACK")
+            .expect("the prompt was relayed"),
         WORKER_RUN_ID
     );
 
@@ -1395,9 +1396,10 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
     assert_eq!(target_id, WORKER_ID);
     assert!(matches!(
         request,
-        RelayPeerRequest::GetLeasedPromptReceipt {
+        RelayPeerRequest::ReconcileLeasedPromptReceipt {
             leased_agent_id,
             home_prompt_id,
+            ..
         } if leased_agent_id.as_str() == LEASED_AGENT_ID
             && home_prompt_id.as_str() == prompt_id.as_str()
     ));
@@ -1465,9 +1467,10 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
     assert_eq!(target_id, WORKER_ID);
     assert!(matches!(
         request,
-        RelayPeerRequest::GetLeasedPromptReceipt {
+        RelayPeerRequest::ReconcileLeasedPromptReceipt {
             leased_agent_id,
             home_prompt_id,
+            ..
         } if leased_agent_id.as_str() == LEASED_AGENT_ID
             && home_prompt_id.as_str() == prompt_id.as_str()
     ));

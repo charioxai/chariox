@@ -388,11 +388,13 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
         Some("boat-1".to_string()),
         crate::agent_move::AgentMoveStage::WaitingForTurn,
     )));
+    let room = session();
     let queued_remote = super::result::meta_command_success_result(
         "agent move child --kernel boat-1",
         &crate::local::LocalDaemonResponse::AgentMovedToRemote {
             agent: child.clone(),
         },
+        &room,
         &controller,
         true,
     );
@@ -425,6 +427,7 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
         &crate::local::LocalDaemonResponse::AgentMovedToRemote {
             agent: child.clone(),
         },
+        &room,
         &controller,
         true,
     );
@@ -446,6 +449,7 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
         &crate::local::LocalDaemonResponse::AgentMovedToLocal {
             agent: child.clone(),
         },
+        &room,
         &controller,
         true,
     );
@@ -468,6 +472,7 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
         &crate::local::LocalDaemonResponse::AgentMovedToLocal {
             agent: child.clone(),
         },
+        &room,
         &controller,
         true,
     );
@@ -480,6 +485,7 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
     let aborted = super::result::meta_command_success_result(
         "agent move child --local --abort-pending",
         &crate::local::LocalDaemonResponse::AgentMoveAborted { agent: child },
+        &room,
         &controller,
         true,
     );

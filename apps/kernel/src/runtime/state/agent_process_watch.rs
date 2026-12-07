@@ -16,6 +16,8 @@ mod handover;
 mod run;
 use handover::Origin;
 pub(crate) use handover::{WatchedHandover, WatchedProcessTransfer};
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::runtime::state) use run::before_spawn_hook;
 pub(super) use run::{KernelCommand, KernelCommandExit, KernelCommandOutput, KernelLaunch};
 
 const ENV_ALLOW: &[&str] = &[
@@ -56,6 +58,8 @@ struct OwnedChild {
     handing_over: bool,
     /// What the output showed when supervision stopped for a hot reload.
     handed_over: Option<OutputSnapshot>,
+    /// The run of a command no resource watch holds (a privileged one).
+    run: Option<crate::runtime::process_resources::Run>,
 }
 
 impl OwnedChild {
@@ -83,6 +87,12 @@ impl OwnedChild {
     fn adopted(pid: u32, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self::of(Leader::Adopted(pid), birth, wake, origin, pipes)
     }
+    /// Keeps `run` for as long as the command is supervised.
+    fn holding(mut self, run: crate::runtime::process_resources::Run) -> Self {
+        self.run = Some(run);
+        self
+    }
+
     fn of(child: Leader, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self {
             child,
@@ -97,6 +107,7 @@ impl OwnedChild {
             pipes,
             handing_over: false,
             handed_over: None,
+            run: None,
         }
     }
     fn fail_settlement(&mut self) {
@@ -188,6 +199,14 @@ impl WatchedProcesses {
     pub(super) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
+    #[cfg(test)]
+    pub(super) fn live_clear_for_test(&self) {
+        self.live.lock().unwrap().clear();
+    }
+    #[cfg(test)]
+    pub(super) fn clear_stopping_for_test(&self) {
+        self.stopping.store(false, Ordering::Release);
+    }
     pub(super) fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         let owned: Vec<_> = match self.live.lock() {
@@ -234,17 +253,15 @@ fn signal_owned_session(child: &Owned, signal: libc::c_int) -> bool {
     signalled
 }
 
-/// Builds the launch through the same managed isolation every other
-/// agent-launched command uses, then adds kernel session ownership and the
-/// agent's resource domain.
-fn command(
+/// Builds the managed isolated utility launch before creating a per-command
+/// cgroup directory, so isolation setup never widens the empty-cgroup window.
+fn isolated_launch(
     wake: &str,
     argv: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     removed: &[String],
-    resources: &crate::runtime::process_resources::PreparedDomain,
-) -> std::io::Result<Command> {
+) -> std::io::Result<crate::provider::ProviderLaunchResult> {
     let mut environment = BTreeMap::new();
     for key in ENV_ALLOW {
         if removed.iter().any(|r| r == key) {
@@ -258,14 +275,21 @@ fn command(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
         wake.into(),
     );
-    let launch = crate::provider::managed_isolated_utility_launch(
+    crate::provider::managed_isolated_utility_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
         Some(cwd.to_path_buf()),
         "agent-watched-process",
     )
-    .map_err(std::io::Error::other)?;
+    .map_err(std::io::Error::other)
+}
+
+/// Wraps a prepared isolated launch with the agent's resource domain.
+fn wrap_isolated_launch(
+    launch: crate::provider::ProviderLaunchResult,
+    resources: &crate::runtime::process_resources::PreparedDomain,
+) -> std::io::Result<Command> {
     let program = launch
         .pty_program
         .ok_or_else(|| std::io::Error::other("watched process launch has no executable"))?;
@@ -284,6 +308,20 @@ fn command(
         command.current_dir(directory);
     }
     Ok(command)
+}
+
+/// Builds the launch through the same managed isolation every other
+/// agent-launched command uses, then adds kernel session ownership and the
+/// agent's resource domain.
+fn command(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+    resources: &crate::runtime::process_resources::PreparedDomain,
+) -> std::io::Result<Command> {
+    wrap_isolated_launch(isolated_launch(wake, argv, cwd, env, removed)?, resources)
 }
 
 /// The launch of a privileged run: `sudo` as the kernel's own user, outside the
@@ -328,6 +366,7 @@ fn privileged_command(wake: &str, sudo: &Path, argv: &[String], cwd: &Path) -> C
     command
 }
 
+#[cfg(test)]
 fn spawn(
     wake: &str,
     argv: &[String],
@@ -336,15 +375,24 @@ fn spawn(
     removed: &[String],
     resources: &crate::runtime::process_resources::PreparedDomain,
 ) -> std::io::Result<Child> {
-    spawn_owned_session(command(wake, argv, cwd, env, removed, resources)?)
+    spawn_owned_session(
+        command(wake, argv, cwd, env, removed, resources)?,
+        &resources.run()?,
+    )
 }
 
-/// The child leads its own session, so the kernel owns its whole group.
-fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
+/// The child leads its own session, so the kernel owns its whole group, and
+/// joins `run`, which the caller keeps (on macOS joining is the `setsid`).
+fn spawn_owned_session(
+    command: Command,
+    run: &crate::runtime::process_resources::Run,
+) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    let mut command = command;
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe; the child dies with the kernel.
     unsafe {
+        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -352,7 +400,7 @@ fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
             Ok(())
         });
     }
-    crate::process_spawn::spawn_command(command)
+    crate::process_spawn::spawn_command(command, run)
 }
 
 /// Counts the process under its agent's share of the memory ceiling and lists
@@ -525,6 +573,138 @@ pub(super) fn workspace_cwd(
     }
 }
 
+/// The run's workspace, a directory inside it, or a directory inside an authorized
+/// sibling Git worktree of the same repository.
+pub(super) fn watched_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    resolve_watched_process_cwd(run, requested, false)
+}
+
+/// Same workspace and sibling-worktree rule for a leased worker's watched process.
+pub(super) fn leased_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    resolve_watched_process_cwd(run, requested, true)
+}
+
+fn resolve_watched_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+    leased: bool,
+) -> Result<PathBuf, DaemonError> {
+    let unavailable = if leased {
+        "worker workspace unavailable"
+    } else {
+        "agent workspace unavailable"
+    };
+    let root = run
+        .working_directory()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| crate::durable_state::agent_lifecycle::error(unavailable))?;
+    let Some(requested) = requested.filter(|c| !c.is_empty()) else {
+        return Ok(root);
+    };
+    let has_git_repo = crate::runtime::workspace_git_common::git_common_directory(&root).is_some();
+    let Some(candidate) = root
+        .join(requested)
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
+    else {
+        return Err(crate::durable_state::agent_lifecycle::error(
+            refuse_watched_process_cwd(requested, &root, leased, has_git_repo, false),
+        ));
+    };
+    if candidate.starts_with(&root) || is_authorized_sibling_worktree(&root, &candidate) {
+        return Ok(candidate);
+    }
+    Err(crate::durable_state::agent_lifecycle::error(
+        refuse_watched_process_cwd(requested, &root, leased, has_git_repo, true),
+    ))
+}
+
+fn refuse_watched_process_cwd(
+    requested: &str,
+    root: &Path,
+    leased: bool,
+    has_git_repo: bool,
+    exists_as_dir: bool,
+) -> String {
+    let workspace = root.display();
+    if leased {
+        if has_git_repo {
+            return format!(
+                "cwd must be inside the leased workspace `{workspace}` or a sibling Git worktree of the same repository; `{requested}` is not. Run `git worktree list` in `{workspace}` and retry with a directory inside the workspace or another listed worktree."
+            );
+        }
+        return format!(
+            "cwd must be inside the leased workspace `{workspace}`; `{requested}` is not. Retry with an existing directory inside `{workspace}`."
+        );
+    }
+    if !exists_as_dir {
+        if has_git_repo {
+            return format!(
+                "`{requested}` is not an existing directory. Pass an existing directory inside `{workspace}` or inside a sibling Git worktree of the same repository."
+            );
+        }
+        return format!(
+            "`{requested}` is not an existing directory. Pass an existing directory inside `{workspace}`."
+        );
+    }
+    if has_git_repo {
+        return format!(
+            "`{requested}` is outside the agent workspace `{workspace}` and is not a sibling Git worktree of the same repository. Run `git worktree list` in `{workspace}` and retry with a directory inside the workspace or another listed worktree."
+        );
+    }
+    format!(
+        "`{requested}` is outside the agent workspace `{workspace}`. Retry with a directory inside `{workspace}`."
+    )
+}
+
+fn is_authorized_sibling_worktree(root: &Path, candidate: &Path) -> bool {
+    let (Some(root_str), Some(candidate_str)) = (root.to_str(), candidate.to_str()) else {
+        return false;
+    };
+    let Some(root_worktree) = crate::runtime::workspace_git_common::find_repo_root(root_str)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(candidate_worktree) =
+        crate::runtime::workspace_git_common::find_repo_root(candidate_str)
+            .ok()
+            .flatten()
+    else {
+        return false;
+    };
+    let Some(candidate_worktree_str) = candidate_worktree.to_str() else {
+        return false;
+    };
+    // A directory in the same checkout as `root` but outside `root` (such as `..` from a
+    // subfolder workspace) is not a sibling worktree.
+    if crate::runtime::workspace_git_common::same_fs_path(
+        &root_worktree.to_string_lossy(),
+        candidate_worktree_str,
+    ) {
+        return false;
+    }
+    let Some(registered) = crate::runtime::workspace_worktrees::registered_workspace_worktree(
+        root_str,
+        candidate_worktree_str,
+    )
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    registered
+        .canonicalize()
+        .is_ok_and(|registered| candidate.starts_with(registered))
+}
+
 impl KernelRuntimeState {
     /// Sudo replaces command permission, never execution or filesystem mode.
     /// Fetch again after consent: an owner can change modes while it is pending.
@@ -578,6 +758,16 @@ impl KernelRuntimeState {
             );
             return Err(error);
         }
+        let launch =
+            match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
+                Ok(launch) => launch,
+                Err(e) => {
+                    self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
+                    return Err(crate::durable_state::agent_lifecycle::error(format!(
+                        "process launch failed: {e}"
+                    )));
+                }
+            };
         let resources = match crate::runtime::process_resources::PreparedDomain::new(
             run.agent_instance_id().unwrap_or(run.id()),
         ) {
@@ -589,14 +779,8 @@ impl KernelRuntimeState {
                 )));
             }
         };
-        let spawned = spawn(
-            &wake.id,
-            &argv,
-            &cwd,
-            run.pty_env(),
-            run.pty_env_remove(),
-            &resources,
-        );
+        let spawned = wrap_isolated_launch(launch, &resources)
+            .and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -884,7 +1068,11 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     pub(super) fn test_resources() -> crate::runtime::process_resources::PreparedDomain {
-        crate::runtime::process_resources::PreparedDomain::for_tests()
+        let resources = crate::runtime::process_resources::PreparedDomain::new("test").unwrap();
+        // A test's process outlives the domain it passes to `spawn`: its run
+        // stays for the test binary's life, as a watch would hold it.
+        std::mem::forget(resources.run().unwrap());
+        resources
     }
 
     use super::*;
@@ -971,17 +1159,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         let args = watched.get_args().collect::<Vec<_>>();
         let managed_args = managed.get_args().collect::<Vec<_>>();
+        // It joins its run between fork and exec, so the boundary starts it.
+        assert_eq!(watched.get_program(), "/usr/bin/bwrap");
         assert_eq!(
-            watched.get_program(),
-            "/bin/sh",
-            "it joins its resource domain first"
-        );
-        assert_eq!(
-            args[args.len() - managed_args.len() - 1..],
-            [std::ffi::OsStr::new("/usr/bin/bwrap")]
-                .into_iter()
-                .chain(managed_args.iter().copied())
-                .collect::<Vec<_>>(),
+            args, managed_args,
             "a watched process gets exactly the managed command isolation boundary"
         );
         assert_eq!(watched.get_current_dir(), managed.get_current_dir());

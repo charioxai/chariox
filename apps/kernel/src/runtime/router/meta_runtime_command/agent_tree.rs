@@ -50,6 +50,60 @@ impl CommandRouter {
         }
         let args = tokens.get(2..).unwrap_or_default();
         Ok(match tokens.get(1).map(String::as_str) {
+            Some("usage") if !args.is_empty() => {
+                let result = async {
+                    let (target_session_id, target_agent_id) = match args {
+                        [who] if who == "self" => {
+                            (session.id().to_string(), caller.id().to_string())
+                        }
+                        [who] => {
+                            let target = self
+                                .runtime_state
+                                .resolve_message_target(session, caller, None, who)?;
+                            (target.session_id().to_string(), target.id().to_string())
+                        }
+                        [who, flag, room] if flag == "--room" => {
+                            let room_id = self
+                                .runtime_state
+                                .resolve_session_ref_id(room, None)
+                                .await?;
+                            let target = self.runtime_state.resolve_message_target(
+                                session,
+                                caller,
+                                Some(&room_id),
+                                who,
+                            )?;
+                            (target.session_id().to_string(), target.id().to_string())
+                        }
+                        _ => {
+                            return Err(meta_command_error(
+                                "usage: agent usage [self | <agent-ref> [--room <room>]]",
+                            ))
+                        }
+                    };
+                    let request = LocalDaemonRequest::GetAgentUsageSnapshot(
+                        crate::local::GetAgentUsageSnapshotRequest {
+                            session_id: target_session_id,
+                            agent_id: target_agent_id,
+                        },
+                    );
+                    Box::pin(
+                        self.dispatch(meta_kernel_command(provider_run, caller, &request), request),
+                    )
+                    .await
+                }
+                .await;
+                Some(match result {
+                    Ok(response) => super::result::meta_command_success_result(
+                        command,
+                        &response,
+                        session,
+                        caller,
+                        self.runtime_state.room_agent_tools_enabled(),
+                    ),
+                    Err(error) => meta_command_failure_result(command, error),
+                })
+            }
             Some("settings") if args.first().is_none_or(|arg| arg != "set") => {
                 let result = match args {
                     [] | [_] => super::settings_args::settings_target(
@@ -122,6 +176,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -168,6 +223,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -248,6 +304,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -422,6 +479,7 @@ impl CommandRouter {
                 let mut result = super::result::meta_command_success_result(
                     command,
                     &response,
+                    session,
                     caller,
                     self.runtime_state.room_agent_tools_enabled(),
                 );
@@ -513,6 +571,7 @@ impl CommandRouter {
                 attachment_id,
                 target_agent_id: Some(target.id().to_string()),
                 expected_prompt_id: None,
+                expected_stop_ends: None,
             });
         match Box::pin(self.dispatch(meta_kernel_command(provider_run, parent, &request), request))
             .await
@@ -528,6 +587,7 @@ impl CommandRouter {
             Ok(response) => Ok(super::result::meta_command_success_result(
                 command,
                 &response,
+                session,
                 parent,
                 self.runtime_state.room_agent_tools_enabled(),
             )),
@@ -726,7 +786,8 @@ impl CommandRouter {
 }
 
 impl CommandRouter {
-    /// The holder answers or passes a child decision; `answer --room` uses owner room reach.
+    /// The holder answers or passes a child decision; `answer --room` uses the holder path when
+    /// the caller holds (or was offered) that room's decision, and owner room reach otherwise.
     /// Both routes settle the same kernel interaction.
     async fn dispatch_meta_child_decision_command(
         &self,
@@ -765,24 +826,28 @@ impl CommandRouter {
             ));
         }
         if let Some(room) = room {
-            let result = self.runtime_state.answer_owner_room_card(
+            if !self.runtime_state.caller_handles_room_child_decision(
+                session.id(),
                 caller.id(),
                 &room,
                 &args[0],
-                &args[1..].join(" "),
-            );
-            return Ok(match result {
-                Ok(status) => RuntimeToolResult {
-                    ok: status == ChildDecisionStatus::Answered,
-                    payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
-                },
-                Err(error) => meta_command_failure_result(command, error),
-            });
+            ) {
+                let result = self.runtime_state.answer_owner_room_card(
+                    caller.id(),
+                    &room,
+                    &args[0],
+                    &args[1..].join(" "),
+                );
+                return Ok(match result {
+                    Ok(status) => RuntimeToolResult {
+                        ok: status == ChildDecisionStatus::Answered,
+                        payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
+                    },
+                    Err(error) => meta_command_failure_result(command, error),
+                });
+            }
         }
-        let status = match (
-            tokens.get(1).map(String::as_str),
-            tokens.get(2..).unwrap_or_default(),
-        ) {
+        let status = match (tokens.get(1).map(String::as_str), args.as_slice()) {
             (Some("answer"), [interaction, answer @ ..]) if !answer.is_empty() => {
                 self.runtime_state
                     .answer_child_decision(

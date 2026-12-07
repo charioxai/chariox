@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
 import { createFixture } from "./fixture.mjs"
-import { runMachine, validateRequest, ensureSystemdUserPersistence, ensureBubblewrap } from "./remote.mjs"
+import { runMachine, validateRequest, ensureSystemdUserPersistence, ensureBubblewrap, unitFor } from "./remote.mjs"
 
 const base = process.env.CHARIOX_BYOM_TEST_STATE ?? join(tmpdir(), "chariox-byom-tests")
 await mkdir(base, { recursive: true, mode: 0o700 })
@@ -325,4 +325,15 @@ test("MP-07/MP-08/MP-11 repair restores the original service after PATH changes"
     assert.equal((await runMachine({ ...h.request, action: "repair" }, h.options)).status, "installed")
     assert.deepEqual(await readFile(unit), original)
   } finally { process.env.PATH = previousPath }
+})
+test("a kernel killed outside a stop systemd asked for is restarted by both kernel units", async () => {
+  const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")
+  const local = await readFile(new URL("../../../deploy/local-linux/chariox-kernel.service", import.meta.url), "utf8")
+  for (const unit of [machine, local]) {
+    assert.match(unit, /^Restart=on-failure$/m)
+    // The stop deadline kills the kernel inside a stop systemd asked for: clean, never restarted.
+    assert.match(unit, /^SuccessExitStatus=SIGKILL$/m)
+    // Any other SIGKILL (the OOM killer, kill -9) must still restart it.
+    assert.match(unit, /^RestartForceExitStatus=SIGKILL$/m)
+  }
 })

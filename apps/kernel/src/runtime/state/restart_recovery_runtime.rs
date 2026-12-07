@@ -184,6 +184,7 @@ impl KernelRuntimeState {
         // A steer that was being handed to the provider when the kernel stopped
         // may already be in its turn: drop it before recovery can promote it.
         self.owned.reconcile_inactive_local_steers();
+        self.drop_cancelled_catalog_continuations();
         // Recovery belongs only to work that survived this kernel restart.
         // Keep that identity set fixed across the retry window so prompts
         // accepted after startup can never be mistaken for orphaned work.
@@ -237,6 +238,9 @@ impl KernelRuntimeState {
                 }
             }
             state.resolve_stored_agent_models().await;
+            state.owned.settle_ended_turns_after_restart();
+            // A leased turn's committed ending finishes before its successor starts.
+            state.resume_remote_prompt_settlements_after_restart().await;
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(
@@ -413,6 +417,7 @@ impl KernelRuntimeState {
         if let Err(error) = self.recover_child_completions().await {
             tracing::warn!(%error, "could not recover pending worker answers");
         }
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let started = std::time::Instant::now();
         // The unlock is held across the next attempt so the redelivery never needs to prompt.
         let mut vault_unlocks = Vec::new();
@@ -488,7 +493,7 @@ impl KernelRuntimeState {
 
     /// Ends the prompt without touching its task, which keeps its wait or outcome, and delivers
     /// what the task's inbox already holds.
-    async fn end_handed_off_local_prompt_after_restart(
+    pub(super) async fn end_handed_off_local_prompt_after_restart(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -502,16 +507,8 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        let (active_prompt, queued_prompts) = self
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, agent_id);
-        self.owned.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.owned
+            .mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let provider_run_id = self
             .owned
             .provider_store
@@ -525,13 +522,16 @@ impl KernelRuntimeState {
                 agent_id,
                 &prompt,
                 provider_run_id.as_deref(),
-                PromptEnding::Cancelled,
+                PromptEnding::HandedOff,
             )
             .await?;
         if queue_head_deferred {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, agent_id))
                 .await;
         }
+        // A retired loader prompt's continuation goes on behind it.
+        Box::pin(self.continue_catalog_task_of_retired_loader(session_id, agent_id, prompt.id()))
+            .await;
         Box::pin(self.deliver_agent_inbox(session_id, agent_id)).await
     }
 
@@ -600,16 +600,8 @@ impl KernelRuntimeState {
                 else {
                     return Ok(false);
                 };
-                let (active_prompt, queued_prompts) = self
-                    .owned
-                    .prompt_state_owner
-                    .state_parts(&session, &agent_id);
-                self.owned.mirror_prompt_owner_agent_state(
-                    &session_id,
-                    &agent_id,
-                    active_prompt,
-                    queued_prompts,
-                )?;
+                self.owned
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
                 self.finalize_cancelled_local_prompt_after_restart(
                     &session_id,
                     &agent_id,
@@ -664,9 +656,11 @@ impl KernelRuntimeState {
     pub(crate) async fn recover_durable_runtime_after_restart(
         &self,
     ) -> DurableRestartRecoverySummary {
+        self.drop_cancelled_catalog_continuations();
         self.recover_child_completions()
             .await
             .expect("worker answer recovery");
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let recovery_targets = self.durable_restart_recovery_targets();
         let queued_recovery_targets = self.durable_restart_queued_recovery_targets();
         self.recover_durable_runtime_after_restart_targets(
@@ -674,6 +668,18 @@ impl KernelRuntimeState {
             &queued_recovery_targets,
         )
         .await
+    }
+
+    /// An owner's cancellation of a queued catalog continuation that the kernel stopped inside
+    /// is finished before any queue head is read, so no promotion meets the entry.
+    fn drop_cancelled_catalog_continuations(&self) {
+        if let Err(error) = self.owned.drop_cancelled_catalog_continuations() {
+            crate::logging::error_with_fields(
+                "durable_state.recovery",
+                "could not drop cancelled queued catalog continuations",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
     }
 
     fn durable_restart_recovery_targets(&self) -> BTreeSet<DurableRestartRecoveryTarget> {
@@ -963,7 +969,31 @@ impl KernelRuntimeState {
             ));
             return summary;
         }
+        // Checked before an owner's cancellation: the retirement itself writes the
+        // prompt `Cancelling`, and a stop right after that must still finish it.
+        if let Some(task) = self.catalog_task_retiring_its_loader(session.id(), agent_id, &prompt) {
+            match self
+                .retire_catalog_loader_after_restart(session.id(), agent_id, &prompt, &task)
+                .await
+            {
+                Ok(()) => summary.handed_off_local_prompts_ended += 1,
+                Err(error) => {
+                    summary.failed_reconciliations += 1;
+                    log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                }
+            }
+            return summary;
+        }
         if prompt.status() == crate::session::PromptStatus::Cancelling {
+            if let Err(error) = self.withdraw_catalog_continuation_of_cancelled_loader(
+                session.id(),
+                agent_id,
+                &prompt,
+            ) {
+                summary.failed_reconciliations += 1;
+                log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                return summary;
+            }
             match self
                 .finalize_cancelled_local_prompt_after_restart(
                     session.id(),
@@ -1329,7 +1359,7 @@ impl KernelRuntimeState {
         {
             let agent = self.owned.agent_store.get_agent(agent_id)?;
             let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-            match self.clear_provider_resume_state_for_identity(
+            match self.owned.clear_provider_resume_state_for_identity(
                 session_id,
                 agent_id,
                 adapter_key,
@@ -1381,6 +1411,8 @@ impl KernelRuntimeState {
             )
             .await;
         }
+        // A new program has no run for the turn: it ends on the run it was delivered to, which
+        // is the run a leased turn's home reads its end from.
         let provider_run_id = if failed_delivery.is_some() {
             None
         } else {
@@ -1388,8 +1420,12 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
+                .or_else(|| {
+                    prompt
+                        .durable_delivery_provider_run_id()
+                        .map(str::to_string)
+                })
         };
-        self.owned.workflow_cancel_prompt(session_id, prompt)?;
         let queue_head_deferred = self
             .release_cancelled_local_prompt_after_restart(
                 session_id,
@@ -1520,14 +1556,15 @@ impl KernelRuntimeState {
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
             .await;
-        let binding = tokio::task::spawn_blocking(started.handshake())
-            .await
-            .unwrap_or_else(|error| {
-                Err(DaemonError::LocalTransport {
-                    operation: "initialize recovered provider runtime",
-                    message: error.to_string(),
-                })
-            });
+        let binding =
+            tokio::task::spawn_blocking(started.handshake(self.owned.provider_store.spawn_gate()))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(DaemonError::LocalTransport {
+                        operation: "initialize recovered provider runtime",
+                        message: error.to_string(),
+                    })
+                });
         self.with_app_side_effect(|app| {
             let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
             bind(app, provider_run_id, noted)
@@ -1599,6 +1636,40 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
+        // A leased turn held for worker capacity waits in its place, with the steers it took,
+        // instead of starting now: a turn the previous program handed over gets its provider run
+        // once, and a later pass leaves it waiting.
+        let (session, agent, prompt_id) = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            prompt.id().to_string(),
+        );
+        let held = self
+            .with_app_side_effect(move |app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .held_turn_recovery(&session, &agent, &prompt_id)
+            })
+            .await;
+        match held {
+            Some(crate::app::HeldTurnRecovery::Waiting) => return Ok(()),
+            Some(crate::app::HeldTurnRecovery::AwaitsItsRun) => {
+                let run = self
+                    .recover_local_prompt_provider(session_id, agent_id, prompt)
+                    .await?;
+                let (session, agent, prompt_id) = (
+                    session_id.to_string(),
+                    agent_id.to_string(),
+                    prompt.id().to_string(),
+                );
+                self.with_app_side_effect(move |app| {
+                    crate::app::RemoteLeaseRuntime::new(app)
+                        .resume_held_turn_after_restart(&session, &agent, &prompt_id, &run)
+                })
+                .await;
+                return Ok(());
+            }
+            None => {}
+        }
         let provider_run_id = self
             .recover_local_prompt_provider(session_id, agent_id, prompt)
             .await?;
@@ -1967,10 +2038,7 @@ fn restart_recovery_prompt_material(
     let hidden_system_context = match workflow_rendered_prompt {
         Some(rendered_prompt) => join_restart_recovery_context(
             prompt.hidden_system_context(),
-            &format!(
-                "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{}",
-                workflow_dispatch_prompt.unwrap_or(rendered_prompt)
-            ),
+            &workflow_turn_recovery_context(workflow_dispatch_prompt.unwrap_or(rendered_prompt)),
         ),
         None => prompt.hidden_system_context().to_string(),
     };
@@ -1981,12 +2049,30 @@ fn restart_recovery_prompt_material(
     }
 }
 
+/// What a turn resumed after a restart carries of the workflow node turn it belongs to.
+pub(super) fn workflow_turn_recovery_context(dispatch_prompt: &str) -> String {
+    format!(
+        "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{dispatch_prompt}"
+    )
+}
+
 fn workflow_turn_rendered_prompt(
     session: &crate::session::RuntimeSession,
     prompt: &crate::session::PromptQueueItem,
 ) -> Option<String> {
-    let workflow_run_id = prompt.workflow_run_id()?;
-    let workflow_node_run_id = prompt.workflow_node_run_id()?;
+    workflow_node_turn_rendered_prompt(
+        session,
+        prompt.workflow_run_id()?,
+        prompt.workflow_node_run_id()?,
+    )
+}
+
+/// The turn a workflow node was launched with, as its run recorded it.
+pub(super) fn workflow_node_turn_rendered_prompt(
+    session: &crate::session::RuntimeSession,
+    workflow_run_id: &str,
+    workflow_node_run_id: &str,
+) -> Option<String> {
     session
         .workflow_runs()
         .iter()
@@ -1999,7 +2085,7 @@ fn workflow_turn_rendered_prompt(
         .map(str::to_string)
 }
 
-fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
+pub(super) fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
     match existing.trim() {
         "" => recovery.to_string(),
         existing => format!("{existing}\n\n{recovery}"),
@@ -4372,13 +4458,9 @@ mod tests {
             .prompt_state_owner
             .begin_cancelling_active_prompt(&session, &agent_id)
             .expect("prompt should begin cancelling");
-        let (active_prompt, queued_prompts) = runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, &agent_id);
         runtime
             .owned
-            .mirror_prompt_owner_agent_state(&session_id, &agent_id, active_prompt, queued_prompts)
+            .mirror_prompt_owner_agent_state(&session_id, &agent_id)
             .expect("cancelling state should persist");
 
         let summary = runtime.recover_durable_runtime_after_restart().await;
@@ -4523,6 +4605,7 @@ mod tests {
                     &provider_run_id,
                     "codex-thread-failed-before-restart",
                     (active_status, PromptStatus::Cancelling),
+                    "Provider prompt dispatch failed: no rollout found",
                 )
                 .expect("failure intent should persist")
                 .expect("failure intent should match");
@@ -4559,6 +4642,11 @@ mod tests {
         assert_eq!(restored_prompt.id(), prompt_id);
         assert_eq!(restored_prompt.status(), PromptStatus::Cancelling);
         assert!(restored_prompt.durable_delivery_failure_pending());
+        assert_eq!(
+            restored_prompt.delivery_failure_reason(),
+            Some("Provider prompt dispatch failed: no rollout found"),
+            "the kernel's failure reason survives the restart"
+        );
 
         let summary = runtime.recover_durable_runtime_after_restart().await;
 
@@ -4891,6 +4979,7 @@ mod tests {
                 provider_run.id(),
                 "codex-thread-failed",
                 (active.status(), PromptStatus::Cancelling),
+                "Provider prompt dispatch failed: no rollout found",
             )
             .expect("failure intent should persist")
             .expect("failure intent should match the active prompt");

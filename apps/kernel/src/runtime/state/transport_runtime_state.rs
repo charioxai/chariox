@@ -38,6 +38,7 @@ impl KernelRuntimeState {
                     agents: self.owned.agent_store.clone(),
                     slices: self.owned.slice_store.clone(),
                     metaagent_events: self.owned.metaagent_events.clone(),
+                    prompts: self.owned.prompt_state_owner.clone(),
                 },
                 policy,
             ),
@@ -66,6 +67,11 @@ impl KernelRuntimeState {
         );
         progress.stage("kernel access", MAINTENANCE_STALL_THRESHOLD);
         self.pump_kernel_access();
+        progress.stage("finish pending process ends", MAINTENANCE_STALL_THRESHOLD);
+        // A run whose end its owner could not wait out goes one step further
+        // on every pass, whether or not its watch or its owner is still there:
+        // on the pending-end worker, which this pass never waits for.
+        crate::runtime::process_resources::nudge_pending_ends();
         progress.stage("schedule runtime services", MAINTENANCE_STALL_THRESHOLD);
         self.owned.announce_durable_writer_condition();
         self.refresh_user_domain_grants();
@@ -111,8 +117,6 @@ impl KernelRuntimeState {
         }
         self.owned.sweep_kernel_operation_interactions(false);
         self.owned.withdraw_stale_agent_interactions();
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.resume_app_view_pumps();
         progress.stage("publish Apps", MAINTENANCE_STALL_THRESHOLD);
         self.app_control().publishers().pump(self).await;
         progress.stage("install Apps", MAINTENANCE_STALL_THRESHOLD);
@@ -663,6 +667,18 @@ impl KernelRuntimeState {
         );
         rows.extend(self.queued_job_processes(session_id));
         rows
+    }
+
+    pub(crate) fn session_processes_nonblocking(
+        &self,
+        session_id: &str,
+    ) -> Option<Vec<crate::runtime::process_resources::SessionProcess>> {
+        let mut rows = crate::runtime::process_resources::try_for_session(
+            session_id,
+            &self.owned.provider_store,
+        )?;
+        rows.extend(self.queued_job_processes(session_id));
+        Some(rows)
     }
 
     fn session_snapshot_projection_for_user(
