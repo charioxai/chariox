@@ -552,6 +552,7 @@ impl KernelRuntimeState {
 const LISTED_MODELS: usize = 12;
 
 fn model_refused(provider: &str, profile_id: &str, refusal: ModelRefusal) -> DaemonError {
+    let is_not_offered = matches!(refusal, ModelRefusal::NotOffered { .. });
     let message = match refusal {
         ModelRefusal::NoModelOffered => format!(
             "{provider} account `{profile_id}` offers no models. Check the account and retry"
@@ -588,12 +589,58 @@ fn model_refused(provider: &str, profile_id: &str, refusal: ModelRefusal) -> Dae
         }
     };
     let message = if crate::provider::canonical_provider_family(provider) == Some("opencode") {
-        format!("{message}. If this model needs an account, sign in to its provider in Provider Accounts")
+        if is_not_offered {
+            format!(
+                "{message}. If this model needs an account, sign in to its provider in Provider Accounts. For a custom or workspace-defined model, register it in the OpenCode profile's `opencode.json` (or omit the model / choose `default` so the workspace's `opencode.json` selects it)"
+            )
+        } else {
+            format!(
+                "{message}. If this model needs an account, sign in to its provider in Provider Accounts"
+            )
+        }
     } else {
         message
     };
     DaemonError::LocalTransport {
         operation: "resolve agent model",
         message,
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn unrecognized_opencode_model_refusal_explains_custom_and_workspace_models() {
+        let error = model_refused(
+            "opencode",
+            "default",
+            ModelRefusal::NotOffered {
+                wanted: "custom/my-local-model".into(),
+                available: vec!["opencode/big-pickle".into()],
+            },
+        )
+        .to_string();
+        assert!(error.contains("custom/my-local-model"), "{error}");
+        assert!(error.contains("opencode.json"), "{error}");
+        assert!(error.contains("workspace-defined"), "{error}");
+        assert!(error.contains("default"), "{error}");
+        assert!(error.contains("Provider Accounts"), "{error}");
+    }
+
+    #[test]
+    fn non_opencode_model_refusal_omits_opencode_json_guidance() {
+        let error = model_refused(
+            "codex",
+            "default",
+            ModelRefusal::NotOffered {
+                wanted: "gpt-nonexistent".into(),
+                available: vec!["gpt-6-luna".into()],
+            },
+        )
+        .to_string();
+        assert!(error.contains("gpt-nonexistent"), "{error}");
+        assert!(!error.contains("opencode.json"), "{error}");
     }
 }
