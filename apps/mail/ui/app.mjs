@@ -8,6 +8,7 @@ import { createComposerController } from './components/composer.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import { createMessageListView, groupMessagesByThread, sortMessageItems } from './components/message-list.mjs';
 import { createRailView } from './components/rail.mjs';
+import { createImageLoader } from './components/image-loader.mjs';
 import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
 import { createTriageDrawerView } from './components/triage-drawer.mjs';
@@ -139,7 +140,6 @@ function setStatus(text) {
 }
 
 let toastTimer = null;
-const imageLoadsInFlight = new Set();
 function showToast(text, { undoToken = null } = {}) {
   const bar = el('toast-bar');
   const txt = el('toast-text');
@@ -489,6 +489,15 @@ const messageList = createMessageListView({
   },
 });
 
+// Remote images of the opened conversation, through the kernel (row 961). Not callBackend: an
+// image the kernel cannot fetch says nothing about mail being offline.
+const imageLoader = createImageLoader({
+  call: (method, input) => window.chariox.call(method, input),
+  loaded: state.loadedImages,
+  render: () => reader.render(state),
+  notify: (text) => showToast(text),
+});
+
 const reader = createReaderView({
   emptyEl: el('reader-empty'),
   shellEl: el('reader-shell'),
@@ -506,33 +515,12 @@ const reader = createReaderView({
     onToggleStar(messageId, starred) {
       void runFlag([messageId], { starred });
     },
-    async onLoadRemoteImages(urls) {
-      const wanted = urls.filter((url) => !state.loadedImages.has(url) && !imageLoadsInFlight.has(url));
-      if (!wanted.length) return;
-      for (const url of wanted) imageLoadsInFlight.add(url);
-      try {
-        let pending = wanted;
-        while (pending.length) {
-          const asked = pending.slice(0, 100);
-          const res = await callBackend('chariox.images.load', { urls: asked });
-          const deferred = [];
-          for (const image of res?.images ?? []) {
-            if (image.status === 'deferred') deferred.push(image.url);
-            else state.loadedImages.set(image.url, image);
-          }
-          // The kernel answers in replies of bounded size; ask again for what did not fit.
-          if (deferred.length === asked.length) break;
-          pending = [...deferred, ...pending.slice(100)];
-          reader.render(state);
-        }
-      } catch (err) {
-        showToast(err?.message || 'Images could not be loaded');
-      } finally {
-        for (const url of wanted) imageLoadsInFlight.delete(url);
-      }
-      reader.render(state);
+    onLoadRemoteImages(urls) {
+      void imageLoader.request(urls);
     },
     onLoadImagesOnce(messageId) {
+      // The person asks again: what failed for a passing reason is tried once more.
+      imageLoader.reset();
       state.remoteImagePolicy.loadOnce(messageId);
       reader.render(state);
     },
@@ -902,6 +890,7 @@ function advanceAfterRemoval(removedId) {
 }
 
 async function openConversation(msg) {
+  imageLoader.reset();
   if (!msg) return;
   setStatus('Opening…');
   try {

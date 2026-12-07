@@ -447,7 +447,13 @@ impl ApprovedTarget {
         Some(Self {
             url,
             method: Method::GET,
-            headers: HeaderMap::new(),
+            // A person's image request (no App catalog) keeps its Accept and User-Agent;
+            // an App's request carries none of its headers to another host.
+            headers: if self.catalog.is_none() && self.authorization.is_none() {
+                self.headers.clone()
+            } else {
+                HeaderMap::new()
+            },
             catalog: self.catalog.clone(),
             body: None,
             authorization: self.authorization.clone(),

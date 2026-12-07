@@ -26,6 +26,10 @@ pub(crate) const MAX_IMAGE_BYTES: usize = REPLY_BUDGET / 4 * 3 - 1024;
 pub(crate) const MAX_IMAGES: usize = 100;
 /// One image, connection to last byte.
 const IMAGE_DEADLINE: Duration = Duration::from_secs(60);
+/// One answer: images not started by then are deferred, so a hanging host never holds the view.
+const CALL_DEADLINE: Duration = Duration::from_secs(45);
+/// How long an image waits for a place in the installation's share of the HTTP pool.
+const LEASE_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -59,10 +63,11 @@ pub(crate) async fn load_images(
     urls: &[String],
 ) -> Result<Vec<LoadedImage>> {
     let transport = HttpTransport::system()?;
+    let answer_by = Instant::now() + CALL_DEADLINE;
     let mut loaded = Vec::with_capacity(urls.len());
     let mut carried = 0usize;
     for batch in urls.chunks(super::MAX_STREAMS_PER_INSTALLATION) {
-        if carried >= REPLY_BUDGET {
+        if carried >= REPLY_BUDGET || Instant::now() >= answer_by {
             loaded.extend(batch.iter().map(|url| LoadedImage {
                 url: url.clone(),
                 outcome: ImageOutcome::Deferred,
@@ -72,8 +77,16 @@ pub(crate) async fn load_images(
         let answers = futures_util::future::join_all(batch.iter().map(|url| {
             let transport = &transport;
             async move {
-                let Ok(lease) = limits.acquire(owner, installation) else {
-                    return ImageOutcome::Failed { reason: "busy" };
+                // Another view or the App's own streams may hold the share for a moment.
+                let lease_by = Instant::now() + LEASE_WAIT;
+                let lease = loop {
+                    match limits.acquire(owner, installation) {
+                        Ok(lease) => break lease,
+                        Err(_) if Instant::now() < lease_by => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        Err(_) => return ImageOutcome::Deferred,
+                    }
                 };
                 load_one(url, |target, exchange, stopped| {
                     transport.run(target, exchange, stopped, lease, Instant::now())

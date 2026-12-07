@@ -639,7 +639,7 @@ impl KernelRuntimeState {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
         }
         if method == "chariox.images.load" {
-            // Only the person's click loads remote images; an agent reads the view as it is.
+            // An agent reads the view as it is; only the person's view of a trusted App loads images.
             if caller.agent().is_some() {
                 return Err(ClassifiedViewCallError {
                     error: super::app_view_runtime::view_error(
@@ -701,6 +701,23 @@ impl KernelRuntimeState {
                 "urls must be a list of image addresses",
             )
         })?;
+        // Fetching for a view is an egress path, so only an App the kernel itself trusts by its
+        // publisher signature (a built-in pin) may use it; an untrusted App keeps zero egress.
+        let store = self.owned.durable_state_store.clone();
+        let (owner, installation) = (binding.owner.clone(), binding.installation.clone());
+        let trusted = tokio::task::spawn_blocking(move || {
+            store.app_installation_is_kernel_pinned(&owner, &installation)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        if !trusted {
+            return Err(super::app_view_runtime::view_error(
+                "NOT_TRUSTED",
+                "Only an App the kernel trusts by its publisher signature can load remote images",
+            ));
+        }
         if parsed.urls.is_empty() || parsed.urls.len() > image_load::MAX_IMAGES {
             return Err(super::app_view_runtime::view_error(
                 "INVALID_INPUT",
