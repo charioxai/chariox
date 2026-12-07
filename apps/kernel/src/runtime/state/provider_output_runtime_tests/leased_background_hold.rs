@@ -698,6 +698,36 @@ async fn a_held_projection_ignores_worker_prompts_and_delivers_follow_up_output_
 async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settling_it_done() {
     let leased = child_with_a_call_running("leased-hold-notif-failed").await;
     assert!(working(&leased));
+    let projected_run =
+        crate::provider::projected_leased_provider_run_id(LEASED_AGENT, &leased.worker_run);
+    // Simulate a live open tool from a newer prompt on the same still-running projected run.
+    let mut open_tool = lifecycle("claude_newer_prompt_tool");
+    open_tool["id"] = serde_json::json!("toolu_live_newer");
+    open_tool["status"] = serde_json::json!("running");
+    open_tool.as_object_mut().unwrap().remove("finished_at_ms");
+    project(
+        &leased,
+        authority(&leased, None, true),
+        vec![tool(&open_tool)],
+        vec![],
+        None,
+    )
+    .await;
+    let open_before = crate::app::ended_open_provider_tool_rows(
+        leased
+            .team
+            .runtime
+            .owned
+            .operational_history_store
+            .load_provider_tool_entries_for_run(&leased.team.room, &projected_run)
+            .unwrap(),
+        crate::app::ProviderToolEnding::Failed,
+    );
+    assert!(
+        !open_before.is_empty(),
+        "precondition: projected run has an open tool before failed notification drains"
+    );
+
     let failed_notif = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
@@ -740,6 +770,7 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
     let events = child_finished(&leased.team);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].payload["success"], false);
+    assert_eq!(events[0].payload["outcome"]["kind"], "other", "{events:?}");
     assert!(
         events[0]
             .payload
@@ -747,5 +778,41 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
             .contains("notification turn hit provider error"),
         "parent must receive the failed notification reason: {}",
         events[0].payload
+    );
+    assert!(
+        !events[0]
+            .payload
+            .to_string()
+            .contains("Chariox did not run it again"),
+        "failed notification on a live worker run must not fabricate host_lost wording: {}",
+        events[0].payload
+    );
+    // The worker's provider run is still running: home must keep the projected run Running
+    // and must NOT fail open tools belonging to newer prompts on that run.
+    let projected = leased
+        .team
+        .runtime
+        .owned
+        .provider_run_projection
+        .get(&projected_run)
+        .expect("projected run must remain in projection");
+    assert_eq!(
+        projected.state(),
+        crate::provider::ProviderRunState::Running,
+        "failed notification without run_ended must not mark the projected run Ended"
+    );
+    let open_after = crate::app::ended_open_provider_tool_rows(
+        leased
+            .team
+            .runtime
+            .owned
+            .operational_history_store
+            .load_provider_tool_entries_for_run(&leased.team.room, &projected_run)
+            .unwrap(),
+        crate::app::ProviderToolEnding::Failed,
+    );
+    assert!(
+        !open_after.is_empty(),
+        "failed notification without run_ended must leave open tools on the still-running run untouched"
     );
 }

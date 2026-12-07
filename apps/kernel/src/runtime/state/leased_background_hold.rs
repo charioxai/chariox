@@ -88,8 +88,18 @@ impl KernelRuntimeState {
                 .note_output_of_run(projected_run, None);
         }
         if let Some(reason) = outcome.notification_failed.as_deref() {
+            if outcome.run_ended {
+                return self
+                    .end_held_leased_tasks(session_id, agent_id, reason)
+                    .await;
+            }
             return self
-                .end_held_leased_tasks(session_id, agent_id, reason)
+                .fail_held_leased_tasks_for_notification(
+                    session_id,
+                    agent_id,
+                    projected_run,
+                    reason,
+                )
                 .await;
         }
         if outcome.notification_ended {
@@ -187,10 +197,40 @@ impl KernelRuntimeState {
             crate::app::ProviderToolEnding::Failed,
         )?;
         self.end_lost_leased_provider_run(session_id, &run)?;
+        self.fail_held_tasks_for_run(session_id, agent_id, &run, &outcome)
+            .await
+    }
+
+    /// A worker notification follow-up turn failed while the worker's provider run is still alive:
+    /// fail only the held tasks with a normal turn failure without ending the still-running
+    /// projected run or failing open tools belonging to any newer prompt on that run.
+    async fn fail_held_leased_tasks_for_notification(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        projected_run: &str,
+        reason: &str,
+    ) -> Result<(), DaemonError> {
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::Other,
+            false,
+            reason,
+        );
+        self.fail_held_tasks_for_run(session_id, agent_id, projected_run, &outcome)
+            .await
+    }
+
+    async fn fail_held_tasks_for_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run: &str,
+        outcome: &crate::provider::TurnOutcome,
+    ) -> Result<(), DaemonError> {
         for (task_id, held) in self
             .owned
             .background_holds
-            .of_run(session_id, agent_id, &run)
+            .of_run(session_id, agent_id, run)
         {
             self.owned.background_holds.release(&task_id);
             let prompt = crate::session::PromptQueueItem::new(
@@ -210,8 +250,8 @@ impl KernelRuntimeState {
             }
             let settlement = self
                 .owned
-                .end_failed_agent_task(session_id, agent_id, &prompt, &run, &outcome)?;
-            Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(&outcome)))
+                .end_failed_agent_task(session_id, agent_id, &prompt, run, outcome)?;
+            Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(outcome)))
                 .await?;
         }
         Ok(())
