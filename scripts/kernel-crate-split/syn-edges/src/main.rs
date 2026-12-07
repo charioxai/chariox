@@ -207,6 +207,43 @@ impl<'a> FileScanner<'a> {
         }
     }
 
+    fn record_use_tree(&mut self, tree: &UseTree, is_pub: bool, has_leading_colon: bool) {
+        let mut raw_pairs = Vec::new();
+        expand_use_tree(&[], tree, &mut raw_pairs);
+        for (raw_path, binding) in raw_pairs {
+            let Some(first) = raw_path.first() else {
+                continue;
+            };
+            if let Some((resolved, from_workspace_crate)) = self.resolve_root_segments(&raw_path) {
+                if resolved.is_empty() {
+                    continue;
+                }
+                let joined = resolved.join("::");
+                self.found.insert((joined.clone(), self.in_test));
+                if is_pub && from_workspace_crate && binding != "*" && binding != "_" {
+                    let mut alias_key = self.mod_stack.clone();
+                    alias_key.push(binding);
+                    let key = alias_key.join("::");
+                    let self_expanding = joined == key || joined.starts_with(&format!("{key}::"));
+                    if !self_expanding {
+                        self.aliases.insert(key, joined);
+                    }
+                }
+            } else if !has_leading_colon
+                && raw_path.len() >= 2
+                && !matches!(first.as_str(), "std" | "core" | "alloc")
+            {
+                let mut child_mod = self.mod_stack.clone();
+                child_mod.push(first.clone());
+                if self.mods.contains(&child_mod.join("::")) {
+                    let mut full = self.mod_stack.clone();
+                    full.extend(raw_path.iter().cloned());
+                    self.found.insert((full.join("::"), self.in_test));
+                }
+            }
+        }
+    }
+
     fn scan_token_stream(&mut self, tokens: TokenStream) {
         let trees: Vec<TokenTree> = tokens.into_iter().collect();
         let mut i = 0;
@@ -219,8 +256,32 @@ impl<'a> FileScanner<'a> {
                 TokenTree::Ident(ident) => {
                     let first = strip_raw_prefix(&ident.to_string()).to_string();
                     if first == "use" {
-                        // Scan `use <root>::...;` inside macro bodies by letting subsequent
-                        // token-tree scanning pick up the path or group.
+                        let mut end = i + 1;
+                        while end < trees.len() {
+                            if matches!(&trees[end], TokenTree::Punct(p) if p.as_char() == ';') {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if end > i + 1 {
+                            let mut start = i + 1;
+                            let has_leading_colon = start + 1 < end
+                                && matches!(
+                                    (&trees[start], &trees[start + 1]),
+                                    (TokenTree::Punct(p1), TokenTree::Punct(p2))
+                                        if p1.as_char() == ':' && p2.as_char() == ':'
+                                );
+                            if has_leading_colon {
+                                start += 2;
+                            }
+                            let use_tokens: TokenStream =
+                                trees[start..end].iter().cloned().collect();
+                            if let Ok(tree) = syn::parse2::<UseTree>(use_tokens) {
+                                self.record_use_tree(&tree, false, has_leading_colon);
+                                i = if end < trees.len() { end + 1 } else { end };
+                                continue;
+                            }
+                        }
                         i += 1;
                         continue;
                     }
@@ -275,39 +336,9 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
         let is_pub = matches!(node.vis, Visibility::Public(_) | Visibility::Restricted(_));
+        let has_leading_colon = node.leading_colon.is_some();
         self.with_test_scope(&node.attrs, |this| {
-            let mut raw_pairs = Vec::new();
-            expand_use_tree(&[], &node.tree, &mut raw_pairs);
-            for (raw_path, binding) in raw_pairs {
-                let Some(first) = raw_path.first() else {
-                    continue;
-                };
-                if let Some((resolved, from_workspace_crate)) =
-                    this.resolve_root_segments(&raw_path)
-                {
-                    if resolved.is_empty() {
-                        continue;
-                    }
-                    let joined = resolved.join("::");
-                    this.found.insert((joined.clone(), this.in_test));
-                    if is_pub && from_workspace_crate && binding != "*" && binding != "_" {
-                        let mut alias_key = this.mod_stack.clone();
-                        alias_key.push(binding);
-                        this.aliases.insert(alias_key.join("::"), joined);
-                    }
-                } else if node.leading_colon.is_none()
-                    && raw_path.len() >= 2
-                    && !matches!(first.as_str(), "std" | "core" | "alloc")
-                {
-                    let mut child_mod = this.mod_stack.clone();
-                    child_mod.push(first.clone());
-                    if this.mods.contains(&child_mod.join("::")) {
-                        let mut full = this.mod_stack.clone();
-                        full.extend(raw_path.iter().cloned());
-                        this.found.insert((full.join("::"), this.in_test));
-                    }
-                }
-            }
+            this.record_use_tree(&node.tree, is_pub, has_leading_colon);
         });
     }
 
@@ -540,13 +571,18 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
 fn through_aliases(path: &str, aliases: &BTreeMap<String, String>) -> String {
     let mut current = path.to_string();
     let mut seen = BTreeSet::new();
+    let mut used_keys = BTreeSet::new();
     while seen.insert(current.clone()) {
-        let mut parts: Vec<&str> = current.split("::").collect();
+        let parts: Vec<&str> = current.split("::").collect();
         let mut rewritten = None;
         for cut in (1..=parts.len()).rev() {
             let head = parts[..cut].join("::");
+            if used_keys.contains(&head) {
+                continue;
+            }
             if let Some(target) = aliases.get(&head) {
                 let tail = &parts[cut..];
+                used_keys.insert(head);
                 rewritten = Some(if tail.is_empty() {
                     target.clone()
                 } else {
@@ -555,7 +591,6 @@ fn through_aliases(path: &str, aliases: &BTreeMap<String, String>) -> String {
                 break;
             }
         }
-        parts.clear();
         if let Some(next) = rewritten {
             current = next;
         } else {
@@ -653,19 +688,26 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn scan_inline(
         files: &[(&str, &str, bool, Option<&str>, &str)],
         crates: &[(&str, &str)],
     ) -> Vec<(String, String, bool)> {
-        let dir = std::env::temp_dir().join(format!(
-            "chariox-syn-edges-test-{}-{}",
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "chariox-syn-edges-test-{}-{seq}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        )));
+        let dir = &guard.0;
+        fs::create_dir_all(dir).unwrap();
         let mut mg_files = BTreeMap::new();
         for (rel, module, test, crate_name, content) in files {
             let full = dir.join(rel);
@@ -690,7 +732,6 @@ mod tests {
                 .collect(),
         };
         let records = scan_modgraph(&mg).unwrap();
-        let _ = fs::remove_dir_all(&dir);
         records
             .into_iter()
             .map(|r| (r.from, r.path, r.test))
@@ -809,5 +850,57 @@ mod tests {
             true
         )));
         assert!(!edges.iter().any(|(_, path, _)| path.starts_with("fake::")));
+    }
+
+    #[test]
+    fn macro_grouped_use_trees_are_expanded() {
+        let edges = scan_inline(
+            &[(
+                "app.rs",
+                "app",
+                false,
+                Some("chariox_kernel"),
+                r#"
+                macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }
+                wrap! {
+                    use crate::{foo::A, bar::B};
+                    use crate::baz::{C, D};
+                }
+                "#,
+            )],
+            &[("chariox_kernel", "")],
+        );
+        for expected in ["foo::A", "bar::B", "baz::C", "baz::D"] {
+            assert!(
+                edges.contains(&("app".into(), expected.into(), false)),
+                "missing macro use edge {expected} in {edges:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_expanding_and_mutual_aliases_terminate() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("foo".to_string(), "foo::stub".to_string());
+        aliases.insert("a".to_string(), "b::x".to_string());
+        aliases.insert("b".to_string(), "a::y".to_string());
+
+        assert_eq!(through_aliases("foo::Item", &aliases), "foo::stub::Item");
+        assert_eq!(through_aliases("a::Item", &aliases), "a::y::x::Item");
+
+        let edges = scan_inline(
+            &[(
+                "lib.rs",
+                "",
+                false,
+                Some("chariox_kernel"),
+                r#"
+                pub use chariox_kernel::foo::stub as foo;
+                pub fn run() { crate::foo::Item::go(); }
+                "#,
+            )],
+            &[("chariox_kernel", "")],
+        );
+        assert!(edges.contains(&("".into(), "foo::Item::go".into(), false)));
     }
 }

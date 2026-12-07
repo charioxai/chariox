@@ -36,7 +36,9 @@ def build_scanner(target_dir):
         '--target-dir',
         target_dir,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    env = dict(os.environ)
+    env.pop('CARGO_BUILD_TARGET', None)
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
         sys.stderr.write(res.stderr)
