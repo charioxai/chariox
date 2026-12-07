@@ -8,6 +8,9 @@ impl KernelRuntimeState {
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
+        if self.is_shutting_down() || crate::shutdown::in_progress() {
+            return Ok(());
+        }
         let owned = &self.owned;
         let run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
         crate::logging::info_with_fields(

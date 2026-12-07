@@ -822,3 +822,76 @@ fn a_post_deadline_workspace_trust_timeout_denies_unless_shutdown_is_in_progress
         .remove_process_retrying(&f.run_id);
     let _ = fs::remove_dir_all(f.root);
 }
+
+/// If a Claude workspace-trust interaction fails with a shutdown refusal ("The kernel is stopping")
+/// while kernel shutdown is in progress, `finish_claude_workspace_trust_resolution` must leave the
+/// turn untouched so cold-restart recovery settles it as `interrupted_by_restart` instead of
+/// cancelling it as user-declined during teardown.
+#[test]
+fn a_shutdown_refused_workspace_trust_interaction_does_not_cancel_an_agent_message_turn() {
+    let f = agent_message_startup_trust_fixture("claude-trust-shutdown-refusal");
+    let output_ready = f.runtime.owned.provider_store.output_ready_signal();
+    {
+        let session_id = f.session_id.clone();
+        let run_id = f.run_id.clone();
+        let context_file = f.context_file.clone();
+        let interaction_id = f.interaction_id.clone();
+        let output_ready = output_ready.clone();
+        std::thread::spawn(move || {
+            crate::shutdown::stop_begins_on_this_thread();
+            crate::app::finish_claude_workspace_trust_resolution(
+                &session_id,
+                &run_id,
+                &context_file,
+                &interaction_id,
+                &output_ready,
+                Err(crate::error::DaemonError::LocalTransport {
+                    operation: "runtime interaction",
+                    message: "The kernel is stopping. Retry after it starts again.".to_string(),
+                }),
+                std::time::Instant::now() + std::time::Duration::from_secs(300),
+            );
+        })
+        .join()
+        .expect("shutdown refusal resolution thread should finish");
+    }
+    for _ in 0..20 {
+        f.executor
+            .block_on(f.runtime.pump_owned_provider_output(
+                &f.session_id,
+                &f.run_id,
+                vec![f.attachment_id.clone()],
+                false,
+            ))
+            .expect("shutdown-refused workspace trust must not fail the pump");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&f.run_id)
+        .expect("run exists");
+    assert!(
+        crate::app::claude_headless_owner_decision_pending(&run),
+        "shutdown-refused workspace trust must keep the trust marker for restart recovery"
+    );
+    assert_eq!(
+        f.runtime
+            .owned
+            .session_snapshot(&f.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent_id)
+            .map(|p| p.id()),
+        Some(f.prompt_id.as_str()),
+        "shutdown-refused workspace trust must not cancel the active prompt"
+    );
+
+    f.bridge.resolve_withdrawn();
+    let _ = f
+        .executor
+        .block_on(f.app.lock())
+        .pty_mut()
+        .remove_process_retrying(&f.run_id);
+    let _ = fs::remove_dir_all(f.root);
+}

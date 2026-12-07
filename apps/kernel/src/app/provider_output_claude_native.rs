@@ -3015,6 +3015,9 @@ pub(crate) fn finish_claude_workspace_trust_resolution(
             mark_claude_workspace_trust_timed_out(context_file, interaction_id);
             vec![0x03]
         }
+        Err(_) if crate::shutdown::in_progress() => {
+            return;
+        }
         Err(error) => {
             crate::logging::warn_with_fields(
                 "daemon.provider_output",
