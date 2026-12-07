@@ -94,7 +94,7 @@ const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
-const NEAR_PX = 800, SETTLE_MS = 300, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 8 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 96 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
@@ -835,7 +835,8 @@ export class Mirror2 {
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
-        const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const refine = Math.min(settle > 0 && this.refinePending(stream) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -889,7 +890,7 @@ export class Mirror2 {
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-        if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
+        if (this.sheetsDue(stream)) sheets.push(...await this.dueSheets(world, stream, replaced));
         sheets = this.sheetsWithinBudget(stream, sheets);
       }
     } catch (error) {
@@ -1521,7 +1522,9 @@ export class Mirror2 {
     // focus handler changing its aria-* must not refuse the range sent with that focus.
     const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
     for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
-    stream.inputAt = Date.now();
+    // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
+    // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = Date.now();
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
     // it only on the same live connection/document; every call still fences the
     // document, and the final guard rechecks the live target after capture.
