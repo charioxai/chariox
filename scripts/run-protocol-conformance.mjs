@@ -3,7 +3,7 @@
 // Reuses CARGO_TARGET_DIR or CHARIOX_SHARED_CARGO_TARGET_DIR when set, else the
 // primary checkout's shared target/ directory for linked worktrees, else cleans
 // up an ephemeral target directory when --clean or bare-worktree mode applies.
-import { spawnSync } from 'node:child_process'
+import { spawn as spawnChild, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -128,11 +128,33 @@ export function resolveTargetDir({
   }
 }
 
-export function runProtocolConformance({
+// Runs a child with inherited stdio and resolves with its exit status. SIGINT and SIGTERM sent
+// to this process are forwarded to the child, so the caller still gets to clean up after it.
+// (spawnSync would block the event loop, and a signal would end this process before any cleanup.)
+export function spawnForwardingSignals(command, args, options) {
+  return new Promise(resolve => {
+    const child = spawnChild(command, args, options)
+    const forwarders = ['SIGINT', 'SIGTERM'].map(signal => {
+      const forward = () => { child.kill(signal) }
+      process.on(signal, forward)
+      return [signal, forward]
+    })
+    const finish = result => {
+      for (const [signal, forward] of forwarders) {
+        process.off(signal, forward)
+      }
+      resolve(result)
+    }
+    child.once('error', error => finish({ error }))
+    child.once('close', (status, signal) => finish({ status, signal }))
+  })
+}
+
+export async function runProtocolConformance({
   cwd = process.cwd(),
   env = process.env,
   argv = [],
-  spawn = spawnSync,
+  spawn = spawnForwardingSignals,
   runGit = defaultRunGit,
   createTempDir,
   removeDir = dir => rmSync(dir, { recursive: true, force: true }),
@@ -145,7 +167,7 @@ export function runProtocolConformance({
   }
 
   try {
-    const result = spawn('cargo', cargoArgs, {
+    const result = await spawn('cargo', cargoArgs, {
       cwd,
       env: childEnv,
       stdio: 'inherit',
@@ -167,5 +189,5 @@ export function runProtocolConformance({
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  process.exit(runProtocolConformance({ argv: process.argv.slice(2) }))
+  process.exitCode = await runProtocolConformance({ argv: process.argv.slice(2) })
 }
