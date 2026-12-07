@@ -11,7 +11,7 @@ use crate::provider::{
 
 use super::super::{
     antigravity_runtime::{
-        abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
+        abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_utility_runtime,
         run_antigravity_utility_prompt, submit_antigravity_prompt,
     },
     claude_runtime::{
@@ -232,7 +232,7 @@ pub(super) fn execute_utility_command(
     }
     if run.adapter_key() == "antigravity" {
         if policy.is_metadata_only() {
-            let mut utility = initialize_antigravity_runtime(&run)?.state;
+            let mut utility = initialize_antigravity_utility_runtime(&run)?.state;
             let result = run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
             drop(utility);
             return result;

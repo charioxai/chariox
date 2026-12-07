@@ -14,7 +14,7 @@ use crate::provider::{
 };
 use crate::terminal::TerminalOutputKind;
 
-use super::events::apply_antigravity_message;
+use super::events::{apply_antigravity_message, report_undelivered_steers};
 use super::process::{spawn_antigravity_child, stop_child, AntigravityRuntimeMessage};
 use super::protocol::{
     antigravity_mode_for_execution_mode, build_prompt_blocks, current_config_value,
@@ -22,7 +22,9 @@ use super::protocol::{
     supports_system_prompt_append,
 };
 use super::state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
-use super::steer_hooks::AntigravitySteerChannel;
+use super::steer_hooks::{
+    strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+};
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -33,6 +35,19 @@ const ANTIGRAVITY_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
 pub(crate) fn initialize_antigravity_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
+    initialize_antigravity_runtime_inner(run, !run.metadata_only_discovery())
+}
+
+pub(crate) fn initialize_antigravity_utility_runtime(
+    run: &RuntimeProviderRun,
+) -> Result<AntigravityRuntimeBinding, DaemonError> {
+    initialize_antigravity_runtime_inner(run, false)
+}
+
+fn initialize_antigravity_runtime_inner(
+    run: &RuntimeProviderRun,
+    attach_steer_channel: bool,
+) -> Result<AntigravityRuntimeBinding, DaemonError> {
     let program = run
         .pty_program()
         .ok_or_else(|| DaemonError::ProviderProtocol {
@@ -41,9 +56,15 @@ pub(crate) fn initialize_antigravity_runtime(
             message: "Antigravity provider run did not include an executable".to_string(),
         })?
         .to_string();
-    let args = run.pty_args().to_vec();
-    let env = run.process_environment();
-    let steer_channel = AntigravitySteerChannel::from_env(&env);
+    let mut args = run.pty_args().to_vec();
+    let mut env = run.process_environment();
+    let steer_channel = if attach_steer_channel {
+        AntigravitySteerChannel::from_env(&env)
+    } else {
+        env.remove(ANTIGRAVITY_STEER_HOOK_DIR_ENV);
+        args = strip_antigravity_steer_hook_args(&args);
+        None
+    };
     let env_remove = run.pty_env_remove().to_vec();
     let working_directory = run.working_directory().cloned();
     let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
@@ -293,6 +314,16 @@ pub(crate) fn drain_antigravity_events(
                         batch.terminal_failure = Some(format!(
                             "Antigravity ACP exited before completing the active turn: {status}"
                         ));
+                        let unclaimed = state
+                            .steer_channel
+                            .as_ref()
+                            .map(AntigravitySteerChannel::take_unclaimed_steers)
+                            .unwrap_or_default();
+                        if !unclaimed.is_empty() {
+                            report_undelivered_steers(&mut batch, unclaimed.len(), None);
+                        }
+                    } else if let Some(channel) = state.steer_channel.as_ref() {
+                        channel.clear_pending();
                     }
                 } else if !status.success() && !was_cancelling {
                     batch.terminal_failure =

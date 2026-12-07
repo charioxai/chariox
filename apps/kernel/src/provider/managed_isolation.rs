@@ -330,16 +330,22 @@ pub(crate) fn fresh_provider_child_args(
     }) else {
         return provider_args;
     };
-    let mut args = current[..current.len().min(separator + 2)].to_vec();
+    let mut prefix =
+        super::antigravity_runtime::strip_antigravity_steer_hook_args(&current[..separator]);
     if folder == FreshChildFolder::Empty {
-        if let Some(chdir) = args[..separator].iter().position(|arg| arg == "--chdir") {
-            if let Some(directory) = args.get_mut(chdir + 1) {
+        if let Some(chdir) = prefix.iter().position(|arg| arg == "--chdir") {
+            if let Some(directory) = prefix.get_mut(chdir + 1) {
                 *directory = "/tmp".to_string();
             }
         }
     }
-    args.extend(provider_args);
-    args
+    prefix.extend(
+        current[separator..current.len().min(separator + 2)]
+            .iter()
+            .cloned(),
+    );
+    prefix.extend(provider_args);
+    prefix
 }
 
 pub(crate) fn is_kernel_preparation_home(path: &Path) -> bool {

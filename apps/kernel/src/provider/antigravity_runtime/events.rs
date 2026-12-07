@@ -12,8 +12,9 @@ use crate::provider::{
 use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use crate::terminal::TerminalOutputKind;
 
-use super::protocol::{current_config_value, send_response};
+use super::protocol::{current_config_value, send_request, send_response};
 use super::state::AntigravityRuntimeState;
+use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
 
 pub(super) fn apply_antigravity_message(
     run: &RuntimeProviderRun,
@@ -30,9 +31,9 @@ pub(super) fn apply_antigravity_message(
     // 2. Response to our active `session/prompt` request.
     if let Some(id) = message.get("id").and_then(Value::as_u64) {
         if state.active_prompt_request_id == Some(id) {
+            let was_cancelling = state.cancel_requested_at.take().is_some();
             state.active_prompt_request_id = None;
-            state.cancel_requested_at = None;
-            apply_prompt_response(state, &message, batch);
+            apply_prompt_response(state, &message, was_cancelling, batch);
         }
         return Ok(());
     }
@@ -144,8 +145,77 @@ fn apply_session_update(
 fn apply_prompt_response(
     state: &mut AntigravityRuntimeState,
     message: &Value,
+    was_cancelling: bool,
     batch: &mut ProviderPromptSignalBatch,
 ) {
+    let has_error = message.get("error").is_some();
+    let stop_reason = message
+        .get("result")
+        .and_then(|result| result.get("stopReason"))
+        .and_then(Value::as_str);
+    let provider_cancelled = stop_reason == Some("cancelled");
+
+    if was_cancelling {
+        if let Some(channel) = state.steer_channel.as_ref() {
+            channel.clear_pending();
+        }
+    } else {
+        let unclaimed = state
+            .steer_channel
+            .as_ref()
+            .map(AntigravitySteerChannel::take_unclaimed_steers)
+            .unwrap_or_default();
+        if !unclaimed.is_empty() {
+            if !has_error && !provider_cancelled {
+                if let Some(usage) = message
+                    .get("result")
+                    .and_then(|result| result.get("usage"))
+                    .and_then(parse_usage)
+                {
+                    batch.resolved_usage_tokens_total = usage.total_tokens;
+                    batch.resolved_usage = Some(usage);
+                }
+                let prompt_blocks = build_unclaimed_steer_prompt_blocks(&unclaimed);
+                if !prompt_blocks.is_empty() {
+                    if let Some(session_id) = state.session_id.clone() {
+                        if let Some(channel) = state.steer_channel.as_ref() {
+                            channel.clear_stop_allowed();
+                        }
+                        match send_request(
+                            state,
+                            "session/prompt",
+                            json!({
+                                "sessionId": session_id,
+                                "prompt": prompt_blocks,
+                            }),
+                        ) {
+                            Ok(next_request_id) => {
+                                state.active_prompt_request_id = Some(next_request_id);
+                                return;
+                            }
+                            Err(error) => {
+                                report_undelivered_steers(
+                                    batch,
+                                    unclaimed.len(),
+                                    Some(&error.to_string()),
+                                );
+                            }
+                        }
+                    } else {
+                        report_undelivered_steers(
+                            batch,
+                            unclaimed.len(),
+                            Some("Antigravity ACP session id was unavailable for continuation"),
+                        );
+                    }
+                }
+            } else {
+                // Handled below alongside the turn error / cancellation notice.
+                report_undelivered_steers(batch, unclaimed.len(), None);
+            }
+        }
+    }
+
     if let Some(error) = message.get("error") {
         let error_message = error
             .get("message")
@@ -161,7 +231,11 @@ fn apply_prompt_response(
             }
             _ => error_message.to_string(),
         };
-        batch.terminal_failure = Some(formatted);
+        if let Some(existing) = batch.terminal_failure.take() {
+            batch.terminal_failure = Some(format!("{formatted}; {existing}"));
+        } else {
+            batch.terminal_failure = Some(formatted);
+        }
     } else if let Some(result) = message.get("result") {
         if let Some(usage) = result.get("usage").and_then(parse_usage) {
             batch.resolved_usage_tokens_total = usage.total_tokens;
@@ -185,6 +259,67 @@ fn apply_prompt_response(
         completed_at_ms: unix_epoch_ms(),
     });
     batch.prompt_completed = true;
+}
+
+pub(super) fn report_undelivered_steers(
+    batch: &mut ProviderPromptSignalBatch,
+    count: usize,
+    detail: Option<&str>,
+) {
+    let noun = if count == 1 {
+        "1 accepted steering message was"
+    } else {
+        "accepted steering messages were"
+    };
+    let summary = if count == 1 {
+        format!("{noun} not delivered before the Antigravity turn ended")
+    } else {
+        format!("{count} {noun} not delivered before the Antigravity turn ended")
+    };
+    let full = match detail.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(reason) => format!("{summary} ({reason})"),
+        None => summary,
+    };
+    batch.notices.push(full.clone());
+    match batch.terminal_failure.take() {
+        Some(existing) if !existing.trim().is_empty() => {
+            batch.terminal_failure = Some(format!("{existing}; {full}"));
+        }
+        _ => {
+            batch.terminal_failure = Some(full);
+        }
+    }
+}
+
+fn build_unclaimed_steer_prompt_blocks(steers: &[UnclaimedAntigravitySteer]) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for steer in steers {
+        let mut segment = String::new();
+        if let Some(system) = steer
+            .system_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            segment.push_str("<system_context>\n");
+            segment.push_str(system);
+            segment.push_str("\n</system_context>");
+        }
+        if !steer.user_message.is_empty() {
+            if !segment.is_empty() {
+                segment.push_str("\n\n");
+            }
+            segment.push_str(&steer.user_message);
+        }
+        if !segment.trim().is_empty() {
+            parts.push(segment);
+        }
+    }
+    if parts.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({ "type": "text", "text": parts.join("\n\n") })]
+    }
 }
 
 fn handle_server_request(

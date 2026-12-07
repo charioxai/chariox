@@ -46,6 +46,12 @@ impl Drop for AntigravitySteerHookRoot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnclaimedAntigravitySteer {
+    pub(super) user_message: String,
+    pub(super) system_message: Option<String>,
+}
+
 #[derive(Debug)]
 pub(super) struct AntigravitySteerChannel {
     root: PathBuf,
@@ -76,12 +82,64 @@ impl AntigravitySteerChannel {
 
     pub(super) fn begin_turn(&mut self) {
         self.clear_pending();
+        self.clear_stop_allowed();
+    }
+
+    pub(super) fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
     }
 
     pub(super) fn clear_pending(&self) {
         clear_directory_files(&self.pending_dir());
         clear_directory_files(&self.claimed_dir());
+    }
+
+    pub(super) fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
+        let pending_dir = self.pending_dir();
+        let Ok(entries) = fs::read_dir(&pending_dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+            .collect();
+        names.sort();
+
+        let claimed_dir = self.claimed_dir();
+        let mut unclaimed = Vec::new();
+        for name in names {
+            let src = pending_dir.join(&name);
+            let claimed = claimed_dir.join(format!(
+                "{name}.kernel-{}-{:08x}",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            if fs::rename(&src, &claimed).is_err() {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&claimed) {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    let user_message = parsed
+                        .get("userMessage")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let system_message = parsed
+                        .get("systemMessage")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
+                    unclaimed.push(UnclaimedAntigravitySteer {
+                        user_message,
+                        system_message,
+                    });
+                }
+            }
+            let _ = fs::remove_file(&claimed);
+        }
+        unclaimed
     }
 
     pub(super) fn enqueue_steer(
@@ -268,12 +326,56 @@ pub(crate) fn cleanup_antigravity_steer_hook_dir(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-fn is_managed_steer_hook_dir(root: &Path) -> bool {
-    root.parent() == Some(std::env::temp_dir().as_path())
+pub(crate) fn is_managed_steer_hook_dir(root: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    let canonical_temp = fs::canonicalize(&temp_dir).ok();
+    let parent_matches = root.parent().is_some_and(|parent| {
+        parent == temp_dir.as_path()
+            || canonical_temp
+                .as_deref()
+                .is_some_and(|canonical| parent == canonical)
+    });
+    parent_matches
         && root
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(ANTIGRAVITY_STEER_HOOK_PREFIX))
+}
+
+pub(crate) fn strip_antigravity_steer_hook_args(args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut idx = 0;
+    while idx < args.len() {
+        if matches!(args[idx].as_str(), "--add-dir" | "--dir") {
+            if let Some(target) = args.get(idx + 1) {
+                if is_managed_steer_hook_dir(Path::new(target)) {
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+        if matches!(args[idx].as_str(), "--bind" | "--ro-bind") {
+            if let (Some(src), Some(dst)) = (args.get(idx + 1), args.get(idx + 2)) {
+                if is_managed_steer_hook_dir(Path::new(src))
+                    || is_managed_steer_hook_dir(Path::new(dst))
+                {
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        if args[idx] == "--setenv" {
+            if let (Some(name), Some(_value)) = (args.get(idx + 1), args.get(idx + 2)) {
+                if name == ANTIGRAVITY_STEER_HOOK_DIR_ENV {
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        filtered.push(args[idx].clone());
+        idx += 1;
+    }
+    filtered
 }
 
 fn allocate_private_root() -> Result<PathBuf, DaemonError> {
