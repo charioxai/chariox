@@ -15,11 +15,13 @@
 // the record is published (an interrupted publish does not burn the attestation).
 // Either way the kernel must report the head through `chariox-kernel --source-commit`, run from /proc/<pid>/exe on Linux
 // or the inode-verified lsof txt binary on macOS.
-// Records are written once (mode 444) under $CHARIOX_LIVE_DRILLS_DIR (default /root/.chariox/dev/live-drills)
+// Records are written once (mode 444) under $CHARIOX_LIVE_DRILLS_DIR (default /root/.chariox/dev/live-drills, or
+// ~/.chariox/dev/live-drills on macOS)
 // as <repo>/<pr>/<head>/<cell>.json; a cell that already has a record on this head is refused.
 import { execFileSync } from "node:child_process"
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -32,7 +34,23 @@ const HARNESS_LEAD_MS = 5 * 60_000
 // Abandoned attestations from crashed runs expire after 2 hours.
 export const ATTESTATION_MAX_AGE_MS = 2 * 60 * 60_000
 
-const defaultRoot = () => process.env.CHARIOX_LIVE_DRILLS_DIR || "/root/.chariox/dev/live-drills"
+// Linux drills run as root (a confined agent overrides HOME), so the store is /root/...; macOS has no /root and a sealed
+// system volume, so its store lives under the user's home. CHARIOX_LIVE_DRILLS_DIR overrides both.
+export function liveDrillsRoot({ platform = process.platform, env = process.env, home = homedir() } = {}) {
+  if (env.CHARIOX_LIVE_DRILLS_DIR) return env.CHARIOX_LIVE_DRILLS_DIR
+  return platform === "darwin" ? join(home, ".chariox/dev/live-drills") : "/root/.chariox/dev/live-drills"
+}
+
+const defaultRoot = () => liveDrillsRoot()
+
+// Fail before a drill starts (attest) or before a record is built, not after a long run, when the store cannot take records.
+function ensureRecordsRoot(root) {
+  try {
+    mkdirSync(root, { recursive: true })
+  } catch (error) {
+    throw new Error(`cannot write the live-drill records root ${root} (${error.code ?? error.message}): set CHARIOX_LIVE_DRILLS_DIR to a writable directory`)
+  }
+}
 
 function canonicalPath(target) {
   const abs = resolve(target)
@@ -236,7 +254,69 @@ function commitClaim(claimPath, target) {
   }
 }
 
-function acquireClaimLock(claimsDir, runId, target, attestation) {
+// Publishes a file complete or not at all and never replaces an existing one: write a private copy, then link it into place.
+function createExclusive(target, text, mode) {
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(temporary, text, { mode })
+  try {
+    linkSync(temporary, target)
+  } finally {
+    unlinkSync(temporary)
+  }
+}
+
+function readLock(lockPath) {
+  let text
+  try {
+    text = readFileSync(lockPath, "utf8")
+  } catch (error) {
+    if (error.code === "ENOENT") return null
+    throw error
+  }
+  try {
+    return { text, owner: JSON.parse(text) }
+  } catch {
+    throw new Error(`claim lock ${lockPath} is unreadable: remove it if no recorder is running`)
+  }
+}
+
+// Clears a lock whose recorder died. Only the holder of the .reap guard may remove a lock, and it removes it only after reading
+// it again unchanged, so a lock another recorder took in the meantime is never removed by path. Returns false when the lock
+// changed and the caller has to look at it again.
+function clearDeadLock(lockPath, dead, claimPath, runId, { isAlive, alreadyRecorded }) {
+  const guard = `${lockPath}.reap`
+  try {
+    createExclusive(guard, `${process.pid}\n`, 0o600)
+  } catch (error) {
+    if (error.code === "EEXIST") throw new Error(`another recorder is clearing the stale lock ${lockPath}: retry, or remove ${guard} if no recorder is running`)
+    throw error
+  }
+  try {
+    const current = readLock(lockPath)
+    if (!current || current.text !== dead.text || isAlive(current.owner?.pid)) return false
+    // A previous recorder crashed mid-publish: commit the claim only if THIS run published its target.
+    const target = dead.owner?.target
+    if (target && existsSync(target)) {
+      let publishedByRun = false
+      try {
+        publishedByRun = JSON.parse(readFileSync(target, "utf8")).attestation_run_id === runId
+      } catch {
+        publishedByRun = false
+      }
+      if (publishedByRun) {
+        commitClaim(claimPath, target)
+        unlinkSync(lockPath)
+        throw alreadyRecorded()
+      }
+    }
+    unlinkSync(lockPath)
+    return true
+  } finally {
+    unlinkSync(guard)
+  }
+}
+
+export function acquireClaimLock(claimsDir, runId, target, attestation, { isAlive = pidAlive } = {}) {
   mkdirSync(claimsDir, { recursive: true })
   const claimPath = join(claimsDir, runId)
   const lockPath = join(claimsDir, `${runId}.lock`)
@@ -244,37 +324,19 @@ function acquireClaimLock(claimsDir, runId, target, attestation) {
 
   if (existsSync(claimPath)) throw alreadyRecorded()
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, target, run_id: runId })}\n`, { mode: 0o600, flag: "wx" })
+      createExclusive(lockPath, `${JSON.stringify({ pid: process.pid, target, run_id: runId })}\n`, 0o600)
       return { claimPath, lockPath }
     } catch (error) {
       if (error.code !== "EEXIST") throw error
-      let existing = null
-      try {
-        existing = JSON.parse(readFileSync(lockPath, "utf8"))
-      } catch {
-        existing = null
-      }
-      if (existing?.pid && pidAlive(existing.pid)) {
-        throw new Error(`${attestation} is already being recorded by process ${existing.pid}`)
-      }
-      // Recover from a previous recorder that crashed mid-publish: commit claim only if THIS run published target.
-      if (existing?.target && existsSync(existing.target)) {
-        let publishedByRun = false
-        try {
-          publishedByRun = JSON.parse(readFileSync(existing.target, "utf8")).attestation_run_id === runId
-        } catch {
-          publishedByRun = false
-        }
-        if (publishedByRun) {
-          commitClaim(claimPath, existing.target)
-          try { unlinkSync(lockPath) } catch { /* already gone */ }
-          throw alreadyRecorded()
-        }
-      }
-      try { unlinkSync(lockPath) } catch { /* raced with another cleaner */ }
     }
+    const existing = readLock(lockPath)
+    if (!existing) continue
+    if (existing.owner?.pid && isAlive(existing.owner.pid)) {
+      throw new Error(`${attestation} is already being recorded by process ${existing.owner.pid}`)
+    }
+    clearDeadLock(lockPath, existing, claimPath, runId, { isAlive, alreadyRecorded })
   }
   throw new Error(`${attestation} is already being recorded`)
 }
@@ -300,6 +362,7 @@ function staleEvidence(dir, kernel) {
 }
 
 export function attest({ kernel, evidence, head, cell }, { root = defaultRoot(), exeOf, now = () => new Date() } = {}) {
+  ensureRecordsRoot(root)
   mkdirSync(evidence, { recursive: true })
   const target = join(evidence, ATTESTATION)
   if (existsSync(target)) throw new Error(`${target} already exists: each drill run attests into its own new evidence directory`)
@@ -382,6 +445,7 @@ export function record(
     evidence: { path: realpathSync(options.evidence), sha256: evidenceDigest(options.evidence) },
     ...(runId ? { attestation_run_id: runId } : {}),
   }
+  ensureRecordsRoot(root)
   mkdirSync(dir, { recursive: true })
 
   if (!attestation) {

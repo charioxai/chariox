@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
@@ -294,4 +294,89 @@ test("R891-C4: macOS darwinExe resolves running binary via lsof inode + ps lstar
   }
   assert.throws(() => recorder.darwinExe(PID, { exec: deletedMainExec, stat: validStat }), /cannot inspect/)
   assert.ok(lstart)
+})
+
+test("R891-D1: the default records root works on macOS and an unwritable root is refused before the drill runs", t => {
+  assert.equal(recorder.liveDrillsRoot({ platform: "darwin", env: {}, home: "/Users/dev" }), "/Users/dev/.chariox/dev/live-drills")
+  assert.equal(recorder.liveDrillsRoot({ platform: "linux", env: {}, home: "/home/dev" }), "/root/.chariox/dev/live-drills")
+  assert.equal(recorder.liveDrillsRoot({ platform: "darwin", env: { CHARIOX_LIVE_DRILLS_DIR: "/data/drills" }, home: "/Users/dev" }), "/data/drills")
+
+  const r = rig(t, HEAD)
+  const blocker = join(r.root, "not-a-directory")
+  writeFileSync(blocker, "x")
+  const unwritable = join(blocker, "live-drills")
+  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: unwritable }), /cannot write the live-drill records root .*CHARIOX_LIVE_DRILLS_DIR/)
+  assert.equal(existsSync(join(r.evidence, ATTESTATION)), false, "no attestation is bound to a store that cannot take the record")
+  assert.throws(() => record(parseArgs(args(r)), { root: unwritable, exeOf: r.exeOf }), /cannot write the live-drill records root .*CHARIOX_LIVE_DRILLS_DIR/)
+  assert.ok(homedir())
+})
+
+test("R891-L1: a claim lock is never visible half-written", { timeout: 60_000 }, async t => {
+  const r = rig(t, HEAD)
+  const claims = join(r.root, "claims")
+  mkdirSync(claims)
+  const lockPath = join(claims, "run-1.lock")
+  const target = join(r.root, "x".repeat(2000), "ft01.json")
+  const reader = spawn(process.execPath, ["-e", `
+    const { readFileSync } = require("node:fs")
+    let bad = 0, seen = 0
+    const stop = Date.now() + 5000
+    while (Date.now() < stop) {
+      let text
+      try { text = readFileSync(${JSON.stringify(lockPath)}, "utf8") } catch { continue }
+      seen += 1
+      try { JSON.parse(text) } catch { bad += 1 }
+      if (seen % 1000 === 0 && require("node:fs").existsSync(${JSON.stringify(join(claims, "stop"))})) break
+    }
+    console.log(JSON.stringify({ bad, seen }))
+  `], { stdio: ["ignore", "pipe", "inherit"] })
+  let out = ""
+  reader.stdout.on("data", chunk => { out += chunk })
+  const done = new Promise(resolve => reader.on("close", resolve))
+  const deadline = Date.now() + 3000
+  let rounds = 0
+  while (Date.now() < deadline) {
+    const lock = recorder.acquireClaimLock(claims, "run-1", target, "att")
+    unlinkSync(lock.lockPath)
+    rounds += 1
+    if (rounds % 200 === 0) await new Promise(resolve => setImmediate(resolve))
+  }
+  writeFileSync(join(claims, "stop"), "")
+  await done
+  const { bad, seen } = JSON.parse(out)
+  assert.ok(seen > 0, "the reader saw the lock at least once")
+  assert.equal(bad, 0, `${bad} of ${seen} reads saw a partly written lock`)
+})
+
+test("R891-L2: clearing a dead lock never removes a lock another recorder took in between", t => {
+  const r = rig(t, HEAD)
+  const claims = join(r.root, "claims")
+  mkdirSync(claims)
+  const lockPath = join(claims, "run-1.lock")
+  const target = join(r.root, "ft01.json")
+  const live = { pid: process.pid, target, run_id: "run-1" }
+  writeFileSync(lockPath, JSON.stringify({ pid: 999999999, target, run_id: "run-1" }) + "\n")
+  // Another recorder clears the same dead lock and takes it just as this one decides the owner is dead.
+  let raced = false
+  const isAlive = pid => {
+    if (pid === 999999999 && !raced) {
+      raced = true
+      unlinkSync(lockPath)
+      writeFileSync(lockPath, JSON.stringify(live) + "\n")
+    }
+    return pid === process.pid
+  }
+  assert.throws(() => recorder.acquireClaimLock(claims, "run-1", target, "att", { isAlive }), /already being recorded by process/)
+  assert.deepEqual(JSON.parse(readFileSync(lockPath, "utf8")), live, "the live recorder's lock is untouched")
+})
+
+test("R891-L3: a dead lock is cleared once and the next recorder takes it", t => {
+  const r = rig(t, HEAD)
+  const claims = join(r.root, "claims")
+  mkdirSync(claims)
+  const target = join(r.root, "ft01.json")
+  writeFileSync(join(claims, "run-1.lock"), JSON.stringify({ pid: 999999999, target, run_id: "run-1" }) + "\n")
+  const lock = recorder.acquireClaimLock(claims, "run-1", target, "att")
+  assert.equal(JSON.parse(readFileSync(lock.lockPath, "utf8")).pid, process.pid)
+  assert.equal(existsSync(`${lock.lockPath}.reap`), false, "the clearing guard is released")
 })
