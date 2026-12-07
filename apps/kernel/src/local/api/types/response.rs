@@ -14,6 +14,7 @@ pub enum LocalDaemonResponse {
     SessionProcessRemoteStarted { session_id: String, process_id: String, job_id: String },
     ProviderUsageSnapshot { accounts: Vec<ProviderUsageAccount> },
     AgentUsageSnapshot { snapshot: AgentUsageSnapshot },
+    UsageAlertUpdated { rule: Option<UsageAlertRule> },
     EventSubscription { subscription: EventSubscription },
     NotificationSources { sources: Vec<WorkflowNotificationSourceSummary> },
     EventsListed { events: Vec<OutsideEvent>, next_cursor: u64, oldest_cursor: u64, timed_out: bool },

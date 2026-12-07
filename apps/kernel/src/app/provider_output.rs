@@ -818,6 +818,7 @@ impl<'a> ProviderOutputPumpContext<'a> {
                 if let Some(prompt) = prompt.filter(|prompt| {
                     prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
                 }) {
+                    let recorded_at_ms = crate::session::unix_epoch_ms();
                     if let Err(error) = self
                         .app
                         .operational_history_store()
@@ -828,11 +829,21 @@ impl<'a> ProviderOutputPumpContext<'a> {
                             provider_run_id,
                             projected_provider_run.adapter_key(),
                             Some(projected_provider_run.account_profile()),
-                            crate::session::unix_epoch_ms(),
+                            recorded_at_ms,
                             &poll_result.model_usage,
                         )
                     {
                         tracing::warn!(session_id, agent_id, %error, "could not record model usage");
+                    } else {
+                        crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                            self.app,
+                            session_id,
+                            agent_id,
+                            projected_provider_run.adapter_key(),
+                            Some(projected_provider_run.account_profile()),
+                            projected_provider_run.owner_user_id(),
+                            recorded_at_ms,
+                        );
                     }
                 }
             }

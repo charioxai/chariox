@@ -1458,6 +1458,16 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         )
                     {
                         tracing::warn!(session_id, agent_id, %error, "could not record leased model usage");
+                    } else {
+                        crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                            self.app,
+                            session_id,
+                            agent_id,
+                            adapter,
+                            account_profile.as_deref(),
+                            &owner_user_id,
+                            completion.completed_at_ms,
+                        );
                     }
                 }
             }

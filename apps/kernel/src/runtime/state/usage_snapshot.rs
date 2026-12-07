@@ -8,6 +8,7 @@ impl KernelRuntimeState {
         &self,
         request: GetAgentUsageSnapshotRequest,
         remote_kernels: &[chariox_relay::protocol::RelayKernelPresence],
+        caller_user_id: &str,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let (session, agent) =
             self.session_agent_snapshot(&request.session_id, &request.agent_id)?;
@@ -156,6 +157,22 @@ impl KernelRuntimeState {
             &samples,
             now_ms,
         );
+        let alert = if self.acts_for_room_owner(&session, caller_user_id) {
+            self.owned
+                .durable_state_store
+                .usage_alert_rule_for_target(
+                    session.owner_user_id(),
+                    &crate::local::UsageAlertTarget::Agent {
+                        session_id: session.id().to_owned(),
+                        agent_id: agent.id().to_owned(),
+                    },
+                )
+                .ok()
+                .flatten()
+                .map(|rule| rule.to_public())
+        } else {
+            None
+        };
         Ok(LocalDaemonResponse::AgentUsageSnapshot {
             snapshot: AgentUsageSnapshot {
                 session_id: request.session_id,
@@ -164,7 +181,48 @@ impl KernelRuntimeState {
                 route,
                 models,
                 consumption,
+                alert,
             },
         })
+    }
+
+    pub(crate) fn agent_run_snapshot_for_usage(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::provider::RuntimeProviderRun> {
+        self.owned
+            .provider_store
+            .try_get_agent_run_for_projection(session_id, agent_id)
+            .or_else(|| {
+                self.owned
+                    .provider_run_projection
+                    .get_for_agent(session_id, agent_id)
+            })
+    }
+
+    pub(crate) fn register_usage_alert_observer(&self) {
+        let inbox_changes = Arc::clone(&self.owned.person_inbox_changes);
+        let config_projection = self.owned.config_projection.clone();
+        let observer = crate::runtime::usage_alerts::UsageAlertAccountObserver {
+            session_store: self.owned.session_store.clone(),
+            agent_store: self.owned.agent_store.clone(),
+            provider_store: self.owned.provider_store.clone(),
+            provider_run_projection: self.owned.provider_run_projection.clone(),
+            operational_history_store: self.owned.operational_history_store.clone(),
+            durable_state_store: self.owned.durable_state_store.clone(),
+            resolve_account_owner: Box::new(move |owner_user_id| {
+                crate::account_profile::provider_account_authority_owner_user_id(
+                    &config_projection.snapshot(),
+                    owner_user_id,
+                )
+            }),
+            record_inbox_change: Box::new(move || inbox_changes.record_change()),
+        };
+        self.owned
+            .provider_account_profiles
+            .add_usage_sample_observer(move |profile| {
+                observer.on_account_usage_updated(profile);
+            });
     }
 }

@@ -214,6 +214,7 @@ pub struct DaemonApp {
     history: SessionHistoryStore,
     operational_history: OperationalHistoryStore,
     durable_state: DurableKernelStateStore,
+    pub(crate) person_inbox_changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
     app_control: crate::runtime::app_control::AppControlService,
     worker_prompt_receipts: crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore,
     worker_steer_receipts: crate::durable_state::worker_steer_receipts::WorkerSteerReceiptStore,
@@ -406,14 +407,14 @@ impl DaemonApp {
             crate::account_profile::ProviderAccountProfileRegistry::open(
                 config.account_profile_registry_path(),
             )?
-            .with_usage_sample_observer(move |owner_user_id, usage| {
-                if let Err(error) =
-                    history_for_usage_samples.record_account_usage_snapshot(owner_user_id, usage)
+            .with_usage_sample_observer(move |profile| {
+                if let Err(error) = history_for_usage_samples
+                    .record_account_usage_snapshot(&profile.owner_user_id, &profile.usage)
                 {
                     tracing::warn!(
-                        owner_user_id,
-                        provider = usage.provider.as_str(),
-                        profile_id = usage.profile_id.as_str(),
+                        owner_user_id = profile.owner_user_id.as_str(),
+                        provider = profile.provider.as_str(),
+                        profile_id = profile.profile_id.as_str(),
                         %error,
                         "could not record account usage sample"
                     );
@@ -556,6 +557,7 @@ impl DaemonApp {
                 ),
             )),
             slice_private_relay_connectors: Arc::default(),
+            person_inbox_changes: Arc::new(crate::runtime::state::RuntimeChangeSignal::default()),
             config,
         };
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -692,6 +694,12 @@ impl DaemonApp {
 
     pub(crate) fn durable_state_store(&self) -> DurableKernelStateStore {
         self.durable_state.clone()
+    }
+
+    pub(crate) fn provider_account_profiles(
+        &self,
+    ) -> &crate::account_profile::ProviderAccountProfileRegistry {
+        &self.provider_account_profiles
     }
 
     pub(crate) fn app_control_service(&self) -> crate::runtime::app_control::AppControlService {

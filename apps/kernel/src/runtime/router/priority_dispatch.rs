@@ -285,13 +285,30 @@ impl CommandRouter {
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
                 let runtime_state = self.runtime_state.clone();
+                let caller_user_id = command_caller_user_id(&command);
                 tokio::task::spawn_blocking(move || {
-                    runtime_state.agent_usage_snapshot_response(request, &kernels)
+                    runtime_state.agent_usage_snapshot_response(request, &kernels, &caller_user_id)
                 })
                 .await
                 .map_err(|error| DaemonError::LocalTransport {
                     operation: "read agent usage snapshot",
                     message: format!("agent usage snapshot worker failed: {error}"),
+                })?
+            }),
+            LocalDaemonRequest::SetUsageAlert(request) => boxed_handler(|| async move {
+                let runtime_state = self.runtime_state.clone();
+                let caller = command.caller.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::runtime::usage_alerts::execute_set_usage_alert(
+                        &runtime_state,
+                        request,
+                        &caller,
+                    )
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "set usage alert",
+                    message: format!("set usage alert worker failed: {error}"),
                 })?
             }),
             request @ (LocalDaemonRequest::GetProviderRun(_)

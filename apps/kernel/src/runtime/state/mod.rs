@@ -1277,11 +1277,11 @@ impl KernelRuntimeState {
         }));
         let room_secret_observations =
             room_secret_observations.with_public_history(operational_history_store.clone());
-        let private_assessment_dispatch = {
+        let (private_assessment_dispatch, person_inbox_changes) = {
             let started = Instant::now();
             loop {
                 if let Ok(mut app) = app.try_lock() {
-                    break app
+                    let dispatch = app
                         .private_assessment_dispatch
                         .get_or_insert_with(|| {
                             PrivateAssessmentDispatch::new(
@@ -1291,6 +1291,7 @@ impl KernelRuntimeState {
                             )
                         })
                         .clone();
+                    break (dispatch, Arc::clone(&app.person_inbox_changes));
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
                     panic!("KernelRuntimeState could not bind private assessment dispatch");
@@ -1499,7 +1500,7 @@ impl KernelRuntimeState {
                 installed_skill_inventories: Arc::default(),
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
-                person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
+                person_inbox_changes,
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
                 )),
@@ -1585,6 +1586,7 @@ impl KernelRuntimeState {
         runtime.register_adopted_process_wake_driver();
         runtime.register_job_wake_driver();
         runtime.register_interaction_wake_driver();
+        runtime.register_usage_alert_observer();
         runtime
             .owned
             .provider_store

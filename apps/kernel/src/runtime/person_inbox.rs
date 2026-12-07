@@ -202,7 +202,8 @@ impl OwnedInbox {
                     room_owner == Some(&owner)
                         || (owner == account_owner
                             && (provider_account::action(notice).is_some()
-                                || notice.is_cloud_machine()))
+                                || notice.is_cloud_machine()
+                                || notice.is_usage_alert_account()))
                         || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()))
                 }));
             state.snoozes.extend(owned.snoozes);

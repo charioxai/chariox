@@ -206,7 +206,13 @@
       "machine_hard_stop_title": "{name} was stopped at its time limit",
       "machine_hard_stop_body": "Chariox stopped {name} at the limit set when it was acquired. Open Machines to start it again.",
       "machine_failed_title": "{name} failed",
-      "machine_failed_body": "{name} is not usable. Open Machines to see why, try again or delete it."
+      "machine_failed_body": "{name} is not usable. Open Machines to see why, try again or delete it.",
+      "usage_alert_agent_rate_title": "{name} passed {threshold}/h",
+      "usage_alert_agent_rate_body": "Now at {observed}/h{context}.",
+      "usage_alert_account_window_title": "{label} passed {threshold}",
+      "usage_alert_account_window_body": "Now at {observed}{window}.",
+      "usage_alert_account_spend_title": "{label} passed {threshold}",
+      "usage_alert_account_spend_body": "Now at {observed} spent."
     }
   },
   {

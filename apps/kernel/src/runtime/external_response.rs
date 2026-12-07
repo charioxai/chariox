@@ -431,6 +431,7 @@ response_policies! {
         ProviderLoggedOut,
         ProviderUsageSnapshot,
         AgentUsageSnapshot,
+        UsageAlertUpdated,
         ProviderAccountProfilesListed,
         ProviderAccountProfile,
         ProviderAccountProfileRemoved,

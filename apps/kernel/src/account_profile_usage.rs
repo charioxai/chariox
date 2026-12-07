@@ -79,6 +79,7 @@ impl ProviderAccountProfileRegistry {
                     services: public.services,
                     usage: public.usage,
                     summary: None,
+                    alert: None,
                 })
             })
             .collect())
