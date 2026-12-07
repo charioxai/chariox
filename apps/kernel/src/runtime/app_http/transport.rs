@@ -475,7 +475,7 @@ impl Exchange {
             }
         }
         // The answer to an account's call is text: JSON, a diff, a log.
-        let answer = String::from_utf8(answer).map_err(|_| HttpError::Invalid)?;
+        let answer = String::from_utf8(answer).map_err(|_| HttpError::AnswerNotText)?;
         for chunk in scrub.scrub(&answer).as_bytes().chunks(CHUNK_BYTES) {
             self.chunks
                 .send(Ok(Bytes::copy_from_slice(chunk)))

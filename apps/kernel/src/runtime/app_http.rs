@@ -73,6 +73,9 @@ pub(crate) enum HttpError {
     /// taken effect.
     #[error("app_http_outcome_uncertain")]
     OutcomeUncertain,
+    /// An account's answer was not UTF-8 text, so it could not be filtered.
+    #[error("app_http_answer_not_text")]
+    AnswerNotText,
 }
 type Result<T> = std::result::Result<T, HttpError>;
 

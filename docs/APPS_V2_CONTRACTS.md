@@ -334,7 +334,8 @@ another use). The App calls `http.fetch` with `connection-id: "account:<label>"`
 3. only then reads the Vault value (`APP_HTTP_ACCOUNT_UNAVAILABLE` if it cannot) and adds
    `Authorization` and a `User-Agent` to the request itself;
 4. sends it (no redirects, public addresses only) and buffers the answer, at most 1 MiB
-   (`APP_HTTP_LIMIT`), with the value removed from the body and the headers, and only the
+   (`APP_HTTP_LIMIT`), which must be UTF-8 text (`APP_HTTP_ANSWER_NOT_TEXT`: nothing of it is
+   handed on), with the value removed from the body and the headers, and only the
    headers `content-type, etag, last-modified, link, location, retry-after,
    x-poll-interval, x-github-request-id, x-ratelimit-*`. A 304 answer carries its `etag`.
 

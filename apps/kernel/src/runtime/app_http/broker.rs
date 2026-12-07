@@ -262,6 +262,10 @@ fn remote(failure: HttpError) -> RemoteError {
             "APP_HTTP_OUTCOME_UNCERTAIN",
             "The approved effect was sent but its reply was lost; it may have taken effect. Check its outcome before requesting a new approval",
         ),
+        HttpError::AnswerNotText => (
+            "APP_HTTP_ANSWER_NOT_TEXT",
+            "An account's answer must be text (JSON, a diff, a log); this one is not, so it was not handed on. Fetch binary files without the account",
+        ),
     };
     error(code, message)
 }
