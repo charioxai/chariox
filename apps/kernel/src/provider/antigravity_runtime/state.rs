@@ -10,6 +10,7 @@ use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 use crate::session::NativeInteractionOrigin;
 
 use super::process::{stop_child, AntigravityRuntimeMessage};
+use super::steer_hooks::AntigravitySteerChannel;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityRunSelection {
@@ -47,6 +48,7 @@ pub struct AntigravityRuntimeState {
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) exit_reported: bool,
+    pub(super) steer_channel: Option<AntigravitySteerChannel>,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,
 }
 

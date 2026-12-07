@@ -317,7 +317,21 @@ pub(crate) fn fresh_provider_child_args(
     provider_args: Vec<String>,
     folder: FreshChildFolder,
 ) -> Vec<String> {
-    if let Some(prefix) = super::state_confinement::confinement_prefix_len(current) {
+    if let Some(mut prefix) = super::state_confinement::confinement_prefix_len(current) {
+        if current.get(prefix.saturating_sub(1)).map(String::as_str)
+            == Some("/usr/bin/sandbox-exec")
+        {
+            if let Some(fence_len) =
+                super::workspace_write_fence::workspace_write_fence_prefix_len(&current[prefix..])
+            {
+                prefix += fence_len;
+            }
+        }
+        let mut args = current[..prefix].to_vec();
+        args.extend(provider_args);
+        return args;
+    }
+    if let Some(prefix) = super::workspace_write_fence::workspace_write_fence_prefix_len(current) {
         let mut args = current[..prefix].to_vec();
         args.extend(provider_args);
         return args;
@@ -330,16 +344,22 @@ pub(crate) fn fresh_provider_child_args(
     }) else {
         return provider_args;
     };
-    let mut args = current[..current.len().min(separator + 2)].to_vec();
+    let mut prefix =
+        super::antigravity_runtime::strip_antigravity_steer_hook_args(&current[..separator]);
     if folder == FreshChildFolder::Empty {
-        if let Some(chdir) = args[..separator].iter().position(|arg| arg == "--chdir") {
-            if let Some(directory) = args.get_mut(chdir + 1) {
+        if let Some(chdir) = prefix.iter().position(|arg| arg == "--chdir") {
+            if let Some(directory) = prefix.get_mut(chdir + 1) {
                 *directory = "/tmp".to_string();
             }
         }
     }
-    args.extend(provider_args);
-    args
+    prefix.extend(
+        current[separator..current.len().min(separator + 2)]
+            .iter()
+            .cloned(),
+    );
+    prefix.extend(provider_args);
+    prefix
 }
 
 pub(crate) fn is_kernel_preparation_home(path: &Path) -> bool {
@@ -2133,12 +2153,14 @@ fn managed_runtime_roots(launch: &ProviderLaunchResult) -> Result<Vec<PathBuf>, 
     let mut roots = Vec::new();
     for (name, value) in &launch.pty_env {
         // The receipts flag and chunk index are not paths; every other native value is.
-        if !name.starts_with("CHARIOX_CLAUDE_NATIVE_")
-            || matches!(
+        let is_claude_runtime_path = name.starts_with("CHARIOX_CLAUDE_NATIVE_")
+            && !matches!(
                 name.as_str(),
                 "CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS" | "CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK"
-            )
-        {
+            );
+        let is_antigravity_runtime_path =
+            name == crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV;
+        if !is_claude_runtime_path && !is_antigravity_runtime_path {
             continue;
         }
         let path = PathBuf::from(value);
@@ -3279,6 +3301,40 @@ mod tests {
 
         let roots = managed_runtime_roots(&launch)
             .expect("a managed Claude launch with context receipts should be accepted");
+
+        assert_eq!(
+            roots,
+            vec![root.canonicalize().expect("root should canonicalize")]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_runtime_roots_binds_antigravity_steer_hook_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-managed-agy-steer-root-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&root).expect("antigravity steer root should exist");
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "managed-antigravity-steer-test".to_string(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::from([(
+                crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV.to_string(),
+                root.display().to_string(),
+            )]),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+
+        let roots = managed_runtime_roots(&launch)
+            .expect("managed Antigravity launch with steer hook dir should be accepted");
 
         assert_eq!(
             roots,

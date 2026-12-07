@@ -320,18 +320,33 @@ impl AgentEndpointAdapter for AntigravityAdapter {
     ) -> Result<ProviderLaunchResult, DaemonError> {
         preflight_provider_working_directory(request)?;
         let mut launch = plan_antigravity_launch(Some(request))?;
+        let mut steer_hooks =
+            crate::provider::antigravity_runtime::attach_antigravity_steer_hooks(&mut launch)?;
         launch.process_label = format!("antigravity:{}:{}", request.provider, request.model);
         launch.pty_target = None;
         launch.working_directory = request.working_directory.clone();
         let launch = apply_workspace_write_fence(launch, request)?;
-        apply_managed_provider_isolation(launch, request)
+        let launch = apply_managed_provider_isolation(launch, request)?;
+        if let Some(hooks) = steer_hooks.as_mut() {
+            hooks.persist_for_launch();
+        }
+        Ok(launch)
     }
 
     fn park(&self, _run: &RuntimeProviderRun) {}
 
     fn resume(&self, _run: &RuntimeProviderRun) {}
 
-    fn terminate(&self, _run: &RuntimeProviderRun) {}
+    fn terminate(&self, run: &RuntimeProviderRun) {
+        if let Some(dir) = run
+            .pty_env()
+            .get(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+        {
+            crate::provider::antigravity_runtime::cleanup_antigravity_steer_hook_dir(
+                std::path::Path::new(dir),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +449,14 @@ mod tests {
             assert!(
                 !launch.pty_env_remove.iter().any(|removed| removed == name),
                 "ordinary {provider} adapter must preserve environment {name}"
+            );
+        }
+        if let Some(dir) = launch
+            .pty_env
+            .get(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+        {
+            crate::provider::antigravity_runtime::cleanup_antigravity_steer_hook_dir(
+                std::path::Path::new(dir),
             );
         }
     }

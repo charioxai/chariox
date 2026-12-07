@@ -632,6 +632,14 @@ mod tests {
                     std::fs::remove_dir_all(root)
                         .expect("generated native launch files should clean up");
                 }
+                if let Some(steer_dir) = launch
+                    .pty_env
+                    .get(crate::provider::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+                {
+                    crate::provider::cleanup_antigravity_steer_hook_dir(std::path::Path::new(
+                        steer_dir,
+                    ));
+                }
             }
             (request, launch)
         })
