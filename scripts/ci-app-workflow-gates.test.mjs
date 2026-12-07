@@ -27,8 +27,9 @@ function jobs(source) {
   assert.deepEqual(os, ['ubuntu-latest', 'macos-15'], 'both supported platforms must run');
   assert.doesNotMatch(source, /^ {4}if:/m, 'required jobs cannot be skipped');
   assert.doesNotMatch(source, /^ {4,8}continue-on-error:/m, 'required checks cannot ignore failures');
-  assert.match(source, /^      max-parallel: 1$/m);
-  assert.match(source, /^    timeout-minutes: 45$/m);
+  assert.doesNotMatch(source, /^      max-parallel: 1$/m, 'OS/check matrix legs must run in parallel so macOS is not starved');
+  assert.match(source, /^    timeout-minutes: 90$/m);
+  assert.match(source, /^        uses: Swatinem\/rust-cache@v2$/m, 'App components workflow must cache cargo artifacts');
   assert.match(source, /^    runs-on: \$\{\{ matrix\.os \}\}$/m, 'each platform uses its declared runner');
   const steps = source
     .split(/(?=^      - (?:name|uses):)/m)
@@ -76,9 +77,17 @@ function nativeJobs(source) {
       assert.equal(dispatch, undefined, 'native compilation must not use the remainder of the kernel job deadline');
     } else {
       assert.ok(dispatch, `${job.platform} must actually run native CLI assertions`);
-      assert.deepEqual(
-        activeCommands(dispatch),
-        ['cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1'],
+      const dispatchCommands = activeCommands(dispatch);
+      assert.ok(
+        dispatchCommands.includes('cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: --no-run'),
+        `${job.platform} must compile native CLI tests`,
+      );
+      assert.ok(
+        dispatchCommands.includes('scripts/ci/delegated.sh "$@"'),
+        `${job.platform} native dispatch step must wrap Linux execution in scripts/ci/delegated.sh`,
+      );
+      assert.ok(
+        dispatchCommands.includes('run_kernel_test cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1'),
         'native dispatch runs without ignored failures',
       );
       assert.equal(job.steps.some(step => step.name === 'Test kernel App routing and durable writer'), false);
@@ -100,7 +109,11 @@ function protocolJobs(source) {
         `${job.platform} must compile kernel libtest in the App routing step`,
       );
       assert.ok(
-        kernelCommands.some(line => line.includes('cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1')),
+        kernelCommands.includes('scripts/ci/delegated.sh "$@"'),
+        `${job.platform} App routing step must delegate Linux kernel tests through scripts/ci/delegated.sh`,
+      );
+      assert.ok(
+        kernelCommands.some(line => line.includes('run_kernel_test cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1')),
         `${job.platform} must execute each filtered kernel App routing and durable-writer suite`,
       );
       for (const filter of ['runtime::app_control::', 'runtime::app_files_broker::tests::', 'durable_state::']) {
@@ -118,13 +131,18 @@ function protocolJobs(source) {
         assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
       }
       assert.ok(contract, `${job.platform} must run protocol and catalog assertions`);
-      assert.deepEqual(
-        activeCommands(contract),
-        [
-          'cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1',
-          'cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1',
-        ],
-        'protocol and catalog checks are active commands without ignored failures',
+      const contractCommands = activeCommands(contract);
+      assert.ok(
+        contractCommands.includes('scripts/ci/delegated.sh "$@"'),
+        `${job.platform} protocol and catalog checks must delegate Linux execution through scripts/ci/delegated.sh`,
+      );
+      assert.ok(
+        contractCommands.includes('run_kernel_test cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1'),
+        'protocol check is an active command without ignored failures',
+      );
+      assert.ok(
+        contractCommands.includes('run_kernel_test cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1'),
+        'catalog check is an active command without ignored failures',
       );
     }
   }
@@ -175,6 +193,7 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'fixtures/**',
     'patches/**',
     'rust-toolchain.toml',
+    'scripts/ci/delegated.sh',
     'scripts/generate-protocol-versions.mjs',
     'scripts/lib/protocol-hash-pins.mjs',
     'scripts/lib/protocol-versions.mjs',
@@ -261,7 +280,7 @@ test('restricting swap setup to native-cli is detected in the matrix plan', () =
   assert.throws(() => protocolJobs(wrong));
 });
 
-function runRoutingStepWithStubCargo(t, source, failFilter) {
+function runRoutingStepWithStubCargo(t, source, failFilter, runnerOs = 'macOS') {
   const step = jobs(source)
     .find(job => job.platform === 'ubuntu-latest' && job.check === 'components')
     ?.steps.find(candidate => candidate.name === 'Test kernel App routing and durable writer');
@@ -274,8 +293,11 @@ function runRoutingStepWithStubCargo(t, source, failFilter) {
   const dir = mkdtempSync(join(tmpdir(), 'app-routing-step-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'bin');
+  const delegatedDir = join(dir, 'scripts', 'ci');
   const log = join(dir, 'cargo-calls.jsonl');
+  const delegatedLog = join(dir, 'delegated-calls.jsonl');
   mkdirSync(bin);
+  mkdirSync(delegatedDir, { recursive: true });
   const cargoStub = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -284,19 +306,43 @@ if (process.env.CI_TEST_CARGO_FAIL_FILTER && args.includes(process.env.CI_TEST_C
   process.exit(101);
 }
 `;
+  const delegatedStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CI_TEST_DELEGATED_LOG, JSON.stringify(args) + '\\n');
+const res = spawnSync(args[0], args.slice(1), { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`;
   writeFileSync(join(bin, 'cargo'), cargoStub, { mode: 0o755 });
+  writeFileSync(join(delegatedDir, 'delegated.sh'), delegatedStub, { mode: 0o755 });
   const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+    cwd: dir,
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
+      RUNNER_OS: runnerOs,
       CI_TEST_CARGO_LOG: log,
+      CI_TEST_DELEGATED_LOG: delegatedLog,
       CI_TEST_CARGO_FAIL_FILTER: failFilter,
     },
     encoding: 'utf8',
   });
   const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  return { result, calls };
+  let delegatedCalls = [];
+  try {
+    delegatedCalls = readFileSync(delegatedLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  } catch {}
+  return { result, calls, delegatedCalls };
 }
+
+test('Linux App routing step runs every filtered kernel test through scripts/ci/delegated.sh after compiling directly', t => {
+  const { result, calls, delegatedCalls } = runRoutingStepWithStubCargo(t, workflow, '', 'Linux');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(calls[0].includes('--no-run'), 'first cargo call compiles libtest directly');
+  assert.equal(delegatedCalls.length, calls.length - 1, 'every filtered kernel test runs through scripts/ci/delegated.sh on Linux');
+  assert.ok(delegatedCalls.every(args => args[0] === 'cargo' && args[1] === 'test'));
+});
 
 test('a failing filtered kernel test exits nonzero after running remaining filters', t => {
   const { result, calls } = runRoutingStepWithStubCargo(t, workflow, 'runtime::app_control::');
@@ -313,10 +359,10 @@ test('a failing filtered kernel test exits nonzero after running remaining filte
 });
 
 test('masking filtered kernel test failures with || true is detected', t => {
-  const target = 'if ! cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then';
+  const target = 'if ! run_kernel_test cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then';
   const wrong = workflow.replace(
     target,
-    'if ! (cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1 || true); then',
+    'if ! (run_kernel_test cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1 || true); then',
   );
   assert.notEqual(wrong, workflow);
   const { result } = runRoutingStepWithStubCargo(t, wrong, 'runtime::app_control::');
@@ -349,9 +395,9 @@ test('excluding the macOS native job is detected', () => {
 });
 
 for (const [label, command, validate] of [
-  ['native dispatch', 'cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests::', nativeJobs],
-  ['protocol snapshots', 'cargo test --locked -p chariox-kernel --lib protocol_shapes', protocolJobs],
-  ['terminal catalog', 'cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests::', protocolJobs],
+  ['native dispatch', 'run_kernel_test cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests::', nativeJobs],
+  ['protocol snapshots', 'run_kernel_test cargo test --locked -p chariox-kernel --lib protocol_shapes', protocolJobs],
+  ['terminal catalog', 'run_kernel_test cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests::', protocolJobs],
 ]) {
   test(`commenting out ${label} is detected`, () => {
     const wrong = workflow.replace(command, `# ${command}`);
