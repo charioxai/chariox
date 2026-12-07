@@ -306,7 +306,9 @@ impl KernelRuntimeState {
                 request,
                 LocalDaemonRequest::UpdateAgentProfile(_)
                     | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(_)
-                    | LocalDaemonRequest::UpdateAgentConfig(_)
+            ) || matches!(
+                request,
+                LocalDaemonRequest::UpdateAgentConfig(r) if !only_usage_limit(r)
             );
             if is_settings_change && self.owned.agent_store.is_ancestor(target.id(), &actor) {
                 return Err(denied(

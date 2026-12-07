@@ -119,6 +119,19 @@ async fn an_agent_cannot_take_its_own_usage_limit_decision_body() {
     let own = room_command(&world, "b", "agent resume b").await;
     assert!(!own.ok, "{own:?}");
 
+    let resume_ancestor =
+        room_command(&world, "b", &format!("agent resume {}", world.ids["a"])).await;
+    assert!(
+        !resume_ancestor.ok,
+        "b must not resume ancestor a: {resume_ancestor:?}"
+    );
+    let resume_text = error_text(&resume_ancestor);
+    assert!(
+        !resume_text.contains("change the settings of an agent above you")
+            && !resume_text.contains("ask that agent"),
+        "ancestor usage-limit resume must not be mislabeled as a settings change: {resume_text}"
+    );
+
     let not_stopped = room_command(&world, "a", "agent resume b").await;
     assert!(!not_stopped.ok, "{not_stopped:?}");
     assert!(

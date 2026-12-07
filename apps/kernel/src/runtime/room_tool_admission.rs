@@ -273,6 +273,11 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
             } else if tokens.first().map(String::as_str) == Some("room")
                 || matches!(tokens.as_slice(), [a,b] if a == "agent" && b == "answer") {
                 "owner rooms on this kernel; current authority; secret cards are owner-only; guests cannot reach other rooms"
+            } else if matches!(tokens.as_slice(), [a, b] if a == "agent" && b == "settings") {
+                "the calling agent, agents below it, or a same-owner peer"
+            } else if matches!(tokens.as_slice(), [a, b, c] if a == "agent" && b == "settings" && c == "set")
+            {
+                "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {
@@ -381,6 +386,35 @@ mod tests {
         assert_plain_refusal(
             command(&["agent".to_owned(), "unknown".to_owned()]).unwrap_err(),
             "command is outside the regular room surface",
+        );
+    }
+
+    #[test]
+    fn room_command_docs_preserve_agent_settings_authority() {
+        let read_doc = command_doc(
+            crate::runtime::metaagent_command_registry::command_docs(
+                crate::transport::runtime_tools::MetaCommandDocsArgs {
+                    command: "agent settings".into(),
+                },
+            )
+            .expect("agent settings docs exist"),
+        );
+        assert_eq!(
+            read_doc["authority"].as_str(),
+            Some("the calling agent, agents below it, or a same-owner peer")
+        );
+
+        let set_doc = command_doc(
+            crate::runtime::metaagent_command_registry::command_docs(
+                crate::transport::runtime_tools::MetaCommandDocsArgs {
+                    command: "agent settings set".into(),
+                },
+            )
+            .expect("agent settings set docs exist"),
+        );
+        assert_eq!(
+            set_doc["authority"].as_str(),
+            Some("the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)")
         );
     }
 }
