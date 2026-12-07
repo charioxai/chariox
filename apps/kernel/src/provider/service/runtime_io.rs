@@ -535,6 +535,14 @@ impl ProviderProcessService {
     }
 
     #[cfg(test)]
+    pub(crate) fn submit_probe_for_run(
+        &self,
+        run_id: &str,
+    ) -> crate::provider::ProviderSubmitProbe {
+        self.run_actor_mailbox.submit_probe_for_run(run_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn push_finished_structured_output_poll_for_test(
         &mut self,
         provider_run_id: String,
