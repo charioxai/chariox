@@ -10,10 +10,6 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const evidence = path.resolve(process.argv[2] ?? "")
-const widths = process.argv.slice(3).map(Number)
-assert.ok(process.argv[2], "usage: sub-agents-tui-drill.mjs <evidence-dir> [cols...]")
-mkdirSync(evidence, { recursive: true })
 const sleep = ms => new Promise(done => setTimeout(done, ms))
 const tmux = (...args) => execFileSync("tmux", ["-L", "subtui-drill", ...args], { encoding: "utf8" })
 
@@ -22,9 +18,16 @@ const tree = (rev, nodes) => ({ root: "room-agent", rev, totals: { live: nodes.f
 const R = "room-agent"
 // Row 524 W1-W7: what each node waits on, as the kernel's liveness says it.
 const T0 = Date.now()
-const wait = (kind, label, ageMin, due) => ({ waiting_on: { kind, detail: label, since_ms: T0 - ageMin * 60_000, ...(due ? { due_at_ms: due } : {}) }, waiting_events: [{ id: label, kind, label, since_ms: T0 - ageMin * 60_000, ...(due ? { due_at_ms: due } : {}), task_id: "t", wait_started_at_ms: T0 - ageMin * 60_000 }] })
+const wait = (kind, label, ageMin, due) => ({ waiting_on: { kind, detail: label, since_ms: T0 - ageMin * 60_000, ...(due ? { due_at_ms: due } : {}) }, waiting_events: [{ id: label, kind, label, since_ms: T0 - ageMin * 60_000, ...(due ? { due_at_ms: due } : {}), work_id: "t", wait_started_at_ms: T0 - ageMin * 60_000 }] })
 const withLiveness = (n, liveness) => ({ ...n, liveness })
-const trees = {
+export const STRIPE_EXPECTATIONS = {
+  one: "1 sub-agent running",
+  six: "6 sub-agents running",
+  mixed: "1 sub-agent needs you · 2 running · 1 waiting · 1 idle · 1 done",
+  lastLive: "1 sub-agent running · 2 idle · 3 done",
+  allDone: "2 sub-agents idle · 4 done",
+}
+export const trees = {
   none: tree(1, []),
   one: tree(2, [node("researcher", R, "running", 1)]),
   six: tree(3, [node("researcher", R, "running", 1), node("reader", "researcher", "running", 2), node("parser", "reader", "running", 3), node("writer", R, "running", 4), node("reviewer", "writer", "starting", 5), node("tester", R, "running", 6)]),
@@ -44,7 +47,7 @@ const trees = {
   dropped: tree(10, []),
 }
 
-async function run(cols, port) {
+async function run(cols, port, evidence) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "subtui-drill-"))
   const home = mkdtempSync(path.join(os.tmpdir(), "subtui-home-"))
   const out = path.join(evidence, `cols${cols}`)
@@ -93,12 +96,12 @@ async function run(cols, port) {
     check("no stripe without sub-agents", !/Agents \d/.test(screen().join("\n")))
 
     setTree("one")
-    const one = await shot("one-agent", (text, flat) => /1 sub-agent running/.test(flat))
-    check("one agent reads singular", /Agents 1 sub-agent running/.test(area(one)))
+    const one = await shot("one-agent", (text, flat) => flat.includes(STRIPE_EXPECTATIONS.one))
+    check("one agent reads singular", area(one).includes(`Agents ${STRIPE_EXPECTATIONS.one}`))
 
     setTree("six")
-    const six = await shot("six-agents-three-depths", (text, flat) => /6 sub-agents running/.test(flat))
-    check("six agents plain count", /Agents 6 sub-agents running/.test(area(six)))
+    const six = await shot("six-agents-three-depths", (text, flat) => flat.includes(STRIPE_EXPECTATIONS.six))
+    check("six agents plain count", area(six).includes(`Agents ${STRIPE_EXPECTATIONS.six}`))
 
     keys("F7")
     const card = await shot("card-six", text => /researcher/.test(text) && /parser/.test(text))
@@ -132,8 +135,8 @@ async function run(cols, port) {
     check("Ctrl+Up moves it back to reader", await waitFocus("reader"), `focus ${focusedPanel()}`)
 
     setTree("mixed")
-    const mixed = await shot("mixed-needs-you-waiting-done", (text, flat) => /1 sub-agent needs you · 2 running · 1 waiting · 2 done/.test(flat))
-    check("needs you leads", /Agents 1 sub-agent needs you · 2 running · 1 waiting · 2 done/.test(area(mixed)))
+    const mixed = await shot("mixed-needs-you-waiting-done", (text, flat) => flat.includes(STRIPE_EXPECTATIONS.mixed))
+    check("needs you leads", area(mixed).includes(`Agents ${STRIPE_EXPECTATIONS.mixed}`))
     check("panels say waiting while a decision is held", /reader\s+waiting/.test(mixed) && !/reader\s+needs you/.test(mixed))
     check("no decision card in the view", !/\[|Approve|Deny|Allow/.test(mixed.split("\n").filter(line => /reader|parser|writer/.test(line)).join("\n")))
 
@@ -148,14 +151,14 @@ async function run(cols, port) {
     check("a finished node keeps its panel, the view and the focus on it", /Sub-agents 6/.test(done) && /reader\s+ended/.test(done) && focusedPanel() === "reader", `focus ${focusedPanel()}`)
 
     setTree("lastLive")
-    await shot("last-live-writer", (text, flat) => /1 sub-agent running · 5 done/.test(flat))
+    await shot("last-live-writer", (text, flat) => flat.includes(STRIPE_EXPECTATIONS.lastLive))
     setTree("allDone")
-    const ended = await shot("last-sub-agent-ended-view-closed", (text, flat) => /6 sub-agents done/.test(flat) && !/Sub-agents 6/.test(text))
+    const ended = await shot("last-sub-agent-ended-view-closed", (text, flat) => flat.includes(STRIPE_EXPECTATIONS.allDone) && !/Sub-agents 6/.test(text))
     check("the view closes with the last live sub-agent; the room stays on its agents, no blank view", /Write your next prompt here/.test(ended) && !/Sub-agents \d/.test(ended))
     keys("F7")
     await shot("card-all-done", text => /researcher/.test(text))
     keys("Enter")
-    const afterRow = await shot("row-with-none-live-only-closes-card", (text, flat) => !/researcher\s+ended/.test(text) && /6 sub-agents done/.test(flat))
+    const afterRow = await shot("row-with-none-live-only-closes-card", (text, flat) => !/researcher\s+ended/.test(text) && flat.includes(STRIPE_EXPECTATIONS.allDone))
     check("a row with none live opens no view", !/Sub-agents \d/.test(afterRow))
 
     setTree("waits")
@@ -186,12 +189,18 @@ async function run(cols, port) {
   }
 }
 
-let port = 47400 + Math.floor(Math.random() * 400)
-try {
-  for (const cols of widths) {
-    const results = await run(cols, port++)
-    console.log(JSON.stringify({ cols, passed: results.length, checks: results.map(r => r.name) }))
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const evidence = path.resolve(process.argv[2] ?? "")
+  const widths = process.argv.slice(3).map(Number)
+  assert.ok(process.argv[2], "usage: sub-agents-tui-drill.mjs <evidence-dir> [cols...]")
+  mkdirSync(evidence, { recursive: true })
+  let port = 47400 + Math.floor(Math.random() * 400)
+  try {
+    for (const cols of widths) {
+      const results = await run(cols, port++, evidence)
+      console.log(JSON.stringify({ cols, passed: results.length, checks: results.map(r => r.name) }))
+    }
+  } finally {
+    try { tmux("kill-server") } catch {}
   }
-} finally {
-  try { tmux("kill-server") } catch {}
 }

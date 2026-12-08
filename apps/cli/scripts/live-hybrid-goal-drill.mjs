@@ -132,7 +132,7 @@ try {
       const signature = JSON.stringify([task.revision,task.state,task.prompt_id,task.goal.check_count])
       if (signature!==lastSignature) {
         const screen = await automation.send('snapshot')
-        await writeFile(path.join(evidence,`goal-${task.revision}.json`),JSON.stringify({date:new Date().toISOString(),ansi_bytes:ptyLog.bytesWritten,task,plain_tasks:session.agent_work.filter(t=>!t.goal&&t.completion_check).map(t=>({task_id:t.task_id,agent_id:t.agent_id,state:t.state,completion_check:t.completion_check})),tui:{statusLine:screen.statusLine,agents:screen.session.agents}},null,2))
+        await writeFile(path.join(evidence,`goal-${task.revision}.json`),JSON.stringify({date:new Date().toISOString(),ansi_bytes:ptyLog.bytesWritten,task,plain_tasks:session.agent_work.filter(t=>!t.goal&&t.completion_check).map(t=>({work_id:t.work_id,agent_id:t.agent_id,state:t.state,completion_check:t.completion_check})),tui:{statusLine:screen.statusLine,agents:screen.session.agents}},null,2))
         lastSignature=signature
       }
       if (['source-loss-restart','source-delete-restart'].includes(args.get('--expect')) && task.state==='waiting' && !restarted) {
@@ -156,13 +156,13 @@ try {
         const recovered=await waitUntil(async()=>{try {return unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_work?.find(t=>t.goal)}catch{}},Boolean,'same persisted goal after real restart',45000)
         await writeFile(path.join(evidence,'after-restart.json'),JSON.stringify({date:new Date().toISOString(),task:recovered,ansi_bytes:ptyLog.bytesWritten},null,2))
         assert.equal(recovered.goal.id,task.goal.id);assert.equal(recovered.goal.objective,task.goal.objective)
-        let observation=0; const settled=await waitUntil(async()=>{const state=unwrap(await client.send(getSessionStateRequest(sessionId)));const t=state?.agent_work?.find(t=>t.goal);if(t)await writeFile(path.join(evidence,`restart-state-${observation++}.json`),JSON.stringify({date:new Date().toISOString(),task:t,agents:state.agents.map(a=>({id:a.id,state:a.state,is_processing:a.is_processing})),ansi_bytes:ptyLog.bytesWritten},null,2));return t},t=>t?.state==='blocked'||t?.state==='done', 'bounded source-loss recovery or verified reconciliation',360000)
+        let observation=0; const settled=await waitUntil(async()=>{const state=unwrap(await client.send(getSessionStateRequest(sessionId)));const t=state?.agent_work?.find(t=>t.goal);if(t)await writeFile(path.join(evidence,`restart-state-${observation++}.json`),JSON.stringify({date:new Date().toISOString(),task:t,agents:state.agents.map(a=>({id:a.id,state:a.state,is_processing:a.is_processing})),ansi_bytes:ptyLog.bytesWritten},null,2));return t},t=>t?.state==='blocked'||t?.state==='completed', 'bounded source-loss recovery or verified reconciliation',360000)
         await writeFile(path.join(evidence,'source-loss-recovery.json'),JSON.stringify({date:new Date().toISOString(),task:settled,ansi_bytes:ptyLog.bytesWritten},null,2))
-        if(settled.state==='done')assert(settled.obligations.every(o=>['satisfied','cancelled'].includes(o.status))&&settled.goal.final_answer&&settled.goal.evidence.length,'reconciled goal needs verified completion and zero open obligations')
-        const lossEvents=db.prepare("SELECT sequence,source_id,occurrence_id,json_extract(payload,'$.kind') AS kind,json_extract(payload,'$.state') AS state FROM agent_inbox WHERE room_id=? AND agent_id=? AND json_extract(payload,'$.kind')='source_lost' AND json_extract(payload,'$.payload.task_id')=?").all(sessionId,task.agent_id,task.task_id)
+        if(settled.state==='completed')assert(settled.obligations.every(o=>['satisfied','cancelled'].includes(o.status))&&settled.goal.final_answer&&settled.goal.evidence.length,'reconciled goal needs verified completion and zero open obligations')
+        const lossEvents=db.prepare("SELECT sequence,source_id,occurrence_id,json_extract(payload,'$.kind') AS kind,json_extract(payload,'$.state') AS state FROM agent_inbox WHERE room_id=? AND agent_id=? AND json_extract(payload,'$.kind')='source_lost' AND json_extract(payload,'$.payload.task_id')=?").all(sessionId,task.agent_id,task.work_id)
         assert(lossEvents.length>0,'actual lost-source occurrence must exist')
         await writeFile(path.join(evidence,'source-loss-events.json'),JSON.stringify(lossEvents,null,2))
-        result={status:['blocked','done'].includes(settled.state)?'PASS':'FAIL',cell:'real source loss and kernel restart before due',goal_id:task.goal.id,disposition:settled.state,reason:settled.reason,scope:'all provider sources were lost; separate required-subset kill and overdue multi-interval coalescing are not established'}
+        result={status:['blocked','completed'].includes(settled.state)?'PASS':'FAIL',cell:'real source loss and kernel restart before due',goal_id:task.goal.id,disposition:settled.state,reason:settled.reason,scope:'all provider sources were lost; separate required-subset kill and overdue multi-interval coalescing are not established'}
         assert.equal(result.status,'PASS','lost sources must visibly block or independently reconcile, not silently wait');restarted=true;break
       }
       sawWaiting ||= task.state==='waiting'
@@ -170,13 +170,13 @@ try {
       sawCheckIn ||= events.some(e=>e.kind==='deadline_reached' && ['accepted','acknowledged','handled'].includes(e.state))
       await writeFile(path.join(evidence,'public-inbox-timeline.json'),JSON.stringify(events,null,2))
       if (task.state==='blocked' && !task.goal.paused) throw new Error(`first failing seam: ${task.reason}`)
-      if (task.state==='done') {
+      if (task.state==='completed') {
         assert(task.goal.check_count>=2,'goal must evaluate multiple work turns')
         assert(task.goal.continuation_sequence>0,'independent work must continue')
         assert(sawWaiting,'goal must visibly wait on real sources')
         assert(sawCheckIn,'a real periodic check-in must be delivered')
         assert(task.goal.final_answer && task.goal.evidence.length,'verified goal conclusion required')
-        if(args.get('--require-plain-check')==='true')assert(session.agent_work.some(t=>!t.goal&&t.state==='done'&&t.completion_check?.check_count>=1&&t.completion_check.final_answer&&t.completion_check.evidence.length),'real plain/delegate done candidate must complete a native confirmation without goal mode')
+        if(args.get('--require-plain-check')==='true')assert(session.agent_work.some(t=>!t.goal&&t.state==='completed'&&t.completion_check?.check_count>=1&&t.completion_check.final_answer&&t.completion_check.evidence.length),'real plain/delegate done candidate must complete a native confirmation without goal mode')
         result={status:'PASS',session_id:sessionId,goal_id:task.goal.id,check_count:task.goal.check_count,continuations:task.goal.continuation_sequence,saw_waiting:sawWaiting,saw_check_in:sawCheckIn,final_answer:task.goal.final_answer,evidence:task.goal.evidence}; break
       }
     }
