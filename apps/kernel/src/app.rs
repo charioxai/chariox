@@ -203,6 +203,7 @@ pub struct DaemonApp {
     // MP-08 / MP-10 / MP-11: one authority across independently built runtime actors.
     pub(crate) kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
+    pub(crate) voice: Arc<crate::voice::VoiceService>,
     pub(crate) private_assessment_dispatch:
         Option<crate::runtime::state::PrivateAssessmentDispatch>,
     prompt_workspace_claims: PromptWorkspaceClaimStore,
@@ -462,6 +463,9 @@ impl DaemonApp {
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
             ),
+            voice: crate::voice::VoiceService::new(
+                config.private_runtime_state_root().join("voice"),
+            ),
             private_assessment_dispatch: None,
             prompt_workspace_claims: PromptWorkspaceClaimStore::default(),
             prompt_state_owner: PromptStateOwner::default(),
@@ -621,6 +625,10 @@ impl DaemonApp {
 
     pub fn config(&self) -> &DaemonConfig {
         &self.config
+    }
+
+    pub fn voice(&self) -> &Arc<crate::voice::VoiceService> {
+        &self.voice
     }
 
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {
