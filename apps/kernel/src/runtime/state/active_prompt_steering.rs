@@ -68,13 +68,24 @@ impl KernelRuntimeState {
             match delivered {
                 Ok(Some(_)) => {}
                 Ok(None) => return unavailable("active prompt changed before steering"),
-                Err(DaemonError::RelayTransport { code, .. })
+                Err(error @ DaemonError::RelayTransport { .. })
                     if !request.require_exact_turn
                         && matches!(
-                            code.as_str(),
-                            "no_active_prompt" | "prompt_steer_rejected"
+                            &error,
+                            DaemonError::RelayTransport { code, .. }
+                                if matches!(code.as_str(), "no_active_prompt" | "prompt_steer_rejected")
                         ) =>
                 {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_steer",
+                        "remote active prompt steer rejected; falling back to queued prompt",
+                        serde_json::json!({
+                            "session_id": request.session_id,
+                            "agent_id": request.target_agent_id,
+                            "active_prompt_id": active_prompt_id,
+                            "reason": error.to_string(),
+                        }),
+                    );
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -99,10 +110,33 @@ impl KernelRuntimeState {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => return unavailable("active prompt changed before steering delivery"),
-                Err(DaemonError::ProviderPromptSteerRejected { .. })
+                Ok(false) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_steer",
+                        "active prompt changed before steering delivery; falling back to queued prompt",
+                        serde_json::json!({
+                            "session_id": request.session_id,
+                            "agent_id": request.target_agent_id,
+                            "active_prompt_id": active_prompt_id,
+                            "provider_run_id": dispatch.provider_run_id,
+                        }),
+                    );
+                    return unavailable("active prompt changed before steering delivery");
+                }
+                Err(error @ DaemonError::ProviderPromptSteerRejected { .. })
                     if !request.require_exact_turn =>
                 {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_steer",
+                        "active prompt steer rejected by provider; falling back to queued prompt",
+                        serde_json::json!({
+                            "session_id": request.session_id,
+                            "agent_id": request.target_agent_id,
+                            "active_prompt_id": active_prompt_id,
+                            "provider_run_id": dispatch.provider_run_id,
+                            "reason": error.to_string(),
+                        }),
+                    );
                     return Ok(None);
                 }
                 Err(error) => return Err(error),

@@ -14,6 +14,7 @@ use crate::runtime::bounded_process::BoundedChildExt as _;
 pub(super) enum AntigravityRuntimeMessage {
     Stdout(Value),
     StdoutParseError(String),
+    StdoutClosed,
     Stderr(String),
 }
 
@@ -111,6 +112,7 @@ pub(super) fn spawn_antigravity_child(
                     }
                 }
             }
+            let _ = notifier.send(&tx, AntigravityRuntimeMessage::StdoutClosed);
             notifier.notify();
         });
     }

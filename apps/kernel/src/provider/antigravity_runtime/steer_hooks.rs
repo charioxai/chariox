@@ -7,6 +7,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::json;
@@ -22,6 +23,9 @@ const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
+/// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
+/// a fence that sits longer while the turn is still active came from a mid-turn `Stop`.
+const STOP_ALLOWED_STALE_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct AntigravitySteerHookRoot {
     path: PathBuf,
@@ -159,7 +163,7 @@ impl AntigravitySteerChannel {
         }
 
         let stop_allowed = self.stop_allowed_path();
-        if stop_allowed.exists() {
+        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: provider_run_id.to_string(),
                 operation: "antigravity_steer",
@@ -198,7 +202,7 @@ impl AntigravitySteerChannel {
 
         // Dekker fence: if Stop published stop-allowed concurrently, try to retract our file.
         // Retraction succeeding means Stop did not claim it; NotFound means Stop already claimed it.
-        if stop_allowed.exists() {
+        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
                     return Err(DaemonError::ProviderProtocol {
@@ -465,6 +469,29 @@ fn clear_directory_files(dir: &Path) {
     for entry in entries.flatten() {
         let _ = fs::remove_file(entry.path());
     }
+}
+
+fn is_fresh_stop_allowed(provider_run_id: &str, stop_allowed: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(stop_allowed) else {
+        return false;
+    };
+    if let Ok(modified) = metadata.modified() {
+        if let Ok(age) = modified.elapsed() {
+            if age > STOP_ALLOWED_STALE_AFTER {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.antigravity",
+                    "clearing stale Antigravity stop-allowed fence during active turn",
+                    json!({
+                        "provider_run_id": provider_run_id,
+                        "age_ms": age.as_millis() as u64,
+                    }),
+                );
+                let _ = fs::remove_file(stop_allowed);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn format_steer_payload(
