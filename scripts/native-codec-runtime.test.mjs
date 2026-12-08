@@ -23,6 +23,7 @@ async function compileProbe(root, dest) {
 #include <string.h>
 const char *cx_codec_decoder_library(void);
 const char *cx_codec_probe_report(void);
+int cx_codec_probe_status(void);
 int cx_codec_available(void);
 void *__real_dlopen(const char *, int);
 void *__wrap_dlopen(const char *name, int flags) {
@@ -33,7 +34,9 @@ void *__wrap_dlopen(const char *name, int flags) {
     return __real_dlopen(name, flags);
 }
 int main(void) {
+    int status = cx_codec_probe_status();
     int ok = cx_codec_available();
+    printf("status=%d\\n", status);
     printf("decoder=%s\\n", cx_codec_decoder_library());
     printf("report=%s\\n", cx_codec_probe_report());
     return ok ? 0 : 1;
@@ -69,6 +72,7 @@ test('missing bundled FFmpeg refuses host sonames and names the exact missing re
     delete env.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER;
     const run = spawnSync(binary, [], { encoding: 'utf8', env });
     assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /^status=2$/m, `expected incompatible probe status=2:\n${run.stdout}`);
     assert.doesNotMatch(run.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert.match(run.stderr, /native codec unavailable/);
     assert.match(run.stderr, /missing bundled release library/);
@@ -96,13 +100,15 @@ test('bundled FFmpeg loads strictly from the release layout and reports loaded p
     delete baseEnv.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER;
     const missingAvcodec = spawnSync(binary, [], { encoding: 'utf8', env: baseEnv });
     assert.equal(missingAvcodec.status, 1, missingAvcodec.stdout + missingAvcodec.stderr);
+    assert.match(missingAvcodec.stdout, /^status=2$/m, `expected incompatible probe status=2:\n${missingAvcodec.stdout}`);
     assert.doesNotMatch(missingAvcodec.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(missingAvcodec.stderr.includes(path.join(codecDir, 'libavcodec.so.61')), missingAvcodec.stderr);
 
-    // With both bundled FFmpeg libs present, missing OpenH264 must never dlopen bare host soname.
+    // With both bundled FFmpeg libs present, missing OpenH264 must never dlopen bare host soname and reports status=1 (installable, not incompatible).
     await copyFile(path.join(srcCodecDir, 'libavcodec.so.61'), path.join(codecDir, 'libavcodec.so.61'));
     const missingOpenh264 = spawnSync(binary, [], { encoding: 'utf8', env: baseEnv });
     assert.equal(missingOpenh264.status, 1, missingOpenh264.stdout + missingOpenh264.stderr);
+    assert.match(missingOpenh264.stdout, /^status=1$/m, `expected installable probe status=1:\n${missingOpenh264.stdout}`);
     assert.doesNotMatch(missingOpenh264.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(missingOpenh264.stderr.includes(path.join(codecDir, 'libopenh264.so.8')), missingOpenh264.stderr);
     assert(missingOpenh264.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), missingOpenh264.stdout);
@@ -116,6 +122,7 @@ test('bundled FFmpeg loads strictly from the release layout and reports loaded p
         : { ...baseEnv, CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: 'libx264' },
     });
     assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /^status=0$/m, `expected ready probe status=0:\n${run.stdout}`);
     assert.doesNotMatch(run.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(run.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), run.stdout);
     assert(run.stdout.includes(`util=${path.join(codecDir, 'libavutil.so.59')} (59.`), run.stdout);

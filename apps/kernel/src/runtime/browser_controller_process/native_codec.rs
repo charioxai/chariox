@@ -81,12 +81,16 @@ fn codec_does_not_load(status: i32, stderr: &str) -> bool {
         );
         return false;
     }
-    let Some(reason) = stderr
+    if !stderr
         .lines()
-        .find(|line| line.starts_with("MD-DISPLAY: native codec unavailable: requires lib"))
-    else {
+        .any(|line| line.trim() == "MD-DISPLAY: native stage native_codec_incompatible")
+    {
         return false;
-    };
+    }
+    let reason = stderr
+        .lines()
+        .find(|line| line.starts_with("MD-DISPLAY: native codec unavailable: "))
+        .unwrap_or("MD-DISPLAY: native stage native_codec_incompatible");
     crate::logging::warn_with_fields(
         "daemon.browser_controller",
         "native video codec unavailable on this host; Room Browser video shows as stills until a kernel built for this host runs",
@@ -154,16 +158,27 @@ mod tests {
     };
     use std::time::Duration;
 
-    // Row 497: an L16 kernel built for FFmpeg 59 ran on a host with only FFmpeg 62; every region display was refused
-    // with nothing in health. The probe's own refusal line (codec.c) is what the kernel reads.
+    // Row 497: a missing/mismatched bundled FFmpeg library or opt-in libx264 emits native_codec_incompatible;
+    // OpenH264 absence emits native_codec_unavailable (installable on first use).
     #[test]
     fn only_a_codec_library_that_does_not_load_is_a_missing_codec() {
-        assert!(codec_does_not_load(1, "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)\nMD-DISPLAY: native stage native_codec_unavailable\n"));
+        for incompatible in [
+            "MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/lib/chariox/display-codecs/libavutil.so.59 (cannot open shared object file); reinstall the complete Chariox release\nMD-DISPLAY: native stage native_codec_incompatible\n",
+            "MD-DISPLAY: native codec unavailable: bundled release libraries /opt/chariox/libavcodec.so.61 (62.0.0) and /opt/chariox/libavutil.so.59 (60.0.0) do not match compiled ABI 61/59\nMD-DISPLAY: native stage native_codec_incompatible\n",
+            "MD-DISPLAY: native codec unavailable: bundled release libraries /opt/chariox/libavcodec.so.61 and /opt/chariox/libavutil.so.59 are missing required FFmpeg symbols; reinstall the complete Chariox release\nMD-DISPLAY: native stage native_codec_incompatible\n",
+            "MD-DISPLAY: native codec unavailable: refused non-release codec libraries /usr/lib/libavcodec.so.61 and /usr/lib/libavutil.so.59 (expected under /opt/chariox)\nMD-DISPLAY: native stage native_codec_incompatible\n",
+            "MD-DISPLAY: native codec unavailable: opt-in libx264 requires libx264.so.164 (not found)\nMD-DISPLAY: native stage native_codec_incompatible\n",
+        ] {
+            assert!(
+                codec_does_not_load(1, incompatible),
+                "expected incompatible codec refusal to be detected: {incompatible}"
+            );
+        }
         // OpenH264 is installed on first use: its absence is not this diagnostic. Nor is a working codec, or a probe
         // that timed out or could not run.
         assert!(!codec_does_not_load(
             1,
-            "MD-DISPLAY: native stage native_codec_unavailable\n"
+            "MD-DISPLAY: native codec unavailable: missing OpenH264 ABI 8 library /opt/chariox/libopenh264.so.8 (not found)\nMD-DISPLAY: native stage native_codec_unavailable\n"
         ));
         assert!(!codec_does_not_load(0, ""));
         assert!(!codec_does_not_load(
@@ -198,7 +213,7 @@ done
         let (answer, answered) = std::sync::mpsc::channel::<()>();
         let probe = probe_in_background(move || {
             answered.recv().unwrap();
-            (1, Vec::new(), b"MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI\n".to_vec())
+            (1, Vec::new(), b"MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/libavutil.so.59\nMD-DISPLAY: native stage native_codec_incompatible\n".to_vec())
         })
         .expect("the probe thread starts");
         let mut backend = BrowserControllerProcessStdioBackend::new(
@@ -252,9 +267,9 @@ done
         assert!(String::from_utf8_lossy(&stderr).contains("native codec probe timed out"));
 
         // A load that answers is passed through as it is.
-        let refusal = "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI";
+        let refusal = "MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/libavutil.so.59\nMD-DISPLAY: native stage native_codec_incompatible";
         let (status, _, stderr) = run_native_codec_probe(
-            shell(&format!("echo '{refusal}' >&2; exit 1")),
+            shell(&format!("printf '%s\\n' '{refusal}' >&2; exit 1")),
             Vec::new(),
             Duration::from_secs(10),
         );

@@ -303,8 +303,10 @@ case "$command" in
     probe_status=0
     probe=$(systemd-run --user --wait --pipe --collect --quiet --property "EnvironmentFile=-$HOME/.config/chariox/kernel.env" \
       "$kernel" --display-native-codec-probe 2>&1 >/dev/null) || probe_status=$?
-    if missing=$(grep -m1 '^MD-DISPLAY: native codec unavailable: requires lib' <<<"$probe"); then
-      die "this kernel's native video codec does not load on this machine: ${missing#MD-DISPLAY: native codec unavailable: }. Without it the Room Browser shows video only as still pictures"
+    if (( probe_status != 0 && probe_status != 75 )) && grep -qx 'MD-DISPLAY: native stage native_codec_incompatible' <<<"$probe"; then
+      missing=$(grep -m1 '^MD-DISPLAY: native codec unavailable: ' <<<"$probe" || true)
+      reason=${missing#MD-DISPLAY: native codec unavailable: }
+      die "this kernel's native video codec does not load on this machine: ${reason:-native video codec library failed to load}. Without it the Room Browser shows video only as still pictures"
     elif (( probe_status == 75 )); then
       say "warning: the kernel's native video codec probe did not answer within its deadline; installing anyway (the kernel checks again when its browser starts)" >&2
     fi

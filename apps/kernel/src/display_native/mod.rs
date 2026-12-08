@@ -19,10 +19,11 @@ pub fn codec_probe_report() -> String {
         .into_owned()
 }
 pub fn probe_codec() -> Result<(), String> {
-    if unsafe { ffi::cx_codec_available() } == 0 {
-        return Err("MP-08/MP-10: native codec unavailable".into());
+    match unsafe { ffi::cx_codec_probe_status() } {
+        0 => Ok(()),
+        2 => Err("MP-08/MP-10: native codec incompatible".into()),
+        _ => Err("MP-08/MP-10: native codec unavailable".into()),
     }
-    Ok(())
 }
 pub fn inventory() -> Result<(), String> {
     worker::inventory()
