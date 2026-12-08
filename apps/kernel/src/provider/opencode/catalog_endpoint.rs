@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use super::ports::resolve_opencode_catalog_port;
 use crate::error::DaemonError;
-use crate::provider::account_endpoints::{AccountEndpoints, ManagedAccountEndpoint};
+use crate::provider::account_endpoints::{
+    configure_helper_process, AccountEndpointLease, AccountEndpointPolicy, AccountEndpoints,
+    ManagedAccountEndpoint,
+};
 use crate::provider::startup_diagnostic::ProviderStartupDiagnostic;
 use crate::provider::OpenCodeClient;
 
@@ -94,6 +97,9 @@ impl OpenCodeCatalogStartup {
     }
 }
 
+const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const OPENCODE_CATALOG_MAX_AGE: Duration = Duration::from_secs(600);
+
 static OPENCODE_ACCOUNT_ENDPOINTS: OnceLock<AccountEndpoints> = OnceLock::new();
 
 pub fn opencode_catalog_endpoint() -> Result<String, DaemonError> {
@@ -105,13 +111,21 @@ pub(crate) fn ensure_opencode_account_endpoint(
     owner_user_id: &str,
     account_profile: &str,
     environment: BTreeMap<String, String>,
-) -> Result<String, DaemonError> {
+) -> Result<AccountEndpointLease, DaemonError> {
     let key = format!("{owner_user_id}\0{account_profile}");
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
-        .get_or_init(|| AccountEndpoints::new("opencode.catalog"))
-        .ensure(
+        .get_or_init(|| {
+            AccountEndpoints::with_policy(
+                "opencode.catalog",
+                AccountEndpointPolicy {
+                    idle_timeout: Some(OPENCODE_CATALOG_IDLE_TIMEOUT),
+                    max_age: Some(OPENCODE_CATALOG_MAX_AGE),
+                },
+            )
+        })
+        .ensure_leased(
             key,
             endpoint_is_healthy,
             Duration::from_secs(10),
@@ -142,7 +156,9 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         .and_then(|(_, port)| port.parse().ok())
                         .expect("managed OpenCode port"),
                 };
-                let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                let mut launch =
+                    crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                crate::provider::state_confinement::bind_launch_to_parent_death(&mut launch);
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())
@@ -151,17 +167,7 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 for name in crate::account_profile::provider_auth_env_vars("opencode") {
                     command.env_remove(name);
                 }
-                #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    command.pre_exec(|| {
-                        if libc::setsid() < 0 {
-                            Err(std::io::Error::last_os_error())
-                        } else {
-                            Ok(())
-                        }
-                    });
-                }
+                configure_helper_process(&mut command);
                 let mut endpoint = ManagedAccountEndpoint::spawn(endpoint, command, |error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_opencode_account_endpoint",

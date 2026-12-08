@@ -281,6 +281,38 @@ pub(crate) fn confine_launch(
     Ok(launch)
 }
 
+/// Ensures a Linux Bubblewrap-wrapped launch dies with the kernel process.
+///
+/// Account catalog helpers (`opencode.catalog`, `codex.catalog`) are never
+/// adopted across a crash or `SIGKILL`, and Bubblewrap clears an inherited
+/// `PR_SET_PDEATHSIG` when entering its namespace, so `--die-with-parent` must
+/// sit directly on `bwrap`.
+pub(crate) fn bind_launch_to_parent_death(launch: &mut ProviderLaunchResult) {
+    #[cfg(target_os = "linux")]
+    {
+        if launch.pty_args.iter().any(|arg| arg == "--die-with-parent") {
+            return;
+        }
+        if launch.pty_program.as_deref().is_some_and(|program| {
+            Path::new(program).file_name() == Some(std::ffi::OsStr::new("bwrap"))
+        }) {
+            launch.pty_args.insert(0, "--die-with-parent".to_string());
+            return;
+        }
+        if let Some(index) = launch
+            .pty_args
+            .iter()
+            .position(|arg| Path::new(arg).file_name() == Some(std::ffi::OsStr::new("bwrap")))
+        {
+            launch
+                .pty_args
+                .insert(index + 1, "--die-with-parent".to_string());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = launch;
+}
+
 /// `program` with `args`, wrapped so it cannot read the kernel's secrets. The
 /// folders `environment` names as the agent's own and `own` (its working
 /// folder, files the kernel hands it) stay reachable.
@@ -800,6 +832,57 @@ mod platform {
             assert!(
                 namespace_probe_refusal("bwrap: Can't bind mount: Permission denied", true)
                     .is_none()
+            );
+        }
+
+        #[test]
+        fn bind_launch_to_parent_death_inserts_flag_after_bwrap_and_keeps_prefix_len() {
+            let mut launch = crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "opencode:serve".into(),
+                pty_target: None,
+                pty_program: Some("/usr/bin/env".into()),
+                pty_args: vec![
+                    "--ignore-signal=HUP,INT,QUIT,TERM".into(),
+                    "--".into(),
+                    "/usr/bin/bwrap".into(),
+                    "--dev-bind".into(),
+                    "/".into(),
+                    "/".into(),
+                    "--setenv".into(),
+                    STATE_CONFINEMENT_MARKER_ENV.into(),
+                    "1".into(),
+                    "--".into(),
+                    "/usr/bin/setpriv".into(),
+                    "--pdeathsig".into(),
+                    "KILL".into(),
+                    "--".into(),
+                    "/usr/bin/env".into(),
+                    "--default-signal=HUP,INT,QUIT,TERM".into(),
+                    "--".into(),
+                    "opencode".into(),
+                    "serve".into(),
+                ],
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            };
+            super::super::bind_launch_to_parent_death(&mut launch);
+            assert_eq!(launch.pty_args[2], "/usr/bin/bwrap");
+            assert_eq!(launch.pty_args[3], "--die-with-parent");
+            let prefix = super::super::confinement_prefix_len(&launch.pty_args)
+                .expect("prefix_len must remain valid");
+            assert_eq!(launch.pty_args[prefix - 1], "opencode");
+            // Idempotent if called again.
+            super::super::bind_launch_to_parent_death(&mut launch);
+            assert_eq!(
+                launch
+                    .pty_args
+                    .iter()
+                    .filter(|arg| arg.as_str() == "--die-with-parent")
+                    .count(),
+                1
             );
         }
     }

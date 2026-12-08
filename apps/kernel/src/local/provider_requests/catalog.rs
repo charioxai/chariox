@@ -96,8 +96,10 @@ pub(crate) fn load_provider_catalog_for(
             &opencode_profile.profile_id,
             opencode_environment,
         )
-        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-        .and_then(|client| client.provider_catalog())
+        .and_then(|endpoint| {
+            let client = OpenCodeClient::new("catalog", endpoint.as_str())?;
+            client.provider_catalog()
+        })
         .map(opencode_backend_catalog);
         append_catalog_source(
             "opencode",
