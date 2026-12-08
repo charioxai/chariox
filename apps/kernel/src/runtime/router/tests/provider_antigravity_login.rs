@@ -1,0 +1,710 @@
+//! Antigravity second-account login isolation, code input prompt, and failure reporting.
+use super::*;
+use base64::Engine as _;
+use std::os::unix::fs::PermissionsExt;
+
+fn write_fake_antigravity_binary(
+    path: &std::path::Path,
+    expected_code_1: &str,
+    expected_code_2: &str,
+) {
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" != "acp" ]; then
+  echo "unexpected subcommand: $1" >&2
+  exit 2
+fi
+shift
+gemini_dir=""
+app_data_dir=""
+login_mode=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir)
+      shift
+      gemini_dir="$1"
+      ;;
+    --app-data-dir)
+      shift
+      app_data_dir="$1"
+      ;;
+    --login)
+      login_mode=1
+      ;;
+  esac
+  shift
+done
+if [ "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}}" != "1" ]; then
+  echo "missing AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" >&2
+  exit 3
+fi
+if [ -n "${{ANTIGRAVITY_LS_ADDRESS:-}}" ]; then
+  echo "leaked inherited ANTIGRAVITY_LS_ADDRESS" >&2
+  exit 4
+fi
+if [ -z "$gemini_dir" ] || [ "$app_data_dir" != "antigravity-acp" ]; then
+  echo "missing profile isolation flags" >&2
+  exit 5
+fi
+token_dir="$gemini_dir/$app_data_dir"
+token_file="$token_dir/antigravity-oauth-token"
+state_file="$token_dir/cache/acp-auth-state.json"
+if [ "$login_mode" -eq 1 ]; then
+  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback&state=test-state\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n'
+  IFS= read -r code || exit 1
+  code=$(printf '%s' "$code" | tr -d '\r\n')
+  if [ "$code" = "{expected_code_1}" ] || [ "$code" = "{expected_code_2}" ]; then
+    mkdir -p "$token_dir/cache"
+    printf '{{"token":"%s"}}\n' "$code" > "$token_file"
+    printf '{{"authMethod":"oauth-personal"}}\n' > "$state_file"
+    printf 'Logged in.\n'
+    exit 0
+  fi
+  printf 'couldn'\''t log in: token exchange failed: invalid_grant\n'
+  exit 1
+fi
+IFS= read -r _ || exit 1
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentInfo":{{"version":"1.5.24"}}}}}}'
+IFS= read -r req2 || exit 1
+case "$req2" in
+  *'"method":"logout"'*)
+    printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32601,"message":"Method not found"}}}}'
+    exit 0
+    ;;
+esac
+if [ -s "$token_file" ]; then
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-1","models":{{"currentModelId":"gemini-4-neon-high","availableModels":[{{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}}]}},"configOptions":[{{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}'
+else
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"Authentication required"}}}}'
+fi
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn dispatch_local(router: &CommandRouter, value: serde_json::Value) -> LocalDaemonResponse {
+    let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
+    let mut command = KernelCommand::from_local_request(
+        format!("agy-login-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    command.caller = router
+        .local_terminal_caller(
+            crate::runtime::command::KernelCommandSource::LocalIpc,
+            "agy-login",
+        )
+        .await;
+    router.dispatch(command, request).await.unwrap()
+}
+
+/// Starts a terminal Antigravity login through the real `StartProviderLogin`
+/// RPC so `provider_login_terminal::launch` and its `ANTIGRAVITY_*` env
+/// scrubbing are exercised end-to-end.
+async fn start_antigravity_terminal_login(router: &CommandRouter, profile_id: &str) -> String {
+    let LocalDaemonResponse::ProviderLoginStarted { login } = dispatch_local(
+        router,
+        serde_json::json!({
+            "StartProviderLogin": {
+                "provider": "antigravity",
+                "account_profile": profile_id,
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderLoginStarted from StartProviderLogin");
+    };
+    assert_eq!(login.login_kind, "terminal");
+    login
+        .login_id
+        .expect("terminal StartProviderLogin must return a login_id")
+}
+
+#[tokio::test]
+async fn second_antigravity_account_login_succeeds_with_isolated_file_storage() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("antigravity-second-login");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    std::env::set_var("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999");
+    let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+    std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+    struct Cleanup(Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
+            std::env::remove_var("ANTIGRAVITY_LS_ADDRESS");
+            match self.0.take() {
+                Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+                None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+            }
+            crate::provider::shutdown_antigravity_account_catalogs();
+        }
+    }
+    let _cleanup = Cleanup(previous_isolation);
+
+    let executable = root.path().join("agy");
+    write_fake_antigravity_binary(&executable, "valid-code-1", "valid-code-2");
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &executable);
+
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+
+    // 1. Create and sign in the first named Antigravity account.
+    let LocalDaemonResponse::ProviderAccountProfile { profile: first } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "ag-primary"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected first Antigravity profile");
+    };
+
+    // Seed a stale sign-in notice for the first profile so we verify
+    // `clear_provider_account_sign_in_notice` removes it on terminal login success.
+    router
+        .runtime_state
+        .notify_provider_account_sign_in(&first, false)
+        .await
+        .unwrap();
+    assert!(
+        !router
+            .runtime_state
+            .durable_state_store()
+            .person_inbox_state("local", crate::session::unix_epoch_ms())
+            .unwrap()
+            .notices
+            .is_empty(),
+        "seeded sign-in notice must exist before login"
+    );
+
+    let first_login_id = start_antigravity_terminal_login(&router, &first.profile_id).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": first_login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        assert_eq!(
+            login.state,
+            crate::local::ProviderLoginProcessState::Running,
+            "first login must stay running until code is submitted: {login:?}"
+        );
+        let choice = login
+            .interaction
+            .as_ref()
+            .and_then(|interaction| interaction.custom_choice())
+            .expect("Antigravity login must expose code input");
+        assert_eq!(choice.label(), "Sign-in code");
+        assert!(
+            choice
+                .placeholder()
+                .is_some_and(|text| text.to_ascii_lowercase().contains("code")),
+            "expected code placeholder, got {:?}",
+            choice.placeholder()
+        );
+        let output = String::from_utf8_lossy(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&login.terminal_output_base64)
+                .unwrap(),
+        )
+        .to_string();
+        if output.contains("https://accounts.google.com/o/oauth2/auth") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Antigravity OAuth URL; output={output:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    dispatch_local(
+        &router,
+        serde_json::json!({
+            "SendProviderLoginInput": {
+                "login_id": first_login_id,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode("valid-code-1\r")
+            }
+        }),
+    )
+    .await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": first_login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        if login.state == crate::local::ProviderLoginProcessState::Succeeded {
+            break;
+        }
+        assert_ne!(
+            login.state,
+            crate::local::ProviderLoginProcessState::Failed,
+            "first Antigravity login should succeed: {login:?}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first login timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(
+        router
+            .runtime_state
+            .durable_state_store()
+            .person_inbox_state("local", crate::session::unix_epoch_ms())
+            .unwrap()
+            .notices
+            .is_empty(),
+        "stale sign-in notice must be cleared after terminal login succeeds"
+    );
+
+    // 2. Create and sign in a SECOND Antigravity account.
+    let LocalDaemonResponse::ProviderAccountProfile { profile: second } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "kaissandra-agy"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected second Antigravity profile");
+    };
+
+    let LocalDaemonResponse::ProviderAuthStatus { status: before } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "GetProviderAuthStatus": {
+                "provider": "antigravity",
+                "account_profile": second.profile_id
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected auth status");
+    };
+    assert_eq!(before.auth_state, "not_configured");
+
+    let second_login_id = start_antigravity_terminal_login(&router, &second.profile_id).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": second_login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        let output = String::from_utf8_lossy(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&login.terminal_output_base64)
+                .unwrap(),
+        )
+        .to_string();
+        if output.contains("https://accounts.google.com/o/oauth2/auth") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "second URL timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    dispatch_local(
+        &router,
+        serde_json::json!({
+            "SendProviderLoginInput": {
+                "login_id": second_login_id,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode("valid-code-2\r")
+            }
+        }),
+    )
+    .await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": second_login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        if login.state == crate::local::ProviderLoginProcessState::Succeeded {
+            break;
+        }
+        assert_ne!(
+            login.state,
+            crate::local::ProviderLoginProcessState::Failed,
+            "second Antigravity account login must not collide with the first: {login:?}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second login timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // Both accounts must remain authenticated and independently queryable.
+    for profile_id in [&first.profile_id, &second.profile_id] {
+        let LocalDaemonResponse::ProviderAuthStatus { status } = dispatch_local(
+            &router,
+            serde_json::json!({
+                "GetProviderAuthStatus": {
+                    "provider": "antigravity",
+                    "account_profile": profile_id
+                }
+            }),
+        )
+        .await
+        else {
+            panic!("expected auth status for {profile_id}");
+        };
+        assert_eq!(status.auth_state, "authenticated");
+        assert_eq!(status.identity_summary, None);
+    }
+
+    // Logging out the second profile clears its file-storage token while leaving the first intact.
+    dispatch_local(
+        &router,
+        serde_json::json!({
+            "LogoutProvider": {
+                "provider": "antigravity",
+                "account_profile": second.profile_id
+            }
+        }),
+    )
+    .await;
+
+    let LocalDaemonResponse::ProviderAuthStatus {
+        status: second_after,
+    } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "GetProviderAuthStatus": {
+                "provider": "antigravity",
+                "account_profile": second.profile_id
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected auth status after logout");
+    };
+    assert_eq!(second_after.auth_state, "not_configured");
+
+    let LocalDaemonResponse::ProviderAuthStatus {
+        status: first_after,
+    } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "GetProviderAuthStatus": {
+                "provider": "antigravity",
+                "account_profile": first.profile_id
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected first auth status after second logout");
+    };
+    assert_eq!(first_after.auth_state, "authenticated");
+}
+
+#[tokio::test]
+async fn failed_antigravity_login_reports_plain_failure_message() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("antigravity-failed-login");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+    std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+    struct Cleanup(Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
+            match self.0.take() {
+                Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+                None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+            }
+            crate::provider::shutdown_antigravity_account_catalogs();
+        }
+    }
+    let _cleanup = Cleanup(previous_isolation);
+
+    let executable = root.path().join("agy");
+    write_fake_antigravity_binary(&executable, "valid-code-1", "valid-code-2");
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &executable);
+
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+
+    let LocalDaemonResponse::ProviderAccountProfile { profile } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "bad-code-profile"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected Antigravity profile");
+    };
+
+    let login_id = start_antigravity_terminal_login(&router, &profile.profile_id).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        if login.state == crate::local::ProviderLoginProcessState::Failed {
+            // Even if the login failed immediately (e.g. missing AGY_CLI_FORCE_FILE_TOKEN_STORAGE before fix),
+            // verify the failure message assertion still triggers RED when message is None.
+            assert!(
+                login
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| !message.trim().is_empty()),
+                "failed terminal login must report a plain failure message: {login:?}"
+            );
+            return;
+        }
+        let output = String::from_utf8_lossy(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&login.terminal_output_base64)
+                .unwrap(),
+        )
+        .to_string();
+        if output.contains("https://accounts.google.com/o/oauth2/auth") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "URL timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    dispatch_local(
+        &router,
+        serde_json::json!({
+            "SendProviderLoginInput": {
+                "login_id": login_id,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode("wrong-code\r")
+            }
+        }),
+    )
+    .await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        if login.state == crate::local::ProviderLoginProcessState::Failed {
+            assert_eq!(
+                login.message.as_deref(),
+                Some("Sign-in could not finish. Please try again."),
+                "failed terminal login without a kernel validation error must report the plain fallback message: {login:?}"
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "failure timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_terminal_login_preserves_kernel_refresh_error_and_timeout_distinguishes_logout() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("antigravity-refresh-error-and-timeout");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+    std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+    struct Cleanup(Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
+            match self.0.take() {
+                Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+                None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+            }
+            crate::provider::shutdown_antigravity_account_catalogs();
+        }
+    }
+    let _cleanup = Cleanup(previous_isolation);
+
+    // Fake CLI exits cleanly on `--login` and then exits immediately without
+    // answering ACP `initialize` so post-exit `refresh_result` returns `Err(error)`.
+    let executable = root.path().join("agy-refresh-err");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--login" ]; then
+    exit 0
+  fi
+done
+exit 1
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &executable);
+
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+
+    let LocalDaemonResponse::ProviderAccountProfile { profile } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "refresh-err-profile"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected Antigravity profile");
+    };
+
+    let login_id = start_antigravity_terminal_login(&router, &profile.profile_id).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status");
+        };
+        if login.state == crate::local::ProviderLoginProcessState::Failed {
+            let message = login.message.as_deref().unwrap_or_default();
+            assert_ne!(
+                message, "Sign-in could not finish. Please try again.",
+                "kernel refresh error must not be shadowed by generic fallback: {login:?}"
+            );
+            assert!(
+                message.contains("antigravity_acp_") || message.contains("Antigravity"),
+                "expected kernel refresh error in status.message, got: {message:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refresh error timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // Verify timeout messages distinguish Login vs Logout.
+    let expired_ms = crate::session::unix_epoch_ms().saturating_sub(15 * 60 * 1000);
+    for (op, login_id, expected_msg) in [
+        (
+            crate::runtime::state::ProviderAuthProcessOperation::Login,
+            "agy-timeout-login",
+            "Sign-in timed out. Please try again.",
+        ),
+        (
+            crate::runtime::state::ProviderAuthProcessOperation::Logout,
+            "agy-timeout-logout",
+            "Sign-out timed out. Please try again.",
+        ),
+    ] {
+        router
+            .runtime_state
+            .provider_login_process_store()
+            .insert(crate::runtime::state::ProviderLoginProcessRecord {
+                owner_user_id: "local".to_string(),
+                kernel_id: router.runtime_state.provider_login_kernel_id(),
+                provider: "antigravity".to_string(),
+                account_profile: profile.profile_id.clone(),
+                credential_scope: profile.profile_id.clone(),
+                login_id: login_id.to_string(),
+                start: crate::provider::ProviderLoginStart {
+                    provider: "antigravity".to_string(),
+                    account_profile: profile.profile_id.clone(),
+                    login_kind: "terminal".to_string(),
+                    login_id: Some(login_id.to_string()),
+                    auth_url: None,
+                    verification_url: None,
+                    user_code: None,
+                },
+                state: crate::local::ProviderLoginProcessState::Running,
+                backend: crate::runtime::state::ProviderLoginProcessBackend::Terminal,
+                operation: op,
+                setup_token: None,
+                vault_origin: None,
+                typed_secret: None,
+                codex_device_login: None,
+                serial: Arc::new(tokio::sync::Mutex::new(())),
+                code_submitted: false,
+                message: None,
+                output: Vec::new(),
+                started_at_ms: expired_ms,
+                updated_at_ms: expired_ms,
+            })
+            .unwrap();
+        let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+            &router,
+            serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+        )
+        .await
+        else {
+            panic!("expected login status for timeout test");
+        };
+        assert_eq!(login.state, crate::local::ProviderLoginProcessState::Failed);
+        assert_eq!(login.message.as_deref(), Some(expected_msg));
+    }
+}

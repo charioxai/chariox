@@ -147,16 +147,17 @@ pub fn logout_antigravity(
 
     stop_probe_child(&mut child);
 
-    // Also remove any isolated profile token file if present.
+    // Also remove any isolated profile file-storage auth files if present.
     if let Some(gemini_dir) = environment
         .get(ANTIGRAVITY_GEMINI_DIR_ENV)
         .map(String::as_str)
         .filter(|dir| !dir.is_empty())
     {
-        let token_path = std::path::Path::new(gemini_dir)
-            .join(super::ANTIGRAVITY_APP_DATA_DIR_NAME)
-            .join("acp_token.json");
-        let _ = std::fs::remove_file(token_path);
+        let app_data_dir =
+            std::path::Path::new(gemini_dir).join(super::ANTIGRAVITY_APP_DATA_DIR_NAME);
+        for relative in ["antigravity-oauth-token", "cache/acp-auth-state.json"] {
+            let _ = std::fs::remove_file(app_data_dir.join(relative));
+        }
     }
 
     result
@@ -287,16 +288,13 @@ fn probe_antigravity_acp(
 
         let result = session_response.get("result").unwrap_or(&Value::Null);
         let catalog = parse_antigravity_catalog_from_session(result, true);
-        let model_count = catalog
-            .all
-            .first()
-            .map(|provider| provider.models.len())
-            .unwrap_or(0);
         let auth_status = ProviderAuthStatus {
             provider: "antigravity".to_string(),
             account_profile: account_profile.to_string(),
             auth_state: "authenticated".to_string(),
-            identity_summary: Some(format!("Antigravity ({model_count} models available)")),
+            // A generic phrase is not an account identity. Treating it as one
+            // would collapse distinct Antigravity profiles during duplicate checks.
+            identity_summary: None,
             plan: None,
             detected_version,
             login_hint: None,

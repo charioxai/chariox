@@ -445,6 +445,18 @@ pub(crate) async fn execute_get_provider_login_status_request(
             "Provider login timed out after 10 minutes.\n",
             now_ms,
         )?;
+        let timeout_message =
+            if record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout {
+                "Sign-out timed out. Please try again."
+            } else {
+                "Sign-in timed out. Please try again."
+            };
+        runtime_state.provider_login_process_store().set_message(
+            owner_user_id,
+            &request.login_id,
+            timeout_message,
+            now_ms,
+        )?;
         let login = runtime_state.provider_login_process_store().set_state(
             owner_user_id,
             &request.login_id,
@@ -692,11 +704,11 @@ pub(crate) async fn execute_get_provider_login_status_request(
         })
         .await
         .map_err(|error| provider_auth_task_error("refresh provider login", error))?;
-        let (authenticated, refresh_failed) = match refresh_result {
+        let (authenticated, refresh_error) = match refresh_result {
             Ok(profile) => (
                 profile.auth_state
                     == crate::account_profile::ProviderAccountAuthState::Authenticated,
-                false,
+                None,
             ),
             Err(error) => {
                 append_provider_login_refresh_failure(
@@ -706,11 +718,15 @@ pub(crate) async fn execute_get_provider_login_status_request(
                     record.operation,
                     &error,
                 )?;
-                (false, true)
+                (false, Some(error.to_string()))
             }
         };
-        let succeeded =
-            provider_auth_process_succeeded(record.operation, authenticated, refresh_failed);
+        let succeeded = provider_auth_process_succeeded(
+            record.operation,
+            authenticated,
+            refresh_error.is_some(),
+        );
+        let now_ms = crate::session::unix_epoch_ms();
         if succeeded
             && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
         {
@@ -721,6 +737,32 @@ pub(crate) async fn execute_get_provider_login_status_request(
             let _ = runtime_state
                 .provider_account_profile_registry()
                 .mark_logged_out(owner_user_id, &record.provider, &record.account_profile);
+        } else if succeeded
+            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+        {
+            if let Ok(profile) = runtime_state.provider_account_profile_registry().get(
+                owner_user_id,
+                &record.provider,
+                &record.account_profile,
+            ) {
+                let _ = runtime_state.clear_provider_account_sign_in_notice(&profile);
+            }
+        } else if !succeeded {
+            let message = match refresh_error.as_deref() {
+                Some(error) if !error.trim().is_empty() => error,
+                _ if record.operation
+                    == crate::runtime::state::ProviderAuthProcessOperation::Logout =>
+                {
+                    "Sign-out could not finish. Please try again."
+                }
+                _ => "Sign-in could not finish. Please try again.",
+            };
+            runtime_state.provider_login_process_store().set_message(
+                owner_user_id,
+                &request.login_id,
+                message,
+                now_ms,
+            )?;
         }
         status = runtime_state.provider_login_process_store().set_state(
             owner_user_id,
@@ -730,7 +772,7 @@ pub(crate) async fn execute_get_provider_login_status_request(
             } else {
                 ProviderLoginProcessState::Failed
             },
-            crate::session::unix_epoch_ms(),
+            now_ms,
         )?;
         if succeeded {
             runtime_state
