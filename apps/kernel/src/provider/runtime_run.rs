@@ -693,6 +693,8 @@ impl RuntimeProviderRun {
         self.keep_only_fresh_child_env();
         if self.adapter_key() == "claude" {
             self.pty_args = self.metadata_only_claude_args();
+        } else if self.adapter_key() == "antigravity" {
+            self.pty_args = self.metadata_only_antigravity_args();
         }
     }
 
@@ -710,6 +712,8 @@ impl RuntimeProviderRun {
                     | "OPENCODE_CONFIG_DIR"
                     | "CHARIOX_ANTIGRAVITY_GEMINI_DIR"
                     | "GEMINI_HOME"
+                    | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+                    | "AGY_CLI_DISABLE_AUTO_UPDATE"
                     | "TERM"
                     | "COLORTERM"
             )
@@ -804,6 +808,15 @@ impl RuntimeProviderRun {
                 path.display().to_string(),
             ]);
         }
+        super::managed_isolation::fresh_provider_child_args(
+            &self.pty_args,
+            args,
+            super::managed_isolation::FreshChildFolder::Empty,
+        )
+    }
+
+    fn metadata_only_antigravity_args(&self) -> Vec<String> {
+        let args = super::antigravity::antigravity_acp_profile_args(&self.pty_env);
         super::managed_isolation::fresh_provider_child_args(
             &self.pty_args,
             args,

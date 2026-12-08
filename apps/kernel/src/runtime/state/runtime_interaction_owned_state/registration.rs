@@ -24,6 +24,29 @@ impl KernelRuntimeOwnedState {
             kernel_operation_owner,
             terminal_credential_owner,
             forwarding.map_or(InteractionSource::Local, InteractionSource::Forwarded),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::state) fn register_runtime_interaction_with_handover(
+        &self,
+        request: super::card_registry::InteractionRequest,
+        session_id: &str,
+        responder: tokio::sync::oneshot::Sender<super::super::PendingInteractionResolution>,
+        kernel_operation_owner: Option<&str>,
+        forwarding: Option<&crate::transport::relay_peer::RemoteNativeInteractionContext>,
+        terminal_credential_owner: Option<&str>,
+        waiting_tool_call: Option<super::super::WaitingToolCallRegistration>,
+    ) -> Result<(), DaemonError> {
+        self.register_interaction(
+            request,
+            session_id,
+            responder,
+            kernel_operation_owner,
+            terminal_credential_owner,
+            forwarding.map_or(InteractionSource::Local, InteractionSource::Forwarded),
+            waiting_tool_call,
         )
     }
 
@@ -41,9 +64,11 @@ impl KernelRuntimeOwnedState {
             None,
             None,
             InteractionSource::CodexWorkspaceApproval(approval),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_interaction(
         &self,
         request: super::card_registry::InteractionRequest,
@@ -52,6 +77,7 @@ impl KernelRuntimeOwnedState {
         kernel_operation_owner: Option<&str>,
         terminal_credential_owner: Option<&str>,
         source: InteractionSource<'_>,
+        waiting_tool_call: Option<super::super::WaitingToolCallRegistration>,
     ) -> Result<(), DaemonError> {
         let (forwarding, codex_approval) = match source {
             InteractionSource::Forwarded(context) => (Some(context), None),
@@ -457,6 +483,7 @@ impl KernelRuntimeOwnedState {
         )?;
         let mut pending = super::super::PendingInteraction {
             checking_answer: Default::default(),
+            waiting_tool_call,
             codex_approval_transfer: codex_approval.map(|request| request.transfer.clone()),
             goal_approval: None,
             async_task_id: interaction.asking_task_id().map(str::to_owned),
@@ -627,5 +654,107 @@ impl KernelRuntimeOwnedState {
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
         Ok(())
+    }
+
+    /// Re-attaches a waiting blocking card handed over across a planned hot reload (`SIGUSR2`),
+    /// restoring the registered card into the session only if the pre-exec snapshot had not
+    /// persisted it yet.
+    #[cfg(unix)]
+    pub(in crate::runtime::state) fn adopt_waiting_tool_call_interaction(
+        &self,
+        call: &super::super::WaitingToolCallHandover,
+        registration: super::super::WaitingToolCallRegistration,
+        responder: tokio::sync::oneshot::Sender<super::super::PendingInteractionResolution>,
+    ) -> Option<super::super::PendingInteraction> {
+        let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
+            return None;
+        };
+        let mut sessions = self.session_store.write();
+        let Ok(mut session) = sessions.get_session(&call.session_id) else {
+            return None;
+        };
+        if session.status() == crate::session::SessionStatus::Ended {
+            return None;
+        }
+        let mut restored_card = false;
+        if !session
+            .active_interactions()
+            .iter()
+            .any(|existing| existing.id() == call.interaction_id)
+        {
+            let Ok(card) = super::card_registry::admit_restored_card(call.interaction.clone())
+            else {
+                return None;
+            };
+            session.add_active_interaction(card);
+            sessions.restore_session(session.clone());
+            restored_card = true;
+        }
+        let passkey_prompt = super::super::passkey_prompts::passkey_prompt(
+            &session,
+            &call.interaction,
+            crate::session::unix_epoch_ms(),
+        )
+        .ok()
+        .flatten();
+        let agent_lifetime =
+            call.agent_id
+                .clone()
+                .map(|agent_id| super::super::PendingAgentInteractionLifetime {
+                    agent_id,
+                    prompt_id: call.prompt_id.clone(),
+                    native_turn_id: call.native_turn_id.clone(),
+                    provider_run_id: call.provider_run_id.clone(),
+                    worker: None,
+                });
+        let kernel_operation_deadline = call
+            .kernel_operation_owner
+            .as_ref()
+            .and(call.deadline_unix_ms)
+            .map(|deadline_ms| {
+                let remaining_ms = deadline_ms.saturating_sub(crate::session::unix_epoch_ms());
+                std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms)
+            });
+        let mut pending = super::super::PendingInteraction {
+            goal_approval: call.goal_approval.clone(),
+            codex_approval_transfer: None,
+            async_task_id: None,
+            kernel_wide_interaction: None,
+            session_id: call.session_id.clone(),
+            user_domain_interaction: None,
+            session_store_identity: self.session_store.weak_identity(),
+            agent_lifetime,
+            kernel_operation_owner: call.kernel_operation_owner.clone(),
+            terminal_credential_owner: None,
+            kernel_operation_deadline,
+            passkey_prompt: passkey_prompt.clone(),
+            holder: super::super::DecisionHolder::User,
+            holder_tenure: call.holder_tenure,
+            responder: std::sync::Arc::new(std::sync::Mutex::new(Some(responder))),
+            checking_answer: Default::default(),
+            waiting_tool_call: Some(registration),
+        };
+        if let Some(holder_id) = call.holder_agent_id.as_deref() {
+            if self.holder_may_answer(&sessions, &pending, &call.interaction, holder_id) {
+                pending.holder = super::super::DecisionHolder::Agent(holder_id.to_owned());
+            }
+        }
+        if passkey_prompt.is_some() {
+            self.passkey_prompts
+                .forget_answered(&call.session_id, &call.interaction_id);
+        }
+        self.pending_interactions
+            .write()
+            .insert(call.interaction_id.clone(), pending.clone());
+        if passkey_prompt.is_some() {
+            self.passkey_prompts.record_change();
+        }
+        drop(sessions);
+        if restored_card {
+            let _ = self.session_snapshot(&call.session_id);
+            self.terminal_stream
+                .notify_terminal_projection_change(&call.session_id);
+        }
+        Some(pending)
     }
 }

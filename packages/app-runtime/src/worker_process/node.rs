@@ -30,18 +30,146 @@ fn parse_supported_node_major(version: &str) -> Option<u32> {
     (major >= MIN_SUPPORTED_NODE_MAJOR).then_some(major)
 }
 
-fn trusted_owner_and_dir_mode(uid: u32, mode: u32, euid: u32, allow_root_sticky: bool) -> bool {
+#[cfg(target_os = "linux")]
+fn parse_is_private_user_group(uid: u32, gid: u32, passwd: &str, group: &str) -> bool {
+    let mut username: Option<&str> = None;
+    for line in passwd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let Some(name) = fields.next().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let _pw = fields.next();
+        let Some(pw_uid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(pw_gid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pw_uid == uid {
+            if pw_gid != gid {
+                return false;
+            }
+            username = Some(name);
+        } else if pw_gid == gid {
+            // Another account shares this primary GID (e.g. `users` or `staff`).
+            return false;
+        }
+    }
+    let Some(username) = username else {
+        return false;
+    };
+
+    let mut matched_group = false;
+    for line in group.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let Some(gr_name) = fields.next() else {
+            continue;
+        };
+        let _pw = fields.next();
+        let Some(gr_gid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if gr_gid != gid {
+            continue;
+        }
+        if gr_name != username {
+            // Shared group name (e.g. `docker`, `users`, `staff`) is never a UPG.
+            return false;
+        }
+        let members = fields.next().unwrap_or("");
+        if members
+            .split(',')
+            .map(str::trim)
+            .filter(|member| !member.is_empty())
+            .any(|member| member != username)
+        {
+            return false;
+        }
+        matched_group = true;
+    }
+    matched_group
+}
+
+#[cfg(target_os = "linux")]
+fn is_private_linux_user_group(uid: u32, gid: u32) -> bool {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return false;
+    };
+    let Ok(group) = std::fs::read_to_string("/etc/group") else {
+        return false;
+    };
+    parse_is_private_user_group(uid, gid, &passwd, &group)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_private_linux_user_group(_uid: u32, _gid: u32) -> bool {
+    // macOS primary group is `staff` (gid 20), which is shared across all local users.
+    false
+}
+
+fn trusted_group_write(
+    uid: u32,
+    gid: u32,
+    euid: u32,
+    egid: u32,
+    egid_is_private_user_group: bool,
+) -> bool {
+    if gid == 0 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if gid == 80 {
+        // macOS `admin` group owns standard Homebrew prefixes (`/opt/homebrew`, `/usr/local`) with 0775.
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if uid == euid && gid == egid && egid_is_private_user_group {
+        // User-owned paths writable only by a verified single-user Linux UPG (umask 0002).
+        return true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (uid, euid, egid, egid_is_private_user_group);
+    false
+}
+
+fn trusted_owner_and_dir_mode(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+    egid_is_private_user_group: bool,
+    allow_root_sticky: bool,
+) -> bool {
     let trusted_owner = uid == 0 || uid == euid;
     if !trusted_owner {
         return false;
     }
-    if mode & 0o022 == 0 {
+    let world_writable = mode & 0o002 != 0;
+    let group_writable = mode & 0o020 != 0;
+    if !world_writable
+        && (!group_writable
+            || trusted_group_write(uid, gid, euid, egid, egid_is_private_user_group))
+    {
         return true;
     }
     allow_root_sticky && uid == 0 && (mode & 0o1000 != 0)
 }
 
-fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
+fn verify_trusted_directory_chain(
+    dir: &Path,
+    euid: u32,
+    egid: u32,
+    egid_is_private_user_group: bool,
+) -> bool {
     if !dir.is_absolute() {
         return false;
     }
@@ -52,11 +180,19 @@ fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
         if !meta.is_dir() {
             return false;
         }
-        // Immediate parent directory must never be group/world-writable (even sticky);
+        // Immediate parent directory must never be world-writable (even sticky);
         // higher root-owned sticky directories (e.g. /tmp) prevent other users from
         // replacing owner-private subdirectories beneath them.
         let allow_root_sticky = depth > 0;
-        if !trusted_owner_and_dir_mode(meta.uid(), meta.mode(), euid, allow_root_sticky) {
+        if !trusted_owner_and_dir_mode(
+            meta.uid(),
+            meta.gid(),
+            meta.mode(),
+            euid,
+            egid,
+            egid_is_private_user_group,
+            allow_root_sticky,
+        ) {
             return false;
         }
     }
@@ -64,27 +200,37 @@ fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
 }
 
 /// Verifies that `path` is an absolute path to a trusted executable regular file
-/// whose symlink parent and canonical ancestor chain are not writable by other users,
+/// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
 /// before any process is ever spawned for identity probing.
 fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
     let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let egid_is_private_user_group = is_private_linux_user_group(euid, egid);
     let link_parent = path.parent()?;
-    if !verify_trusted_directory_chain(link_parent, euid) {
+    if !verify_trusted_directory_chain(link_parent, euid, egid, egid_is_private_user_group) {
         return None;
     }
     let canonical = std::fs::canonicalize(path).ok()?;
     let canonical_parent = canonical.parent()?;
-    if !verify_trusted_directory_chain(canonical_parent, euid) {
+    if !verify_trusted_directory_chain(canonical_parent, euid, egid, egid_is_private_user_group) {
         return None;
     }
     let meta = std::fs::metadata(&canonical).ok()?;
     let trusted_file = meta.is_file()
         && (meta.mode() & 0o111 != 0)
         && (meta.uid() == 0 || meta.uid() == euid)
-        && (meta.mode() & 0o022 == 0);
+        && (meta.mode() & 0o002 == 0)
+        && (meta.mode() & 0o020 == 0
+            || trusted_group_write(
+                meta.uid(),
+                meta.gid(),
+                euid,
+                egid,
+                egid_is_private_user_group,
+            ));
     trusted_file.then_some(canonical)
 }
 
@@ -525,4 +671,123 @@ fn sha256_file(path: &Path) -> Result<String, AotError> {
 #[cfg(target_os = "linux")]
 fn executable_path(descriptor: i32) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{descriptor}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_supported_node_major, trusted_owner_and_dir_mode};
+
+    #[test]
+    fn supported_node_major_accepts_lts_22_and_24_and_rejects_older() {
+        assert_eq!(parse_supported_node_major("v22.22.1\n"), Some(22));
+        assert_eq!(parse_supported_node_major("v24.20.0\n"), Some(24));
+        assert_eq!(parse_supported_node_major("v20.19.0\n"), None);
+        assert_eq!(parse_supported_node_major("v18.20.0\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_user_group_parser_accepts_upg_and_rejects_shared_groups() {
+        use super::parse_is_private_user_group;
+
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+alice:x:1000:1000::/home/alice:/bin/bash
+bob:x:1001:100::/home/bob:/bin/bash
+carol:x:1002:100::/home/carol:/bin/bash
+runner:x:1003:127::/home/runner:/bin/bash
+";
+        let group = "\
+root:x:0:
+users:x:100:
+docker:x:127:runner
+alice:x:1000:
+";
+        assert!(parse_is_private_user_group(1000, 1000, passwd, group));
+        assert!(parse_is_private_user_group(
+            1000,
+            1000,
+            passwd,
+            "alice:x:1000:alice\n"
+        ));
+        // Shared primary group (`users`) rejected.
+        assert!(!parse_is_private_user_group(1001, 100, passwd, group));
+        // Shared runner group (`docker`, group name != username) rejected.
+        assert!(!parse_is_private_user_group(1003, 127, passwd, group));
+        // Another user added to alice's group rejected.
+        assert!(!parse_is_private_user_group(
+            1000,
+            1000,
+            passwd,
+            "alice:x:1000:bob\n"
+        ));
+        // Missing group entry fails closed.
+        assert!(!parse_is_private_user_group(1000, 1000, passwd, ""));
+    }
+
+    #[test]
+    fn dir_trust_accepts_trusted_group_write_and_rejects_world_or_foreign_group_write() {
+        let euid = 1001;
+        let egid = 1001;
+        // Standard 0755 root and user dirs.
+        assert!(trusted_owner_and_dir_mode(
+            0, 0, 0o755, euid, egid, false, false
+        ));
+        assert!(trusted_owner_and_dir_mode(
+            euid, egid, 0o755, euid, egid, false, false
+        ));
+        // Shared primary group (e.g. macOS staff gid=20, Linux users/docker) MUST reject 0775.
+        assert!(!trusted_owner_and_dir_mode(
+            euid, 20, 0o775, euid, 20, false, false
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            euid, egid, 0o775, euid, egid, false, false
+        ));
+        // Verified Linux UPG accepts 0775; non-Linux never treats egid as a private group.
+        #[cfg(target_os = "linux")]
+        assert!(trusted_owner_and_dir_mode(
+            euid, egid, 0o775, euid, egid, true, false
+        ));
+        #[cfg(target_os = "macos")]
+        assert!(!trusted_owner_and_dir_mode(
+            euid, 20, 0o775, euid, 20, true, false
+        ));
+        // Root-owned wheel/root group 0775.
+        assert!(trusted_owner_and_dir_mode(
+            0, 0, 0o775, euid, egid, false, false
+        ));
+        // macOS Homebrew admin group (gid 80) 0775.
+        #[cfg(target_os = "macos")]
+        assert!(trusted_owner_and_dir_mode(
+            euid, 80, 0o775, euid, egid, false, false
+        ));
+        // Foreign group 0775 must remain rejected for both user and root owners.
+        assert!(!trusted_owner_and_dir_mode(
+            euid, 9999, 0o775, euid, egid, true, false
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            0, 9999, 0o775, euid, egid, true, false
+        ));
+        // Foreign owner must always be rejected even at 0755.
+        assert!(!trusted_owner_and_dir_mode(
+            2000, egid, 0o755, euid, egid, true, false
+        ));
+        // World-writable (0777) must ALWAYS be rejected without sticky root higher ancestor.
+        assert!(!trusted_owner_and_dir_mode(
+            euid, egid, 0o777, euid, egid, true, false
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            euid, egid, 0o777, euid, egid, true, true
+        ));
+        assert!(!trusted_owner_and_dir_mode(
+            0, 0, 0o777, euid, egid, true, true
+        ));
+        // Root sticky (/tmp 1777) allowed only as higher ancestor (depth > 0), never immediate parent.
+        assert!(!trusted_owner_and_dir_mode(
+            0, 0, 0o1777, euid, egid, true, false
+        ));
+        assert!(trusted_owner_and_dir_mode(
+            0, 0, 0o1777, euid, egid, true, true
+        ));
+    }
 }

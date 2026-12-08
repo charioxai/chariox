@@ -985,7 +985,10 @@ pub(crate) fn hand_over_vault_unlocks() -> Result<Zeroizing<Vec<u8>>, DaemonErro
         body.extend_from_slice(path);
         body.extend_from_slice(vault.key.as_ref());
         body.extend_from_slice(&vault.expires_at_ms.unwrap_or(u64::MAX).to_be_bytes());
-        body.push(u8::from(vault.single_use));
+        // Preserve single-use semantics even when an active operation already claimed
+        // `vault.single_use` into `active_claims` + `relock_when_claims_empty` (e.g. a waiting
+        // blocking secret card handed over across hot reload).
+        body.push(u8::from(vault.single_use || vault.relock_when_claims_empty));
     }
     Ok(body)
 }

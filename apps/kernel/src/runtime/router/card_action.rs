@@ -63,15 +63,16 @@ impl CommandRouter {
         if resolution.status != "answered"
             || resolution.choice_id.as_deref() != Some(APPROVE_CHOICE_ID)
         {
-            return Ok(RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "interaction_id": interaction_id,
-                    "status": if resolution.choice_id.as_deref() == Some("cancel") { "cancelled" } else { resolution.status },
-                    "choice_id": resolution.choice_id,
-                    "ran": false,
-                }),
+            let mut payload = serde_json::json!({
+                "interaction_id": interaction_id,
+                "status": if resolution.choice_id.as_deref() == Some("cancel") { "cancelled" } else { resolution.status },
+                "choice_id": resolution.choice_id,
+                "ran": false,
             });
+            if let Some(reply) = resolution.reply {
+                payload["reply"] = reply.into();
+            }
+            return Ok(RuntimeToolResult { ok: true, payload });
         }
         // Approval may race prompt cancellation after the pending card resolved.
         if !card.is_live() {
@@ -130,5 +131,25 @@ impl CommandRouter {
             &request,
         );
         Box::pin(self.dispatch(command, request)).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn adopt_handed_over_waiting_tool_calls(self: &std::sync::Arc<Self>) {
+        let weak = std::sync::Arc::downgrade(self);
+        let runner: crate::runtime::state::ActionCardRunner =
+            std::sync::Arc::new(move |caller_id, owner_user_id, request| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let router = weak.upgrade().ok_or_else(|| DaemonError::LocalTransport {
+                        operation: "runtime_tool_request_popup",
+                        message: "The card was interrupted by a restart: raise it again.".into(),
+                    })?;
+                    router
+                        .run_card_action(caller_id, &owner_user_id, request)
+                        .await
+                })
+            });
+        self.runtime_state
+            .adopt_handed_over_waiting_tool_calls(Some(runner));
     }
 }

@@ -2150,3 +2150,91 @@ async fn room_popup_observation_and_rebind_preserve_the_original_room_authority(
     assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
     assert_eq!(current_view().browser_region, navigated);
 }
+
+/// Row 691: when a cold restart drops a sign-in popup's `window.opener`, the card watcher settles
+/// immediately as `unavailable` with the plain restart guidance instead of retrying for 15 s or
+/// rebinding to a dead popup.
+#[tokio::test]
+async fn row691_restarted_oauth_popup_card_settles_unavailable_immediately_with_plain_guidance() {
+    let f = fixture("async-popup-row691-oauth-cold-restart", true).await;
+    f.begin(&f.prompt_id);
+    let result = ask(&f, serde_json::json!({})).await;
+    let id = result["interaction_id"].as_str().unwrap().to_owned();
+    {
+        let mut sessions = f.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&f.room).unwrap();
+        let card = session.remove_active_interaction(&id).unwrap();
+        session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
+            browser_region: browser_region(),
+        }));
+        sessions.restore_session(session);
+    }
+    let agent = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+    let user = f
+        .runtime
+        .provider_account_authority_owner_user_id(agent.owner_user_id());
+    let root = std::env::temp_dir().join(format!(
+        "chariox-row691-popup-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let script = root.join("row691-controller.sh");
+    std::fs::write(
+        &script,
+        r##"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.protect"'*|*'"method":"host.revoke_subscriptions"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.computer.retire"'*|*'"method":"host.browser.retire_input"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"release":true'*) printf '{"id":%s,"ok":true,"result":{"released":true}}\n' "$id" ;;
+  *'"rebind":true'*) printf '{"id":%s,"ok":true,"result":{"state":"unavailable","reason":"The sign-in popup was interrupted by a restart. Start the sign-in again from the original page."}}\n' "$id" ;;
+  *'"op":"popup_region"'*) printf '{"id":%s,"ok":true,"result":{"state":"condition_met","reason":"Browser restarted"}}\n' "$id" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{"generation":2,"tabs":[]}}\n' "$id" ;;
+ esac
+done
+"##,
+    )
+    .unwrap();
+    f.runtime
+        .owned
+        .kernel_browser_host
+        .install_fixture_backend(&user, &script, &root);
+    f.runtime.resume_browser_region_cards();
+    // Must settle immediately (well under the 15 s retry budget).
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let open = f
+                .runtime
+                .owned
+                .session_store
+                .get_session(&f.room)
+                .unwrap()
+                .active_interactions()
+                .iter()
+                .any(|card| card.id() == id);
+            if !open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "cold-restarted popup card must settle immediately without waiting 15 s"
+    );
+    let told = answers(&f, &id);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["status"], "unavailable", "{told:?}");
+    assert!(told[0]["choice_id"].is_null(), "{told:?}");
+    let reply = told[0]["reply"].as_str().unwrap_or("");
+    assert!(
+        reply.contains("interrupted by a restart") && reply.contains("Start the sign-in again"),
+        "expected plain sign-in restart guidance, got: {told:?}"
+    );
+    f.runtime.shutdown_cleanup().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

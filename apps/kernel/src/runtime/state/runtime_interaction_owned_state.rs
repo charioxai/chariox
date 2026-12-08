@@ -18,6 +18,12 @@ mod user_domain;
 pub(crate) const INTERACTION_ALREADY_PENDING: &str =
     "Interaction subject or identity is already pending";
 
+/// Row 692: outcome when a waiting card is interrupted by a kernel restart (never `timed_out`,
+/// which is reserved for the person not answering before the card's deadline).
+pub(in crate::runtime) const RESTART_INTERRUPTED_STATUS: &str = "interrupted_by_restart";
+pub(in crate::runtime) const RESTART_INTERRUPTED_MESSAGE: &str =
+    "The card was interrupted by a restart: raise it again.";
+
 /// Whether registering an interaction was refused only until a pending one is
 /// answered.
 pub(crate) fn interaction_waits(error: &DaemonError) -> bool {
@@ -1214,7 +1220,9 @@ impl Settlement {
             choice_id: resolution.choice_id.clone(),
         };
         match self {
-            Self::ConditionMet(reason) => InteractionPhase::Recovered(event, reason),
+            Self::ConditionMet(reason) | Self::Unavailable(reason) => {
+                InteractionPhase::Recovered(event, reason)
+            }
             _ => InteractionPhase::Resolved(event),
         }
     }
@@ -1409,5 +1417,19 @@ mod tests {
         assert_eq!(resolution.status, "answered");
         assert_eq!(resolution.choice_id.as_deref(), Some("no"));
         assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+    }
+
+    #[test]
+    fn row691_unavailable_settlement_carries_plain_reason_to_outside_event_phase() {
+        let reason = "The sign-in popup was interrupted by a restart. Start the sign-in again from the original page.";
+        let settlement = Settlement::Unavailable(reason.into());
+        let resolution = settlement.resolution(&interaction(None));
+        assert_eq!(resolution.status, "unavailable");
+        assert_eq!(resolution.choice_id, None);
+        assert_eq!(resolution.reply.as_deref(), Some(reason));
+        match settlement.phase(&resolution) {
+            InteractionPhase::Recovered(_, summary) => assert_eq!(summary, reason),
+            _ => panic!("unavailable settlement must carry its plain reason in the event phase"),
+        }
     }
 }

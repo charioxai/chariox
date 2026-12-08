@@ -180,6 +180,20 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(super) async fn run_durable_restart_recovery_for_test(
+        &self,
+    ) -> DurableRestartRecoverySummary {
+        let targets = self.durable_restart_recovery_targets();
+        self.drive_durable_restart_recovery(
+            &targets,
+            &BTreeSet::new(),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+    }
+
     pub(crate) fn spawn_durable_restart_recovery(&self) -> DurableRestartRecoveryTask {
         // A steer that was being handed to the provider when the kernel stopped
         // may already be in its turn: drop it before recovery can promote it.
@@ -953,13 +967,17 @@ impl KernelRuntimeState {
         // A question the turn blocked on died with the old process. Resuming the
         // provider would hand the model a refusal nobody gave; end the turn as
         // interrupted by the restart instead. A graceful stop withdrew the card
-        // and left the mark on the prompt; a crash left the card.
+        // and left the mark on the prompt; a crash left the card. A card handed
+        // over across a planned hot reload already has a live responder here.
         if prompt.question_wait_stopped()
             || session
                 .active_interaction_for_agent(agent_id)
                 .is_some_and(|interaction| {
                     interaction.kind() == crate::session::RuntimeInteractionKind::Choice
                         && interaction.native_origin().is_some()
+                        && !self
+                            .owned
+                            .has_adopted_waiting_tool_call(session.id(), interaction.id())
                 })
         {
             summary.unanswerable_local_prompts.push((

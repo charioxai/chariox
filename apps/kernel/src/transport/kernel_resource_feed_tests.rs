@@ -531,3 +531,281 @@ async fn file_changes_are_native_bounded_and_resync_after_resubscription() {
         .await
         .unwrap();
 }
+
+impl Kernel {
+    fn enrolled(owner_user_id: &str) -> Self {
+        let environment = crate::env_lock::lock();
+        let root = std::env::temp_dir().join(format!(
+            "chariox-resource-feed-owner-view-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let previous_home = std::env::var_os("CHARIOX_HOME");
+        std::env::set_var("CHARIOX_HOME", root.join("home"));
+        let mut config = crate::DaemonConfig::for_tests();
+        config.relay_url = None;
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            realm_id: "test".into(),
+            user_id: owner_user_id.into(),
+            relay_url: "wss://relay.example.test".into(),
+            ..Default::default()
+        });
+        let app = crate::DaemonApp::bootstrap(config).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            8,
+        ));
+        Self {
+            router,
+            root,
+            previous_home,
+            _environment: environment,
+        }
+    }
+
+    async fn publish_owner_view(
+        &self,
+        caller: KernelCaller,
+        generation: &str,
+        tab_id: &str,
+        room_label: &str,
+    ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+        let request = LocalDaemonRequest::OwnerView(crate::local::OwnerViewRequest::Publish {
+            generation: generation.into(),
+            tab_id: tab_id.into(),
+            rows: crate::local::OwnerViewRows {
+                navigator: vec![room_label.into()],
+                settings: vec![],
+            },
+            browser: None,
+            snapshot: None,
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("publish-{tab_id}-{room_label}"),
+            KernelCommandSource::RelayClient,
+            caller,
+            None,
+            None,
+            &request,
+        );
+        self.router.dispatch(command, request).await
+    }
+}
+
+#[tokio::test]
+async fn owner_view_feed_disconnect_lets_new_owner_tab_take_over_without_rewatching() {
+    let kernel = Kernel::enrolled("cloud-owner");
+    let owner_caller = relay_client("cloud-owner");
+    let state = kernel.router.runtime_state();
+    let mut session = crate::session::RuntimeSession::new(
+        "room-owner-view",
+        crate::session::ProjectId::test(),
+        None,
+        "/tmp/ws",
+        "/tmp/ws",
+        "machine-test",
+        "daemon-test",
+    );
+    session.set_owner_user_id("cloud-owner");
+    let mut agent = crate::agent::AgentInstance::new(
+        "agent-watch",
+        "agent-watch",
+        session.id(),
+        Some("watcher".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    agent.set_owner_user_id("cloud-owner");
+
+    // Agent watches once.
+    let watched = state
+        .owner_view_runtime_tool(&session, &agent, json!({ "operation": "watch" }))
+        .unwrap();
+    assert!(watched.ok);
+    assert_eq!(watched.payload["status"], "waiting_for_owner_tab");
+
+    // Tab A opens, watches owner_view, and binds sharing.
+    let (inbox_a, mut events_a) = kernel.feed();
+    assert!(submit_watch_set(
+        &inbox_a,
+        vec![watch("owner_view", None)],
+        owner_caller.clone()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    let (_, initial_a) = next_change(&mut events_a).await;
+    let gen_a = initial_a["snapshot"]["data"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(initial_a["snapshot"]["data"]["tab_id"].is_null());
+    let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90";
+    let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91";
+    kernel
+        .publish_owner_view(owner_caller.clone(), &gen_a, tab_a, "Tab A Room")
+        .await
+        .unwrap();
+    let read_a = state
+        .owner_view_runtime_tool(&session, &agent, json!({ "operation": "read" }))
+        .unwrap();
+    assert_eq!(read_a.payload["rows"]["navigator"][0], "Tab A Room");
+
+    // While Tab A is open, Tab B cannot publish.
+    assert!(kernel
+        .publish_owner_view(owner_caller.clone(), &gen_a, tab_b, "Stolen")
+        .await
+        .is_err());
+
+    // Owner closes Tab A (its resource feed disconnects).
+    drop(inbox_a);
+    drop(events_a);
+    // Give the feed task a tick to exit and drop its OwnerViewFeedGuard.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Owner opens Tab B: immediately sees tab_id: null with watcher still attached.
+    let (inbox_b, mut events_b) = kernel.feed();
+    assert!(submit_watch_set(
+        &inbox_b,
+        vec![watch("owner_view", None)],
+        owner_caller.clone()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    let (_, initial_b) = next_change(&mut events_b).await;
+    assert!(
+        initial_b["snapshot"]["data"]["tab_id"].is_null(),
+        "closing Tab A must release tab_id so Tab B can claim sharing: {initial_b}"
+    );
+    assert_eq!(
+        initial_b["snapshot"]["data"]["watchers"][0]["agent_id"],
+        "agent-watch"
+    );
+    let gen_b = initial_b["snapshot"]["data"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    kernel
+        .publish_owner_view(owner_caller.clone(), &gen_b, tab_b, "Tab B Room")
+        .await
+        .unwrap();
+
+    // Agent reads Tab B's presentation WITHOUT ever calling watch again.
+    let read_b = state
+        .owner_view_runtime_tool(&session, &agent, json!({ "operation": "read" }))
+        .unwrap();
+    assert!(read_b.ok);
+    assert_eq!(read_b.payload["status"], "watching");
+    assert_eq!(read_b.payload["rows"]["navigator"][0], "Tab B Room");
+
+    drop(inbox_b);
+    drop(events_b);
+    state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
+    let kernel = Kernel::enrolled("cloud-owner");
+    let owner_caller = relay_client("cloud-owner");
+    let state = kernel.router.runtime_state();
+    state.set_owner_view_reconfirm_window_for_tests(Duration::from_millis(80));
+    let mut session = crate::session::RuntimeSession::new(
+        "room-owner-view-sibling",
+        crate::session::ProjectId::test(),
+        None,
+        "/tmp/ws",
+        "/tmp/ws",
+        "machine-test",
+        "daemon-test",
+    );
+    session.set_owner_user_id("cloud-owner");
+    let mut agent = crate::agent::AgentInstance::new(
+        "agent-watch-2",
+        "agent-watch-2",
+        session.id(),
+        Some("watcher".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    agent.set_owner_user_id("cloud-owner");
+
+    state
+        .owner_view_runtime_tool(&session, &agent, json!({ "operation": "watch" }))
+        .unwrap();
+
+    // Both Tab A and Tab B are open simultaneously.
+    let (inbox_a, mut events_a) = kernel.feed();
+    let (inbox_b, mut events_b) = kernel.feed();
+    assert!(submit_watch_set(
+        &inbox_a,
+        vec![watch("owner_view", None)],
+        owner_caller.clone()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    assert!(submit_watch_set(
+        &inbox_b,
+        vec![watch("owner_view", None)],
+        owner_caller.clone()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    let (_, initial_a) = next_change(&mut events_a).await;
+    let _ = next_change(&mut events_b).await;
+    let gen_a = initial_a["snapshot"]["data"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tab_a = "e400ab77-217b-4509-b64b-c1cf40551a90";
+    let tab_b = "e400ab77-217b-4509-b64b-c1cf40551a91";
+    kernel
+        .publish_owner_view(owner_caller.clone(), &gen_a, tab_a, "Tab A Room")
+        .await
+        .unwrap();
+    // Tab B observes that Tab A bound sharing.
+    let (_, bound_b) = next_change(&mut events_b).await;
+    assert_eq!(bound_b["snapshot"]["data"]["tab_id"], tab_a);
+
+    // Owner closes Tab A while Tab B stays open.
+    drop(inbox_a);
+    drop(events_a);
+
+    // Tab B receives the rotated reconfirm status, then automatically receives tab_id: null once
+    // Tab A fails to reconfirm within the window.
+    let mut released_gen = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let (_, update) = next_change(&mut events_b).await;
+        if update["snapshot"]["data"]["tab_id"].is_null() {
+            released_gen = update["snapshot"]["data"]["generation"]
+                .as_str()
+                .map(str::to_owned);
+            break;
+        }
+    }
+    let gen_b =
+        released_gen.expect("sibling Tab B should receive tab_id: null after bound Tab A closes");
+    kernel
+        .publish_owner_view(owner_caller.clone(), &gen_b, tab_b, "Sibling Tab B Room")
+        .await
+        .unwrap();
+    let read_b = state
+        .owner_view_runtime_tool(&session, &agent, json!({ "operation": "read" }))
+        .unwrap();
+    assert!(read_b.ok);
+    assert_eq!(read_b.payload["rows"]["navigator"][0], "Sibling Tab B Room");
+
+    drop(inbox_b);
+    drop(events_b);
+    state.shutdown_cleanup().await.unwrap();
+}

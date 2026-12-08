@@ -4690,3 +4690,160 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
   }
 }, { realCdp: true }));
+test('row 691: cold restart marks restored OAuth popup as interrupted (opener lost), re-open clears it, hot reload keeps opener untouched', () => using(async ({ host, pages }) => {
+  // (c) Live popup opened from opener (as during a hot reload where Chrome stays untouched): no interruption.
+  const opened = await host.request({ op: 'open', url: 'https://claude.ai/login' });
+  const openerTarget = host.tabs.get(opened.tab_id).target_id;
+  pages.set('oauth-popup', { url: 'https://accounts.google.com/o/oauth2/auth', opener_target_id: openerTarget });
+  const liveState = await host.request({ op: 'state' });
+  const livePopup = liveState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth');
+  assert.ok(livePopup, 'live popup is listed');
+  assert.equal(livePopup.opener_tab_id, opened.tab_id);
+  assert.equal(livePopup.opener_lost_on_restart, undefined, 'live popup keeps its opener');
+  assert.equal(livePopup.popup_interrupted_reason, undefined, 'live popup is not interrupted');
+  const liveSnap = await host.request({ op: 'snapshot', tab_id: livePopup.tab_id, generation: liveState.generation, observed_by: 'agent:a' });
+  assert.equal(liveSnap.opener_lost_on_restart, undefined);
+  assert.equal(liveSnap.popup_interrupted_reason, undefined);
+
+  // (a) Cold restart of the kernel browser: saved tabs restore by URL without window.opener.
+  await host.save();
+  pages.delete('oauth-popup');
+  await host.stop({ recovering: true });
+  for (let n = 0; n < 100; n++) { try { await host.request({ op: 'state' }); break; } catch { await new Promise(r => setTimeout(r, 50)); } }
+  const afterRestart = await host.request({ op: 'state' });
+  const restoredOpener = afterRestart.tabs.find(tab => tab.tab_id === opened.tab_id);
+  const restoredPopup = afterRestart.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.ok(restoredOpener, 'opener tab survives cold restart');
+  assert.equal(restoredOpener.opener_lost_on_restart, undefined, 'opener tab itself is not interrupted');
+  assert.ok(restoredPopup, 'popup tab is still listed for attribution');
+  assert.equal(restoredPopup.opener_tab_id, opened.tab_id, 'restored popup still names its opener');
+  assert.equal(restoredPopup.opener_lost_on_restart, true, 'restored popup records that window.opener was lost on cold restart');
+  assert.match(restoredPopup.popup_interrupted_reason ?? '', /interrupted by a restart/i);
+  assert.match(restoredPopup.popup_interrupted_reason ?? '', /start the sign-in again/i);
+
+  const restoredSnap = await host.request({ op: 'snapshot', tab_id: restoredPopup.tab_id, generation: afterRestart.generation, observed_by: 'agent:a' });
+  assert.equal(restoredSnap.opener_lost_on_restart, true);
+  assert.equal(restoredSnap.opener_tab_id, opened.tab_id);
+  assert.match(restoredSnap.popup_interrupted_reason ?? '', /interrupted by a restart/i);
+  assert.match(restoredSnap.popup_interrupted_reason ?? '', /start the sign-in again/i);
+
+  // (b) Closing the broken restored popup and re-opening from the opener clears the interrupted state.
+  await host.request({ op: 'close', tab_id: restoredPopup.tab_id, generation: afterRestart.generation });
+  assert.equal(host.restoredOpeners.has(restoredPopup.tab_id), false, 'closing the interrupted popup clears its restored opener entry');
+  const freshOpenerTarget = host.tabs.get(opened.tab_id).target_id;
+  pages.set('oauth-popup-retry', { url: 'https://accounts.google.com/o/oauth2/auth?retry=1', opener_target_id: freshOpenerTarget });
+  const retriedState = await host.request({ op: 'state' });
+  const freshPopup = retriedState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?retry=1');
+  assert.ok(freshPopup, 're-opened popup is listed');
+  assert.equal(freshPopup.opener_tab_id, opened.tab_id);
+  assert.equal(freshPopup.opener_lost_on_restart, undefined, 'fresh popup has a live window.opener');
+  assert.equal(freshPopup.popup_interrupted_reason, undefined, 'fresh popup is not marked interrupted');
+}));
+
+test('row 691: explicit navigate or fresh popup clears opener_lost_on_restart while passive OAuth redirects preserve it', () => using(async ({ host, pages }) => {
+  const coldRestart = async () => {
+    await host.save();
+    await host.stop({ recovering: true });
+    for (let n = 0; n < 100; n++) { try { return await host.request({ op: 'state' }); } catch { await new Promise(r => setTimeout(r, 50)); } }
+    throw new Error('host did not recover');
+  };
+
+  // Explicit navigate clears opener_lost_on_restart so a reused child tab is not permanently blocked.
+  const opened = await host.request({ op: 'open', url: 'https://claude.ai/login' });
+  pages.set('oauth-popup-nav', { url: 'https://accounts.google.com/o/oauth2/auth', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  const liveState = await host.request({ op: 'state' });
+  const livePopup = liveState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth');
+  assert.ok(livePopup);
+  pages.delete('oauth-popup-nav');
+  const afterRestart1 = await coldRestart();
+  const restoredPopup = afterRestart1.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.equal(restoredPopup?.opener_lost_on_restart, true);
+
+  const navigatedState = await host.request({ op: 'navigate', tab_id: restoredPopup.tab_id, generation: afterRestart1.generation, url: 'https://example.com/reused' });
+  const navigatedTab = navigatedState.tabs.find(tab => tab.tab_id === restoredPopup.tab_id);
+  assert.equal(navigatedTab?.opener_lost_on_restart, undefined, 'explicit navigate clears opener_lost_on_restart');
+  assert.equal(navigatedTab?.popup_interrupted_reason, undefined, 'explicit navigate clears popup_interrupted_reason');
+  assert.equal(navigatedTab?.opener_tab_id, undefined, 'explicit navigate clears restored opener_tab_id');
+  assert.equal(host.restoredOpeners.has(restoredPopup.tab_id), false);
+  const reusedSnap = await host.request({ op: 'snapshot', tab_id: restoredPopup.tab_id, generation: afterRestart1.generation, observed_by: 'agent:a' });
+  assert.equal(reusedSnap.opener_lost_on_restart, undefined);
+  assert.equal(reusedSnap.popup_interrupted_reason, undefined);
+
+  // Passive OAuth redirects (same-origin and cross-origin SSO/callback chains) after cold restart MUST preserve restoredOpeners.
+  pages.set('oauth-popup-redirect', { url: 'https://accounts.google.com/o/oauth2/auth?redirect=1', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  const liveState2 = await host.request({ op: 'state' });
+  const livePopup2 = liveState2.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?redirect=1');
+  assert.ok(livePopup2);
+  pages.delete('oauth-popup-redirect');
+  const afterRestart2 = await coldRestart();
+  const restoredPopup2 = afterRestart2.tabs.find(tab => tab.tab_id === livePopup2.tab_id);
+  assert.equal(restoredPopup2?.opener_lost_on_restart, true);
+
+  const redirectTarget = host.tabs.get(restoredPopup2.tab_id).target_id;
+  pages.set(redirectTarget, { ...pages.get(redirectTarget), url: 'https://accounts.google.com/v3/signin/identifier?flowName=GlifWebSignIn' });
+  const afterSameOriginRedirect = await host.request({ op: 'state' });
+  const redirectedTab1 = afterSameOriginRedirect.tabs.find(tab => tab.tab_id === restoredPopup2.tab_id);
+  assert.equal(redirectedTab1?.opener_lost_on_restart, true, 'same-origin OAuth redirect preserves opener_lost_on_restart');
+  assert.equal(host.restoredOpeners.has(restoredPopup2.tab_id), true);
+
+  pages.set(redirectTarget, { ...pages.get(redirectTarget), url: 'https://sso.corp.example/login/callback?code=abc' });
+  const afterCrossOriginRedirect = await host.request({ op: 'state' });
+  const redirectedTab2 = afterCrossOriginRedirect.tabs.find(tab => tab.tab_id === restoredPopup2.tab_id);
+  assert.equal(redirectedTab2?.opener_lost_on_restart, true, 'cross-origin OAuth redirect preserves opener_lost_on_restart');
+  assert.ok(host.interruptedPopupForOpener(opened.tab_id), 'opener interruption survives OAuth redirect until explicit navigate or fresh popup');
+
+  // Opening a fresh popup from the same opener clears stale restoredOpeners even while the old popup stays open.
+  pages.set('oauth-popup-fresh', { url: 'https://accounts.google.com/o/oauth2/auth?stale=1', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  const liveState3 = await host.request({ op: 'state' });
+  const livePopup3 = liveState3.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?stale=1');
+  assert.ok(livePopup3);
+  pages.delete('oauth-popup-fresh');
+  const afterRestart3 = await coldRestart();
+  const restoredPopup3 = afterRestart3.tabs.find(tab => tab.tab_id === livePopup3.tab_id);
+  assert.equal(restoredPopup3?.opener_lost_on_restart, true);
+  assert.ok(host.interruptedPopupForOpener(opened.tab_id));
+
+  pages.set('oauth-popup-replacement', { url: 'https://accounts.google.com/o/oauth2/auth?retry=3', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  const afterFreshPopup = await host.request({ op: 'state' });
+  assert.equal(host.interruptedPopupForOpener(opened.tab_id), null, 'fresh popup from opener clears stale interrupted popup state');
+  assert.equal(host.restoredOpeners.has(restoredPopup3.tab_id), false);
+  const replacement = afterFreshPopup.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?retry=3');
+  assert.equal(replacement?.opener_tab_id, opened.tab_id);
+  assert.equal(replacement?.opener_lost_on_restart, undefined);
+}));
+
+test('row 691: subsequent cold restart does not re-persist restoredOpeners into tabs.json', () => using(async ({ host, pages }, root) => {
+  const coldRestart = async () => {
+    await host.save();
+    await host.stop({ recovering: true });
+    for (let n = 0; n < 100; n++) { try { return await host.request({ op: 'state' }); } catch { await new Promise(r => setTimeout(r, 50)); } }
+    throw new Error('host did not recover');
+  };
+
+  const opened = await host.request({ op: 'open', url: 'https://claude.ai/login' });
+  pages.set('oauth-popup', { url: 'https://accounts.google.com/o/oauth2/auth', opener_target_id: host.tabs.get(opened.tab_id).target_id });
+  const liveState = await host.request({ op: 'state' });
+  const livePopup = liveState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth');
+  assert.ok(livePopup);
+  pages.delete('oauth-popup');
+
+  // First cold restart marks the popup interrupted in memory, but does NOT re-persist opener_tab_id into tabs.json.
+  const afterRestart1 = await coldRestart();
+  const restored1 = afterRestart1.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.equal(restored1?.opener_lost_on_restart, true);
+  await host.save();
+  const savedAfterRestart1 = JSON.parse(await readFile(path.join(root, 'tabs.json'), 'utf8'));
+  const savedPopup = savedAfterRestart1.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.ok(savedPopup, 'lingering tab is still persisted by URL');
+  assert.equal(savedPopup.opener_tab_id, undefined, 'a popup that already lost its opener is not re-persisted with opener_tab_id');
+
+  // Second cold restart with that tab still open does NOT re-populate restoredOpeners or interrupt the opener.
+  const afterRestart2 = await coldRestart();
+  const restored2 = afterRestart2.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.ok(restored2);
+  assert.equal(restored2.opener_lost_on_restart, undefined, 'subsequent cold restart does not re-mark lingering popup');
+  assert.equal(restored2.popup_interrupted_reason, undefined);
+  assert.equal(restored2.opener_tab_id, undefined);
+  assert.equal(host.restoredOpeners.size, 0);
+  assert.equal(host.interruptedPopupForOpener(opened.tab_id), null);
+}));
