@@ -655,6 +655,11 @@ impl ProviderProcessServiceStore {
         self.write().mark_run_settings_stale(run_id)
     }
 
+    pub(crate) fn mark_agent_runs_settings_stale(&self, session_id: &str, agent_id: &str) {
+        self.write()
+            .mark_agent_runs_settings_stale(session_id, agent_id);
+    }
+
     pub(crate) fn update_run_execution_config(
         &self,
         run_id: &str,

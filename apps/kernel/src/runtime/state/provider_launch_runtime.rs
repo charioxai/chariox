@@ -342,6 +342,22 @@ impl KernelRuntimeState {
                     daemon_id: Some(remote_execution.worker_kernel_id.clone()),
                     daemon_alias: None,
                 };
+                let same_provider_family =
+                    crate::provider::canonical_provider_family(&request.provider)
+                        .unwrap_or(&request.provider)
+                        == crate::provider::canonical_provider_family(agent.provider())
+                            .unwrap_or(agent.provider());
+                let variant = request
+                    .variant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        same_provider_family
+                            .then(|| agent.effort().map(str::to_string))
+                            .flatten()
+                    });
                 let peer_request = RelayPeerRequest::LaunchLeasedNativeProviderRun {
                     leased_agent_id,
                     adapter_key: crate::provider::adapter_key_for_provider(&request.adapter_key)
@@ -349,7 +365,7 @@ impl KernelRuntimeState {
                     provider: request.provider.clone(),
                     account_profile: request.account_profile.clone(),
                     model: request.model.clone(),
-                    variant: request.variant.clone(),
+                    variant,
                     structured_endpoint: request.structured_endpoint.clone(),
                     provider_session_id: request.provider_session_id.clone(),
                     required_mcps,

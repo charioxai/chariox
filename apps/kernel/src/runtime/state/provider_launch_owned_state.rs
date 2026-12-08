@@ -66,11 +66,36 @@ impl KernelRuntimeOwnedState {
                         )
                     })
                     .unwrap_or_default();
-                launch_request
+                let same_provider_family =
+                    crate::provider::canonical_provider_family(&launch_request.provider)
+                        .unwrap_or(&launch_request.provider)
+                        == crate::provider::canonical_provider_family(agent.provider())
+                            .unwrap_or(agent.provider());
+                let mut launch_request = launch_request
                     .with_agent_id(agent_id)
                     .with_owner_user_id(agent.owner_user_id().to_string())
                     .with_execution_mode(effective_config.mode)
-                    .with_permission_level(effective_config.permission_level)
+                    .with_permission_level(effective_config.permission_level);
+                if launch_request
+                    .variant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                    && same_provider_family
+                {
+                    launch_request =
+                        launch_request.with_variant(agent.effort().map(str::to_string));
+                }
+                if launch_request.service_tier.is_none()
+                    && same_provider_family
+                    && (agent.model().is_none()
+                        || agent.model() == Some(launch_request.model.as_str()))
+                {
+                    launch_request =
+                        launch_request.with_service_tier(agent.service_tier().map(str::to_string));
+                }
+                launch_request
             } else {
                 launch_request.with_agent_id(agent_id)
             };

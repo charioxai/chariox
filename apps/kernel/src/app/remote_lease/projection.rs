@@ -1319,16 +1319,28 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             agent_id,
                             Some(provider_run_id.to_string()),
                         );
-                    // Only the home commits a provider switch; a lagging event
-                    // of the previous provider's run must not revert it.
+                    // Only the home commits a provider switch or managed profile update; a
+                    // lagging event of the previous worker run must not revert it.
                     if agent.provider() == projected_run.provider() {
-                        let _ = self.app.agents.set_agent_runtime_profile(
-                            agent_id,
-                            projected_run.provider(),
-                            Some(projected_run.model().to_string()),
-                            projected_run.variant().map(str::to_string),
-                            projected_run.resume_state().clone(),
-                        );
+                        if projected_run.client_interface().is_chariox() {
+                            if !projected_run.resume_state().is_empty() {
+                                let _ = self.app.agents.set_agent_provider_resume_state(
+                                    agent_id,
+                                    projected_run.resume_state().clone(),
+                                );
+                            }
+                        } else {
+                            let _ = self.app.agents.set_agent_runtime_profile(
+                                agent_id,
+                                projected_run.provider(),
+                                Some(projected_run.model().to_string()),
+                                projected_run
+                                    .variant()
+                                    .map(str::to_string)
+                                    .or_else(|| agent.effort().map(str::to_string)),
+                                projected_run.resume_state().clone(),
+                            );
+                        }
                     }
                 }
             }

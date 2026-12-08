@@ -410,6 +410,17 @@ impl ProviderProcessService {
         Ok(run.clone())
     }
 
+    pub(crate) fn mark_agent_runs_settings_stale(&mut self, session_id: &str, agent_id: &str) {
+        for run in self.runs.values_mut() {
+            if run.session_id() == session_id
+                && run.agent_instance_id() == Some(agent_id)
+                && run.state() != ProviderRunState::Ended
+            {
+                run.mark_settings_stale();
+            }
+        }
+    }
+
     pub(crate) fn update_run_execution_config(
         &mut self,
         run_id: &str,
