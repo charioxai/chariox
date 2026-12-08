@@ -152,9 +152,12 @@ impl DaemonConfigProjectionStore {
                     message: "relay configuration changed during renewal; retry with the current configuration".into(),
                 });
             }
-            config.relay_url = Some(profile.relay_url.clone());
-            config.relay_token = Some(token.clone());
-            config.cloud_relay = Some(profile.clone());
+            let mut candidate = config.clone();
+            candidate.relay_url = Some(profile.relay_url.clone());
+            candidate.relay_token = Some(token.clone());
+            candidate.cloud_relay = Some(profile.clone());
+            candidate.validate()?;
+            *config = candidate;
             let mut pending = self
                 .renewal
                 .lock()
@@ -469,5 +472,49 @@ mod tests {
         relinked.cloud_relay.as_mut().unwrap().kernel_credential = Some("other".into());
         projection.update(relinked);
         assert_eq!(projection.snapshot().relay_token.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn install_cloud_relay_renewal_validates_before_updating_projection_or_notifying() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        std::env::set_var(crate::provider::DEV_STUB_ENV, "1");
+
+        let mut config = DaemonConfig::for_tests();
+        config.relay_url = Some("ws://127.0.0.1:47000".into());
+        config.relay_token = Some("private-token".into());
+        let projection = DaemonConfigProjectionStore::new(config.clone());
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifications_hook = Arc::clone(&notifications);
+        projection.observe_updates(move |_| {
+            notifications_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let hosted = crate::config::PersistedCloudRelayProfile {
+            relay_url: "wss://relay.example.test".into(),
+            kernel_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("enrollment".into()),
+            token_expires_at_ms: Some(9_000),
+            ..Default::default()
+        };
+        let err = projection
+            .install_cloud_relay_renewal(&config, hosted, "renewed".into())
+            .expect_err("hosted renewal must fail validation when dev-stub is enabled");
+        assert!(matches!(
+            err,
+            DaemonError::InvalidConfig {
+                field: crate::provider::DEV_STUB_ENV,
+                ..
+            }
+        ));
+        assert_eq!(
+            notifications.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "failed renewal must not notify observers"
+        );
+        let after = projection.snapshot();
+        assert_eq!(after.relay_url.as_deref(), Some("ws://127.0.0.1:47000"));
+        assert_eq!(after.relay_token.as_deref(), Some("private-token"));
+        assert_eq!(after.cloud_relay, None);
     }
 }

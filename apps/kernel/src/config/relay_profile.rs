@@ -90,34 +90,126 @@ impl DaemonConfig {
         })
     }
 
-    pub fn persist_cloud_relay_profile(
-        &mut self,
-        profile: Option<PersistedCloudRelayProfile>,
-    ) -> Result<(), DaemonError> {
+    fn with_cloud_relay_profile(&self, profile: Option<PersistedCloudRelayProfile>) -> Self {
+        let mut updated = self.clone();
         if profile.is_none() {
-            if let Some(kernel_id) = self.enrolled_cloud_kernel_id() {
-                self.former_cloud_kernel_id = Some(kernel_id.to_owned());
+            if let Some(kernel_id) = updated.enrolled_cloud_kernel_id() {
+                updated.former_cloud_kernel_id = Some(kernel_id.to_owned());
             }
         }
-        self.cloud_relay = profile.map(PersistedCloudRelayProfile::canonicalized);
-        self.persist_kernel_cloud_state()?;
-        self.persisted_cloud_kernel_id = self
+        updated.cloud_relay = profile.map(PersistedCloudRelayProfile::canonicalized);
+        updated.persisted_cloud_kernel_id = updated
             .cloud_relay
             .as_ref()
             .and_then(PersistedCloudRelayProfile::enrolled_kernel_id)
             .map(str::to_owned);
-        // Keep a predecessor machine credential only as a pinned migration source
-        // for existing sibling kernels; never retain the human Cloud session.
-        update_persisted_daemon_config("retire shared Cloud session", |persisted| {
-            if let Some(legacy) = persisted.cloud_relay.as_mut() {
-                legacy.cloud_session_token = None;
-                legacy.cloud_session_expires_at_ms = None;
-                legacy.client_id = None;
-                legacy.kernel_credential = None;
-                legacy.kernel_id = None;
-            }
-            persisted.relay_token = None;
-            Ok(())
-        })
+        updated
+    }
+
+    pub fn persist_cloud_relay_profile(
+        &mut self,
+        profile: Option<PersistedCloudRelayProfile>,
+    ) -> Result<(), DaemonError> {
+        let updated = self.with_cloud_relay_profile(profile);
+        updated.validate()?;
+        updated.persist_kernel_cloud_state()?;
+        retire_shared_cloud_session()?;
+        *self = updated;
+        Ok(())
+    }
+
+    pub(crate) fn persist_relay_with_cloud_profile(
+        &mut self,
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+        profile: Option<PersistedCloudRelayProfile>,
+    ) -> Result<(), DaemonError> {
+        let mut updated = self.with_cloud_relay_profile(profile);
+        updated.relay_url = relay_url
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        updated.relay_token = relay_token
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        updated.validate()?;
+        updated.persist_kernel_cloud_state()?;
+        retire_shared_cloud_session()?;
+        *self = updated;
+        Ok(())
+    }
+}
+
+fn retire_shared_cloud_session() -> Result<(), DaemonError> {
+    // Keep a predecessor machine credential only as a pinned migration source
+    // for existing sibling kernels; never retain the human Cloud session.
+    update_persisted_daemon_config("retire shared Cloud session", |persisted| {
+        if let Some(legacy) = persisted.cloud_relay.as_mut() {
+            legacy.cloud_session_token = None;
+            legacy.cloud_session_expires_at_ms = None;
+            legacy.client_id = None;
+            legacy.kernel_credential = None;
+            legacy.kernel_id = None;
+        }
+        persisted.relay_token = None;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_cloud_relay_profile_validates_before_mutating_or_persisting() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = crate::test_support::TestTempDir::new("relay-profile-validate-first");
+        std::env::set_var("CHARIOX_HOME", root.path());
+        std::env::set_var(crate::provider::DEV_STUB_ENV, "1");
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(root.join("kernel/state.db").display().to_string());
+        let before = config.clone();
+
+        let err = config
+            .persist_cloud_relay_profile(Some(PersistedCloudRelayProfile {
+                api_url: "https://cloud.example.test".into(),
+                relay_url: "wss://relay.example.test".into(),
+                account_id: "account-1".into(),
+                user_id: "user-1".into(),
+                realm_id: "realm-1".into(),
+                kernel_id: Some(config.daemon_id.clone()),
+                kernel_credential: Some("synthetic-kernel-credential".into()),
+                ..Default::default()
+            }))
+            .expect_err("hosted cloud profile must be rejected when dev-stub is enabled");
+
+        assert!(
+            matches!(
+                err,
+                DaemonError::InvalidConfig {
+                    field: crate::provider::DEV_STUB_ENV,
+                    ..
+                }
+            ),
+            "expected InvalidConfig for DEV_STUB_ENV, got {err:?}"
+        );
+        assert!(err
+            .to_string()
+            .contains("dev-stub is restricted to private development kernels"));
+        assert_eq!(config.cloud_relay, before.cloud_relay);
+        assert_eq!(
+            config.persisted_cloud_kernel_id,
+            before.persisted_cloud_kernel_id
+        );
+        assert_eq!(config.former_cloud_kernel_id, before.former_cloud_kernel_id);
+        assert!(
+            !config.kernel_cloud_state_exists(),
+            "cloud-relay.json must not be created when validation fails"
+        );
+        assert!(
+            !root.join("daemon/config.json").exists(),
+            "daemon/config.json must not be created when validation fails"
+        );
     }
 }
