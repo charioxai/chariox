@@ -42,6 +42,16 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         serde_json::from_value(serde_json::json!({"GetProviderAccountProfile": {
             "provider": "codex", "account_profile": "default"}}))
         .expect("provider profile read shape"),
+        // Row 484: owner agents may start provider sign-in and feed Vault entries by opaque handle.
+        LocalDaemonRequest::StartProviderLogin(StartProviderLoginRequest {
+            provider: "codex".into(),
+            account_profile: "default".into(),
+            method: None,
+        }),
+        LocalDaemonRequest::SendProviderLoginVaultEntry(SendProviderLoginVaultEntryRequest {
+            login_id: "login-1".into(),
+            credential_id: "cred-1".into(),
+        }),
         config("agents.usage_limit_resume"),
         // PA8: deletes and machine admin.
         LocalDaemonRequest::DeleteProject(DeleteProjectRequest {
@@ -98,6 +108,10 @@ fn payments_and_secrets_stay_with_the_person() {
     for request in [
         LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Reveal { id: "e".into() }),
         LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
+        LocalDaemonRequest::SendProviderLoginInput(SendProviderLoginInputRequest {
+            login_id: "login-1".into(),
+            data_base64: String::new(),
+        }),
         LocalDaemonRequest::ExportDebugBundle(ExportDebugBundleRequest {
             session_id: "s".into(),
             bundle_label: None,

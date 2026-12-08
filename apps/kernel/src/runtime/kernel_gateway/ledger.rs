@@ -372,6 +372,11 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         // Owner discovery, the protocol probe and the official verification turn are bounded independently.
         LocalDaemonRequest::CopyProviderAccountToKernel(_) => std::time::Duration::from_secs(150),
         LocalDaemonRequest::CopyProviderAccountFromKernel(_) => std::time::Duration::from_secs(450),
+        // Vault-backed login fill waits up to KEY_PROMPT_WAIT (30s) for the login CLI prompt;
+        // add a buffer above REQUEST_DEADLINE so a stalled login returns its structured timeout.
+        LocalDaemonRequest::SendProviderLoginVaultEntry(_) => {
+            super::REQUEST_DEADLINE + std::time::Duration::from_secs(10)
+        }
         _ => super::REQUEST_DEADLINE + wait,
     }
 }
@@ -1006,5 +1011,18 @@ mod tests {
         assert!(deadline_for(&sudo) >= Duration::from_secs(10 * 60));
         assert!(is_long_wait(&sudo));
         assert!(!is_repeatable(&sudo));
+    }
+
+    #[test]
+    fn send_provider_login_vault_entry_deadline_exceeds_key_prompt_wait() {
+        let fill = LocalDaemonRequest::SendProviderLoginVaultEntry(
+            crate::local::SendProviderLoginVaultEntryRequest {
+                login_id: "login-1".into(),
+                credential_id: "cred-1".into(),
+            },
+        );
+        assert!(deadline_for(&fill) > super::super::REQUEST_DEADLINE);
+        assert!(is_long_wait(&fill));
+        assert!(!is_repeatable(&fill));
     }
 }
