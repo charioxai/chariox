@@ -1286,4 +1286,47 @@ mod tests {
             GatewayKernelStatus::Offline
         );
     }
+
+    // Row 437: Cloud's canonical display name carried in relay_alias is shown by kernels(),
+    // matched by resolve(), and retained while an offline kernel is still reconnecting.
+    #[tokio::test]
+    async fn directory_keeps_canonical_cloud_name_for_listing_resolution_and_offline_reconnecting_entries(
+    ) {
+        let aee8 = kernel("k-aee8", Some("ns3042610-7 (AEE8)"), "ns3042610", true);
+        let beef = kernel("k-beef", Some("ns3042610-8 (BEEF)"), "ns3042610", true);
+        let (directory, source) = directory(vec![aee8, beef.clone()]);
+
+        let listed = directory.kernels().await.unwrap();
+        let entry = listed.iter().find(|k| k.kernel_id == "k-aee8").unwrap();
+        assert_eq!(entry.name, "ns3042610-7 (AEE8)");
+        assert_eq!(entry.label, "ns3042610-7 (AEE8)");
+        assert_eq!(entry.status, GatewayKernelStatus::Online);
+        assert_eq!(
+            directory
+                .resolve("ns3042610-7 (AEE8)")
+                .await
+                .unwrap()
+                .kernel_id,
+            "k-aee8"
+        );
+
+        // k-aee8 disconnects while k-beef stays online with its stable canonical name.
+        *source.0.lock().unwrap() = vec![beef];
+        let listed = directory.kernels().await.unwrap();
+        let offline = listed.iter().find(|k| k.kernel_id == "k-aee8").unwrap();
+        assert_eq!(offline.name, "ns3042610-7 (AEE8)");
+        assert_eq!(offline.label, "ns3042610-7 (AEE8)");
+        assert_eq!(offline.status, GatewayKernelStatus::Offline);
+        let online = listed.iter().find(|k| k.kernel_id == "k-beef").unwrap();
+        assert_eq!(online.name, "ns3042610-8 (BEEF)");
+        assert_eq!(online.status, GatewayKernelStatus::Online);
+        assert_eq!(
+            directory
+                .resolve("ns3042610-8 (BEEF)")
+                .await
+                .unwrap()
+                .kernel_id,
+            "k-beef"
+        );
+    }
 }
