@@ -55,7 +55,7 @@ impl KernelRuntimeState {
         profile: &ProviderAccountProfile,
     ) -> Result<(), DaemonError> {
         if profile.auth_error.is_some() {
-            return self.notify_provider_account_sign_in(profile, false).await;
+            return self.notify_provider_account_sign_in(profile).await;
         }
         if profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
             && self
@@ -63,47 +63,31 @@ impl KernelRuntimeState {
                 .person_inbox_state(&profile.owner_user_id, unix_epoch_ms())?
                 .notices
                 .iter()
-                .any(|notice| {
-                    notice.card_id == card_id(profile)
-                        && notice.priority == PersonInboxPriority::High
-                })
+                .any(|notice| notice.card_id == card_id(profile))
         {
             self.clear_provider_account_sign_in_notice(profile)?;
         }
         Ok(())
     }
+
     pub(crate) async fn notify_provider_account_sign_in(
         &self,
         profile: &ProviderAccountProfile,
-        copied: bool,
     ) -> Result<(), DaemonError> {
-        let copied = copied && profile.auth_error.is_none();
         let config = self.config_snapshot().await;
         let machine = config
             .machine_name()
             .unwrap_or_else(|| config.host_machine_id.clone());
-        let title = if copied {
-            format!("{} was copied to {machine}", profile.label)
-        } else {
-            format!("Sign in again on {machine}")
-        };
-        let body = if copied {
-            "Sign in there once so the copies don't log each other out".to_string()
-        } else {
-            profile
-                .auth_error
-                .clone()
-                .unwrap_or_else(|| format!("Sign in again to {} on {machine}", profile.label))
-        };
+        let title = format!("Sign in again on {machine}");
+        let body = profile
+            .auth_error
+            .clone()
+            .unwrap_or_else(|| format!("Sign in again to {} on {machine}", profile.label));
         let action = PersonInboxNoticeAction::ProviderSignIn {
             kernel_id: config.daemon_id.clone(),
             provider: profile.provider.clone(),
             account_profile: profile.profile_id.clone(),
-            label: if copied {
-                format!("Sign in on {machine}")
-            } else {
-                format!("Sign in again on {machine}")
-            },
+            label: format!("Sign in again on {machine}"),
         };
         let now = unix_epoch_ms();
         let card_id = card_id(profile);
@@ -125,7 +109,7 @@ impl KernelRuntimeState {
             agent_id: format!("{ORIGIN}{}", profile.profile_id), title, body: Some(body),
             link: Some(format!("{TARGET}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&action)
                 .map_err(|_| refused("The account sign-in action could not be saved; refresh the account and try again"))?))),
-            priority: if copied { PersonInboxPriority::Normal } else { PersonInboxPriority::High },
+            priority: PersonInboxPriority::High,
             created_at_ms: now, read: false, folded: 0,
         })?;
         self.record_person_inbox_change();

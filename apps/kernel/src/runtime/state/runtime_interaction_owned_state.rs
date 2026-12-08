@@ -866,6 +866,8 @@ impl KernelRuntimeOwnedState {
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
+        } else {
+            self.person_inbox_changes.record_change();
         }
         crate::logging::debug_with_fields(
             "runtime.interaction",
@@ -1124,6 +1126,7 @@ impl KernelRuntimeOwnedState {
         }
         if let Some(interaction) = pending.kernel_wide_interaction.as_ref() {
             consume();
+            self.person_inbox_changes.record_change();
             if let Some(sender) = pending
                 .responder
                 .lock()

@@ -388,6 +388,7 @@ impl KernelRuntimeState {
                     })?;
             }
         }
+        self.retract_stale_task_owner_interactions(room).await;
         // The deadline ended these tasks: their parent hears of it, once, whichever path
         // publishes the task first (its turn's end and its cancellation reach it too).
         for task_id in unfinished_tasks {

@@ -1892,11 +1892,36 @@ impl KernelRuntimeState {
                 })
             });
         for task in tasks {
-            // Recovery retains unavailable Rooms; their tasks must not halt live supervision.
-            if self.owned.session_store.get_session(&task.room_id).is_err() {
+            if task.state != ExecutionState::Blocked {
                 continue;
             }
-            if task.state != ExecutionState::Blocked {
+            // Recovery retains unavailable Rooms; their tasks must not halt live supervision.
+            let Ok(session) = self.owned.session_store.get_session(&task.room_id) else {
+                continue;
+            };
+            let session_live = session.status() != crate::session::SessionStatus::Ended;
+            let agent = self.owned.agent_store.get_agent(&task.agent_id).ok();
+            let usage_limit_stopped = agent.as_ref().is_some_and(|agent| {
+                agent
+                    .usage_limit_stop()
+                    .is_some_and(|stop| stop.prompt_id == task.prompt_id)
+            });
+            let agent_ended = !session_live
+                || self
+                    .owned
+                    .durable_state_store
+                    .agent_deletion_recorded(&task.agent_id)
+                    .unwrap_or(false)
+                || (agent.as_ref().is_some_and(|agent| agent.archived()) && !usage_limit_stopped);
+            if agent_ended {
+                // An ended Room or deleted/archived agent cannot answer its blocked questions;
+                // retire its stale wakes/tasks so existing rows clear on their own.
+                self.owned
+                    .cancel_owned_agent_wakes(&task.room_id, Some(&task.agent_id));
+                if session_live {
+                    self.retract_stale_task_owner_interactions(&task.room_id)
+                        .await;
+                }
                 continue;
             }
             step.enter(format!("the owner decision of task {}", task.task_id));

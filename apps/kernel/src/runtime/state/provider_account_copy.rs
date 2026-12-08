@@ -638,14 +638,6 @@ impl KernelRuntimeState {
         self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
             .await;
         self.record_room_list_change();
-        let owner =
-            self.provider_account_authority_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID);
-        let profile = self.provider_account_profile_registry().get(
-            &owner,
-            &receipt.provider,
-            &receipt.account_profile,
-        )?;
-        self.notify_provider_account_sign_in(&profile, true).await?;
         Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt })
     }
 }
