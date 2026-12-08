@@ -226,15 +226,41 @@ impl BrowserTabActivity {
         self.card_holders
             .retain(|_, actor| actor.actor_id != actor_id);
     }
-    pub(super) fn release_idle_agents(&mut self, is_active: impl Fn(&str) -> bool) {
+    pub(super) fn idle_candidate_agent_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active_users
+            .values()
+            .filter(|entry| entry.in_flight == 0)
+            .filter_map(|entry| {
+                entry
+                    .actor
+                    .actor_id
+                    .strip_prefix("agent:")
+                    .map(str::to_owned)
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+    pub(super) fn release_idle_agent_ids(&mut self, idle_agent_ids: &BTreeSet<String>) {
         self.active_users.retain(|_, entry| {
             entry.in_flight > 0
                 || entry
                     .actor
                     .actor_id
                     .strip_prefix("agent:")
-                    .is_some_and(&is_active)
+                    .is_none_or(|id| !idle_agent_ids.contains(id))
         });
+    }
+    #[cfg(test)]
+    pub(super) fn release_idle_agents(&mut self, is_active: impl Fn(&str) -> bool) {
+        let idle: BTreeSet<String> = self
+            .idle_candidate_agent_ids()
+            .into_iter()
+            .filter(|id| !is_active(id))
+            .collect();
+        self.release_idle_agent_ids(&idle);
     }
     pub(super) fn set_card_holders(&mut self, holders: BTreeMap<String, EnvironmentActor>) {
         self.card_holders = holders;

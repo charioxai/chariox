@@ -425,7 +425,14 @@ done
     )
     .unwrap();
     // Once Mara finishes its turn, Noor can join and mutate page-popup.
-    host.release_idle_agents("alice", |agent_id| agent_id == "noor");
+    // Checking liveness must never hold the actor lock (KERNEL_LOCK_DISCIPLINE).
+    host.release_idle_agents("alice", |agent_id| {
+        assert!(
+            host.actor_model("alice").unwrap().try_lock().is_ok(),
+            "release_idle_agents must drop the actor lock before querying store state"
+        );
+        agent_id == "noor"
+    });
     host.protected_request(
         "alice",
         Some("noor"),

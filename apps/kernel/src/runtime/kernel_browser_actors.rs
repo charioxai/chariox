@@ -931,6 +931,16 @@ impl KernelBrowserActors {
     pub(crate) fn release_agent_tabs(&mut self, actor_id: &str) {
         self.tab_activity.release_agent(actor_id);
     }
+    pub(crate) fn held_idle_candidate_agent_ids(&self) -> Vec<String> {
+        self.tab_activity.idle_candidate_agent_ids()
+    }
+    pub(crate) fn release_idle_agent_ids(
+        &mut self,
+        idle_agent_ids: &std::collections::BTreeSet<String>,
+    ) {
+        self.tab_activity.release_idle_agent_ids(idle_agent_ids);
+    }
+    #[cfg(test)]
     pub(crate) fn release_idle_agents(&mut self, is_active: impl Fn(&str) -> bool) {
         self.tab_activity.release_idle_agents(is_active);
     }

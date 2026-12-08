@@ -1004,11 +1004,31 @@ impl KernelBrowserHost {
         }
     }
     /// Row 952: release active tab holds for any agent whose turn has ended so another agent can join the tab.
+    /// Copies candidate agent IDs under the actor lock, queries turn liveness after releasing the lock
+    /// (KERNEL_LOCK_DISCIPLINE), then reacquires only to drop idle holds.
     pub(crate) fn release_idle_agents(&self, user: &str, is_active: impl Fn(&str) -> bool) {
-        if let Ok(model) = self.actor_model(user) {
-            if let Ok(mut model) = model.lock() {
-                model.release_idle_agents(is_active);
-            }
+        let Ok(model) = self.actor_model(user) else {
+            return;
+        };
+        let candidates = {
+            let Ok(model) = model.lock() else {
+                return;
+            };
+            model.held_idle_candidate_agent_ids()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let idle: BTreeSet<String> = candidates
+            .into_iter()
+            .filter(|agent_id| !is_active(agent_id))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        let locked = model.lock();
+        if let Ok(mut guard) = locked {
+            guard.release_idle_agent_ids(&idle);
         }
     }
     fn actor_model(&self, user: &str) -> Result<Arc<Mutex<KernelBrowserActors>>, String> {
