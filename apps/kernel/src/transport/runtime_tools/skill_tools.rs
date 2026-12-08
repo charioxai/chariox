@@ -14,16 +14,22 @@ pub fn canonical_skill_tool_name(name: &str) -> Option<&'static str> {
         LIST_SKILLS_TOOL
         | "list_skills"
         | "chariox_list_skills"
+        | "mcp_chariox_list_skills"
+        | "mcp_chariox_chariox_list_skills"
         | "mcp__chariox__list_skills"
         | "mcp__chariox__chariox_list_skills" => Some(LIST_SKILLS_TOOL),
         LOAD_SKILL_TOOL
         | "load_skill"
         | "chariox_load_skill"
+        | "mcp_chariox_load_skill"
+        | "mcp_chariox_chariox_load_skill"
         | "mcp__chariox__load_skill"
         | "mcp__chariox__chariox_load_skill" => Some(LOAD_SKILL_TOOL),
         MANAGE_SKILLS_TOOL
         | "manage_skills"
         | "chariox_manage_skills"
+        | "mcp_chariox_manage_skills"
+        | "mcp_chariox_chariox_manage_skills"
         | "mcp__chariox__manage_skills"
         | "mcp__chariox__chariox_manage_skills" => Some(MANAGE_SKILLS_TOOL),
         _ => None,

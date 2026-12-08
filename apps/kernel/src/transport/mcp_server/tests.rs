@@ -81,6 +81,7 @@ where
         .expect("mcp server test thread should not panic");
 }
 
+mod antigravity_tools;
 mod appearance_tools;
 mod catalog_changes;
 mod permission_prompt;
