@@ -14,6 +14,21 @@ pub(super) enum CatalogWait {
     HeldOnly,
 }
 
+struct SessionAgentSelection {
+    model: Option<String>,
+    effort: Option<String>,
+    service_tier: Option<String>,
+}
+
+/// An account catalog scope whose background discovery should start after new-session config
+/// persistence completes so `providers.*` config writes do not overtake the in-flight refresh.
+pub(crate) struct PendingSessionCatalogLoad {
+    owner_user_id: String,
+    provider: String,
+    family: &'static str,
+    profile_id: String,
+}
+
 impl KernelRuntimeState {
     /// The model, variant, and service tier a new agent runs. Providers without a catalog (the dev
     /// stub) keep what the caller sent. A model or explicit service tier the caller names now
@@ -307,12 +322,38 @@ impl KernelRuntimeState {
         ))
     }
 
-    /// The defaults a new Room's first agent starts from, with the model and variant explicit.
+    /// The defaults a new Room's first agent starts from. Uses an account catalog already held in
+    /// memory when present (validating explicit selections and resolving aliases or defaults);
+    /// when cold, starts catalog discovery in the background and returns immediately so Room
+    /// creation never waits on a provider CLI or network catalog.
+    #[cfg(test)]
     pub(crate) async fn resolve_new_session_defaults(
         &self,
         owner_user_id: &str,
         defaults: Option<crate::session::SessionAgentDefaults>,
     ) -> Result<Option<crate::session::SessionAgentDefaults>, DaemonError> {
+        let (defaults, pending) = self.prepare_new_session_defaults(owner_user_id, defaults)?;
+        if let Some(pending) = pending {
+            self.start_pending_session_catalog_load(pending);
+        }
+        Ok(defaults)
+    }
+
+    /// Resolves new-session defaults against any already-held catalog without starting background
+    /// discovery yet. Callers that persist `providers.*` defaults invoke
+    /// [`Self::start_pending_session_catalog_load`] afterward so config invalidation does not
+    /// overtake the background load.
+    pub(crate) fn prepare_new_session_defaults(
+        &self,
+        owner_user_id: &str,
+        defaults: Option<crate::session::SessionAgentDefaults>,
+    ) -> Result<
+        (
+            Option<crate::session::SessionAgentDefaults>,
+            Option<PendingSessionCatalogLoad>,
+        ),
+        DaemonError,
+    > {
         let mut defaults = defaults.unwrap_or_default();
         defaults.provider = crate::account_profile::resolve_placeholder_provider(
             &self.owned.config_projection.snapshot(),
@@ -325,18 +366,16 @@ impl KernelRuntimeState {
         } else {
             Source::Inherited
         };
-        let (model, effort, service_tier) = self
-            .resolve_new_agent_selection(
+        let (selection, pending) = self
+            .resolve_new_session_agent_selection(
                 owner_user_id,
                 &defaults.provider,
                 defaults.account_profile.as_deref(),
                 defaults.model.take(),
-                Source::Named,
                 defaults.effort.take(),
                 defaults.service_tier.take(),
                 tier_source,
             )
-            .await
             .map_err(|error| {
                 error.for_provider_profile_requester(
                     crate::error::provider_profile_refusal::room_default_requester(
@@ -345,10 +384,139 @@ impl KernelRuntimeState {
                     ),
                 )
             })?;
-        defaults.model = model;
-        defaults.effort = effort;
-        defaults.service_tier = service_tier;
-        Ok(Some(defaults))
+        defaults.model = selection.model;
+        defaults.effort = selection.effort;
+        defaults.service_tier = selection.service_tier;
+        Ok((Some(defaults), pending))
+    }
+
+    pub(crate) fn start_pending_session_catalog_load(&self, pending: PendingSessionCatalogLoad) {
+        let _ = self.held_account_catalog(
+            &pending.owner_user_id,
+            &pending.provider,
+            pending.family,
+            &pending.profile_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_new_session_agent_selection(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        service_tier_source: Source,
+    ) -> Result<(SessionAgentSelection, Option<PendingSessionCatalogLoad>), DaemonError> {
+        let normalized_tier = service_tier
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && value != "default");
+        let Some(family) = crate::provider::canonical_provider_family(provider) else {
+            return Ok((
+                SessionAgentSelection {
+                    model,
+                    effort,
+                    service_tier: normalized_tier,
+                },
+                None,
+            ));
+        };
+        let registry = self.provider_account_profile_registry();
+        let account_selection = account_profile.unwrap_or("default");
+        let account_owner = crate::account_profile::provider_account_authority_owner_for_profile(
+            &self.owned.config_projection.snapshot(),
+            registry,
+            owner_user_id,
+            family,
+            account_selection,
+        )?;
+        // An account the owner does not have is refused by the launch admission that follows, with
+        // the action to take; this step only chooses among the models of an account that exists.
+        let Ok(profile) = registry.get(&account_owner, provider, account_selection) else {
+            return Ok((
+                SessionAgentSelection {
+                    model,
+                    effort,
+                    service_tier: normalized_tier,
+                },
+                None,
+            ));
+        };
+        let profile = profile.profile_id;
+        let model_source = if model.is_some() {
+            Source::Named
+        } else {
+            Source::Inherited
+        };
+        let effort_source = if effort.is_some() {
+            Source::Named
+        } else {
+            Source::Inherited
+        };
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: BTreeMap::from([(family.to_string(), profile.clone())]),
+            ..Default::default()
+        };
+        // OpenCode can replace its bundled list after the native catalog refresh.
+        let allow_stale = family != "opencode";
+        let peek = crate::runtime::provider_catalog_control::peek_held_catalog(
+            &self.owned.provider_catalog_projection,
+            owner_user_id,
+            &request,
+            allow_stale,
+        );
+        let pending = peek.needs_refresh.then(|| PendingSessionCatalogLoad {
+            owner_user_id: owner_user_id.to_string(),
+            provider: provider.to_string(),
+            family,
+            profile_id: profile.clone(),
+        });
+        let Some(catalog) = peek.catalog else {
+            // Catalog discovery will run in the background; clear placeholder `"default"` so
+            // neither the agent nor saved launch defaults record a sentinel model id.
+            let normalized_model = model
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && value != "default");
+            let normalized_effort = effort
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            return Ok((
+                SessionAgentSelection {
+                    model: normalized_model,
+                    effort: normalized_effort,
+                    service_tier: normalized_tier,
+                },
+                pending,
+            ));
+        };
+        let choice = choose_with_service_tier(
+            &catalog,
+            provider,
+            Requested {
+                value: model.as_deref(),
+                source: model_source,
+            },
+            Requested {
+                value: effort.as_deref(),
+                source: effort_source,
+            },
+            Requested {
+                value: normalized_tier.as_deref(),
+                source: service_tier_source,
+            },
+        )
+        .map_err(|refusal| model_refused(provider, &profile, refusal))?;
+        Ok((
+            SessionAgentSelection {
+                model: Some(choice.model),
+                effort: choice.effort,
+                service_tier: choice.service_tier,
+            },
+            pending,
+        ))
     }
 
     /// The selections of a profile update with the model, variant, and service tier validated. A
@@ -487,6 +655,30 @@ impl KernelRuntimeState {
         Ok(selections)
     }
 
+    fn held_account_catalog(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        family: &str,
+        profile_id: &str,
+    ) -> crate::runtime::provider_catalog_control::HeldCatalog {
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
+            ..Default::default()
+        };
+        // OpenCode can replace its bundled list after the native catalog refresh.
+        let allow_stale = family != "opencode";
+        crate::runtime::provider_catalog_control::held_catalog(
+            &self.owned.provider_catalog_projection,
+            &self.owned.config_projection,
+            &self.owned.provider_account_profiles,
+            owner_user_id,
+            request,
+            allow_stale,
+        )
+    }
+
     async fn read_account_catalog(
         &self,
         owner_user_id: &str,
@@ -495,23 +687,9 @@ impl KernelRuntimeState {
         profile_id: &str,
         wait: CatalogWait,
     ) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
-        let request = crate::local::GetProviderCatalogRequest {
-            provider: Some(provider.to_string()),
-            account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
-            ..Default::default()
-        };
-        // OpenCode can replace its bundled list after the native catalog refresh.
-        let allow_stale = family != "opencode";
         if wait == CatalogWait::HeldOnly {
-            use crate::runtime::provider_catalog_control::{held_catalog, HeldCatalog};
-            return match held_catalog(
-                &self.owned.provider_catalog_projection,
-                &self.owned.config_projection,
-                &self.owned.provider_account_profiles,
-                owner_user_id,
-                request,
-                allow_stale,
-            ) {
+            use crate::runtime::provider_catalog_control::HeldCatalog;
+            return match self.held_account_catalog(owner_user_id, provider, family, profile_id) {
                 HeldCatalog::Held(catalog) => Ok(catalog),
                 HeldCatalog::Loading => Err(DaemonError::LocalTransport {
                     operation: "resolve agent model",
@@ -527,6 +705,13 @@ impl KernelRuntimeState {
                 }),
             };
         }
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
+            ..Default::default()
+        };
+        // OpenCode can replace its bundled list after the native catalog refresh.
+        let allow_stale = family != "opencode";
         crate::runtime::provider_catalog_control::load_catalog(
             &self.owned.provider_catalog_projection,
             &self.owned.config_projection,

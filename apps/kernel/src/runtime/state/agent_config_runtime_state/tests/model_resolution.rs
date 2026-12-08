@@ -411,3 +411,618 @@ async fn start_up_keeps_a_variantless_model_and_the_workflow_copies_made_from_it
         "the workflow copy was retired by a restart"
     );
 }
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+async fn dispatch_local_command(
+    router: &crate::runtime::router::CommandRouter,
+    request: crate::local::LocalDaemonRequest,
+) -> Result<crate::local::LocalDaemonResponse, crate::error::DaemonError> {
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        format!("model-resolution-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    command.caller = router
+        .local_terminal_caller(
+            crate::runtime::command::KernelCommandSource::LocalIpc,
+            "model-resolution",
+        )
+        .await;
+    router.dispatch(command, request).await
+}
+
+fn account_catalog_key(owner: &str, provider: &str, profile_id: &str) -> String {
+    let family = crate::provider::canonical_provider_family(provider).expect("provider family");
+    crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        owner,
+        &crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
+            ..Default::default()
+        },
+    )
+}
+
+async fn wait_for_background_refresh_to_end(
+    projection: &crate::runtime::projection::ProviderCatalogProjectionStore,
+    key: &str,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(generation) =
+            projection.begin_refresh(key, crate::runtime::projection::FailureKept::No)
+        {
+            projection.finish_refresh(key, generation, None);
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background catalog discovery did not finish in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Row 715: Creating a Room never waits for cold provider CLI or network catalog discovery;
+/// it creates the Room immediately and loads the account's model catalog in the background.
+#[tokio::test]
+async fn creating_a_room_never_waits_for_model_discovery_and_loads_catalog_in_background() {
+    crate::test_support::isolated_env_test!();
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let worktree = crate::test_support::TestWorktree::new("row-715-create-session-bg");
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "claude", "Cold")
+        .unwrap();
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let key = account_catalog_key(owner, "claude-p", &profile.profile_id);
+
+    // Block catalog discovery for this account until CreateSession has returned.
+    let discovering = projection.lock_load(&key).await;
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        dispatch_local_command(
+            &router,
+            crate::local::LocalDaemonRequest::CreateSession(
+                worktree.session_request().with_agent_defaults(
+                    crate::session::SessionAgentDefaults {
+                        account_profile: Some(profile.profile_id.clone()),
+                        ..crate::session::SessionAgentDefaults::new("claude-p")
+                            .with_model("default")
+                    },
+                ),
+            ),
+        ),
+    )
+    .await
+    .expect("CreateSession must return immediately without waiting on catalog discovery")
+    .expect("CreateSession must succeed while catalog is cold");
+    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.provider(), "claude-p");
+    assert_eq!(
+        agent.model(),
+        None,
+        "placeholder \"default\" must not be stored as a literal model id"
+    );
+
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(config.providers.default.as_deref(), Some("claude-p"));
+    assert_eq!(config.providers.model, None);
+
+    // Release the load lock and confirm the background load kicked off by CreateSession finishes.
+    drop(discovering);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("background catalog load triggered by CreateSession must populate the projection");
+    wait_for_background_refresh_to_end(&projection, &key).await;
+    assert!(
+        projection
+            .get_scoped(&key, std::time::Duration::from_secs(60))
+            .is_some(),
+        "background catalog load must land fresh, not overtaken by providers.* default persistence"
+    );
+
+    // Once the catalog is held, explicit invalid models are refused and omitted models resolve.
+    let refused = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("claude-p").with_model("haiku-5-5")
+                }),
+        ),
+    )
+    .await
+    .expect_err("explicit unknown model must be refused once the catalog is held");
+    assert!(
+        refused.to_string().contains("unknown model \"haiku-5-5\""),
+        "{refused}"
+    );
+
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: second_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("claude-p")
+                }),
+        ),
+    )
+    .await
+    .expect("second Room must resolve default model from the now-held catalog")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(second_agent.model(), Some("claude-sonnet-5-5"));
+}
+
+/// Row 715: Creating a Room still succeeds immediately when background catalog discovery fails
+/// (for example when the provider CLI is missing or unreachable).
+#[tokio::test]
+async fn creating_a_room_succeeds_immediately_when_catalog_discovery_fails() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-715-create-session-failed-catalog");
+    let _codex_bin = EnvVarGuard::set("CHARIOX_CODEX_BIN", worktree.path().join("no-such-codex"));
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "codex", "Broken")
+        .unwrap();
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let key = account_catalog_key(owner, "codex", &profile.profile_id);
+
+    let response = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("codex")
+                }),
+        ),
+    )
+    .await
+    .expect("CreateSession must succeed even when catalog discovery will fail");
+    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.provider(), "codex");
+    assert_eq!(agent.model(), None);
+
+    wait_for_background_refresh_to_end(&projection, &key).await;
+    assert!(
+        projection.load_failure(&key).is_some(),
+        "background discovery failure must be recorded asynchronously"
+    );
+
+    // Even after a recorded failure, creating a Room with an explicit model still succeeds
+    // without blocking on the failing CLI.
+    let response = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("codex").with_model("gpt-6-luna")
+                }),
+        ),
+    )
+    .await
+    .expect("CreateSession with explicit model must not fail when catalog is unavailable");
+    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.model(), Some("gpt-6-luna"));
+
+    wait_for_background_refresh_to_end(&projection, &key).await;
+}
+
+/// Row 715: Creating a Room with an OpenCode Go model does not block on the provider CLI.
+#[tokio::test]
+async fn creating_a_room_with_opencode_go_model_does_not_block_on_provider_cli() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-715-create-session-opencode-go");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "opencode", "Go")
+        .unwrap();
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let key = account_catalog_key(owner, "opencode", &profile.profile_id);
+
+    let response = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode-go/kimi")
+                }),
+        ),
+    )
+    .await
+    .expect("CreateSession with OpenCode Go model must not block or fail on CLI");
+    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.provider(), "opencode");
+    assert_eq!(agent.model(), Some("opencode-go/kimi"));
+
+    wait_for_background_refresh_to_end(&projection, &key).await;
+}
+
+/// Row 715 (r2 P1): Switching providers with `model: "default"` on a cold catalog clears stale
+/// cross-provider `providers.model` / `providers.effort` in `config.toml`, and config-seeded
+/// defaults (`agent_defaults: None`) use `Source::Inherited` so any stale persisted model falls
+/// back to the account default instead of failing Room creation.
+#[tokio::test]
+async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_provider_defaults() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-715-switch-provider-cold");
+    let _codex_bin = EnvVarGuard::set("CHARIOX_CODEX_BIN", worktree.path().join("no-such-codex"));
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = app.lock().await.provider_account_profile_registry();
+    let claude_profile = registry.create_managed(owner, "claude", "Claude").unwrap();
+    let codex_profile = registry.create_managed(owner, "codex", "Codex").unwrap();
+    registry
+        .set_default(owner, "claude", &claude_profile.profile_id)
+        .unwrap();
+    registry
+        .set_default(owner, "codex", &codex_profile.profile_id)
+        .unwrap();
+    seed_account_catalog(&app, owner, "claude-p", &claude_profile.profile_id).await;
+
+    // Step 1: Create a Room on warm Claude with explicit model and effort so config.toml persists both.
+    let _ = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(claude_profile.profile_id.clone()),
+                    effort: Some("high".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("claude-p")
+                        .with_model("claude-sonnet-5-5")
+                }),
+        ),
+    )
+    .await
+    .expect("warm Claude Room must succeed");
+
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(config.providers.default.as_deref(), Some("claude-p"));
+    assert_eq!(config.providers.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(config.providers.effort.as_deref(), Some("high"));
+
+    // Step 2: Switch to cold Codex with `model: Some("default")` and `effort: None`.
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let codex_key = account_catalog_key(owner, "codex", &codex_profile.profile_id);
+    let discovering = projection.lock_load(&codex_key).await;
+
+    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(codex_profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("codex").with_model("default")
+                }),
+        ),
+    )
+    .await
+    .expect("switching to cold Codex with model=\"default\" must succeed") else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.provider(), "codex");
+    assert_eq!(agent.model(), None);
+
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(config.providers.default.as_deref(), Some("codex"));
+    assert_eq!(
+        config.providers.model, None,
+        "switching providers with cold model=\"default\" must unset stale cross-provider providers.model"
+    );
+    assert_eq!(
+        config.providers.effort, None,
+        "switching providers without explicit effort must unset stale cross-provider providers.effort"
+    );
+
+    // Step 3: Subsequent CreateSession with `agent_defaults: None` while Codex is still cold
+    // must not inherit Claude's stale model.
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: cold_default_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("default Room on cold Codex must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(cold_default_agent.provider(), "codex");
+    assert_eq!(cold_default_agent.model(), None);
+
+    // Step 4: Under Landing 18's plain-shell-session independence, a plain `CreateSession`
+    // (`agent_defaults: None`) never consults provider catalogs or triggers background discovery
+    // even when `providers.default` is configured (leaving model unset until first prompt/workflow
+    // invoke), while an explicit provider selection on warm Codex resolves Codex's default model.
+    drop(discovering);
+    wait_for_background_refresh_to_end(&projection, &codex_key).await;
+    seed_account_catalog(&app, owner, "codex", &codex_profile.profile_id).await;
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: plain_default_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("plain CreateSession must remain provider-catalog independent")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(plain_default_agent.provider(), "codex");
+    assert_eq!(
+        plain_default_agent.model(),
+        None,
+        "plain CreateSession must not eagerly read the held catalog"
+    );
+
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: explicit_warm_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(codex_profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("codex")
+                }),
+        ),
+    )
+    .await
+    .expect("explicit Codex CreateSession on warm catalog must resolve account default")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(explicit_warm_agent.provider(), "codex");
+    assert_eq!(explicit_warm_agent.model(), Some("gpt-6.1-sol"));
+
+    // Step 5: Passing `model: Some("default")` on the same provider with a truly cold account
+    // catalog clears any previously persisted `providers.model`.
+    let _ = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::SetUserConfigValue(
+            crate::local::SetUserConfigValueRequest {
+                path: "providers.model".to_string(),
+                value: "gpt-6-luna".to_string(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let codex_cold_profile = registry
+        .create_managed(owner, "codex", "Codex Cold")
+        .unwrap();
+    let codex_cold_key = account_catalog_key(owner, "codex", &codex_cold_profile.profile_id);
+    let discovering_again = projection.lock_load(&codex_cold_key).await;
+    let _ = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(codex_cold_profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("codex").with_model("default")
+                }),
+        ),
+    )
+    .await
+    .expect("same-provider cold model=\"default\" must succeed");
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(
+        config.providers.model, None,
+        "explicit model=\"default\" resolving to None on cold catalog must unset providers.model"
+    );
+    drop(discovering_again);
+    wait_for_background_refresh_to_end(&projection, &codex_cold_key).await;
+}
+
+#[tokio::test]
+async fn plain_create_session_never_reads_empty_catalog_or_starts_background_discovery() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-715-plain-session-independent");
+    let marker_path = worktree.path().join("codex-probe-ran");
+    let fake_codex = worktree.path().join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        format!("#!/bin/sh\necho ran > {}\nexit 1\n", marker_path.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _codex_bin = EnvVarGuard::set("CHARIOX_CODEX_BIN", &fake_codex);
+
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = app.lock().await.provider_account_profile_registry();
+    let codex_profile = registry.create_managed(owner, "codex", "Codex").unwrap();
+    registry
+        .set_default(owner, "codex", &codex_profile.profile_id)
+        .unwrap();
+    let _ = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::SetUserConfigValue(
+            crate::local::SetUserConfigValueRequest {
+                path: "providers.default".to_string(),
+                value: "codex".to_string(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. Cold catalog + plain CreateSession (`agent_defaults: None`) must succeed without
+    // spawning background provider discovery.
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: cold_plain_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("plain CreateSession on cold catalog must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(cold_plain_agent.provider(), "codex");
+    assert_eq!(cold_plain_agent.model(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !marker_path.exists(),
+        "plain CreateSession must not trigger background provider CLI discovery"
+    );
+
+    // 2. Empty/unoffered held catalog + plain CreateSession must still succeed without
+    // returning NoModelOffered.
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let codex_key = account_catalog_key(owner, "codex", &codex_profile.profile_id);
+    projection.update_scoped(
+        &codex_key,
+        OpenCodeProviderCatalog {
+            all: Vec::new(),
+            default: BTreeMap::new(),
+            connected: Vec::new(),
+        },
+    );
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: empty_catalog_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("plain CreateSession with empty held catalog must not fail with NoModelOffered")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(empty_catalog_agent.provider(), "codex");
+    assert_eq!(empty_catalog_agent.model(), None);
+}

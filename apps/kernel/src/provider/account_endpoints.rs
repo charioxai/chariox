@@ -313,6 +313,9 @@ fn ensure(
             Err(error) => break format!("helper startup poll failed: {error}"),
             Ok(None) => {}
         }
+        if crate::shutdown::in_progress() {
+            break "kernel shutdown started".to_string();
+        }
         if Instant::now() >= deadline {
             break format!("helper startup deadline exceeded; {}", diagnostic.summary());
         }

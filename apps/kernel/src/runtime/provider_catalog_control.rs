@@ -123,6 +123,40 @@ pub(super) enum HeldCatalog {
     Failed(String),
 }
 
+/// Result of checking the in-memory catalog without starting background discovery.
+pub(super) struct HeldCatalogPeek {
+    /// Fresh catalog, or stale catalog when `allow_stale` is true.
+    pub catalog: Option<crate::provider::OpenCodeProviderCatalog>,
+    /// True when the scope is cold or stale and should be refreshed in the background.
+    pub needs_refresh: bool,
+}
+
+/// Checks whether a fresh (or allowed stale) catalog is already held in memory without starting
+/// background discovery yet.
+pub(super) fn peek_held_catalog(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    owner_user_id: &str,
+    request: &crate::local::GetProviderCatalogRequest,
+    allow_stale: bool,
+) -> HeldCatalogPeek {
+    let cache_key = provider_catalog_cache_key(owner_user_id, request);
+    if let Some(catalog) =
+        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+    {
+        return HeldCatalogPeek {
+            catalog: Some(catalog),
+            needs_refresh: false,
+        };
+    }
+    let stale = provider_catalog_projection
+        .cached_scoped(&cache_key)
+        .filter(|_| allow_stale);
+    HeldCatalogPeek {
+        catalog: stale,
+        needs_refresh: true,
+    }
+}
+
 /// The catalog for a caller that must not wait for model discovery: the one held for `request`,
 /// or a stale one where `allow_stale`. Otherwise discovery starts in the background and the
 /// answer says whether the last one failed.
@@ -316,11 +350,16 @@ fn refresh_provider_catalog_in_background(
     else {
         return;
     };
+    if crate::shutdown::in_progress() {
+        provider_catalog_projection.finish_refresh(&cache_key, generation, None);
+        return;
+    }
     tokio::spawn(async move {
         let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
-        if provider_catalog_projection
-            .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
-            .is_some()
+        if crate::shutdown::in_progress()
+            || provider_catalog_projection
+                .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+                .is_some()
         {
             provider_catalog_projection.finish_refresh(&cache_key, generation, None);
             return;
@@ -328,6 +367,14 @@ fn refresh_provider_catalog_in_background(
         let load_started = Instant::now();
         let result =
             crate::shutdown::spawn_blocking("provider catalog background refresh", move || {
+                // Background discovery must end when the kernel stops rather than stalling shutdown.
+                let _stops = crate::shutdown::stop_cancels_this_thread();
+                if crate::shutdown::cancelled() {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "provider catalog background refresh",
+                        message: "cancelled because kernel shutdown started".to_string(),
+                    });
+                }
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;

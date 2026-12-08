@@ -313,6 +313,9 @@ fn run_claude_capture(
         operation: label,
         message,
     };
+    if crate::shutdown::cancelled() {
+        return Err(print_error(format!("{label} cancelled by kernel shutdown")));
+    }
     validate_claude_probe_environment(environment, linux_profile_home_is_supported())?;
     let root = create_claude_runtime_files_root()?;
     let stdout_path = root.path().join("print-result.json");
@@ -398,6 +401,10 @@ fn run_claude_capture(
     }
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
+        if crate::shutdown::cancelled() {
+            stop_claude_probe(&mut child);
+            return Err(print_error(format!("{label} cancelled by kernel shutdown")));
+        }
         let overflow = [&stdout_metadata, &stderr_metadata]
             .into_iter()
             .any(|file| {
@@ -1016,6 +1023,65 @@ fn mp11_claude_probe_rejects_stdout_and_stderr_bursts_before_allocating_them() {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn probe_claude_models_cancels_promptly_when_kernel_shutdown_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let root = crate::test_support::TestTempDir::new("row-715-claude-probe-cancel");
+    let executable = root.path().join("slow-claude.sh");
+    let started_marker = root.path().join("started");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 15\n",
+            started_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        root.path().join("profile").display().to_string(),
+    )]);
+
+    let signal = Arc::new(AtomicBool::new(false));
+    let signal_trigger = Arc::clone(&signal);
+    let marker_for_trigger = started_marker.clone();
+    let trigger = std::thread::spawn(move || {
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker_for_trigger.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        signal_trigger.store(true, Ordering::Release);
+    });
+
+    let handle = std::thread::spawn(move || {
+        let _stops = crate::shutdown::stop_cancels_this_thread();
+        let _signal = crate::shutdown::stop_signal_for_this_thread(signal);
+        let start = std::time::Instant::now();
+        let error = probe_claude_models(&executable, &environment)
+            .expect_err("cancelled Claude model probe must fail promptly");
+        (error.to_string(), start.elapsed())
+    });
+    let (message, elapsed) = handle.join().expect("probe thread should not panic");
+    let _ = trigger.join();
+    assert!(
+        started_marker.exists(),
+        "test must spawn slow-claude.sh before triggering mid-wait shutdown cancellation"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "probe stalled {elapsed:?} despite shutdown cancellation: {message}"
+    );
+    assert!(
+        message.contains("cancelled"),
+        "expected cancellation error, got: {message}"
+    );
 }
 
 fn private_probe_file(path: &Path) -> std::io::Result<fs::File> {

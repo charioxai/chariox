@@ -56,31 +56,40 @@ pub(crate) fn dispatch_interactive_command<'a>(
             // A plain session with no agent selection must never depend on provider sign-in or catalogs.
             let has_explicit_agent_selection =
                 has_explicit_agent_selection(explicit_defaults.as_ref());
-            if has_explicit_agent_selection
+            let pending_catalog = if has_explicit_agent_selection
                 && inner.kernel_ref.is_none()
                 && inner.slice_ref.is_none()
             {
-                inner.agent_defaults = runtime_state
-                    .resolve_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)
-                    .await?;
-            } else if !has_explicit_agent_selection {
-                if let Some(defaults) = inner.agent_defaults.as_mut() {
-                    if !is_explicit_selection_value(defaults.model.as_deref()) {
-                        defaults.model = None;
-                    }
-                    if !is_explicit_selection_value(defaults.effort.as_deref()) {
-                        defaults.effort = None;
-                    }
-                    if !is_explicit_selection_value(defaults.service_tier.as_deref()) {
-                        defaults.service_tier = None;
-                    }
-                    if !is_explicit_selection_value(defaults.account_profile.as_deref()) {
-                        defaults.account_profile = None;
+                let (resolved, pending) = runtime_state
+                    .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)?;
+                inner.agent_defaults = resolved;
+                pending
+            } else {
+                if !has_explicit_agent_selection {
+                    if let Some(defaults) = inner.agent_defaults.as_mut() {
+                        if !is_explicit_selection_value(defaults.model.as_deref()) {
+                            defaults.model = None;
+                        }
+                        if !is_explicit_selection_value(defaults.effort.as_deref()) {
+                            defaults.effort = None;
+                        }
+                        if !is_explicit_selection_value(defaults.service_tier.as_deref()) {
+                            defaults.service_tier = None;
+                        }
+                        if !is_explicit_selection_value(defaults.account_profile.as_deref()) {
+                            defaults.account_profile = None;
+                        }
                     }
                 }
-            }
+                None
+            };
             if has_explicit_agent_selection {
                 if let Some(mut defaults) = explicit_defaults {
+                    let requested_default_model = defaults
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|value| value == "default");
                     // The saved default is the catalog id the name resolved to, not the name typed.
                     if defaults.model.is_some() {
                         defaults.model = inner
@@ -89,9 +98,12 @@ pub(crate) fn dispatch_interactive_command<'a>(
                             .and_then(|resolved| resolved.model.clone());
                     }
                     runtime_state
-                        .persist_provider_launch_defaults(&defaults)
+                        .persist_provider_launch_defaults(&defaults, requested_default_model)
                         .await?;
                 }
+            }
+            if let Some(pending) = pending_catalog {
+                runtime_state.start_pending_session_catalog_load(pending);
             }
             session_runtime
                 .dispatch_session_command(command, LocalDaemonRequest::CreateSession(inner))

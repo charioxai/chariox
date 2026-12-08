@@ -80,6 +80,9 @@ pub(crate) fn claude_provider_catalog_with_environment(
     environment: &BTreeMap<String, String>,
 ) -> OpenCodeProviderCatalog {
     let fallback = claude_provider_catalog();
+    if crate::shutdown::cancelled() {
+        return fallback;
+    }
     let Ok(executable) = resolve_claude_executable() else {
         return fallback;
     };
@@ -89,11 +92,13 @@ pub(crate) fn claude_provider_catalog_with_environment(
     {
         Some(catalog) => catalog,
         None => {
-            crate::logging::warn_with_fields(
-                "daemon.provider.claude",
-                "Native model metadata unavailable; using the offline native model list",
-                serde_json::json!({}),
-            );
+            if !crate::shutdown::cancelled() {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.claude",
+                    "Native model metadata unavailable; using the offline native model list",
+                    serde_json::json!({}),
+                );
+            }
             fallback
         }
     }
