@@ -335,6 +335,52 @@ mod tests {
         assert!(visible_targets(&never_answered).await.is_err());
     }
 
+    // Row 436: only a fresh Cloud directory read carries `fresh_membership`; a cached fallback
+    // while Cloud is silent keeps routing with `linked`, with `fresh_membership == None`.
+    #[tokio::test]
+    async fn visible_directory_marks_only_fresh_answers_as_fresh_membership() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"},{"daemonId":"k-revoked","status":"REVOKED"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url,
+            account_id: "account-fresh-membership".into(),
+            kernel_credential: Some("synthetic-enrollment".into()),
+            ..Default::default()
+        };
+        let first = visible_directory(&profile).await.unwrap().unwrap();
+        let expected_linked: std::collections::BTreeSet<String> =
+            ["k-online".to_string(), "k-offline".to_string()].into();
+        assert_eq!(first.linked, expected_linked);
+        assert_eq!(
+            first.fresh_membership.map(|m| m.linked),
+            Some(expected_linked.clone())
+        );
+        serve.join().unwrap();
+
+        let fallback = visible_directory(&profile)
+            .await
+            .expect("the cached answer routes while Cloud is silent")
+            .unwrap();
+        assert_eq!(fallback.linked, expected_linked);
+        assert!(
+            fallback.fresh_membership.is_none(),
+            "a cached fallback must not claim fresh membership"
+        );
+    }
+
     #[test]
     fn malformed_directory_fails_closed() {
         assert!(cloud_directory_discovery_targets(&serde_json::json!({})).is_err());
