@@ -108,24 +108,49 @@ async fn an_owners_agent_takes_or_declines_an_app_host_offer_itself() {
 #[tokio::test]
 async fn an_owners_agent_raises_no_access_grant_or_sudo_extension_card() {
     let f = fixture();
+    let live_window = super::tests::running(&f);
+    let before_entry_id = live_window.entry_id.clone();
+    let before_revision = live_window.revision;
+    let before_expires_at_ms = live_window.expires_at_ms;
+    let before_duration_minutes = live_window.duration_minutes;
+
     for request in [
         serde_json::json!({"RequestKernelAccess": {"reason": "check the kernel"}}),
-        serde_json::json!({"ExtendKernelSudo": {"session_id": f.request.session_id,
-            "attachment_id": f.request.attachment_id, "entry_id": "sudo:none", "revision": 1}}),
+        serde_json::json!({"ExtendKernelSudo": {
+            "session_id": f.request.session_id,
+            "attachment_id": f.request.attachment_id,
+            "entry_id": before_entry_id,
+            "revision": before_revision,
+        }}),
     ] {
-        let result = f
+        let error = f
             .router
             .dispatch_authenticated_runtime_tool_call(
                 "sudo-fixture-bearer",
                 REQUEST,
                 serde_json::json!({ "request": request }),
             )
-            .await;
-        assert!(
-            !result.as_ref().is_ok_and(|result| result.ok),
-            "{request}: {result:?}"
+            .await
+            .expect_err("the owner's agent must be refused human-only access/sudo requests");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::of(&error),
+            crate::runtime::kernel_access::Refusal::HumanOnly,
+            "{request}: expected HumanOnly authorization refusal, got {error:?}"
         );
     }
+
+    let after_window = f
+        .state
+        .owned
+        .sudo_turns
+        .lock()
+        .unwrap()
+        .get(&before_entry_id)
+        .cloned()
+        .expect("live sudo window should remain active");
+    assert_eq!(after_window.revision, before_revision);
+    assert_eq!(after_window.expires_at_ms, before_expires_at_ms);
+    assert_eq!(after_window.duration_minutes, before_duration_minutes);
     assert!(open_cards(&f).await.is_empty());
     assert!(f.state.passkey_prompts_for("local").is_empty());
     let listed = f

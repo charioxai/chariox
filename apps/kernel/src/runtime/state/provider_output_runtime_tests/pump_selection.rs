@@ -172,15 +172,11 @@ async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it()
         .start_provider_launch(launch(failed_agent.id()))
         .expect("failed agent launches");
     assert_eq!(failed.previous_active_run_id.as_deref(), Some(parked.id()));
-    let (reached_tx, reached) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    *super::super::provider_launch_failure_runtime::HAND_BACK_PAUSE
-        .lock()
-        .unwrap() = Some((
-        (session_id.clone(), failed.run.id().to_owned()),
-        reached_tx,
-        release_rx,
-    ));
+    let (mut hand_back_pause, reached) =
+        super::super::provider_launch_failure_runtime::pause_hand_back_for_test(
+            session_id.clone(),
+            failed.run.id().to_owned(),
+        );
     let cleanup = {
         let runtime = runtime.clone();
         tokio::spawn(async move {
@@ -195,8 +191,9 @@ async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it()
                 .await
         })
     };
-    reached
+    tokio::time::timeout(Duration::from_secs(5), reached)
         .await
+        .expect("timed out waiting for cleanup to reach hand-back of the Room")
         .expect("the cleanup reaches its hand-back of the Room");
     // Another agent's launch takes the Room over meanwhile.
     let ProviderLaunchStartOutcome::Started(newer, _) = runtime
@@ -223,8 +220,11 @@ async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it()
         panic!("the newer agent needs a new process");
     };
     assert_eq!(active_run().as_deref(), Some(newer.run.id()));
-    release.send(()).unwrap();
-    cleanup.await.unwrap();
+    hand_back_pause.release();
+    tokio::time::timeout(Duration::from_secs(5), cleanup)
+        .await
+        .expect("timed out waiting for failed launch cleanup")
+        .unwrap();
 
     assert_eq!(
         state_of(newer.run.id()),
@@ -325,15 +325,11 @@ async fn a_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_
         .start_provider_launch(launch(failed_agent.id()))
         .expect("failed agent launches");
     assert_eq!(failed.previous_active_run_id.as_deref(), Some(parked.id()));
-    let (reached_tx, reached) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    *super::super::provider_launch_failure_runtime::HAND_BACK_PAUSE
-        .lock()
-        .unwrap() = Some((
-        (session_id.clone(), failed.run.id().to_owned()),
-        reached_tx,
-        release_rx,
-    ));
+    let (mut hand_back_pause, reached) =
+        super::super::provider_launch_failure_runtime::pause_hand_back_for_test(
+            session_id.clone(),
+            failed.run.id().to_owned(),
+        );
     let cleanup = {
         let runtime = runtime.clone();
         tokio::spawn(async move {
@@ -348,15 +344,19 @@ async fn a_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_
                 .await
         })
     };
-    reached
+    tokio::time::timeout(Duration::from_secs(5), reached)
         .await
+        .expect("timed out waiting for cleanup to reach hand-back of the Room")
         .expect("the cleanup reaches its hand-back of the Room");
     runtime
         .destroy_agent(parked_agent.id(), crate::session::DEFAULT_LOCAL_USER_ID)
         .await
         .expect("the parked agent is removed");
-    release.send(()).unwrap();
-    cleanup.await.unwrap();
+    hand_back_pause.release();
+    tokio::time::timeout(Duration::from_secs(5), cleanup)
+        .await
+        .expect("timed out waiting for failed launch cleanup")
+        .unwrap();
 
     assert_eq!(
         runtime
@@ -427,15 +427,19 @@ async fn a_leased_run_ended_during_a_failed_launchs_cleanup(
             crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("failed"),
         )
         .expect("failed agent should spawn");
+    let leased_worker_agent_id = format!("leased-{name}");
+    let worker_run_id = format!("worker-run-{name}");
+    let leased_run_id =
+        crate::provider::projected_leased_provider_run_id(&leased_worker_agent_id, &worker_run_id);
     app.agents
         .bind_remote_execution(
             leased_agent.id(),
             crate::agent::RemoteAgentBinding {
                 worker_kernel_id: "worker-kernel-1".to_string(),
                 worker_machine_id: "worker-machine-1".to_string(),
-                execution_lease_id: "lease-1".to_string(),
-                leased_agent_id: "leased-agent-1".to_string(),
-                active_worker_provider_run_id: Some("worker-run-1".to_string()),
+                execution_lease_id: format!("lease-{name}"),
+                leased_agent_id: leased_worker_agent_id.clone(),
+                active_worker_provider_run_id: Some(worker_run_id.clone()),
                 relay_url: None,
                 relay_token: None,
                 relay_peer_protocol_version: Some(
@@ -446,21 +450,20 @@ async fn a_leased_run_ended_during_a_failed_launchs_cleanup(
         )
         .expect("leased agent should bind");
     let leased_agent = app.agents.get_agent(leased_agent.id()).unwrap();
-    let leased_run_id = "leased:leased-agent-1:worker-run-1";
     let mut worker_run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
-        "worker-run-1",
+        &worker_run_id,
         "worker-session-1".to_string(),
-        Some("leased-agent-1".to_string()),
+        Some(leased_worker_agent_id),
         "dev-stub".to_string(),
     );
     worker_run.mark_running();
     app.update_provider_run_projection(worker_run.projected_for_home_agent_with_id(
-        leased_run_id,
+        &leased_run_id,
         session.id(),
         leased_agent.id(),
     ));
     app.sessions
-        .set_active_provider_run(session.id(), Some(leased_run_id.to_string()))
+        .set_active_provider_run(session.id(), Some(leased_run_id.clone()))
         .expect("the leased run holds the Room");
     let session_id = session.id().to_string();
     let app = Arc::new(Mutex::new(app));
@@ -489,17 +492,13 @@ async fn a_leased_run_ended_during_a_failed_launchs_cleanup(
         .expect("failed agent launches");
     assert_eq!(
         failed.previous_active_run_id.as_deref(),
-        Some(leased_run_id)
+        Some(leased_run_id.as_str())
     );
-    let (reached_tx, reached) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    *super::super::provider_launch_failure_runtime::HAND_BACK_PAUSE
-        .lock()
-        .unwrap() = Some((
-        (session_id.clone(), failed.run.id().to_owned()),
-        reached_tx,
-        release_rx,
-    ));
+    let (mut hand_back_pause, reached) =
+        super::super::provider_launch_failure_runtime::pause_hand_back_for_test(
+            session_id.clone(),
+            failed.run.id().to_owned(),
+        );
     let cleanup = {
         let runtime = runtime.clone();
         tokio::spawn(async move {
@@ -514,43 +513,55 @@ async fn a_leased_run_ended_during_a_failed_launchs_cleanup(
                 .await
         })
     };
-    reached
+    tokio::time::timeout(Duration::from_secs(5), reached)
         .await
+        .expect("timed out waiting for cleanup to reach hand-back of the Room")
         .expect("the cleanup reaches its hand-back of the Room");
     // The end stops after marking the leased run ended, before publishing it.
-    let (removal_reached_tx, removal_reached) = std::sync::mpsc::channel();
-    let (removal_release, removal_release_rx) = std::sync::mpsc::channel();
-    *super::super::provider_focus_owned_state::PROJECTED_RUN_END_PAUSE
-        .lock()
-        .unwrap() = Some((
-        leased_run_id.to_owned(),
-        removal_reached_tx,
-        removal_release_rx,
-    ));
-    let removal = {
+    let (mut removal_pause, removal_reached) =
+        super::super::provider_focus_owned_state::pause_projected_run_end_for_test(
+            leased_run_id.clone(),
+        );
+    let mut removal = {
         let runtime = runtime.clone();
         let session_id = session_id.clone();
         tokio::task::spawn_blocking(move || end(&runtime, &session_id, &leased_agent))
     };
-    tokio::task::spawn_blocking(move || removal_reached.recv())
+    tokio::select! {
+        reached = tokio::time::timeout(Duration::from_secs(5), removal_reached) => {
+            reached
+                .expect("timed out waiting for leased run end to reach pause")
+                .expect("the end reaches the leased run");
+        }
+        finished = &mut removal => {
+            panic!(
+                "the leased run end exited before reaching the pause: {:?}",
+                finished.expect("removal task panicked")
+            );
+        }
+    }
+    hand_back_pause.release();
+    tokio::time::timeout(Duration::from_secs(5), cleanup)
         .await
-        .unwrap()
-        .expect("the end reaches the leased run");
-    release.send(()).unwrap();
-    cleanup.await.unwrap();
+        .expect("timed out waiting for failed launch cleanup")
+        .unwrap();
     assert_eq!(
         active_run().as_deref(),
-        Some(leased_run_id),
+        Some(leased_run_id.as_str()),
         "the cleanup handed the Room back to the leased run, still published as running"
     );
-    removal_release.send(()).unwrap();
-    removal.await.unwrap().expect("the leased run is ended");
+    removal_pause.release();
+    tokio::time::timeout(Duration::from_secs(5), removal)
+        .await
+        .expect("timed out waiting for leased run end to complete")
+        .unwrap()
+        .expect("the leased run is ended");
 
     assert_eq!(
         runtime
             .owned
             .provider_run_projection
-            .get(leased_run_id)
+            .get(&leased_run_id)
             .map(|run| run.state()),
         Some(crate::provider::ProviderRunState::Ended),
         "the leased run ended"
