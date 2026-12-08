@@ -984,6 +984,39 @@ async fn a_capture_can_write_the_named_entry_an_app_reads_and_never_replaces_it(
         taken.contains("a Vault entry named oauth-client-yahoo already exists"),
         "{taken}"
     );
+    // A named copy of the wrong source is undone by the agent itself, then redone.
+    let other_source = call(
+        &f,
+        CAPTURE,
+        json!({"request_id": "other-source", "argv": printing("other-source-value"),
+            "host": "oauth2.googleapis.com", "use_binding": binding.clone()}),
+    )
+    .await
+    .unwrap()["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let recopy = json!({"request_id": "to-yahoo-2", "name": "oauth-client-yahoo", "from": other_source,
+        "use_binding": {"target":{"kind":"site","origin":"https://api.login.yahoo.com"}}});
+    let wrong = call(&f, COPY_FOR_USE, recopy.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong.contains("the Vault entry named oauth-client-yahoo holds your copy of another entry"),
+        "{wrong}"
+    );
+    let removed = call(
+        &f,
+        "chariox.vault.remove_capture",
+        json!({"credential_id": "oauth-client-yahoo"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["removed"][0]["credential_id"], "oauth-client-yahoo");
+    let redone = call(&f, COPY_FOR_USE, recopy).await.unwrap();
+    assert_eq!(redone["credential_id"], "oauth-client-yahoo");
+    assert_eq!(redone["created"], true);
 
     for bad in ["cap-1234", "cpy-1234", "Upper", "", "two words"] {
         let refused = capture_named("bad-name", bad, SECRET).await;
