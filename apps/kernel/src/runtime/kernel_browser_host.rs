@@ -736,7 +736,9 @@ impl KernelBrowserHost {
                 return Err("MP-11: browser authority revoked".into());
             }
             if admission.is_some_and(|admission| admission.agent.is_some()) {
+                let actor_id = browser_actor(admission, &params).actor_id;
                 ledger.check_dialog_takeover(
+                    Some(&actor_id),
                     params["tab_id"]
                         .as_str()
                         .ok_or("MD-3: browser dialog tab required")?,
@@ -991,6 +993,42 @@ impl KernelBrowserHost {
             if let Ok(mut model) = model.lock() {
                 model.set_attention(tabs);
             }
+        }
+    }
+    /// Row 952: tabs held by an agent's open browser-region or hand-off card stay reserved for that agent.
+    pub(crate) fn set_card_holders(&self, user: &str, holders: BTreeMap<String, EnvironmentActor>) {
+        if let Ok(model) = self.actor_model(user) {
+            if let Ok(mut model) = model.lock() {
+                model.set_card_holders(holders);
+            }
+        }
+    }
+    /// Row 952: release active tab holds for any agent whose turn has ended so another agent can join the tab.
+    /// Copies candidate agent IDs under the actor lock, queries turn liveness after releasing the lock
+    /// (KERNEL_LOCK_DISCIPLINE), then reacquires only to drop idle holds.
+    pub(crate) fn release_idle_agents(&self, user: &str, is_active: impl Fn(&str) -> bool) {
+        let Ok(model) = self.actor_model(user) else {
+            return;
+        };
+        let candidates = {
+            let Ok(model) = model.lock() else {
+                return;
+            };
+            model.held_idle_candidate_agent_ids()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let idle: BTreeSet<String> = candidates
+            .into_iter()
+            .filter(|agent_id| !is_active(agent_id))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        let locked = model.lock();
+        if let Ok(mut guard) = locked {
+            guard.release_idle_agent_ids(&idle);
         }
     }
     fn actor_model(&self, user: &str) -> Result<Arc<Mutex<KernelBrowserActors>>, String> {
