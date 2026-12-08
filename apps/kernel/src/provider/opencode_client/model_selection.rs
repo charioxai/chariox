@@ -42,6 +42,16 @@ impl OpenCodeClient {
     }
 }
 
+fn matches_requested(qualified: &str, requested: &str) -> bool {
+    if requested.contains('/') {
+        qualified == requested
+    } else {
+        qualified
+            .split_once('/')
+            .is_some_and(|(_, model)| model == requested)
+    }
+}
+
 fn resolve_model(catalog: &OpenCodeProviderCatalog, requested: &str) -> Result<String, String> {
     let available = catalog
         .all
@@ -56,23 +66,47 @@ fn resolve_model(catalog: &OpenCodeProviderCatalog, requested: &str) -> Result<S
         .collect::<Vec<_>>();
     let matches = available
         .iter()
-        .filter(|qualified| {
-            if requested.contains('/') {
-                qualified.as_str() == requested
-            } else {
-                qualified
-                    .split_once('/')
-                    .is_some_and(|(_, model)| model == requested)
-            }
-        })
+        .filter(|qualified| matches_requested(qualified, requested))
         .collect::<Vec<_>>();
+    let listed = if available.is_empty() {
+        "none".to_string()
+    } else {
+        available
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let truncated = if available.len() > 12 {
+        " (list truncated)"
+    } else {
+        ""
+    };
     match matches.as_slice() {
         [selected] => Ok((*selected).clone()),
-        [] => Err(format!(
-            "OpenCode model `{requested}` needs an OpenCode account that is not connected. Add the model's provider in Provider Accounts, or select one of the models that run without an account. Available models: {}{}",
-            if available.is_empty() { "none".to_string() } else { available.iter().take(12).cloned().collect::<Vec<_>>().join(", ") },
-            if available.len() > 12 { " (list truncated)" } else { "" },
-        )),
+        [] => {
+            let in_disconnected_provider = catalog
+                .all
+                .iter()
+                .filter(|provider| !catalog.connected.contains(&provider.id))
+                .flat_map(|provider| {
+                    provider
+                        .models
+                        .keys()
+                        .map(move |model| format!("{}/{model}", provider.id))
+                })
+                .any(|qualified| matches_requested(&qualified, requested));
+            if in_disconnected_provider {
+                Err(format!(
+                    "OpenCode model `{requested}` needs an OpenCode account that is not connected. Add the model's provider in Provider Accounts, or select one of the models that run without an account. Available models: {listed}{truncated}",
+                ))
+            } else {
+                Err(format!(
+                    "OpenCode model `{requested}` was not found in this account's connected catalog. To use a custom or workspace-defined model, define it in `opencode.json` (in the workspace root or OpenCode config directory) and restart the agent, or select an available catalog model: {listed}{truncated}",
+                ))
+            }
+        }
         _ => Err(format!(
             "OpenCode model `{requested}` is ambiguous. Select a provider-qualified catalog model: {}",
             matches.iter().map(|value| value.as_str()).collect::<Vec<_>>().join(", "),
@@ -278,7 +312,24 @@ mod catalog_tests {
     #[test]
     fn models_of_disconnected_accounts_are_not_available() {
         let catalog = catalog(&["first"]);
-        assert!(resolve_model(&catalog, "second/same").is_err());
+        let error = resolve_model(&catalog, "second/same").unwrap_err();
+        assert!(error.contains("not connected"), "{error}");
+        assert!(error.contains("Provider Accounts"), "{error}");
         assert_eq!(resolve_model(&catalog, "same").unwrap(), "first/same");
+    }
+
+    #[test]
+    fn unrecognized_model_explains_how_to_register_a_workspace_defined_model() {
+        let catalog = catalog(&["first"]);
+        for requested in ["custom/local-llm", "first/not-in-catalog"] {
+            let error = resolve_model(&catalog, requested).unwrap_err();
+            assert!(error.contains(requested), "{error}");
+            assert!(error.contains("opencode.json"), "{error}");
+            assert!(error.contains("workspace-defined"), "{error}");
+            assert!(
+                !error.contains("needs an OpenCode account that is not connected"),
+                "unrecognized custom model should not blame a disconnected account: {error}"
+            );
+        }
     }
 }
