@@ -1623,8 +1623,9 @@ async fn a12_native_approval_timeout_restores_the_goal() {
         .await
         .unwrap();
     let resolution = receiver.try_recv().unwrap();
-    assert_eq!(resolution.status, "answered");
+    assert_eq!(resolution.status, "timed_out");
     assert_eq!(resolution.choice_id.as_deref(), Some("deny"));
+    assert_eq!(resolution.explicit_choice(), None);
     let resumed = read_task();
     assert_eq!(
         resumed.state,

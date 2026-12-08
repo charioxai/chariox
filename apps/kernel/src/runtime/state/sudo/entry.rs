@@ -357,11 +357,11 @@ impl KernelRuntimeState {
         let answer = tokio::time::timeout(Duration::from_secs(seconds), rx)
             .await
             .map_err(|_| SudoRequestFailure::Expired.error())?
-            .map_err(|_| error("sudo request cancelled"))?;
-        if answer.status == "timed_out" {
+            .map_err(|_| SudoRequestFailure::Expired.error())?;
+        if answer.is_timed_out() || answer.explicit_choice().is_none() {
             return Err(SudoRequestFailure::Expired.error());
         }
-        if answer.choice_id.as_deref() != Some("approve") {
+        if answer.explicit_choice() != Some("approve") {
             return Err(SudoRequestFailure::Refused.error());
         }
         let minutes = super::sudo_window_minutes(answer.reply.as_deref())?;

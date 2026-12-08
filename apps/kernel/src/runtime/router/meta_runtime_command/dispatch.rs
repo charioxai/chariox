@@ -209,18 +209,28 @@ impl CommandRouter {
             {
                 // Room mode refuses non-terminal App grants at the router, so
                 // the approved permit binds here through the same grant path.
-                Ok(Some(permit)) if self.runtime_state.room_agent_tools_enabled() => self
-                    .runtime_state
-                    .grant_agent_app(
-                        &grant.agent_ref,
-                        crate::extension::ExtensionGrant::app(&grant.name),
-                        metaagent.owner_user_id(),
-                        Some(permit),
-                    )
-                    .await
-                    .map(|agent| LocalDaemonResponse::AgentExtensionGranted { agent }),
-                Ok(Some(_)) => self.dispatch(command, request).await,
-                Ok(None) => Err(meta_command_error("App binding was not approved")),
+                Ok(crate::runtime::state::AppBindingApproval::Approved(permit))
+                    if self.runtime_state.room_agent_tools_enabled() =>
+                {
+                    self.runtime_state
+                        .grant_agent_app(
+                            &grant.agent_ref,
+                            crate::extension::ExtensionGrant::app(&grant.name),
+                            metaagent.owner_user_id(),
+                            Some(*permit),
+                        )
+                        .await
+                        .map(|agent| LocalDaemonResponse::AgentExtensionGranted { agent })
+                }
+                Ok(crate::runtime::state::AppBindingApproval::Approved(_)) => {
+                    self.dispatch(command, request).await
+                }
+                Ok(crate::runtime::state::AppBindingApproval::Denied) => {
+                    Err(meta_command_error("App binding was not approved"))
+                }
+                Ok(crate::runtime::state::AppBindingApproval::TimedOut) => {
+                    Err(meta_command_error("App binding approval timed out"))
+                }
                 Err(error) => Err(error),
             },
             None => self.dispatch(command, request).await,

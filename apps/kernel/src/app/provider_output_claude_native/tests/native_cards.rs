@@ -255,6 +255,29 @@ fn a_tool_approval_withdrawn_with_its_stopped_turn_interrupts_claude() {
     let _ = fs::remove_dir_all(&fixture.root);
 }
 
+#[test]
+fn a_tool_approval_timed_out_with_default_deny_reports_timeout_not_denial() {
+    let fixture = fixture(crate::provider::AgentPermissionLevel::Required);
+    let bridge = AnsweringBridge::resolving("timed_out", Some("deny"), Some("deny"));
+    let event = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "hook_context_request_id": "request-question",
+        "permission_mode": "default",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo hi" },
+    });
+
+    resolve(&fixture, &bridge, &event);
+
+    let response = hook_response(&fixture);
+    assert_eq!(response["behavior"], "deny");
+    assert_eq!(
+        response["message"],
+        "Timed out waiting for Chariox approval."
+    );
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
 /// Answers each card with the next scripted choice, after a pause.
 #[derive(Clone)]
 struct ScriptedBridge {

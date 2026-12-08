@@ -1400,9 +1400,9 @@ fn vault_unlock_answer(
         ("answered", Some(duration), Some(passphrase)) => {
             Ok((zeroize::Zeroizing::new(passphrase), duration))
         }
-        // The kernel withdrew the card (it is stopping, or the Room ended): nobody declined, so
-        // what waited on it stays to ask again.
-        ("timed_out", ..) => Err(DaemonError::VaultUnlock {
+        // The kernel withdrew or closed the card without an owner answer (timeout, shutdown, or
+        // unavailable room): nobody declined, so what waited on it stays to ask again.
+        (status, ..) if status != "answered" => Err(DaemonError::VaultUnlock {
             code: "vault_unlock_card_closed",
             message: "The Vault unlock card closed without an answer.".into(),
             retryable: true,
@@ -1425,14 +1425,14 @@ fn vault_secret_from_resolution(
     resolution: super::PendingInteractionResolution,
     operation: &'static str,
 ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
-    if resolution.status == "timed_out" {
+    if resolution.is_timed_out() {
         return Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change timed out".into(),
         });
     }
-    match resolution.choice_id.as_deref() {
-        None | Some("cancel") => Err(DaemonError::LocalTransport {
+    match resolution.explicit_choice() {
+        Some("cancel") => Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change was cancelled".into(),
         }),
@@ -1443,6 +1443,10 @@ fn vault_secret_from_resolution(
                 operation,
                 message: "Chariox vault passphrase change resolved without a passphrase".into(),
             }),
+        None => Err(DaemonError::LocalTransport {
+            operation,
+            message: "Chariox vault passphrase change closed without an answer".into(),
+        }),
         Some(_) => Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change resolved without a passphrase".into(),
@@ -2811,6 +2815,40 @@ mod tests {
                 if message.contains("no agent to show its unlock card")
         ));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unavailable_vault_unlock_resolution_is_retryable_closed_not_declined() {
+        let interaction = super::vault_passphrase_interaction(
+            &super::VaultRequester {
+                agent: Some("Builder".into()),
+                room: Some("Work".into()),
+            },
+            "agent-1",
+            "vault-unlock-unavailable-test",
+            &crate::config::UserCredentialVaultConfig::default(),
+        );
+        let error = super::vault_unlock_answer(
+            &interaction,
+            super::super::PendingInteractionResolution {
+                status: "unavailable",
+                choice_id: None,
+                reply: None,
+            },
+            "test",
+        )
+        .expect_err("unavailable closure must fail retryably");
+        assert!(
+            matches!(
+                error,
+                DaemonError::VaultUnlock {
+                    code: "vault_unlock_card_closed",
+                    retryable: true,
+                    ..
+                }
+            ),
+            "expected retryable vault_unlock_card_closed, got {error:?}"
+        );
     }
 }
 

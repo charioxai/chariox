@@ -88,7 +88,7 @@ pub(super) async fn complete(
         let poll_at = tokio::time::Instant::now() + Duration::from_secs(wait);
         loop {
             tokio::select! {
-                _ = &mut resolution => return Err(error("auth.md claim was cancelled or expired; restart registration when ready")),
+                res = &mut resolution => return Err(claim_interaction_ended(res)),
                 _ = tokio::time::sleep_until(deadline) => return Err(error("auth.md claim expired; restart registration for a new code")),
                 _ = tokio::time::sleep_until(poll_at) => break,
                 // A service's long poll delay must not keep a revoked owner card alive.
@@ -106,7 +106,7 @@ pub(super) async fn complete(
             ("claim_token", claim_token.as_str()),
         ];
         let reply = tokio::select! {
-            _ = &mut resolution => return Err(error("auth.md claim was cancelled; restart registration when ready")),
+            res = &mut resolution => return Err(claim_interaction_ended(res)),
             _ = tokio::time::sleep_until(deadline) => return Err(error("auth.md claim expired; restart registration for a new code")),
             result = http.post_form(endpoint, &pairs) => result?,
         };
@@ -134,5 +134,19 @@ pub(super) async fn complete(
                 return token_credential(token, registration_id, &discovery.resource, &args.scopes);
             }
         }
+    }
+}
+
+fn claim_interaction_ended(
+    resolution: Result<
+        crate::runtime::state::PendingInteractionResolution,
+        tokio::sync::oneshot::error::RecvError,
+    >,
+) -> DaemonError {
+    match resolution {
+        Ok(answer) if answer.explicit_choice() == Some("cancel") => {
+            error("auth.md claim was cancelled; restart registration when ready")
+        }
+        _ => error("auth.md claim expired; restart registration for a new code"),
     }
 }

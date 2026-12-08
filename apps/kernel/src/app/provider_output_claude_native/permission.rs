@@ -11,6 +11,7 @@ const CLAUDE_YOLO_RENDERED_PERMISSION_SUPPRESSION_MS: u64 = 2_500;
 const CLAUDE_HEADLESS_BYPASS_SELECTION_MARKER: &str = "startup-bypass-selection";
 const CLAUDE_HEADLESS_WORKSPACE_TRUST_INTERACTION_PREFIX: &str = "startup-workspace-trust:";
 const CLAUDE_HEADLESS_WORKSPACE_TRUST_DENIED_PREFIX: &str = "startup-workspace-trust-denied:";
+const CLAUDE_HEADLESS_WORKSPACE_TRUST_TIMED_OUT_PREFIX: &str = "startup-workspace-trust-timed-out:";
 
 pub(super) fn claude_native_marker(context_file: &str) -> Option<String> {
     let marker = std::path::Path::new(context_file).with_file_name("active-prompt-id");
@@ -184,6 +185,12 @@ pub(super) fn claude_headless_workspace_trust_denied(context_file: &str) -> bool
         .is_some_and(|marker| marker.starts_with(CLAUDE_HEADLESS_WORKSPACE_TRUST_DENIED_PREFIX))
 }
 
+pub(super) fn claude_headless_workspace_trust_timed_out(context_file: &str) -> bool {
+    claude_native_marker(context_file)
+        .as_deref()
+        .is_some_and(|marker| marker.starts_with(CLAUDE_HEADLESS_WORKSPACE_TRUST_TIMED_OUT_PREFIX))
+}
+
 pub(super) fn write_claude_headless_workspace_trust_interaction_marker(
     context_file: &str,
     interaction_id: &str,
@@ -202,6 +209,39 @@ pub(super) fn write_claude_headless_workspace_trust_denied_marker(
         context_file,
         &format!("{CLAUDE_HEADLESS_WORKSPACE_TRUST_DENIED_PREFIX}{interaction_id}"),
     );
+}
+
+pub(super) fn write_claude_headless_workspace_trust_timed_out_marker(
+    context_file: &str,
+    interaction_id: &str,
+) {
+    write_claude_native_marker(
+        context_file,
+        &format!("{CLAUDE_HEADLESS_WORKSPACE_TRUST_TIMED_OUT_PREFIX}{interaction_id}"),
+    );
+}
+
+fn claude_workspace_trust_timeout_flag_path(context_file: &str) -> std::path::PathBuf {
+    std::path::Path::new(context_file).with_file_name("workspace-trust-timed-out")
+}
+
+pub(super) fn mark_claude_workspace_trust_timed_out(context_file: &str, interaction_id: &str) {
+    let _ = std::fs::write(
+        claude_workspace_trust_timeout_flag_path(context_file),
+        interaction_id,
+    );
+}
+
+pub(super) fn take_claude_workspace_trust_timed_out(
+    context_file: &str,
+    interaction_id: &str,
+) -> bool {
+    let path = claude_workspace_trust_timeout_flag_path(context_file);
+    let matched = std::fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|stored| stored.trim() == interaction_id);
+    let _ = std::fs::remove_file(path);
+    matched
 }
 
 pub(super) fn claude_headless_bypass_selection_pending(context_file: &str) -> bool {

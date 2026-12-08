@@ -76,14 +76,23 @@ impl KernelRuntimeState {
                             &mutation,
                             &review_receipt_id,
                         )?;
-                        if !self
+                        match self
                             .approve_skill_mutation(session, agent, &mutation, &receipt, &affected)
                             .await?
                         {
-                            return Ok(RuntimeToolResult {
-                                ok: false,
-                                payload: serde_json::json!({"published":false,"reason":"permission_denied"}),
-                            });
+                            SkillMutationApproval::Approved => {}
+                            SkillMutationApproval::Denied => {
+                                return Ok(RuntimeToolResult {
+                                    ok: false,
+                                    payload: serde_json::json!({"published":false,"reason":"permission_denied"}),
+                                });
+                            }
+                            SkillMutationApproval::TimedOut => {
+                                return Ok(RuntimeToolResult {
+                                    ok: false,
+                                    payload: serde_json::json!({"published":false,"reason":"timed_out"}),
+                                });
+                            }
                         }
                         self.authorize_current_external_command()?;
                         self.current_skill_tool_prompt(session.id(), agent.id(), &current_origin)?;
@@ -191,7 +200,7 @@ impl KernelRuntimeState {
         mutation: &SkillCatalogMutation,
         receipt: &crate::skill::v2::SkillReviewReceipt,
         affected: &[crate::skill::v2::SkillRecord],
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<SkillMutationApproval, DaemonError> {
         if !crate::session::effective_agent_extension_registration_authority(
             session,
             Some(agent),
@@ -199,7 +208,7 @@ impl KernelRuntimeState {
         )
         .requires_approval()
         {
-            return Ok(true);
+            return Ok(SkillMutationApproval::Approved);
         }
         let members = affected
             .iter()
@@ -253,6 +262,61 @@ impl KernelRuntimeState {
             .await
             .map_err(|_| failure("skill catalog approval ended without a decision"))?;
         self.authorize_current_external_command()?;
-        Ok(resolution.choice_id.as_deref() == Some("allow"))
+        Ok(classify_skill_mutation_approval(&resolution))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillMutationApproval {
+    Approved,
+    Denied,
+    TimedOut,
+}
+
+fn classify_skill_mutation_approval(
+    resolution: &crate::runtime::state::PendingInteractionResolution,
+) -> SkillMutationApproval {
+    match resolution.explicit_choice() {
+        Some("allow") => SkillMutationApproval::Approved,
+        Some(_) => SkillMutationApproval::Denied,
+        None => SkillMutationApproval::TimedOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_mutation_timeout_is_not_classified_as_denial() {
+        let timed_out = crate::runtime::state::PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        assert_eq!(
+            classify_skill_mutation_approval(&timed_out),
+            SkillMutationApproval::TimedOut
+        );
+
+        let denied = crate::runtime::state::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        assert_eq!(
+            classify_skill_mutation_approval(&denied),
+            SkillMutationApproval::Denied
+        );
+
+        let approved = crate::runtime::state::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("allow".into()),
+            reply: Some("allow".into()),
+        };
+        assert_eq!(
+            classify_skill_mutation_approval(&approved),
+            SkillMutationApproval::Approved
+        );
     }
 }

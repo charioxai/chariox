@@ -221,6 +221,23 @@ pub(in crate::runtime) struct PendingInteractionResolution {
     pub(crate) reply: Option<String>,
 }
 
+impl PendingInteractionResolution {
+    /// The choice selected by an explicit owner answer, or `None` when the card
+    /// timed out, was withdrawn, or closed without an explicit owner answer.
+    pub(crate) fn explicit_choice(&self) -> Option<&str> {
+        if self.status == "answered" {
+            self.choice_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the interaction ended by kernel timeout/withdrawal rather than an owner answer.
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.status == "timed_out"
+    }
+}
+
 impl std::fmt::Debug for PendingInteractionResolution {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

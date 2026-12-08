@@ -65,23 +65,24 @@ use permission::{
     claude_headless_bypass_selection_pending, claude_headless_composer_visible,
     claude_headless_prompt_waiting_in_composer, claude_headless_workspace_trust_denied,
     claude_headless_workspace_trust_interaction_id,
-    claude_headless_workspace_trust_interaction_marker, claude_headless_workspace_trust_visible,
-    claude_native_marker, claude_permission_recent_file, claude_rendered_permission_details,
-    claude_rendered_permission_visible, claude_workspace_trust_approval_input,
-    claude_workspace_trust_selection_started_at,
+    claude_headless_workspace_trust_interaction_marker, claude_headless_workspace_trust_timed_out,
+    claude_headless_workspace_trust_visible, claude_native_marker, claude_permission_recent_file,
+    claude_rendered_permission_details, claude_rendered_permission_visible,
+    claude_workspace_trust_approval_input, claude_workspace_trust_selection_started_at,
     claude_yolo_rendered_permission_confirmation_pending, clear_claude_hook_permission_tombstone,
     clear_claude_permission_recent, clear_claude_yolo_rendered_permission_confirmation,
     extract_native_hidden_instructions, mark_claude_headless_prompt_queued,
-    mark_claude_yolo_rendered_permission_confirmed, normalize_claude_visible_prompt_for_headless,
-    read_claude_headless_submit_retry, redact_native_hidden_instructions,
-    should_bridge_claude_permission, take_claude_permission_inputs,
+    mark_claude_workspace_trust_timed_out, mark_claude_yolo_rendered_permission_confirmed,
+    normalize_claude_visible_prompt_for_headless, read_claude_headless_submit_retry,
+    redact_native_hidden_instructions, should_bridge_claude_permission,
+    take_claude_permission_inputs, take_claude_workspace_trust_timed_out,
     take_matching_claude_hook_permission_tombstone, timestamp_millis,
     update_claude_permission_recent, write_claude_headless_bypass_selection_marker,
     write_claude_headless_startup_wait_marker, write_claude_headless_submit_retry,
     write_claude_headless_workspace_trust_denied_marker,
     write_claude_headless_workspace_trust_interaction_marker,
-    write_claude_hook_permission_tombstone, write_claude_native_marker,
-    write_claude_permission_input, write_claude_permission_interrupt,
+    write_claude_headless_workspace_trust_timed_out_marker, write_claude_hook_permission_tombstone,
+    write_claude_native_marker, write_claude_permission_input, write_claude_permission_interrupt,
     write_claude_permission_passthrough, write_claude_permission_response,
     write_claude_question_answers, write_claude_workspace_trust_selection_marker,
 };
@@ -103,6 +104,8 @@ const CLAUDE_TRANSCRIPT_STOP_DRAIN_MS: u64 = 300;
 const CLAUDE_TRANSCRIPT_STOP_DRAIN_MARKER_PREFIX: &str = "stop-draining:";
 const CLAUDE_WORKSPACE_TRUST_DENIED: &str =
     "Claude Code workspace trust was denied before the queued task was dispatched.";
+const CLAUDE_WORKSPACE_TRUST_TIMED_OUT: &str =
+    "Claude Code workspace trust timed out before the queued task was dispatched.";
 const CLAUDE_WORKSPACE_TRUST_SELECTION_FAILED: &str =
     "Claude Code could not select the approved workspace trust option; no task text was dispatched. Retry after the trust dialog is fully displayed.";
 const CLAUDE_WORKSPACE_TRUST_SELECTION_FAILED_PREFIX: &str =
@@ -110,7 +113,7 @@ const CLAUDE_WORKSPACE_TRUST_SELECTION_FAILED_PREFIX: &str =
 
 /// The failure of a trust question that was denied or never answered: the person chose nothing wrong, so it ends the turn like a Stop.
 pub(crate) fn claude_workspace_trust_declined(failure: &str) -> bool {
-    failure == CLAUDE_WORKSPACE_TRUST_DENIED
+    failure == CLAUDE_WORKSPACE_TRUST_DENIED || failure == CLAUDE_WORKSPACE_TRUST_TIMED_OUT
 }
 
 /// A card that closed unanswered well before its own deadline was withdrawn,
@@ -128,6 +131,8 @@ fn claude_card_withdrawn(
 fn claude_workspace_trust_failure(context_file: &str) -> Option<&'static str> {
     if claude_headless_workspace_trust_denied(context_file) {
         Some(CLAUDE_WORKSPACE_TRUST_DENIED)
+    } else if claude_headless_workspace_trust_timed_out(context_file) {
+        Some(CLAUDE_WORKSPACE_TRUST_TIMED_OUT)
     } else if claude_native_marker(context_file)
         .as_deref()
         .is_some_and(|marker| marker.starts_with(CLAUDE_WORKSPACE_TRUST_SELECTION_FAILED_PREFIX))
@@ -172,6 +177,7 @@ pub(crate) enum ClaudeNativeDispatchAttempt {
 enum ClaudeWorkspaceTrustResolution {
     Approved,
     Denied,
+    TimedOut,
     SelectionFailed,
 }
 
@@ -1831,8 +1837,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         std::thread::spawn(move || {
             let input = match bridge.request_blocking(&session_id, interaction) {
                 Ok(resolution)
-                    if resolution.reply.as_deref() == Some("allow")
-                        || resolution.choice_id.as_deref() == Some("allow_once") =>
+                    if resolution.explicit_choice() == Some("allow_once")
+                        || (resolution.status == "answered"
+                            && resolution.reply.as_deref() == Some("allow")) =>
                 {
                     b"\r".to_vec()
                 }
@@ -1964,8 +1971,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         std::thread::spawn(
             move || match bridge.request_blocking(&session_id, interaction) {
                 Ok(resolution) => {
-                    let allowed = resolution.reply.as_deref() == Some("allow")
-                        || resolution.choice_id.as_deref() == Some("allow_once");
+                    let allowed = resolution.explicit_choice() == Some("allow_once")
+                        || (resolution.status == "answered"
+                            && resolution.reply.as_deref() == Some("allow"));
                     if !allowed && claude_card_withdrawn(&resolution, closes_at) {
                         write_claude_permission_interrupt(
                             &context_file,
@@ -1980,10 +1988,12 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                         allowed,
                         if allowed {
                             "Approved through Chariox."
-                        } else if resolution.status == "timed_out" {
+                        } else if resolution.is_timed_out() {
                             "Timed out waiting for Chariox approval."
-                        } else {
+                        } else if resolution.explicit_choice().is_some() {
                             "Denied through Chariox."
+                        } else {
+                            "Approval card closed without an answer."
                         },
                     );
                 }
@@ -2876,6 +2886,10 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             write_claude_headless_startup_wait_marker(context_file);
             clear_claude_permission_recent(context_file);
             Ok(Some(ClaudeWorkspaceTrustResolution::Approved))
+        } else if take_claude_workspace_trust_timed_out(context_file, &interaction_id) {
+            write_claude_headless_workspace_trust_timed_out_marker(context_file, &interaction_id);
+            clear_claude_permission_recent(context_file);
+            Ok(Some(ClaudeWorkspaceTrustResolution::TimedOut))
         } else {
             write_claude_headless_workspace_trust_denied_marker(context_file, &interaction_id);
             clear_claude_permission_recent(context_file);
@@ -2947,8 +2961,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         std::thread::spawn(move || {
             let input = match bridge.request_blocking(&session_id, interaction) {
                 Ok(resolution)
-                    if resolution.reply.as_deref() == Some("allow")
-                        || resolution.choice_id.as_deref() == Some("allow_once") =>
+                    if resolution.explicit_choice() == Some("allow_once")
+                        || (resolution.status == "answered"
+                            && resolution.reply.as_deref() == Some("allow")) =>
                 {
                     claude_permission_recent_file(&context_file)
                         .and_then(|path| fs::read_to_string(path).ok())
@@ -2957,7 +2972,11 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                         })
                         .unwrap_or_default()
                 }
-                Ok(_) => vec![0x03],
+                Ok(resolution) if resolution.status == "answered" => vec![0x03],
+                Ok(_) => {
+                    mark_claude_workspace_trust_timed_out(&context_file, &interaction_id);
+                    vec![0x03]
+                }
                 Err(error) => {
                     crate::logging::warn_with_fields(
                         "daemon.provider_output",
@@ -2968,6 +2987,7 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             "error": error.to_string(),
                         }),
                     );
+                    mark_claude_workspace_trust_timed_out(&context_file, &interaction_id);
                     vec![0x03]
                 }
             };

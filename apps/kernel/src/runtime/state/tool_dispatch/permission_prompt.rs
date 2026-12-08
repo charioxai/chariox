@@ -175,7 +175,7 @@ impl KernelRuntimeState {
         let payload = match resolution {
             Ok(resolution) => {
                 if let (Some("allow_session"), Some(grant)) =
-                    (resolution.choice_id.as_deref(), grant.as_ref())
+                    (resolution.explicit_choice(), grant.as_ref())
                 {
                     self.claude_session_grants.remember(agent_id, scope, grant);
                 }
@@ -266,7 +266,7 @@ fn claude_permission_prompt_decision(
     grant: Option<&SessionGrant>,
 ) -> serde_json::Value {
     let input = args.input.clone();
-    match resolution.choice_id.as_deref() {
+    match resolution.explicit_choice() {
         Some("allow_once") => {
             return serde_json::json!({ "behavior": "allow", "updatedInput": input })
         }
@@ -277,10 +277,15 @@ fn claude_permission_prompt_decision(
                 return allow_for_session(input, grant);
             }
         }
-        _ => {}
+        Some(_) => return deny("Denied through Chariox."),
+        None => {
+            return deny(if resolution.is_timed_out() {
+                "Timed out waiting for Chariox approval."
+            } else {
+                "Approval card closed without an answer."
+            });
+        }
     }
-    // Deny, including an unanswered prompt: its timeout picks the default
-    // Deny choice.
     deny("Denied through Chariox.")
 }
 

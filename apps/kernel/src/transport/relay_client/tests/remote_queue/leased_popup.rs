@@ -189,14 +189,7 @@ fn leased_popup_expiry_returns_the_home_outcome() {
                 .unwrap()
                 .unwrap();
             assert!(result.ok);
-            assert_eq!(
-                result.payload["status"],
-                if default.is_some() {
-                    "answered"
-                } else {
-                    "timed_out"
-                }
-            );
+            assert_eq!(result.payload["status"], "timed_out");
             assert_eq!(result.payload["choice_id"], serde_json::json!(default));
             assert_eq!(
                 result.payload["reply"],

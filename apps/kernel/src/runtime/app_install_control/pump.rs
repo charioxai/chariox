@@ -218,15 +218,16 @@ impl AppInstallControl {
                             Step::Fail("app_install_approval_expired")
                         };
                     } else if let Ok(value) = decision {
-                        let accepted = value.status == "answered"
-                            && value.choice_id.as_deref() == Some("approve")
-                            && value.reply.as_deref() == Some("approve");
-                        // The decision's own limit starts with the answer, however long the owner took.
-                        entry.step = Step::Decide {
-                            challenge: challenge.clone(),
-                            accepted,
-                            deadline: Instant::now() + DECISION_LIMIT,
-                        };
+                        if let Some(accepted) = install_decision(&value) {
+                            // The decision's own limit starts with the answer, however long the owner took.
+                            entry.step = Step::Decide {
+                                challenge: challenge.clone(),
+                                accepted,
+                                deadline: Instant::now() + DECISION_LIMIT,
+                            };
+                        } else {
+                            entry.step = Step::Fail("app_install_approval_expired");
+                        }
                     }
                 }
             }
@@ -406,9 +407,48 @@ fn schedule_eviction(
     true
 }
 
+fn install_decision(resolution: &PendingInteractionResolution) -> Option<bool> {
+    match resolution.explicit_choice() {
+        Some("approve") if resolution.reply.as_deref() == Some("approve") => Some(true),
+        Some("decline" | "deny") => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_or_withdrawn_install_card_expires_instead_of_declining() {
+        let timed_out = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: None,
+            reply: None,
+        };
+        assert_eq!(install_decision(&timed_out), None);
+
+        let timed_out_default = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(install_decision(&timed_out_default), None);
+
+        let declined = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(install_decision(&declined), Some(false));
+
+        let approved = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("approve".into()),
+            reply: Some("approve".into()),
+        };
+        assert_eq!(install_decision(&approved), Some(true));
+    }
 
     #[test]
     fn a_start_at_the_live_limit_evicts_and_logs_once_unless_cancelled() {
