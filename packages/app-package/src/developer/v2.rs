@@ -115,6 +115,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::EventRouting,
             RequiredFeature::Workspace,
             RequiredFeature::TcpTls,
+            RequiredFeature::Voice,
         ]),
         vec![
             SupportedWorld {
