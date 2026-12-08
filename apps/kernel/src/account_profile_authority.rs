@@ -14,6 +14,7 @@ pub(crate) fn provider_account_authority_owner_for_profile(
 ) -> Result<String, DaemonError> {
     let authority = provider_account_authority_owner_user_id(config, runtime_owner);
     if authority != runtime_owner
+        && super::provider_supports_managed_account_profiles(provider)
         && profiles
             .find(runtime_owner, provider, account_profile)?
             .is_some_and(|profile| profile.profile_id == account_profile.trim())
@@ -37,6 +38,7 @@ pub(crate) fn provider_account_authority_owner_for_lease(
 ) -> Result<String, DaemonError> {
     let authority = provider_account_authority_owner_user_id(config, lease_owner);
     if authority != lease_owner
+        && super::provider_supports_managed_account_profiles(provider)
         && profiles
             .find(lease_owner, provider, account_profile)?
             .is_none()
@@ -151,6 +153,7 @@ fn resolved_authority(
             || resolved.provider != provider
             || resolved.profile_id != profile_id
             || (resolved.owner != authority && resolved.owner != runtime_owner)
+            || !super::provider_supports_managed_account_profiles(provider)
             || profiles
                 .find(&resolved.owner, provider, profile_id)?
                 .is_none_or(|profile| profile.profile_id != profile_id)
