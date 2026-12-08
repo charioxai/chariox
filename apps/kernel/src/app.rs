@@ -205,6 +205,7 @@ pub struct DaemonApp {
     pub(crate) calls: Arc<crate::calls::CallService>,
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
     pub(crate) voice: Arc<crate::voice::VoiceService>,
+    pub(crate) duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
     pub(crate) private_assessment_dispatch:
         Option<crate::runtime::state::PrivateAssessmentDispatch>,
     prompt_workspace_claims: PromptWorkspaceClaimStore,
@@ -470,6 +471,7 @@ impl DaemonApp {
             voice: crate::voice::VoiceService::new(
                 config.private_runtime_state_root().join("voice"),
             ),
+            duplex_sessions: crate::voice_capabilities::DuplexSessionManager::new(),
             private_assessment_dispatch: None,
             prompt_workspace_claims: PromptWorkspaceClaimStore::default(),
             prompt_state_owner: PromptStateOwner::default(),
@@ -631,12 +633,16 @@ impl DaemonApp {
         &self.config
     }
 
+    pub fn calls(&self) -> Arc<crate::calls::CallService> {
+        Arc::clone(&self.calls)
+    }
+
     pub fn voice(&self) -> &Arc<crate::voice::VoiceService> {
         &self.voice
     }
 
-    pub fn calls(&self) -> Arc<crate::calls::CallService> {
-        Arc::clone(&self.calls)
+    pub fn duplex_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
+        &self.duplex_sessions
     }
 
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {

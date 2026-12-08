@@ -412,6 +412,30 @@ fn speech_started_only_cancels_when_response_is_active_and_recoverable_error_kee
             Some(DuplexAction::StopPlayback)
         );
         assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
+
+        // 6. Stale post-barge-in AudioDelta is dropped while interrupted until ResponseStarted.
+        events_tx
+            .send(DuplexEvent::AudioDelta {
+                pcm: vec![9, 9, 9, 9],
+                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+            })
+            .unwrap();
+        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
+        events_tx
+            .send(DuplexEvent::AudioDelta {
+                pcm: vec![5, 6, 7, 8],
+                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+            })
+            .unwrap();
+        assert_eq!(
+            session.step().await.unwrap(),
+            Some(DuplexAction::PlayAudio {
+                pcm: vec![5, 6, 7, 8],
+                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+            })
+        );
+        assert!(session.is_response_active());
+        assert!(!session.is_interrupted());
     });
 }
 
