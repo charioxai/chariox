@@ -3,8 +3,10 @@
 //! tool writes to this kernel's copy. The tools themselves, with their owner
 //! check and their results, are `runtime/state/appearance_tools.rs`.
 
+pub(crate) mod asset_sniff;
 mod edit;
 mod registry;
+pub(crate) mod theme_archive;
 mod token_value;
 
 pub(crate) use edit::{
