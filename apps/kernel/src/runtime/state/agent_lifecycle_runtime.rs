@@ -1900,17 +1900,19 @@ impl KernelRuntimeState {
                 continue;
             };
             let session_live = session.status() != crate::session::SessionStatus::Ended;
+            let agent = self.owned.agent_store.get_agent(&task.agent_id).ok();
+            let usage_limit_stopped = agent.as_ref().is_some_and(|agent| {
+                agent
+                    .usage_limit_stop()
+                    .is_some_and(|stop| stop.prompt_id == task.prompt_id)
+            });
             let agent_ended = !session_live
                 || self
                     .owned
                     .durable_state_store
                     .agent_deletion_recorded(&task.agent_id)
                     .unwrap_or(false)
-                || self
-                    .owned
-                    .agent_store
-                    .get_agent(&task.agent_id)
-                    .is_ok_and(|agent| agent.archived());
+                || (agent.as_ref().is_some_and(|agent| agent.archived()) && !usage_limit_stopped);
             if agent_ended {
                 // An ended Room or deleted/archived agent cannot answer its blocked questions;
                 // retire its stale wakes/tasks so existing rows clear on their own.
