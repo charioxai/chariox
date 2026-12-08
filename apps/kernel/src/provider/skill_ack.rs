@@ -79,18 +79,42 @@ pub(crate) fn completed_tool_transcript(
     {
         return None;
     }
-    let tool = value.get("tool")?.as_str()?;
-    if provider == "codex" {
+    let raw_tool = value.get("tool")?.as_str()?;
+    let raw_input = value.get("input")?;
+    let unwrapped;
+    let (tool, input) = if raw_tool == "call_mcp_tool" {
+        if raw_input.get("ServerName").and_then(Value::as_str) != Some("chariox") {
+            return None;
+        }
+        let target = raw_input
+            .get("ToolName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())?;
+        unwrapped = match raw_input
+            .get("Arguments")
+            .or_else(|| raw_input.get("arguments"))
+        {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+            Some(args) => args.clone(),
+            None => Value::Object(Default::default()),
+        };
+        (target, &unwrapped)
+    } else if provider == "codex" {
         if value.get("title").and_then(Value::as_str) != Some("chariox") {
             return None;
         }
-    } else if !tool.starts_with("chariox.")
-        && !tool.starts_with("chariox_")
-        && !tool.starts_with("mcp__chariox__")
+        (raw_tool, raw_input)
+    } else if !raw_tool.starts_with("chariox.")
+        && !raw_tool.starts_with("chariox_")
+        && !raw_tool.starts_with("mcp_chariox_")
+        && !raw_tool.starts_with("mcp__chariox__")
     {
         return None;
-    }
-    completed_skill_tool(tool, value.get("input")?, value.get("output")?)
+    } else {
+        (raw_tool, raw_input)
+    };
+    completed_skill_tool(tool, input, value.get("output")?)
 }
 
 fn delivered_body(value: &Value, depth: u8) -> Option<(String, String)> {
@@ -252,6 +276,59 @@ mod tests {
             "codex",
             TerminalOutputKind::ProviderTool,
             &serde_json::to_vec(&value).unwrap()
+        )
+        .is_none());
+
+        let agy_value = json!({
+            "id": "call-agy-1",
+            "tool": "mcp_chariox_chariox_load_skill",
+            "title": "chariox_load_skill",
+            "status": "completed",
+            "input": {"origin_prompt_id": "turn-1", "skill_id": "skill-1"},
+            "output": body().to_string(),
+        });
+        assert!(completed_tool_transcript(
+            "antigravity",
+            TerminalOutputKind::ProviderTool,
+            &serde_json::to_vec(&agy_value).unwrap()
+        )
+        .is_some());
+
+        let agy_lazy = json!({
+            "id": "call-agy-lazy-1",
+            "tool": "call_mcp_tool",
+            "title": "call_mcp_tool",
+            "status": "completed",
+            "input": {
+                "ServerName": "chariox",
+                "ToolName": "chariox_load_skill",
+                "Arguments": {"origin_prompt_id": "turn-1", "skill_id": "skill-1"}
+            },
+            "output": body().to_string(),
+        });
+        assert!(completed_tool_transcript(
+            "antigravity",
+            TerminalOutputKind::ProviderTool,
+            &serde_json::to_vec(&agy_lazy).unwrap()
+        )
+        .is_some());
+
+        let agy_lazy_foreign = json!({
+            "id": "call-agy-lazy-2",
+            "tool": "call_mcp_tool",
+            "title": "call_mcp_tool",
+            "status": "completed",
+            "input": {
+                "ServerName": "github",
+                "ToolName": "chariox_load_skill",
+                "Arguments": {"origin_prompt_id": "turn-1", "skill_id": "skill-1"}
+            },
+            "output": body().to_string(),
+        });
+        assert!(completed_tool_transcript(
+            "antigravity",
+            TerminalOutputKind::ProviderTool,
+            &serde_json::to_vec(&agy_lazy_foreign).unwrap()
         )
         .is_none());
     }

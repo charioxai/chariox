@@ -290,12 +290,47 @@ fn completed_kernel_calls(
         }
         let Some((id, request)) = (|| {
             let tool: serde_json::Value = serde_json::from_str(&entry.text).ok()?;
-            let name = tool.get("tool")?.as_str()?;
-            let name = name.strip_prefix("mcp__chariox__").unwrap_or(name);
-            if name != "chariox_kernel_request" || tool["status"] != "completed" {
+            if tool["status"] != "completed" {
                 return None;
             }
-            let request = tool.get("input")?.get("request")?;
+            let raw_name = tool.get("tool")?.as_str()?;
+            let raw_input = tool.get("input")?;
+            let unwrapped_input;
+            let (name, input) = if raw_name == "call_mcp_tool" {
+                if raw_input
+                    .get("ServerName")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("chariox")
+                {
+                    return None;
+                }
+                let target = raw_input
+                    .get("ToolName")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())?;
+                unwrapped_input = match raw_input
+                    .get("Arguments")
+                    .or_else(|| raw_input.get("arguments"))
+                {
+                    Some(serde_json::Value::String(raw)) => {
+                        serde_json::from_str::<serde_json::Value>(raw).ok()?
+                    }
+                    Some(args) => args.clone(),
+                    None => serde_json::Value::Object(Default::default()),
+                };
+                (target, &unwrapped_input)
+            } else {
+                let name = raw_name
+                    .strip_prefix("mcp__chariox__")
+                    .or_else(|| raw_name.strip_prefix("mcp_chariox_"))
+                    .unwrap_or(raw_name);
+                (name, raw_input)
+            };
+            if name != "chariox_kernel_request" {
+                return None;
+            }
+            let request = input.get("request")?;
             // Validate the operation tag without exposing any of its arguments.
             serde_json::from_value::<crate::local::LocalDaemonRequest>(request.clone()).ok()?;
             let request = request.as_object()?;
@@ -484,5 +519,58 @@ mod tests {
         assert_eq!(calls.len(), 64);
         assert_eq!(calls[0]["call_id"], "call-2");
         assert_eq!(calls[63]["call_id"], "call-65");
+    }
+
+    #[test]
+    fn completed_kernel_calls_recognizes_antigravity_lazy_call_mcp_tool_only_for_chariox() {
+        use crate::history::SessionHistoryEntry;
+        use crate::terminal::TerminalOutputKind;
+        let lazy_chariox = SessionHistoryEntry::provider_output(
+            "room",
+            "run",
+            Some("agent"),
+            TerminalOutputKind::ProviderTool,
+            None,
+            serde_json::json!({
+                "id": "lazy-1",
+                "tool": "call_mcp_tool",
+                "status": "completed",
+                "input": {
+                    "ServerName": "chariox",
+                    "ToolName": "chariox_kernel_request",
+                    "Arguments": {"request": {"ListSessions": null}}
+                },
+                "output": "PRIVATE_RESULT"
+            })
+            .to_string(),
+        );
+        let lazy_foreign = SessionHistoryEntry::provider_output(
+            "room",
+            "run",
+            Some("agent"),
+            TerminalOutputKind::ProviderTool,
+            None,
+            serde_json::json!({
+                "id": "lazy-2",
+                "tool": "call_mcp_tool",
+                "status": "completed",
+                "input": {
+                    "ServerName": "github",
+                    "ToolName": "chariox_kernel_request",
+                    "Arguments": {"request": {"ListSessions": null}}
+                },
+                "output": "PRIVATE_RESULT"
+            })
+            .to_string(),
+        );
+        let (calls, omitted) = completed_kernel_calls(
+            &[prompt("count sessions"), lazy_chariox, lazy_foreign],
+            "task",
+            Some("run"),
+        );
+        assert_eq!(omitted, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call_id"], "lazy-1");
+        assert_eq!(calls[0]["request"], "ListSessions");
     }
 }
