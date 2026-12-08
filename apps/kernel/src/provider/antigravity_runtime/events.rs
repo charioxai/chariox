@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -13,7 +14,7 @@ use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteraction
 use crate::terminal::TerminalOutputKind;
 
 use super::protocol::{current_config_value, send_request, send_response};
-use super::state::AntigravityRuntimeState;
+use super::state::{ActiveAntigravityPromptRetry, AntigravityRuntimeState};
 use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
 
 pub(super) fn apply_antigravity_message(
@@ -25,7 +26,14 @@ pub(super) fn apply_antigravity_message(
 ) -> Result<(), DaemonError> {
     // 1. Server-initiated JSON-RPC request (has both `id` and `method`).
     if message.get("id").is_some() && message.get("method").and_then(Value::as_str).is_some() {
-        return handle_server_request(run, state, &message, native_interaction_bridge, batch);
+        if state.active_prompt_request_id.is_some() {
+            state.turn_watchdog.record_runtime_message(Instant::now());
+        }
+        let result = handle_server_request(run, state, &message, native_interaction_bridge, batch);
+        if state.active_prompt_request_id.is_some() {
+            state.turn_watchdog.record_runtime_message(Instant::now());
+        }
+        return result;
     }
 
     // 2. Response to our active `session/prompt` request.
@@ -33,6 +41,9 @@ pub(super) fn apply_antigravity_message(
         if state.active_prompt_request_id == Some(id) {
             let was_cancelling = state.cancel_requested_at.take().is_some();
             state.active_prompt_request_id = None;
+            state.active_prompt_retry = None;
+            state.active_tool_ids.clear();
+            state.turn_watchdog.settle();
             apply_prompt_response(state, &message, was_cancelling, batch);
         }
         return Ok(());
@@ -40,6 +51,9 @@ pub(super) fn apply_antigravity_message(
 
     // 3. Notification (`session/update`).
     if message.get("method").and_then(Value::as_str) == Some("session/update") {
+        if state.active_prompt_request_id.is_some() {
+            state.turn_watchdog.record_runtime_message(Instant::now());
+        }
         if let Some(params) = message.get("params") {
             apply_session_update(run.id(), state, params, batch);
         }
@@ -105,6 +119,7 @@ fn apply_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
+            track_active_tool(state, update);
             emit_tool_update(update, batch);
         }
         "config_option_update" => {
@@ -186,11 +201,18 @@ fn apply_prompt_response(
                             "session/prompt",
                             json!({
                                 "sessionId": session_id,
-                                "prompt": prompt_blocks,
+                                "prompt": prompt_blocks.clone(),
                             }),
                         ) {
                             Ok(next_request_id) => {
                                 state.active_prompt_request_id = Some(next_request_id);
+                                state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
+                                    prompt_blocks,
+                                    hidden_system_context: String::new(),
+                                    hidden_system_context_hash: None,
+                                });
+                                state.active_tool_ids.clear();
+                                state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
                             Err(error) => {
@@ -531,6 +553,33 @@ fn first_option_id(options: &[Value]) -> Option<&str> {
         .filter_map(|opt| opt.get("optionId").and_then(Value::as_str))
         .map(str::trim)
         .find(|id| !id.is_empty())
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "cancelled" | "canceled" | "error" | "denied" | "rejected"
+    )
+}
+
+fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
+    let Some(tool_call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let status = update
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("in_progress");
+    if is_terminal_tool_status(status) {
+        state.active_tool_ids.remove(tool_call_id);
+    } else {
+        state.active_tool_ids.insert(tool_call_id.to_string());
+    }
 }
 
 fn emit_tool_update(update: &Value, batch: &mut ProviderPromptSignalBatch) {

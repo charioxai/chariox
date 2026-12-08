@@ -4,6 +4,7 @@ mod process;
 mod protocol;
 mod state;
 mod steer_hooks;
+mod watchdog;
 
 pub(crate) use lifecycle::{
     abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
@@ -1506,5 +1507,478 @@ for line in sys.stdin:
         drop(binding);
         let _ = fs::remove_file(&script);
         assert!(!hook_root.exists());
+    }
+
+    #[test]
+    fn stalled_turn_after_partial_output_settles_preserves_session_and_resumes_next_prompt() {
+        let script = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-stall-partial-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let trace_file = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-stall-trace-{}-{:08x}.jsonl",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+TRACE = {trace:?}
+session_id = "ag-stall-sess-1"
+
+def log(event):
+    with open(TRACE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        log({{"method": method, "sessionId": params.get("sessionId")}})
+        if method == "session/resume" and params.get("sessionId"):
+            session_id = params["sessionId"]
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
+        log({{"method": "session/prompt", "text": text, "sessionId": params.get("sessionId")}})
+        if "STALL_AFTER_CHUNK" in text:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PARTIAL_OUTPUT"}}}}}}}})
+            time.sleep(30)
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "OK:" + text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            trace = trace_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        // Turn 1 establishes session_id cleanly.
+        let turn1 = PromptEnvelope::new("turn1", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn1");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t1_done = false;
+        while Instant::now() < deadline && !t1_done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.prompt_completed {
+                t1_done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t1_done, "turn 1 must complete");
+        assert_eq!(binding.state.session_id(), Some("ag-stall-sess-1"));
+
+        // Turn 2 emits a partial chunk then never sends a final JSON-RPC response.
+        let turn2 = PromptEnvelope::new("STALL_AFTER_CHUNK", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_partial = false;
+        while Instant::now() < deadline && !saw_partial {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch
+                .chunks
+                .iter()
+                .any(|c| String::from_utf8_lossy(&c.bytes).contains("PARTIAL_OUTPUT"))
+            {
+                saw_partial = true;
+            }
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_partial,
+            "turn 2 must observe partial output before stalling"
+        );
+
+        // Backdate last activity past the stall timeout: watchdog must settle without replay.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let settled =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain stall");
+        assert!(settled.prompt_completed, "stalled turn must settle");
+        assert!(
+            settled.terminal_failure.is_some(),
+            "stalled turn must report a terminal failure"
+        );
+        assert!(
+            settled.turn_outcome.is_some(),
+            "stalled turn must carry a definitive TurnOutcome"
+        );
+        assert_eq!(
+            settled
+                .resolved_resume_state
+                .as_ref()
+                .and_then(ProviderResumeState::antigravity_session_id),
+            Some("ag-stall-sess-1"),
+            "stalled turn settlement must preserve session_id for resume"
+        );
+
+        // Turn 3 (the queued prompt) runs cleanly on a restarted child via session/resume.
+        let turn3 = PromptEnvelope::new("QUEUED_AFTER_STALL", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn3).expect("submit turn3");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t3_done = false;
+        let mut t3_out = String::new();
+        while Instant::now() < deadline && !t3_done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    t3_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(batch.terminal_failure.is_none());
+            if batch.prompt_completed {
+                t3_done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t3_done, "turn 3 must complete after turn 2 settled");
+        assert!(t3_out.contains("OK:QUEUED_AFTER_STALL"), "got: {t3_out}");
+
+        let trace = fs::read_to_string(&trace_file).unwrap_or_default();
+        assert!(
+            trace.contains(r#""method": "session/resume", "sessionId": "ag-stall-sess-1""#),
+            "restarted child must resume preserved session_id: {trace}"
+        );
+        assert_eq!(
+            trace.matches("STALL_AFTER_CHUNK").count(),
+            1,
+            "turn after runtime message must never be replayed: {trace}"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_file(&trace_file);
+    }
+
+    #[test]
+    fn silent_unacknowledged_turn_restarts_once_and_fails_if_retry_also_stalls() {
+        let script = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-stall-silent-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let count_file = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-stall-count-{}-{:08x}.txt",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+COUNT = {count:?}
+session_id = "ag-silent-sess-1"
+
+def bump():
+    n = int(open(COUNT).read().strip()) if os.path.exists(COUNT) else 0
+    n += 1
+    open(COUNT, "w").write(str(n))
+    return n
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume" and params.get("sessionId"):
+            session_id = params["sessionId"]
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        bump()
+        # Stay completely silent on every attempt to verify bounded single restart.
+        time.sleep(30)
+"#,
+            count = count_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        let turn1 = PromptEnvelope::new("silent-prompt", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit");
+
+        // First stall with zero runtime messages triggers a single bounded restart.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let first = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 1");
+        assert!(
+            !first.prompt_completed,
+            "first unacknowledged stall must restart and retry rather than failing immediately"
+        );
+        assert!(
+            first
+                .chunks
+                .iter()
+                .any(|chunk| chunk.kind == TerminalOutputKind::ProviderStatus),
+            "restart should emit a ProviderStatus retry notice"
+        );
+
+        // Second stall after the single restart must fail definitively without restarting again.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let second = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 2");
+        assert!(second.prompt_completed, "second stall must settle the turn");
+        assert!(second.terminal_failure.is_some());
+        assert!(second.turn_outcome.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if fs::read_to_string(&count_file).unwrap_or_default().trim() == "2" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(&count_file).unwrap_or_default().trim(),
+            "2",
+            "bounded watchdog must attempt exactly 1 initial prompt + 1 restart retry"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_file(&count_file);
+    }
+
+    #[test]
+    fn stdout_closed_mid_turn_settles_immediately_even_while_child_still_runs() {
+        let script = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-stdout-eof-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let body = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+session_id = "ag-eof-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume" and params.get("sessionId"):
+            session_id = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
+        if "CLOSE_STDOUT" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "BEFORE_EOF"}}}})
+            sys.stdout.flush()
+            os.close(1)
+            time.sleep(30)
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "AFTER_EOF_OK"}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        let turn1 = PromptEnvelope::new("CLOSE_STDOUT", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit");
+
+        // Without backdating the watchdog, stdout EOF must settle the active turn immediately.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut settled = None;
+        while Instant::now() < deadline {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.prompt_completed {
+                settled = Some(batch);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settled = settled.expect("stdout EOF must settle turn immediately");
+        assert!(settled.terminal_failure.is_some());
+        assert!(settled.turn_outcome.is_some());
+        assert_eq!(
+            settled
+                .resolved_resume_state
+                .as_ref()
+                .and_then(ProviderResumeState::antigravity_session_id),
+            Some("ag-eof-sess-1")
+        );
+
+        // Next prompt restarts and completes cleanly.
+        let turn2 = PromptEnvelope::new("NEXT_OK", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t2_done = false;
+        while Instant::now() < deadline && !t2_done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(batch.terminal_failure.is_none());
+            if batch.prompt_completed {
+                t2_done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            t2_done,
+            "follow-up turn must complete after stdout EOF settlement"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+    }
+
+    #[test]
+    fn active_native_tool_and_runtime_mcp_tool_wait_prevent_false_stall() {
+        let script = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-long-tool-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-tool-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-long-1",
+                    "name": "run_command",
+                    "status": "in_progress"
+                }
+            }
+        })
+        time.sleep(30)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        let turn = PromptEnvelope::new("long tool", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+
+        // Wait for the in-progress native tool update.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && binding.state.active_tool_ids.is_empty() {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding.state.active_tool_ids.contains("tool-long-1"));
+
+        // Backdate past stall timeout while native tool is still running: must NOT stall.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let during_tool = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            !during_tool.prompt_completed && during_tool.terminal_failure.is_none(),
+            "active native tool must not false-positive as a stall"
+        );
+
+        // Simulate tool completion, then hold a Chariox runtime MCP tool wait: must NOT stall.
+        binding.state.active_tool_ids.remove("tool-long-1");
+        let mcp_wait = crate::provider::begin_claude_runtime_tool_wait(run.id());
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let during_mcp = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            !during_mcp.prompt_completed && during_mcp.terminal_failure.is_none(),
+            "in-flight runtime MCP tool wait must not false-positive as a stall"
+        );
+        drop(mcp_wait);
+
+        // Once both native tool and MCP wait are gone, quiet past timeout settles the turn.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let after_done = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            after_done.prompt_completed && after_done.terminal_failure.is_some(),
+            "turn silent after tools finish must settle cleanly"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
     }
 }

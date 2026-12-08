@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +10,8 @@ use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::antigravity::antigravity_acp_mcp_servers;
 use crate::provider::{
-    ProviderNativeInteractionBridge, ProviderPromptSignalBatch, RuntimeProviderRun,
+    ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
+    ProviderResumeState, RuntimeProviderRun, TurnOutcome, TurnOutcomeKind,
 };
 use crate::terminal::TerminalOutputKind;
 
@@ -21,9 +22,15 @@ use super::protocol::{
     normalize_antigravity_model, normalize_antigravity_variant, send_notification, send_request,
     supports_system_prompt_append,
 };
-use super::state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
+use super::state::{
+    ActiveAntigravityPromptRetry, AntigravityRunSelection, AntigravityRuntimeBinding,
+    AntigravityRuntimeState,
+};
 use super::steer_hooks::{
     strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+};
+use super::watchdog::{
+    antigravity_turn_stall_timeout, AntigravityTurnStallAction, AntigravityTurnWatchdog,
 };
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -108,8 +115,12 @@ fn initialize_antigravity_runtime_inner(
         active_execution_mode: run.execution_mode(),
         active_permission_level: run.permission_level(),
         active_prompt_request_id: None,
+        active_prompt_retry: None,
+        active_tool_ids: BTreeSet::new(),
+        turn_watchdog: AntigravityTurnWatchdog::default(),
         cancel_requested_at: None,
         result_number: 1,
+        stdout_closed: false,
         exit_reported: false,
         steer_channel,
         native_approval_origin: None,
@@ -141,7 +152,7 @@ pub(crate) fn submit_antigravity_prompt(
             message: "previous Antigravity ACP turn has not settled yet".to_string(),
         });
     }
-    if antigravity_child_exited(state) {
+    if state.stdout_closed || state.exit_reported || antigravity_child_exited(state) {
         restart_antigravity_child(run, state)?;
     }
 
@@ -182,10 +193,17 @@ pub(crate) fn submit_antigravity_prompt(
         "session/prompt",
         json!({
             "sessionId": session_id,
-            "prompt": prompt_blocks,
+            "prompt": prompt_blocks.clone(),
         }),
     )?;
     state.active_prompt_request_id = Some(request_id);
+    state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
+        prompt_blocks,
+        hidden_system_context: hidden_context.to_string(),
+        hidden_system_context_hash: hidden_hash,
+    });
+    state.active_tool_ids.clear();
+    state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
     Ok(())
@@ -230,8 +248,7 @@ pub(crate) fn abort_antigravity_turn(
                 && msg.get("method").is_none()
         }) {
             state.buffered_messages.remove(pos);
-            state.active_prompt_request_id = None;
-            state.cancel_requested_at = None;
+            clear_active_antigravity_turn(state);
             state.result_number = state.result_number.saturating_add(1);
             return Ok(());
         }
@@ -244,11 +261,14 @@ pub(crate) fn abort_antigravity_turn(
                 if value.get("id").and_then(Value::as_u64) == Some(active_req_id)
                     && value.get("method").is_none()
                 {
-                    state.active_prompt_request_id = None;
-                    state.cancel_requested_at = None;
+                    clear_active_antigravity_turn(state);
                     state.result_number = state.result_number.saturating_add(1);
                     return Ok(());
                 }
+            }
+            Ok(AntigravityRuntimeMessage::StdoutClosed) => {
+                retire_antigravity_child(state);
+                return Ok(());
             }
             Ok(AntigravityRuntimeMessage::StdoutParseError(_))
             | Ok(AntigravityRuntimeMessage::Stderr(_)) => {}
@@ -291,6 +311,10 @@ pub(crate) fn drain_antigravity_events(
                     .notices
                     .push(format!("Antigravity stdout parse warning: {error}"));
             }
+            Ok(AntigravityRuntimeMessage::StdoutClosed) => {
+                processed += 1;
+                state.stdout_closed = true;
+            }
             Ok(AntigravityRuntimeMessage::Stderr(line)) => {
                 processed += 1;
                 crate::logging::debug_with_fields(
@@ -299,7 +323,11 @@ pub(crate) fn drain_antigravity_events(
                     json!({ "provider_run_id": run.id(), "line": line }),
                 );
             }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                state.stdout_closed = true;
+                break;
+            }
         }
     }
 
@@ -307,13 +335,20 @@ pub(crate) fn drain_antigravity_events(
         match state.child.try_wait() {
             Ok(Some(status)) => {
                 state.exit_reported = true;
+                state.stdout_closed = true;
                 let was_cancelling = state.cancel_requested_at.take().is_some();
-                if state.active_prompt_request_id.take().is_some() {
+                if state.active_prompt_request_id.is_some() {
+                    clear_active_antigravity_turn(state);
+                    state.result_number = state.result_number.saturating_add(1);
+                    preserve_antigravity_resume_state(state, &mut batch);
                     batch.prompt_completed = true;
                     if !was_cancelling {
-                        batch.terminal_failure = Some(format!(
+                        let reason = format!(
                             "Antigravity ACP exited before completing the active turn: {status}"
-                        ));
+                        );
+                        batch.terminal_failure = Some(reason.clone());
+                        batch.turn_outcome =
+                            Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
                         let unclaimed = state
                             .steer_channel
                             .as_ref()
@@ -333,10 +368,39 @@ pub(crate) fn drain_antigravity_events(
             Ok(None) => {}
             Err(error) => {
                 state.exit_reported = true;
-                state.cancel_requested_at = None;
-                batch.terminal_failure =
-                    Some(format!("failed to poll Antigravity ACP process: {error}"));
+                state.stdout_closed = true;
+                let had_active = state.active_prompt_request_id.is_some();
+                clear_active_antigravity_turn(state);
+                let reason = format!("failed to poll Antigravity ACP process: {error}");
+                batch.terminal_failure = Some(reason.clone());
+                if had_active {
+                    state.result_number = state.result_number.saturating_add(1);
+                    preserve_antigravity_resume_state(state, &mut batch);
+                    batch.turn_outcome =
+                        Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
+                    batch.prompt_completed = true;
+                }
             }
+        }
+    }
+
+    if !batch.prompt_completed && state.stdout_closed && state.active_prompt_request_id.is_some() {
+        let was_cancelling = state.cancel_requested_at.is_some();
+        if !was_cancelling {
+            let unclaimed = state
+                .steer_channel
+                .as_ref()
+                .map(AntigravitySteerChannel::take_unclaimed_steers)
+                .unwrap_or_default();
+            let reason =
+                "Antigravity ACP closed its output stream before completing the active turn"
+                    .to_string();
+            settle_stalled_antigravity_turn(state, &mut batch, reason, unclaimed.len());
+        } else {
+            preserve_antigravity_resume_state(state, &mut batch);
+            retire_antigravity_child(state);
+            state.result_number = state.result_number.saturating_add(1);
+            batch.prompt_completed = true;
         }
     }
 
@@ -345,9 +409,13 @@ pub(crate) fn drain_antigravity_events(
             if cancel_at.elapsed() >= ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT {
                 // Bounded fallback: retire the unresponsive child before admitting a follow-up turn
                 // so delayed chunks from the cancelled turn cannot corrupt the next turn.
+                preserve_antigravity_resume_state(state, &mut batch);
                 retire_antigravity_child(state);
+                state.result_number = state.result_number.saturating_add(1);
                 batch.prompt_completed = true;
             }
+        } else if state.active_prompt_request_id.is_some() {
+            apply_antigravity_turn_stall_policy(run, state, &mut batch);
         }
     }
 
@@ -828,6 +896,16 @@ fn wait_for_response(
                 }
                 state.buffered_messages.push_back(value);
             }
+            Ok(AntigravityRuntimeMessage::StdoutClosed) => {
+                state.stdout_closed = true;
+                return Err(DaemonError::ProviderProtocol {
+                    provider_run_id: provider_run_id.to_string(),
+                    operation,
+                    message: format!(
+                        "Antigravity ACP closed stdout while waiting for request {expected_id}"
+                    ),
+                });
+            }
             Ok(AntigravityRuntimeMessage::StdoutParseError(_))
             | Ok(AntigravityRuntimeMessage::Stderr(_)) => {}
             Err(_) => {
@@ -843,6 +921,146 @@ fn wait_for_response(
     }
 }
 
+pub(super) fn apply_antigravity_turn_stall_policy(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    if state.active_prompt_request_id.is_none() || state.cancel_requested_at.is_some() {
+        return;
+    }
+    if crate::provider::claude_runtime_tool_wait_pending(run.id()) {
+        // Antigravity emits nothing while it waits on a Chariox runtime MCP tool call
+        // (including owner popups and event yields); that is not a turn stall.
+        state.turn_watchdog.record_runtime_message(Instant::now());
+        return;
+    }
+    // A reported native tool still owns work while it runs silently; its completion
+    // update, explicit cancellation, stdout close, or child exit settles it.
+    if !state.active_tool_ids.is_empty() {
+        return;
+    }
+    let stall_timeout = antigravity_turn_stall_timeout();
+    match state.turn_watchdog.action(Instant::now(), stall_timeout) {
+        AntigravityTurnStallAction::Wait => {}
+        AntigravityTurnStallAction::Restart if state.active_prompt_retry.is_some() => {
+            if let Err(error) = retry_stalled_antigravity_turn(run, state, batch) {
+                let unclaimed = state
+                    .steer_channel
+                    .as_ref()
+                    .map(AntigravitySteerChannel::take_unclaimed_steers)
+                    .unwrap_or_default();
+                let reason = format!(
+                    "Antigravity stopped responding before acknowledging the turn and its bounded restart failed: {error}"
+                );
+                settle_stalled_antigravity_turn(state, batch, reason, unclaimed.len());
+            }
+        }
+        AntigravityTurnStallAction::Restart | AntigravityTurnStallAction::Fail => {
+            let unclaimed = state
+                .steer_channel
+                .as_ref()
+                .map(AntigravitySteerChannel::take_unclaimed_steers)
+                .unwrap_or_default();
+            let reason = format!(
+                "Antigravity stopped emitting runtime events for {} s without completing the active turn; the turn was settled so queued messages can continue",
+                stall_timeout.as_secs().max(1)
+            );
+            settle_stalled_antigravity_turn(state, batch, reason, unclaimed.len());
+        }
+    }
+}
+
+fn retry_stalled_antigravity_turn(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) -> Result<(), DaemonError> {
+    let retry = state
+        .active_prompt_retry
+        .clone()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_stalled_turn_retry",
+            message: "active Antigravity turn did not retain its prompt blocks".to_string(),
+        })?;
+    restart_antigravity_child(run, state)?;
+    ensure_antigravity_session_ready(
+        run,
+        state,
+        &retry.hidden_system_context,
+        retry.hidden_system_context_hash.as_deref(),
+    )?;
+    sync_antigravity_session_config(run, state)?;
+    let session_id = state
+        .session_id
+        .clone()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_stalled_turn_retry",
+            message: "Antigravity ACP session was unavailable after restart".to_string(),
+        })?;
+    let request_id = send_request(
+        state,
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": retry.prompt_blocks.clone(),
+        }),
+    )?;
+    state.active_prompt_request_id = Some(request_id);
+    state.active_prompt_retry = Some(retry);
+    state.active_tool_ids.clear();
+    state.turn_watchdog.record_restart(Instant::now());
+    batch.chunks.push(ProviderPromptChunk {
+        kind: TerminalOutputKind::ProviderStatus,
+        merge_key: Some(crate::provider::PROVIDER_CONNECTION_RETRY_MERGE_KEY.to_string()),
+        bytes: crate::provider::provider_retry_status("Antigravity", Some("runtime unresponsive"))
+            .into_bytes(),
+    });
+    Ok(())
+}
+
+fn settle_stalled_antigravity_turn(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+    reason: String,
+    unclaimed_steers: usize,
+) {
+    preserve_antigravity_resume_state(state, batch);
+    retire_antigravity_child(state);
+    state.result_number = state.result_number.saturating_add(1);
+    batch.terminal_failure = Some(reason.clone());
+    batch.turn_outcome = Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
+    if unclaimed_steers > 0 {
+        report_undelivered_steers(batch, unclaimed_steers, None);
+    }
+    batch.prompt_completed = true;
+}
+
+fn preserve_antigravity_resume_state(
+    state: &AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    if let Some(session_id) = state
+        .session_id
+        .as_ref()
+        .or(state.pending_resume_session_id.as_ref())
+    {
+        batch.resolved_resume_state = Some(ProviderResumeState::from_antigravity_session_id(
+            session_id.clone(),
+        ));
+    }
+}
+
+fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
+    state.active_prompt_request_id = None;
+    state.active_prompt_retry = None;
+    state.active_tool_ids.clear();
+    state.cancel_requested_at = None;
+    state.turn_watchdog.settle();
+}
+
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
     matches!(state.child.try_wait(), Ok(Some(_)))
 }
@@ -852,8 +1070,8 @@ fn retire_antigravity_child(state: &mut AntigravityRuntimeState) {
         channel.clear_pending();
     }
     stop_child(&mut state.child);
-    state.active_prompt_request_id = None;
-    state.cancel_requested_at = None;
+    clear_active_antigravity_turn(state);
+    state.stdout_closed = true;
     state.exit_reported = true;
 }
 
@@ -863,8 +1081,15 @@ fn submit_antigravity_steer(
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
     while let Ok(message) = state.receiver.try_recv() {
-        if let AntigravityRuntimeMessage::Stdout(value) = message {
-            state.buffered_messages.push_back(value);
+        match message {
+            AntigravityRuntimeMessage::Stdout(value) => {
+                state.buffered_messages.push_back(value);
+            }
+            AntigravityRuntimeMessage::StdoutClosed => {
+                state.stdout_closed = true;
+            }
+            AntigravityRuntimeMessage::StdoutParseError(_)
+            | AntigravityRuntimeMessage::Stderr(_) => {}
         }
     }
 
@@ -876,7 +1101,8 @@ fn submit_antigravity_steer(
         }
         .steer_not_submitted(true));
     };
-    if state.cancel_requested_at.is_some() || antigravity_child_exited(state) {
+    if state.cancel_requested_at.is_some() || state.stdout_closed || antigravity_child_exited(state)
+    {
         return Err(DaemonError::ProviderProtocol {
             provider_run_id: run.id().to_string(),
             operation: "antigravity_steer",
@@ -937,7 +1163,10 @@ fn restart_antigravity_child(
     state.receiver = receiver;
     state.buffered_messages.clear();
     state.active_prompt_request_id = None;
+    state.active_prompt_retry = None;
+    state.active_tool_ids.clear();
     state.cancel_requested_at = None;
+    state.stdout_closed = false;
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }
