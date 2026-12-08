@@ -929,7 +929,7 @@ pub(super) fn apply_antigravity_turn_stall_policy(
     if state.active_prompt_request_id.is_none() || state.cancel_requested_at.is_some() {
         return;
     }
-    if crate::provider::claude_runtime_tool_wait_pending(run.id()) {
+    if crate::provider::claude_runtime::claude_runtime_tool_wait_pending(run.id()) {
         // Antigravity emits nothing while it waits on a Chariox runtime MCP tool call
         // (including owner popups and event yields); that is not a turn stall.
         state.turn_watchdog.record_runtime_message(Instant::now());

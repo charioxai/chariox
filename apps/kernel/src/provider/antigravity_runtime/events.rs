@@ -27,6 +27,9 @@ pub(super) fn apply_antigravity_message(
     // 1. Server-initiated JSON-RPC request (has both `id` and `method`).
     if message.get("id").is_some() && message.get("method").and_then(Value::as_str).is_some() {
         if state.active_prompt_request_id.is_some() {
+            if let Some(channel) = state.steer_channel.as_ref() {
+                channel.clear_stop_allowed();
+            }
             state.turn_watchdog.record_runtime_message(Instant::now());
         }
         let result = handle_server_request(run, state, &message, native_interaction_bridge, batch);
@@ -92,6 +95,18 @@ fn apply_session_update(
     let turn_key = state
         .active_prompt_request_id
         .unwrap_or(state.result_number);
+
+    // Further active turn progress after a mid-turn Stop proves the turn did not end.
+    if state.active_prompt_request_id.is_some()
+        && matches!(
+            kind,
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+        )
+    {
+        if let Some(channel) = state.steer_channel.as_ref() {
+            channel.clear_stop_allowed();
+        }
+    }
 
     match kind {
         "agent_message_chunk" => {

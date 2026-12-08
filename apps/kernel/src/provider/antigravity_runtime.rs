@@ -1734,6 +1734,20 @@ for line in sys.stdin:
         let turn1 = PromptEnvelope::new("silent-prompt", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit");
 
+        // Wait until child #1 has actually received the initial session/prompt.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if fs::read_to_string(&count_file).unwrap_or_default().trim() == "1" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(&count_file).unwrap_or_default().trim(),
+            "1",
+            "child #1 must receive initial prompt"
+        );
+
         // First stall with zero runtime messages triggers a single bounded restart.
         binding
             .state
@@ -1752,17 +1766,8 @@ for line in sys.stdin:
             "restart should emit a ProviderStatus retry notice"
         );
 
-        // Second stall after the single restart must fail definitively without restarting again.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let second = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 2");
-        assert!(second.prompt_completed, "second stall must settle the turn");
-        assert!(second.terminal_failure.is_some());
-        assert!(second.turn_outcome.is_some());
-
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Wait until restarted child #2 has actually received the retried session/prompt.
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if fs::read_to_string(&count_file).unwrap_or_default().trim() == "2" {
                 break;
@@ -1774,6 +1779,16 @@ for line in sys.stdin:
             "2",
             "bounded watchdog must attempt exactly 1 initial prompt + 1 restart retry"
         );
+
+        // Second stall after the single restart must fail definitively without restarting again.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let second = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 2");
+        assert!(second.prompt_completed, "second stall must settle the turn");
+        assert!(second.terminal_failure.is_some());
+        assert!(second.turn_outcome.is_some());
 
         drop(binding);
         let _ = fs::remove_file(&script);
@@ -1980,5 +1995,195 @@ for line in sys.stdin:
 
         drop(binding);
         let _ = fs::remove_file(&script);
+    }
+
+    #[test]
+    fn mid_turn_stop_and_resumed_invocations_do_not_block_steering() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let script = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-r930-steer-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r930-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        # Emit a delayed active-turn chunk after 400ms, then wait for abort/drop.
+        time.sleep(0.4)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RESUMED_CHUNK"}}}})
+        time.sleep(30)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut request =
+            LaunchProviderRequest::new("session-r930", "antigravity", "antigravity", "default", "")
+                .with_working_directory(std::env::temp_dir())
+                .with_execution_mode(AgentExecutionMode::Build)
+                .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:test-r930".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("managed launch must attach steer hooks");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+        request.working_directory = Some(std::env::temp_dir());
+        let run = RuntimeProviderRun::new("run-r930", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        let run_hook = |payload: &str| -> String {
+            let mut child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn steer hook");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("hook output");
+            assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        let turn1 = PromptEnvelope::new("long turn", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        // 1. Mid-turn Stop with fullyIdle=false must NOT write stop-allowed.
+        let out = run_hook(
+            r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":false}"#,
+        );
+        assert!(out.contains(r#""decision":"allow""#), "got {out}");
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "mid-turn Stop with fullyIdle=false must not publish stop-allowed"
+        );
+
+        // 2. Mid-turn Stop with continuationActive=true must NOT write stop-allowed.
+        let _ = run_hook(
+            r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#,
+        );
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "Stop with continuationActive=true must not publish stop-allowed"
+        );
+
+        // 3. Final Stop (fullyIdle=true, continuationActive=false) publishes fresh stop-allowed
+        //    and blocks an immediate steer with steer_not_submitted (Dekker fence holds).
+        let _ = run_hook(
+            r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#,
+        );
+        assert!(hook_root.join("stop-allowed").exists());
+        let mut blocked =
+            PromptEnvelope::new("during final stop", "", Vec::new(), Default::default());
+        blocked.steering = true;
+        let err = submit_antigravity_prompt(&run, &mut binding.state, &blocked)
+            .expect_err("fresh stop-allowed must block steer");
+        assert!(matches!(
+            err,
+            crate::error::DaemonError::ProviderPromptSteerRejected { .. }
+        ));
+
+        // 4. PreInvocation clears stop-allowed when the agent resumes.
+        let _ = run_hook(r#"{"hookEventName":"PreInvocation","invocationNum":0}"#);
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "PreInvocation must clear stop-allowed"
+        );
+
+        // 5. PostInvocation also clears stop-allowed.
+        fs::write(hook_root.join("stop-allowed"), "1").unwrap();
+        let _ = run_hook(r#"{"hookEventName":"PostInvocation","invocationNum":0}"#);
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "PostInvocation must clear stop-allowed"
+        );
+
+        // 6. Kernel session/update progress clears stop-allowed too (defense in depth).
+        fs::write(hook_root.join("stop-allowed"), "1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_chunk = false;
+        while Instant::now() < deadline && !saw_chunk {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch
+                .chunks
+                .iter()
+                .any(|c| String::from_utf8_lossy(&c.bytes).contains("RESUMED_CHUNK"))
+            {
+                saw_chunk = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_chunk, "must receive active-turn session/update chunk");
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "active-turn session/update must clear stop-allowed"
+        );
+
+        // 7. A stale stop-allowed (>5s old) from an earlier mid-turn Stop is cleared on steer.
+        let fence = hook_root.join("stop-allowed");
+        fs::write(&fence, "1").unwrap();
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-10; os.utime(p, (t, t))")
+            .arg(&fence)
+            .status()
+            .expect("backdate fence mtime");
+        assert!(status.success());
+
+        let mut steer_after_stale = PromptEnvelope::new(
+            "steer after stale fence",
+            "",
+            Vec::new(),
+            Default::default(),
+        );
+        steer_after_stale.steering = true;
+        submit_antigravity_prompt(&run, &mut binding.state, &steer_after_stale)
+            .expect("stale stop-allowed must be cleared and allow steering");
+        assert!(!fence.exists(), "stale fence must be removed");
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+        assert!(!hook_root.exists());
     }
 }
