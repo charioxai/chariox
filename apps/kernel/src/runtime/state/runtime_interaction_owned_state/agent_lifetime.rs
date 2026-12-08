@@ -151,10 +151,14 @@ impl KernelRuntimeOwnedState {
         if session.status() == crate::session::SessionStatus::Ended {
             return false;
         }
-        if !self
-            .agent_store
-            .get_agent(&lifetime.agent_id)
-            .is_ok_and(|agent| !agent.archived())
+        if self
+            .durable_state_store
+            .agent_deletion_recorded(&lifetime.agent_id)
+            .unwrap_or(false)
+            || self
+                .agent_store
+                .get_agent(&lifetime.agent_id)
+                .is_ok_and(|agent| agent.archived())
         {
             return false;
         }
