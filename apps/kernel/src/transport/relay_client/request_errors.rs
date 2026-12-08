@@ -910,4 +910,16 @@ mod tests {
         assert_eq!(mapped.message, "Public history changed; retry the query");
         assert!(mapped.retryable);
     }
+
+    #[test]
+    fn a_provider_account_copy_refusal_keeps_its_concrete_message_across_the_relay() {
+        let detail = "The target kernel uses relay peer protocol 450, which is older than the required 460; upgrade the target kernel before retrying.";
+        let mapped = map_relay_error(&crate::provider_account_copy::failure_with_message(
+            "provider_account_copy_unsupported",
+            detail,
+        ));
+        assert_eq!(mapped.code, "provider_account_copy_unsupported");
+        assert_eq!(mapped.message, detail);
+        assert!(!mapped.retryable);
+    }
 }
