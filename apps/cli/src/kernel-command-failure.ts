@@ -1,5 +1,6 @@
 import { LocalIpcError } from "@chariox/kernel-client/ipc"
 import { CommandFailure } from "./agent-command-table.js"
+import { describeCliError } from "./runtime.js"
 
 const LOCAL_CONNECTION_LOSS = ["connection_closed", "outcome_unknown", "write_failed"]
 const CONNECT_OPERATION = "connect kernel websocket"
@@ -33,7 +34,7 @@ export function failureOf(error: unknown): CommandFailure {
     return error.code === "kernel_unreachable" && jobWithoutCredential(null) ? new CommandFailure(error.code, JOB_WITHOUT_CREDENTIAL) : error
   }
   if (error instanceof LocalIpcError) {
-    const message = error.message.replace(/^kernel transport `[^`]*` failed: /, "")
+    const message = describeCliError(error)
     if ((error.operation === CONNECT_OPERATION || error.code === "kernel_access_unconfirmed") && jobWithoutCredential(error.code)) {
       return new CommandFailure(error.operation === CONNECT_OPERATION ? "kernel_unreachable" : "kernel_access_unconfirmed", JOB_WITHOUT_CREDENTIAL)
     }

@@ -134,3 +134,45 @@ test("an unknown access verb is a usage answer, not a crash", async () => {
     process.exitCode = previous.exit
   }
 })
+
+test("access status and cover explain why PID 1 is refused and what PID to pass instead", async () => {
+  const previous = { err: process.stderr.write, exit: process.exitCode }
+  let err = ""
+  process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+  try {
+    const capture = async (argv: string[]) => {
+      process.exitCode = undefined
+      err = ""
+      assert.equal(await runAccessCommand(argv), true)
+      const parsed = JSON.parse(err.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+      return { exit: process.exitCode, error: parsed.error }
+    }
+
+    const pid1 = await capture(["access", "status", "--holder-pid", "1"])
+    assert.equal(pid1.exit, 2)
+    assert.equal(pid1.error.code, "usage")
+    assert.equal(pid1.error.message, "PID 1 cannot hold kernel access. Pass the caller process PID (greater than 1).")
+    assert.doesNotMatch(pid1.error.message, /positive integer/i)
+
+    for (const bad of ["0", "-3", "abc", "1.5"]) {
+      const invalid = await capture(["access", "status", "--holder-pid", bad])
+      assert.equal(invalid.exit, 2, bad)
+      assert.equal(invalid.error.code, "usage", bad)
+      assert.equal(invalid.error.message, "Holder PID must be a whole number greater than 1. Pass the caller process PID.", bad)
+    }
+
+    const coverPid1 = await capture(["access", "cover", "--pid", "1"])
+    assert.equal(coverPid1.exit, 2)
+    assert.equal(coverPid1.error.code, "usage")
+    assert.equal(coverPid1.error.message, "PID 1 cannot be covered by a kernel access grant. Pass the process PID to cover (greater than 1).")
+    assert.doesNotMatch(coverPid1.error.message, /positive integer/i)
+
+    const coverZero = await capture(["access", "cover", "--pid", "0"])
+    assert.equal(coverZero.exit, 2)
+    assert.equal(coverZero.error.code, "usage")
+    assert.equal(coverZero.error.message, "Cover --pid must be a whole number greater than 1. Pass the process PID to cover.")
+  } finally {
+    process.stderr.write = previous.err
+    process.exitCode = previous.exit
+  }
+})

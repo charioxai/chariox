@@ -13,6 +13,7 @@ import {
   type TerminalOutputRecord,
 } from "../cli-types.js"
 import { LocalIpcClient } from "../ipc.js"
+import { describeCliError } from "../runtime.js"
 import { hiddenInstructionsStart, redactHiddenInstructionsFromJson } from "./hidden-instructions.js"
 import { createCodexKernelPermissionProjection, isCodexKernelPermissionResponse } from "./codex-kernel-permission-projection.js"
 import { createCodexKernelOutputProjection } from "./codex-kernel-output-projection.js"
@@ -469,7 +470,8 @@ export async function startCodexProxy(options: CodexProxyOptions): Promise<Codex
           options.debug("managed_compaction_mapped", downstream.compaction)
           forwardRequest(downstream, mapped)
         }).catch((error) => {
-          sendDownstream(downstream, { id: message.id, error: { code: -32000, message: formatError(error) } })
+          options.debug("managed_compaction_failed", { error: formatError(error) })
+          sendDownstream(downstream, { id: message.id, error: { code: -32000, message: describeCliError(error) } })
         }).finally(() => { delete downstream.compactionPreparing })
         return
       }

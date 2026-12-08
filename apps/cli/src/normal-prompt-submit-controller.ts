@@ -20,6 +20,7 @@ import {
 import type { TranscriptPromptMetadata } from "@chariox/kernel-client/transcript-entry-state"
 import type { SubmittedPromptUiSnapshot } from "./prompt-submission-ui-controller.js"
 import { NO_FOCUS_AGENT_MESSAGE } from "./cli-runtime-tuning.js"
+import { describeCliError } from "./runtime.js"
 
 export type NormalPromptSubmitControllerDeps = {
   promptBlockReason?: (agentId: string | null, alias: string | null) => string | null
@@ -75,7 +76,7 @@ export type NormalPromptSubmitController = {
 export function createNormalPromptSubmitController(
   deps: NormalPromptSubmitControllerDeps,
 ): NormalPromptSubmitController {
-  const formatError = deps.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
+  const formatError = deps.formatError ?? describeCliError
 
   const continuing = new Set<string>()
   const retryableTurnId = (agentId: string | null) => {
@@ -186,9 +187,10 @@ export function createNormalPromptSubmitController(
         deps.updateSessionChrome()
         deps.recordPromptAreaHistoryEntry(deps.getSessionId(), rawPrompt)
       } catch (error) {
+        const rawError = error instanceof Error ? error.message : String(error)
         const message = formatError(error)
         deps.logError?.("prompt submission failed", {
-          error: message,
+          error: rawError,
         })
         deps.restoreFailedPromptUi(submissionUi)
         const transition = promptSubmissionFailureTransition({
