@@ -302,6 +302,19 @@ impl KernelRuntimeState {
             && !own_deadline_read
             && !self.owned.agent_store.is_ancestor(actor.id(), &target)
         {
+            let is_settings_change = matches!(
+                request,
+                LocalDaemonRequest::UpdateAgentProfile(_)
+                    | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(_)
+            ) || matches!(
+                request,
+                LocalDaemonRequest::UpdateAgentConfig(r) if !only_usage_limit(r)
+            );
+            if is_settings_change && self.owned.agent_store.is_ancestor(target.id(), &actor) {
+                return Err(denied(
+                    "you cannot change the settings of an agent above you; ask that agent, an agent above it, or the owner",
+                ));
+            }
             self.authorize_peer_control(&actor, &target, super::peer_rooms::PeerControl::Cancel)?;
             if let LocalDaemonRequest::UpdateAgentConfig(r) = request {
                 self.keep_peer_config_within_own(&actor, &target, r)?;

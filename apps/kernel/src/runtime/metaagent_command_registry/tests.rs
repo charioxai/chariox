@@ -543,3 +543,49 @@ fn row275_agent_move_is_discoverable_routed_and_admitted() {
         assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
     }
 }
+
+#[test]
+fn row603_agent_settings_set_is_discoverable_with_intents_and_cost_note() {
+    for query in [
+        "change a running agent's model",
+        "set reasoning effort",
+        "switch to another account/profile",
+        "switch model for the next turn",
+    ] {
+        let matches = search_commands(MetaCommandSearchArgs {
+            query: Some(query.to_string()),
+            tag: None,
+            scope: None,
+            mutates: None,
+            policy: None,
+            limit: Some(5),
+        });
+        assert!(
+            matches
+                .iter()
+                .any(|item| item.get("name").and_then(serde_json::Value::as_str)
+                    == Some("agent settings set")),
+            "query `{query}` should discover `agent settings set`: {matches:?}"
+        );
+    }
+    let docs = command_docs(MetaCommandDocsArgs {
+        command: "agent settings set".to_string(),
+    })
+    .expect("agent settings set docs should exist");
+    let description = docs
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .expect("description");
+    assert!(
+        description.contains("cold prompt cache"),
+        "expected cold-cache cost note in description: {description}"
+    );
+    assert!(
+        description.contains("at_step_boundary") && description.contains("at_turn_end"),
+        "expected apply timings in description: {description}"
+    );
+    assert!(
+        description.contains("agent above it, or the owner"),
+        "expected authority guidance in description: {description}"
+    );
+}

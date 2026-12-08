@@ -194,3 +194,16 @@ test("row 816: command help names agent states, never the kernel's task ledger",
   const texts = [...COMMANDS.flatMap(spec => [spec.summary, spec.brief ?? "", spec.note ?? ""]), ...REQUEST_EXAMPLES.map(example => example.note)]
   for (const text of texts) assert.doesNotMatch(text, /\btasks?\b/i, text)
 })
+
+test("row 603: guide explains changing a running agent's model, effort or account with apply times, cold-cache cost, and authority", () => {
+  const guide = guideText()
+  const settingsSet = COMMANDS.find(spec => spec.name === "agent settings set")!
+  assert.ok(settingsSet.note, "the guidance lives in the command table")
+  assert.ok(guide.includes(settingsSet.note), "the guide prints the agent settings set guidance")
+  assert.match(guide, /now, at_step_boundary[^\n]*at_turn_end/)
+  assert.match(guide, /cold prompt cache[^\n]*full price/i)
+  assert.match(guide, /--at-turn-end/)
+  assert.match(guide, /--reason/)
+  assert.match(guide, /agent above it or the owner/i)
+  assert.ok(guide.split("\n").length <= 149)
+})
