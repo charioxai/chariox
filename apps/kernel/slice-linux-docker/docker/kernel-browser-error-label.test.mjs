@@ -91,7 +91,7 @@ test('MP-08/MP-10/MP-11 navigation and detached CDP failures preserve safe cause
 });
 
 test('MP-08/MP-10/MP-11 normalized controller failures retain declared public codes',()=>{
- for(const code of ['browser_document_identity_missing','snapshot_frame_limit','browser_history_unavailable','browser_permission_origin_denied']){
+ for(const code of ['browser_document_identity_missing','snapshot_frame_limit','browser_history_unavailable','browser_permission_origin_denied','browser_capture_empty','browser_capture_failed','browser_capture_too_long']){
   const reply=hostFailureMessage({code,message:'private-canary',stack:'Error: private-canary\n at normalize (/private/browser-controller-cdp.mjs:72:22)'});
   assert(reply.includes(code));assert(!reply.includes('private-canary'));assert(!reply.includes('/private/'));
  }

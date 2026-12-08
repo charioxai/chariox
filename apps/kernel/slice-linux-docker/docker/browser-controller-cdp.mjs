@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { BrowserWebBotAuth } from "./browser-controller-web-bot-auth.mjs";
 import { artifactBytes, BrowserArtifactError, BrowserPassiveCapture, readCompletedDownload, withUploadArtifacts } from "./browser-controller-artifacts.mjs";
 import { captureProtectedBrowserImage } from "./browser-controller-image.mjs";
-import { captureBrowserValue, realUrlOfObserved } from "./browser-controller-capture.mjs";
+import { captureBrowserValue, publicCaptureFailure, realUrlOfObserved } from "./browser-controller-capture.mjs";
 import { observeBrowserNote } from "./browser-controller-notes.mjs";
 import { readPointerCursor } from "./browser-controller-cursor.mjs";
 import { redactObservation } from "./browser-controller-snapshot.mjs";
@@ -73,6 +73,7 @@ export class BrowserControllerError extends Error {
 // Private provenance survives adapter normalization without trusting a caller's
 // code, message, name or public BrowserControllerError constructor.
 const normalizedStaleReferences = new WeakSet();
+const normalizedCaptureFailures = new WeakMap();
 export function isTrustedStaleReferenceError(error) {
   return normalizedStaleReferences.has(error) || (
     (error instanceof BrowserActionError || error instanceof BrowserCompatibilityError
@@ -80,9 +81,15 @@ export function isTrustedStaleReferenceError(error) {
     && ["stale_document_reference", "stale_element_reference"].includes(error.code)
   );
 }
+export function publicBrowserCaptureFailure(error) {
+  const normalized = normalizedCaptureFailures.get(error);
+  return normalized ? { ...normalized } : publicCaptureFailure(error);
+}
 function normalizeNativeError(error) {
   const normalized = new BrowserControllerError(error.code, error.message);
   if (isTrustedStaleReferenceError(error)) normalizedStaleReferences.add(normalized);
+  const captureFailure = publicCaptureFailure(error);
+  if (captureFailure) normalizedCaptureFailures.set(normalized, captureFailure);
   return normalized;
 }
 
