@@ -215,3 +215,12 @@ test('Row 954: runtime Chrome exit classifier decodes signals, 128+sig superviso
  assert.equal(isCrashExit(classifyBrowserExit({signal:'SIGTERM'})),false);
  assert.equal(isCrashExit(null),false);
 });
+
+test('row 634: ResizeRefusal diagnostics preserve retired inventory reason without leaking arbitrary text',async()=>{
+ const {ResizeRefusal}=await import('./kernel-browser-refusal.mjs');
+ const error=new ResizeRefusal('window_lease_retired',Error('private-canary'));
+ assert.match(hostErrorLabel(error),/native_window_inventory_retired/);
+ assert.match(hostFailureMessage(error),/native_window_inventory_retired/);
+ assert(!hostErrorLabel(error).includes('private-canary'));
+ assert(!hostFailureMessage(error).includes('private-canary'));
+});

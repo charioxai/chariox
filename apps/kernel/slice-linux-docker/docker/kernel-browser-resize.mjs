@@ -2,26 +2,65 @@
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {withWindowGeometry} from './kernel-browser-window-geometry.mjs';
 import {displayGeometry,pageLimit,pageBound,boundedPage} from './kernel-browser-geometry.mjs';
+import {ResizeRefusal,UserDomainRefusal} from './kernel-browser-refusal.mjs';
+
+const WINDOW_LEASE_RETRY_DELAYS_MS=[25,50,100];
+const WINDOW_LEASE_MESSAGES=new Set([
+ 'MP-11: native window inventory lease',
+ 'MP-11: native window inventory unavailable',
+ 'MP-11: native window inventory binding',
+ 'MP-11: native page origin unavailable',
+ 'MP-11: native page origin differed',
+]);
+function isWindowLeaseError(error){
+ return error?.code==='user_domain_stale_reference'||WINDOW_LEASE_MESSAGES.has(error?.message);
+}
+function waitRetry(ms,signal){
+ assertNotCancelled(signal);
+ return new Promise((resolve,reject)=>{
+  const onAbort=()=>{clearTimeout(timer);try{assertNotCancelled(signal);}catch(error){reject(error);}};
+  const timer=setTimeout(()=>{signal?.removeEventListener?.('abort',onAbort);resolve();},ms);
+  signal?.addEventListener?.('abort',onAbort,{once:true});
+ });
+}
+
 export async function resizeBrowserPage(host,tab,command,signal){
- if(!Number.isSafeInteger(command.width)||!Number.isSafeInteger(command.height)||command.width<320||command.height<200||command.width>pageLimit.side||command.height>pageLimit.side||command.width*command.height>pageLimit.area)throw Error('browser resize needs a viewport between 320x200 and 3840 per side (3840x2400 in area); adjust the browser area');
- if(command.width%2||command.height%2)throw Error('browser resize needs even width and height for video; round down to an even viewport size');
+ if(!Number.isSafeInteger(command.width)||!Number.isSafeInteger(command.height)||command.width<320||command.height<200||command.width>pageLimit.side||command.height>pageLimit.side||command.width*command.height>pageLimit.area)throw new ResizeRefusal('viewport_bounds');
+ if(command.width%2||command.height%2)throw new ResizeRefusal('even_dimensions');
  // BH: a headed browser (a live owned Linux desktop or display; every Linux host has a desktop object, bound or not) lays
  // out at most its video bound; the answer names the page applied.
  const {width,height}=boundedPage(command.width,command.height,host.chromium?.desktop?.binding?.()||host.chromium?.display?pageBound.headed:pageBound.headless);
  assertNotCancelled(signal);
- if(host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw Error('browser resize target retired; refresh the browser view and try again');
+ if(host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw new ResizeRefusal('target_retired');
  const previous=host.pageSize(tab.tab_id);
  const browser=host.browser,{connection}=await browser.resolvePageTarget(tab.target_id);
- const current=()=>{assertNotCancelled(signal);if(host.browser!==browser||host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw Error('browser resize target retired; refresh the browser view and try again');};
+ const current=()=>{assertNotCancelled(signal);if(host.browser!==browser||host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw new ResizeRefusal('target_retired');};
  current();
+ const resolveTabbedWindow=async()=>{
+  let lastError;
+  for(let attempt=0;attempt<=WINDOW_LEASE_RETRY_DELAYS_MS.length;attempt++){
+   current();
+   try{
+    await host.chromeWindows.resolve();current();
+    const window=host.chromeWindows.current().tabbed;
+    if(window?.page_rect&&Number.isFinite(window.scale)&&window.scale>0)return window;
+    throw new UserDomainRefusal('stale_reference');
+   }catch(error){
+    current();
+    if(!isWindowLeaseError(error))throw error;
+    lastError=error;
+    if(attempt<WINDOW_LEASE_RETRY_DELAYS_MS.length)await waitRetry(WINDOW_LEASE_RETRY_DELAYS_MS[attempt],signal);
+   }
+  }
+  throw new ResizeRefusal('window_lease_retired',lastError);
+ };
  const measure=async()=>{
  current();
  let page;
  if(host.chromium?.desktop?.binding?.()){
   // A native viewport resize can leave the page binding valid but its rectangle stale.
   // Refresh it before combining it with the current CDP window bounds.
-  await host.chromeWindows.resolve();current();
-  const window=host.chromeWindows.current().tabbed;
+  const window=await resolveTabbedWindow();
   page={width:window.page_rect.width/window.scale,height:window.page_rect.height/window.scale};
  }else{
   // Headless Tabs can retain different emulated layouts. Only the shared
@@ -29,9 +68,9 @@ export async function resizeBrowserPage(host,tab,command,signal){
   page=host.windowLayout??displayGeometry;
  }
  const {windowId,bounds}=await connection.send('Browser.getWindowForTarget',{targetId:tab.target_id});current();
- if(bounds?.windowState!=='normal')throw Error('restore the browser window before resizing');
+ if(bounds?.windowState!=='normal')throw new ResizeRefusal('window_not_normal');
  const inset={width:bounds.width-page.width,height:bounds.height-page.height};
- if(![inset.width,inset.height].every(Number.isSafeInteger)||inset.width<0||inset.width>64||inset.height<0||inset.height>256)throw Error('browser window geometry unavailable; refresh the browser view and resize again');
+ if(![inset.width,inset.height].every(Number.isSafeInteger)||inset.width<0||inset.width>64||inset.height<0||inset.height>256)throw new ResizeRefusal('geometry_unavailable');
  const outer={width:width+inset.width,height:height+inset.height};
  return {windowId,bounds,outer};
  };
@@ -52,8 +91,26 @@ export async function resizeBrowserPage(host,tab,command,signal){
  await Promise.all([...host.tabs.values()].map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
  for(const stream of host.displays.values())if(!stream.regionTarget){stream.css_width=width;stream.css_height=height;stream.invalidate(true,'resize');}
  host.stateSignal.notify();
+ const rebindAfterResize=async()=>{
+  let lastError;
+  const checkBound=desktopBound&&host.chromeWindows&&Object.prototype.hasOwnProperty.call(host.chromeWindows,'bound');
+  for(let attempt=0;attempt<=WINDOW_LEASE_RETRY_DELAYS_MS.length;attempt++){
+   current();
+   try{
+    await host.rebindWindows({rethrow:true});current();
+    if(!checkBound||host.chromeWindows.bound?.tabbed?.isCurrent?.())return;
+    if(attempt<WINDOW_LEASE_RETRY_DELAYS_MS.length)await waitRetry(WINDOW_LEASE_RETRY_DELAYS_MS[attempt],signal);
+   }catch(error){
+    current();
+    if(!isWindowLeaseError(error))throw error;
+    lastError=error;
+    if(attempt<WINDOW_LEASE_RETRY_DELAYS_MS.length)await waitRetry(WINDOW_LEASE_RETRY_DELAYS_MS[attempt],signal);
+   }
+  }
+  throw new ResizeRefusal('window_lease_retired',lastError);
+ };
  const hasActiveDisplay=[...(host.displays?.values()??[])].some(stream=>!stream.parked);
- if(hasActiveDisplay){await host.rebindWindows();current();}
+ if(hasActiveDisplay){await rebindAfterResize();current();}
  else void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
  // Row 487: visible pages that asked to follow a resize are admitted on the new window now; delivery waits for it.
  void rebindResizedDisplays(host);

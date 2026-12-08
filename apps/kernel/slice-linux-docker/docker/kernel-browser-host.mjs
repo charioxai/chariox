@@ -15,7 +15,7 @@ import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs
 import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn} from './kernel-browser-geometry.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
-import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
+import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -471,9 +471,13 @@ export class KernelBrowserHost {
     } catch (error) { await this.stopNow({ recovering: true, preserveDesktop }); throw error; }
   }
   // MP-08/MP-10/MP-11: native binding changes stay on the host mutation lane.
-  async rebindWindows() {
+  async rebindWindows({ rethrow = false } = {}) {
     if (!this.chromium.display) return;
-    try { await this.chromeWindows.resolve(); } catch { this.chromeWindows.retire('window_changed'); }
+    try { await this.chromeWindows.resolve(); }
+    catch (error) {
+      this.chromeWindows.retire('window_changed');
+      if (rethrow) throw error;
+    }
   }
   async syncTabGroups(groups,{restore=false}={}) {
     this.savedGroups = groups.slice(0, TAB_LIMIT).filter(group => typeof group?.tab_id === 'string' && typeof group.label === 'string' && group.label)
@@ -2193,7 +2197,7 @@ export class KernelBrowserHost {
         const exitInfo = await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
-      if (error instanceof AgentToolRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
+      if (error instanceof AgentToolRefusal || error instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(error) : null;
       if (uploadFailure) return { id: request.id, ok: false, error: uploadFailure };
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
