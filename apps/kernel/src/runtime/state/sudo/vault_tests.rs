@@ -2696,15 +2696,15 @@ async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
                 .iter()
                 .any(|tab| tab["tab_id"] == "host-tab-new"));
         } else {
-            // Row 552: an action answers with the acted tab and the tab count; only a state read
-            // (or start, restart, stop) lists every tab. The fixed keys must survive the capture.
+            // Row 552: an action answers with the acted tab and omits unchanged tab_count; only a
+            // state read (or start, restart, stop) lists every tab. Fixed keys must survive capture.
             assert!(
                 result.get("tabs").is_none(),
                 "{command_name} no longer lists every tab"
             );
             assert!(
-                result["tab_count"].as_u64().is_some_and(|n| n >= 1),
-                "capturing Tabs must preserve the tab count key on {command_name}"
+                result.get("tab_count").is_none(),
+                "{command_name} omits unchanged tab_count after state baseline"
             );
             assert_eq!(
                 result["tab"]["tab_id"], "host-tab-new",
@@ -2797,8 +2797,8 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
         let result = call(f, "chariox.kernel_browser", arguments).await.unwrap();
         assert_eq!(result["state"], "ready", "{operation} keeps its state enum");
         assert_eq!(result["generation"], 1, "{operation} keeps generation");
-        // Row 552: a state read lists every tab; an action answers with the acted tab and the
-        // tab count. Either way the fixed keys survive and the page-derived title is scrubbed.
+        // Row 552: a state read lists every tab; an action answers with the acted tab and omits
+        // unchanged tab_count. Either way the fixed keys survive and the page-derived title is scrubbed.
         let tab = if operation == "state" {
             let tabs = result["tabs"]
                 .as_array()
@@ -2813,8 +2813,8 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
                 "{operation} no longer lists every tab"
             );
             assert!(
-                result["tab_count"].as_u64().is_some_and(|n| n >= 1),
-                "{operation} keeps the fixed tab count key"
+                result.get("tab_count").is_none(),
+                "{operation} omits unchanged tab_count after state baseline"
             );
             result["tab"].clone()
         };

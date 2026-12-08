@@ -1801,6 +1801,7 @@ export class KernelBrowserHost {
       const savedOpener = openerLost ? this.restoredOpenerId(tab.tab_id) : null;
       return this.observe({
         generation: this.generation,
+        tab_id: tab.tab_id,
         snapshot,
         page_size: { css_width: page.width, css_height: page.height },
         ...(openerLost ? {

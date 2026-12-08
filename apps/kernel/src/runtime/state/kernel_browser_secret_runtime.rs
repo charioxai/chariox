@@ -1241,4 +1241,22 @@ mod tests {
             "completing the prompt must immediately release the agent's tab hold"
         );
     }
+
+    #[test]
+    fn row_552_snapshot_reply_keeps_acted_tab_id_for_find() {
+        use super::super::room_secret_observation::RoomSecretObservations;
+        let root = crate::test_support::TestWorktree::new("snapshot-tab-id");
+        let store = RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new());
+        let result = json!({"generation":1,"tab_id":"host-tab-acted","page_size":{"css_width":1280,"css_height":800},"snapshot":{
+            "browser_generation":1,"target_id":"t","document_id":"d","snapshot_revision":1,
+            "accessibility_nodes":[],
+            "dom_documents":[{"document_index":0,"url":"https://example.com/","owner_node_ref":null}],
+            "dom_nodes":[]}});
+        let output =
+            scrub_browser_result(&store, "snapshot", result, false, false, false, true).unwrap();
+        assert_eq!(
+            output["tab_id"], "host-tab-acted",
+            "snapshot scrubbing must preserve the host-owned tab_id"
+        );
+    }
 }

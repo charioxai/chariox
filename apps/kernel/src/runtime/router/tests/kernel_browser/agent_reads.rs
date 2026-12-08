@@ -160,6 +160,7 @@ fn find_reaches_fields_beyond_a_large_snapshot_without_exposing_protected_values
                 .await
                 .unwrap()
                 .payload;
+            assert_eq!(found["tab_id"], opened["tab_id"]);
             assert_eq!(found["matches"].as_array().unwrap().len(), 3);
             assert!(!found.to_string().contains("find-protected-sentinel"));
             assert!(bounded["chariox_guidance"]
@@ -345,8 +346,10 @@ fn a_wait_is_joined_from_short_host_slices_and_answers_matched() {
             assert_eq!(missed["matched"], false);
             assert!(missed["waited_ms"].as_u64().unwrap() >= 3100);
             assert!(
-                missed["tab_count"].is_number() && missed.get("tabs").is_none(),
-                "the final state comes with the answer, as the acted tab and the tab count"
+                missed["tab"]["tab_id"] == "host-tab-fixture"
+                    && missed.get("tabs").is_none()
+                    && missed.get("tab_count").is_none(),
+                "the final state comes with the answer as the acted tab without repeating an unchanged tab_count"
             );
             let slices: Vec<u64> = host_requests(&browser.root, "wait")
                 .iter()
@@ -683,6 +686,48 @@ fn the_agent_reads_work_through_the_kernel_on_a_real_chromium() {
                 "agent reads through the kernel: {}",
                 json!({"clip":[clip["width"],clip["height"]],"element":element["clip"],"page":[page["width"],page["height"],page["page_height"]],
                     "saved":[saved["bytes"],by_url["bytes"]],"waited_ms":[later["waited_ms"],pushed["waited_ms"],never["waited_ms"]]})
+            );
+            browser.finish().await;
+        })
+    });
+}
+
+#[test]
+fn row_552_find_reports_acted_tab_and_unchanged_action_omits_tab_count() {
+    run_test(|| {
+        Box::pin(async {
+            let browser = Browser::new("browsertools-row552").await;
+            let found = browser
+                .call(json!({"op":"find","query":"","kind":"any"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                found["tab_id"], "host-tab-fixture",
+                "find must report the acted tab_id: {found}"
+            );
+            std::fs::write(browser.root.join("matched"), "").unwrap();
+            let unchanged = browser
+                .call(json!({"op":"wait","text":"fixture","timeout_ms":1000}))
+                .await
+                .unwrap();
+            assert_eq!(unchanged["tab"]["tab_id"], "host-tab-fixture");
+            assert!(
+                unchanged.get("tab_count").is_none(),
+                "unchanged tab count after state baseline must omit tab_count: {unchanged}"
+            );
+            let opened = tool(
+                &browser.router,
+                &browser.token,
+                json!({"command":{"op":"open","url":"https://example.com/"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(opened["tab"]["tab_id"], "host-tab-new");
+            assert_eq!(opened["tab_count"], 2, "tab count change reports tab_count");
+            assert_eq!(
+                opened["tabs_changed"]["opened"].as_array().unwrap().len(),
+                1
             );
             browser.finish().await;
         })

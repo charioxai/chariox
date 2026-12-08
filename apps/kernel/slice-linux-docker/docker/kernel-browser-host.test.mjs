@@ -3819,6 +3819,12 @@ test("row 559/553 review P2: a snapshot reply names the tab's own page size, res
   assert.deepEqual((await read()).page_size, {css_width: 1280, css_height: 1324});
 }));
 
+test("row 552: a snapshot reply names the acted tab_id", () => using(async ({host}) => {
+  const tab = await host.request({op: "open", url: "https://example.com"});
+  const result = (await host.handle({id: 1, method: "host.browser", params: {op: "snapshot", tab_id: tab.tab_id, generation: host.generation}})).result;
+  assert.equal(result.tab_id, tab.tab_id);
+}));
+
 // Row 548 (2026-11-24): an OAuth popup that redirects while a person or agent clicks in it retired its document under the
 // input. The refusal reset the whole browser (every Tab, the Chrome process, its X server) as if the input had left a key held.
 test('row 548: a stale document at input is a refusal for that Tab, never a browser reset', () => using(async ({ host, connection, pages }) => {
