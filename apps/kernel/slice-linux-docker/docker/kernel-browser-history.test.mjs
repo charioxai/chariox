@@ -1,0 +1,644 @@
+// Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { HISTORY_ENTRY_LIMIT, TabHistoryRegistry, sanitizedHistoryUrl } from "./kernel-browser-history.mjs";
+import { BrowserHeaderState } from "./kernel-browser-header.mjs";
+
+test("sanitizedHistoryUrl admits only clean HTTP(S) URLs without credentials, blocked schemes, or protected values", () => {
+  assert.equal(sanitizedHistoryUrl("https://example.com/path?a=1"), "https://example.com/path?a=1");
+  assert.equal(sanitizedHistoryUrl("http://127.0.0.1:8080/a#b"), "http://127.0.0.1:8080/a#b");
+  assert.equal(sanitizedHistoryUrl("about:blank"), null);
+  assert.equal(sanitizedHistoryUrl("chrome://settings/"), null);
+  assert.equal(sanitizedHistoryUrl("file:///etc/passwd"), null);
+  assert.equal(sanitizedHistoryUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizedHistoryUrl("https://user:pass@example.com/"), null);
+  assert.equal(sanitizedHistoryUrl("https://api.qrserver.com/?data=secret-value-123", ["secret-value-123"]), null);
+  assert.equal(sanitizedHistoryUrl("https://api.qrserver.com/?data=public-qr", ["secret-value-123"]), "https://api.qrserver.com/?data=public-qr");
+});
+
+test("trimInitialBlank suppresses synthetic about:blank before commit and resets Chrome history once target commits", () => {
+  const registry = new TabHistoryRegistry();
+  const sent = [];
+  const connection = { send: async (method, params, sessionId) => { sent.push({ method, params, sessionId }); return {}; } };
+
+  registry.noteTabCreated("tab-1", "https://example.com/a");
+  // Before target URL commits, about:blank is still currentIndex 0.
+  const pending = registry.observe("tab-1", {
+    currentIndex: 0,
+    entries: [{ id: 1, url: "about:blank" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(pending.can_go_back, false);
+  assert.equal(pending.can_go_forward, false);
+  assert.equal(sent.length, 0, "must not reset history before target commits");
+  // Serializing while initial navigation is still in flight preserves the pending target URL.
+  assert.deepEqual(registry.serialize("tab-1", "about:blank", []), {
+    url: "https://example.com/a", back: [], forward: [],
+  });
+
+  // Once target URL commits, entry 1 (about:blank) is trimmed and Page.resetNavigationHistory is issued once.
+  const committed = registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/a" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(committed.can_go_back, false);
+  assert.equal(committed.can_go_forward, false);
+  assert.deepEqual(sent, [{ method: "Page.resetNavigationHistory", params: {}, sessionId: "s1" }]);
+
+  // Observing again before reset finishes does not spam Page.resetNavigationHistory.
+  registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/a" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(sent.length, 1);
+});
+
+test("trimInitialBlank never calls Page.resetNavigationHistory when real live entries already exist, yet still hides about:blank", async () => {
+  const registry = new TabHistoryRegistry();
+  const sent = [];
+  const connection = {
+    send: async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.getNavigationHistory") {
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: "about:blank" },
+            { id: 2, url: "https://example.com/a" },
+            { id: 3, url: "https://example.com/b" },
+          ],
+        };
+      }
+      return {};
+    },
+  };
+
+  registry.noteTabCreated("tab-1", "https://example.com/a");
+  // User already navigated from A -> B before the first observation ran!
+  const observed = registry.observe("tab-1", {
+    currentIndex: 2,
+    entries: [
+      { id: 1, url: "about:blank" },
+      { id: 2, url: "https://example.com/a" },
+      { id: 3, url: "https://example.com/b" },
+    ],
+  }, { connection, sessionId: "s1" });
+  assert.equal(observed.can_go_back, true);
+  assert.equal(observed.can_go_forward, false);
+  assert.equal(sent.some(item => item.method === "Page.resetNavigationHistory"), false, "must not wipe real live entry A");
+
+  // Once back on A (index 1), can_go_back is false (about:blank at index 0 is excluded) and BrowserBack is a no-op.
+  const atA = registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [
+      { id: 1, url: "about:blank" },
+      { id: 2, url: "https://example.com/a" },
+      { id: 3, url: "https://example.com/b" },
+    ],
+  }, { connection, sessionId: "s1" });
+  assert.equal(atA.can_go_back, false);
+  assert.equal(atA.can_go_forward, true);
+
+  const dispatched = [];
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params) => { dispatched.push({ method, params }); },
+  });
+  assert.deepEqual(dispatched, [], "BrowserBack must never navigate into synthetic about:blank");
+});
+
+test("restored back/forward stack handles rapid steps, rollback on navigation failure, and same-URL entries", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("tab-1", {
+    history_back: ["https://example.com/a", "https://example.com/b"],
+    history_forward: ["https://example.com/d"],
+  });
+  registry.noteTabCreated("tab-1", "https://example.com/c");
+
+  let rawHistory = {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/c" }],
+  };
+  const connection = { send: async method => method === "Page.getNavigationHistory" ? rawHistory : {} };
+
+  const initial = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(initial.can_go_back, true);
+  assert.equal(initial.can_go_forward, true);
+
+  // If sendInput rejects BEFORE prepare (e.g. stale document fence), restored stacks stay untouched.
+  await assert.rejects(
+    registry.navigateHistory("tab-1", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async () => { throw new Error("stale_document_reference"); },
+    }),
+    /stale_document_reference/,
+  );
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // If sendInput rejects AFTER prepare, stacks roll back cleanly.
+  await assert.rejects(
+    registry.navigateHistory("tab-1", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async (_method, _params, prepare) => {
+        prepare();
+        throw new Error("cdp_failed");
+      },
+    }),
+    /cdp_failed/,
+  );
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Rapid back-to-back steps (even before observe() runs between them).
+  const navigatedUrls = [];
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params, prepare) => {
+      assert.equal(method, "Page.navigate");
+      prepare();
+      navigatedUrls.push(params.url);
+      rawHistory = {
+        currentIndex: 2,
+        entries: [...rawHistory.entries, { id: 3, url: params.url }],
+      };
+    },
+  });
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params, prepare) => {
+      assert.equal(method, "Page.navigate");
+      prepare();
+      navigatedUrls.push(params.url);
+      rawHistory = {
+        currentIndex: 3,
+        entries: [...rawHistory.entries, { id: 4, url: params.url }],
+      };
+    },
+  });
+  assert.deepEqual(navigatedUrls, ["https://example.com/b", "https://example.com/a"]);
+  const afterBack2 = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(afterBack2.can_go_back, false);
+  assert.equal(afterBack2.can_go_forward, true);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/a"), {
+    url: "https://example.com/a",
+    back: [],
+    forward: ["https://example.com/b", "https://example.com/c", "https://example.com/d"],
+  });
+});
+
+test("deferred Web Bot Auth tab blocks history traversal until resumed and preserves saved history", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("wba-1", {
+    history_back: ["https://example.com/prev"],
+    history_forward: ["https://example.com/next"],
+  });
+  registry.noteTabCreated("wba-1", "about:blank");
+
+  const observed = registry.observe("wba-1", {
+    currentIndex: 0,
+    entries: [{ id: 1, url: "about:blank" }],
+  }, { deferred: true });
+  assert.equal(observed.can_go_back, false);
+  assert.equal(observed.can_go_forward, false);
+
+  const dispatched = [];
+  await registry.navigateHistory("wba-1", "back", {
+    connection: { send: async () => { throw new Error("must not query CDP while deferred"); } },
+    sessionId: "s1",
+    sendInput: async (...args) => dispatched.push(args),
+    deferred: true,
+  });
+  assert.deepEqual(dispatched, []);
+  assert.deepEqual(registry.serialize("wba-1", "https://example.com/cur"), {
+    url: "https://example.com/cur",
+    back: ["https://example.com/prev"],
+    forward: ["https://example.com/next"],
+  });
+});
+
+test("history persistence stays bounded to HISTORY_ENTRY_LIMIT and omits protected/invalid URLs", () => {
+  const registry = new TabHistoryRegistry();
+  const manyBack = Array.from({ length: 80 }, (_, index) => `https://example.com/b/${index}`);
+  const manyForward = Array.from({ length: 40 }, (_, index) => `https://example.com/f/${index}`);
+  manyBack.splice(75, 0, "https://example.com/leak?token=vault-secret-999", "chrome://settings/");
+  registry.restoreTab("tab-cap", { history_back: manyBack, history_forward: manyForward });
+
+  const serialized = registry.serialize("tab-cap", "https://example.com/current", ["vault-secret-999"]);
+  assert.ok(serialized.back.length + serialized.forward.length <= HISTORY_ENTRY_LIMIT);
+  assert.equal(serialized.back.some(url => url.includes("vault-secret-999") || url.startsWith("chrome:")), false);
+  assert.equal(serialized.back.at(-1), "https://example.com/b/79");
+  assert.equal(serialized.forward[0], "https://example.com/f/0");
+});
+
+test("serialize() during an in-flight pendingStep with a non-blank current URL persists the pending target without duplicating the previous page", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("tab-1", {
+    history_back: ["https://example.com/a", "https://example.com/b"],
+    history_forward: ["https://example.com/d"],
+  });
+  registry.noteTabCreated("tab-1", "https://example.com/c");
+
+  const rawHistory = {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/c" }],
+  };
+  const connection = { send: async method => method === "Page.getNavigationHistory" ? rawHistory : {} };
+  registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+
+  // Dispatch Back into restored B, but B has not committed yet so tab.url is still C (non-blank).
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params, prepare) => {
+      assert.equal(method, "Page.navigate");
+      assert.equal(params.url, "https://example.com/b");
+      prepare();
+      return { frameId: "frame-1", loaderId: "loader-b" };
+    },
+  });
+
+  // Serializing while pendingStep is in flight must persist B (not duplicate C).
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c", []), {
+    url: "https://example.com/b",
+    back: ["https://example.com/a"],
+    forward: ["https://example.com/c", "https://example.com/d"],
+  });
+  // Protected pending target still scrubs to about:blank (MD-5) rather than duplicating C.
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c", ["example.com/b"]), {
+    url: "about:blank",
+    back: ["https://example.com/a"],
+    forward: ["https://example.com/c", "https://example.com/d"],
+  });
+
+  // Keep the about:blank guard for trimInitialBlank when no pendingStep is active.
+  registry.noteTabCreated("tab-2", "https://example.com/initial");
+  assert.deepEqual(registry.serialize("tab-2", "https://example.com/already-navigated", []), {
+    url: "https://example.com/already-navigated",
+    back: [],
+    forward: [],
+  });
+});
+
+test("sameUrl restored-history step preserves live tracking and forward stack for both currentRaw.id === priorMaxEntryId and currentRaw.id < priorMaxEntryId", async () => {
+  // Case 1: currentRaw.id === priorMaxEntryId (e.g. A restored with back=[A], forward=[D]).
+  {
+    const registry = new TabHistoryRegistry();
+    const sent = [];
+    registry.restoreTab("tab-eq", {
+      history_back: ["https://example.com/a"],
+      history_forward: ["https://example.com/d"],
+    });
+    registry.noteTabCreated("tab-eq", "https://example.com/a");
+
+    let rawHistory = {
+      currentIndex: 1,
+      entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/a" }],
+    };
+    const connection = {
+      send: async (method, params) => {
+        sent.push({ method, params });
+        if (method === "Page.getNavigationHistory") return rawHistory;
+        return {};
+      },
+    };
+    registry.observe("tab-eq", rawHistory, { connection, sessionId: "s1" });
+    sent.length = 0;
+
+    // Step back into same-URL restored A; Chromium reuses entry id: 2.
+    await registry.navigateHistory("tab-eq", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async (method, params, prepare) => {
+        assert.equal(method, "Page.navigate");
+        assert.equal(params.url, "https://example.com/a");
+        prepare();
+        return { frameId: "frame-1" };
+      },
+    });
+    const afterSameBack = registry.observe("tab-eq", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(afterSameBack.can_go_back, false);
+    assert.equal(afterSameBack.can_go_forward, true);
+    assert.deepEqual(registry.serialize("tab-eq", "https://example.com/a"), {
+      url: "https://example.com/a",
+      back: [],
+      forward: ["https://example.com/a", "https://example.com/d"],
+    });
+    assert.equal(sent.filter(item => item.method === "Page.resetNavigationHistory").length, 1);
+
+    // Subsequent live navigation A -> E keeps A as a live back entry and clears restored forward.
+    rawHistory = {
+      currentIndex: 1,
+      entries: [{ id: 2, url: "https://example.com/a" }, { id: 3, url: "https://example.com/e" }],
+    };
+    const afterNewNav = registry.observe("tab-eq", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(afterNewNav.can_go_back, true);
+    assert.equal(afterNewNav.can_go_forward, false);
+    assert.deepEqual(registry.serialize("tab-eq", "https://example.com/e"), {
+      url: "https://example.com/e",
+      back: ["https://example.com/a"],
+      forward: [],
+    });
+  }
+
+  // Case 2: currentRaw.id < priorMaxEntryId (entries: [{id:2, A}, {id:3, B}], currentIndex: 0, Back into restored [A]).
+  {
+    const registry = new TabHistoryRegistry();
+    const sent = [];
+    registry.restoreTab("tab-lt", {
+      history_back: ["https://example.com/a"],
+      history_forward: [],
+    });
+    registry.noteTabCreated("tab-lt", "https://example.com/a");
+
+    let rawHistory = {
+      currentIndex: 0,
+      entries: [{ id: 2, url: "https://example.com/a" }, { id: 3, url: "https://example.com/b" }],
+    };
+    const connection = {
+      send: async (method, params) => {
+        sent.push({ method, params });
+        if (method === "Page.getNavigationHistory") return rawHistory;
+        return {};
+      },
+    };
+    const before = registry.observe("tab-lt", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(before.can_go_back, true);
+    assert.equal(before.can_go_forward, true);
+    sent.length = 0;
+
+    // Back into restored A while stale live forward entry id: 3 (B) is still in rawHistory.
+    await registry.navigateHistory("tab-lt", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async (method, params, prepare) => {
+        assert.equal(method, "Page.navigate");
+        assert.equal(params.url, "https://example.com/a");
+        prepare();
+        return { frameId: "frame-1" };
+      },
+    });
+    const afterSameBack = registry.observe("tab-lt", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(afterSameBack.can_go_back, false);
+    assert.equal(afterSameBack.can_go_forward, true);
+    assert.ok(registry.tabs.get("tab-lt").live, "entry.live must not remain wedged at null");
+    assert.deepEqual(registry.tabs.get("tab-lt").live.entries, [{ id: 2, url: "https://example.com/a" }]);
+    assert.deepEqual(registry.serialize("tab-lt", "https://example.com/a"), {
+      url: "https://example.com/a",
+      back: [],
+      forward: ["https://example.com/a", "https://example.com/b"],
+    });
+    assert.equal(sent.filter(item => item.method === "Page.resetNavigationHistory").length, 1);
+
+    // Pressing Forward before Chrome processes resetNavigationHistory must step into restored A (NOT jump to stale live id:3 B).
+    const forwarded = [];
+    await registry.navigateHistory("tab-lt", "forward", {
+      connection,
+      sessionId: "s1",
+      sendInput: async (method, params, prepare) => {
+        prepare?.();
+        forwarded.push({ method, params });
+        return { frameId: "frame-1" };
+      },
+    });
+    assert.deepEqual(forwarded, [{ method: "Page.navigate", params: { url: "https://example.com/a" } }]);
+    const afterForward1 = registry.observe("tab-lt", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(afterForward1.can_go_back, true);
+    assert.equal(afterForward1.can_go_forward, true);
+    assert.deepEqual(registry.serialize("tab-lt", "https://example.com/a"), {
+      url: "https://example.com/a",
+      back: ["https://example.com/a"],
+      forward: ["https://example.com/b"],
+    });
+
+    // Navigating to a brand-new URL C (id: 4) keeps isolated entry A (id: 2) as live back and truncates restored forward.
+    rawHistory = {
+      currentIndex: 1,
+      entries: [{ id: 2, url: "https://example.com/a" }, { id: 4, url: "https://example.com/c" }],
+    };
+    const afterNewNav = registry.observe("tab-lt", rawHistory, { connection, sessionId: "s1" });
+    assert.equal(afterNewNav.can_go_back, true);
+    assert.equal(afterNewNav.can_go_forward, false);
+    assert.deepEqual(registry.serialize("tab-lt", "https://example.com/c"), {
+      url: "https://example.com/c",
+      back: ["https://example.com/a", "https://example.com/a"],
+      forward: [],
+    });
+  }
+});
+
+test("navigateHistory rolls back uncommitted errors and downloads, but keeps shifted stacks when Chrome commits an error page", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("tab-1", {
+    history_back: ["https://example.com/a", "https://example.com/b"],
+    history_forward: ["https://example.com/d"],
+  });
+  registry.noteTabCreated("tab-1", "https://example.com/c");
+
+  let rawHistory = {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/c" }],
+  };
+  let frameTree = { frame: { loaderId: "loader-c" } };
+  const connection = {
+    send: async method => {
+      if (method === "Page.getNavigationHistory") return rawHistory;
+      if (method === "Page.getFrameTree") return { frameTree };
+      return {};
+    },
+  };
+  registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+
+  // Case 1: beforeunload cancellation returns errorText: "net::ERR_ABORTED" without committing.
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      return { frameId: "frame-1", errorText: "net::ERR_ABORTED" };
+    },
+  });
+  assert.equal(registry.tabs.get("tab-1").pendingStep, null, "pendingStep must be cleared on ERR_ABORTED rollback");
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Case 2: download URL returns errorText + isDownload.
+  await registry.navigateHistory("tab-1", "forward", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      return { frameId: "frame-1", errorText: "net::ERR_ABORTED", isDownload: true };
+    },
+  });
+  assert.equal(registry.tabs.get("tab-1").pendingStep, null);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Case 3: non-aborted errorText that did NOT commit (neither a new history entry nor a matching error frame) still rolls back.
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      return { frameId: "frame-1", loaderId: "loader-uncommitted", errorText: "net::ERR_BLOCKED_BY_CLIENT" };
+    },
+  });
+  assert.equal(registry.tabs.get("tab-1").pendingStep, null);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Case 4: failed load (net::ERR_CONNECTION_REFUSED) where Chrome commits an error page as a new history entry (id: 3).
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (_method, params, prepare) => {
+      assert.equal(params.url, "https://example.com/b");
+      prepare();
+      rawHistory = {
+        currentIndex: 2,
+        entries: [
+          { id: 1, url: "about:blank" },
+          { id: 2, url: "https://example.com/c" },
+          { id: 3, url: "https://example.com/b" },
+        ],
+      };
+      frameTree = { frame: { loaderId: "loader-b-err", unreachableUrl: "https://example.com/b" } };
+      return { frameId: "frame-1", loaderId: "loader-b-err", errorText: "net::ERR_CONNECTION_REFUSED" };
+    },
+  });
+  const afterErrorCommit = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(afterErrorCommit.can_go_back, true);
+  assert.equal(afterErrorCommit.can_go_forward, true, "Forward must remain enabled into C after committed error page on B");
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/b"), {
+    url: "https://example.com/b",
+    back: ["https://example.com/a"],
+    forward: ["https://example.com/c", "https://example.com/d"],
+  });
+
+  // Case 5: same-URL error page commit in-place (id unchanged, frameTree reports matching loaderId + unreachableUrl).
+  const sameRegistry = new TabHistoryRegistry();
+  sameRegistry.restoreTab("tab-same", {
+    history_back: ["https://example.com/c"],
+    history_forward: [],
+  });
+  sameRegistry.noteTabCreated("tab-same", "https://example.com/c");
+  const sameHistory = {
+    currentIndex: 0,
+    entries: [{ id: 2, url: "https://example.com/c" }],
+  };
+  let sameFrameTree = { frame: { loaderId: "loader-c1" } };
+  const sameConn = {
+    send: async method => {
+      if (method === "Page.getNavigationHistory") return sameHistory;
+      if (method === "Page.getFrameTree") return { frameTree: sameFrameTree };
+      return {};
+    },
+  };
+  sameRegistry.observe("tab-same", sameHistory, { connection: sameConn, sessionId: "s1" });
+  await sameRegistry.navigateHistory("tab-same", "back", {
+    connection: sameConn,
+    sessionId: "s1",
+    sendInput: async (_method, _params, prepare) => {
+      prepare();
+      sameFrameTree = { frame: { loaderId: "loader-c-err", unreachableUrl: "https://example.com/c" } };
+      return { frameId: "frame-1", loaderId: "loader-c-err", errorText: "net::ERR_NAME_NOT_RESOLVED" };
+    },
+  });
+  const afterSameError = sameRegistry.observe("tab-same", sameHistory, { connection: sameConn, sessionId: "s1" });
+  assert.equal(afterSameError.can_go_back, false);
+  assert.equal(afterSameError.can_go_forward, true);
+  assert.deepEqual(sameRegistry.serialize("tab-same", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: [],
+    forward: ["https://example.com/c"],
+  });
+});
+
+test("BrowserHeaderState ignores late Page.getNavigationHistory replies from retired documents", async () => {
+  const registry = new TabHistoryRegistry();
+  let headerChanged = 0;
+  let historyChanged = 0;
+  const header = new BrowserHeaderState(() => { headerChanged++; }, {
+    tabHistory: registry,
+    onHistoryChanged: () => { historyChanged++; },
+  });
+
+  const staleReply = Promise.withResolvers();
+  let calls = 0;
+  const browser = {
+    resolvePageTarget: async () => ({
+      sessionId: "s1",
+      connection: {
+        send: async method => {
+          if (method !== "Page.getNavigationHistory") return {};
+          calls++;
+          if (calls === 1) return staleReply.promise;
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 1, url: "https://example.com/a" },
+              { id: 2, url: "https://example.com/b" },
+            ],
+          };
+        },
+      },
+    }),
+  };
+
+  const doc1 = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/a" };
+  const doc2 = { tab_id: "tab-1", target_id: "t1", document_id: "doc-2", url: "https://example.com/b" };
+
+  // Start history read on doc-1 (held open).
+  header.update([doc1], "tab-1", browser);
+  const staleHistoryPromise = header.history("tab-1");
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Advance to doc-2 and let its history read finish first.
+  header.update([doc2], "tab-1", browser);
+  await header.history("tab-1");
+  assert.equal(header.read(doc2).can_go_back, true);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/b"), {
+    url: "https://example.com/b",
+    back: ["https://example.com/a"],
+    forward: [],
+  });
+
+  const historyChangedBeforeStale = historyChanged;
+  const headerChangedBeforeStale = headerChanged;
+
+  // Now deliver the late reply from retired doc-1.
+  staleReply.resolve({
+    currentIndex: 0,
+    entries: [{ id: 1, url: "https://example.com/a" }],
+  });
+  await staleHistoryPromise;
+
+  assert.equal(historyChanged, historyChangedBeforeStale, "retired document reply must not trigger onHistoryChanged");
+  assert.equal(headerChanged, headerChangedBeforeStale, "retired document reply must not commit header state");
+  assert.equal(header.read(doc2).can_go_back, true);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/b"), {
+    url: "https://example.com/b",
+    back: ["https://example.com/a"],
+    forward: [],
+  });
+});

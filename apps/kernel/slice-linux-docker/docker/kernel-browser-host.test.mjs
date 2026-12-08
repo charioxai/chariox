@@ -4966,3 +4966,62 @@ test('row 691: subsequent cold restart does not re-persist restoredOpeners into 
   assert.equal(host.restoredOpeners.size, 0);
   assert.equal(host.interruptedPopupForOpener(opened.tab_id), null);
 }));
+
+test("row 664: direct navigate on a deferred Web Bot Auth tab trims the synthetic about:blank placeholder", () => using(async ({ host, connection, sent, pages }, root) => {
+  const tabId = "host-tab-wba-direct-nav";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 4,
+    tabs: [{ tab_id: tabId, url: "https://example.test/restored", web_bot_auth: true, web_bot_auth_project_id: "project-a" }],
+  }));
+  await host.start();
+  assert.equal(host.webBotAuthRestoreUrls.has(tabId), true);
+
+  const send = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === "Page.getNavigationHistory") {
+      const target = session?.replace("session-", "");
+      const currentUrl = pages.get(target)?.url ?? "about:blank";
+      return currentUrl === "about:blank"
+        ? { currentIndex: 0, entries: [{ id: 1, url: "about:blank" }] }
+        : { currentIndex: 1, entries: [{ id: 1, url: "about:blank" }, { id: 2, url: currentUrl }] };
+    }
+    return send(method, params, session);
+  };
+
+  await host.request({ op: "navigate", tab_id: tabId, generation: host.generation, url: "https://example.test/direct" });
+  assert.equal(host.webBotAuthRestoreUrls.has(tabId), false);
+  await host.header.history(tabId);
+  const state = await host.request({ op: "state" });
+  const tab = state.tabs.find(entry => entry.tab_id === tabId);
+  assert.equal(tab.url, "https://example.test/direct");
+  assert.equal(tab.can_go_back, false, "synthetic about:blank placeholder must be trimmed on direct navigate");
+  assert.ok(sent.some(call => call.method === "Page.resetNavigationHistory"), "Page.resetNavigationHistory must trim about:blank");
+}));
+
+test("row 664: download-only navigate preserves restored forward history", () => using(async ({ host }, root) => {
+  const tabId = "host-tab-download-nav";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    tabs: [{
+      tab_id: tabId,
+      url: "https://example.test/current",
+      history_back: ["https://example.test/prev"],
+      history_forward: ["https://example.test/next"],
+    }],
+  }));
+  await host.start();
+
+  host.browser.navigate = async ({ target_id, document_id, url }) => ({
+    target_id,
+    document_id,
+    url,
+    download_started: true,
+  });
+
+  await host.request({ op: "navigate", tab_id: tabId, generation: host.generation, url: "https://example.test/file.zip" });
+  assert.deepEqual(host.tabHistory.serialize(tabId, "https://example.test/current"), {
+    url: "https://example.test/current",
+    back: ["https://example.test/prev"],
+    forward: ["https://example.test/next"],
+  });
+}));
