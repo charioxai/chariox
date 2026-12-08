@@ -1193,7 +1193,11 @@ async fn appearance_export_and_import_resolve_relative_workspace_and_tilde_paths
         )
         .await;
     assert!(ok, "tilde export should succeed: {exported_tilde}");
-    assert!(tilde_file.is_file(), "tilde export must write to {}", tilde_file.display());
+    assert!(
+        tilde_file.is_file(),
+        "tilde export must write to {}",
+        tilde_file.display()
+    );
     let (ok, imported_tilde) = k
         .call(
             run_with_cwd,
@@ -1213,7 +1217,10 @@ async fn appearance_export_and_import_resolve_relative_workspace_and_tilde_paths
             json!({"path": "orphan.chariox-theme"}),
         )
         .await;
-    assert!(!ok, "relative export without cwd must be refused: {refused}");
+    assert!(
+        !ok,
+        "relative export without cwd must be refused: {refused}"
+    );
     assert_eq!(refused["code"], "invalid_arguments");
 
     // 4. Unsupported ~user syntax is refused clearly.

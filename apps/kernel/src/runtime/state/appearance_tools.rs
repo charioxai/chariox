@@ -178,8 +178,10 @@ impl KernelRuntimeState {
     fn appearance_agent(
         &self,
         token: &str,
-    ) -> Result<Result<(crate::agent::AgentInstance, Option<PathBuf>), RuntimeToolResult>, DaemonError>
-    {
+    ) -> Result<
+        Result<(crate::agent::AgentInstance, Option<PathBuf>), RuntimeToolResult>,
+        DaemonError,
+    > {
         let runs = self
             .owned
             .provider_store
@@ -672,9 +674,15 @@ fn resolve_theme_archive_path(
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .ok_or_else(|| "could not expand ~/: HOME is not set; pass an absolute path".to_owned())?;
+            .ok_or_else(|| {
+                "could not expand ~/: HOME is not set; pass an absolute path".to_owned()
+            })?;
         let rest = trimmed.get(2..).unwrap_or("");
-        return Ok(if rest.is_empty() { home } else { home.join(rest) });
+        return Ok(if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        });
     }
     if trimmed.starts_with('~') {
         return Err(format!(
