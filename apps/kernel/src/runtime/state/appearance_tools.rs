@@ -4,13 +4,20 @@
 //! only this kernel's open clients, as the resource's `preview`, and is never written. There is no approval card: it
 //! is design only, and undo and Reset look are one step each.
 use super::*;
+use crate::appearance::theme_archive::{
+    allocate_theme_id, export_theme_archive, parse_and_validate_theme_archive, plan_import_entries,
+};
 use crate::appearance::{
     check_tokens, plan_reset, plan_set, plan_undo, registry, Base, HeldCopy, LastChange,
     LayoutChange, Preview, Write,
 };
 use crate::durable_state::person_doc::AgentChange;
+use crate::local::PERSON_ASSETS_MAX_TOTAL_BYTES;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 use serde_json::{json, Map, Value};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const APPEARANCE_SCHEMA: &str = "chariox.appearance_schema";
 pub(crate) const APPEARANCE_READ: &str = "chariox.appearance_read";
@@ -18,15 +25,20 @@ pub(crate) const APPEARANCE_SET: &str = "chariox.appearance_set";
 pub(crate) const APPEARANCE_PREVIEW: &str = "chariox.appearance_preview";
 pub(crate) const APPEARANCE_UNDO: &str = "chariox.appearance_undo";
 pub(crate) const APPEARANCE_RESET: &str = "chariox.appearance_reset";
-const TOOLS: [&str; 6] = [
+pub(crate) const APPEARANCE_EXPORT: &str = "chariox.appearance_export";
+pub(crate) const APPEARANCE_IMPORT: &str = "chariox.appearance_import";
+const TOOLS: [&str; 8] = [
     APPEARANCE_SCHEMA,
     APPEARANCE_READ,
     APPEARANCE_SET,
     APPEARANCE_PREVIEW,
     APPEARANCE_UNDO,
     APPEARANCE_RESET,
+    APPEARANCE_EXPORT,
+    APPEARANCE_IMPORT,
 ];
 const MAX_PREVIEW_SECONDS: u64 = 60;
+const IMPORT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The newest entries `chariox.appearance_read` reports with who wrote them.
 const RECENT_CHANGES: usize = 20;
 const NOT_OWNER: &str = "not_owner";
@@ -83,6 +95,16 @@ pub(crate) fn appearance_tool_specs() -> Vec<RuntimeToolSpec> {
             description: "Reset look: the built-in default theme for light or dark (base; the active theme's when omitted) becomes active and its overrides are cleared. The person's own themes are kept.".into(),
             input_schema: json!({"type":"object","properties":{"base":{"type":"string","enum":["light","dark"]}},"additionalProperties":false}),
         },
+        RuntimeToolSpec {
+            name: APPEARANCE_EXPORT.into(),
+            description: "Export a theme (active when omitted) and its assets to a .chariox-theme zip at path.".into(),
+            input_schema: json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"},"theme_id":{"type":"string"}},"additionalProperties":false}),
+        },
+        RuntimeToolSpec {
+            name: APPEARANCE_IMPORT.into(),
+            description: "Import a .chariox-theme zip from path or url (copied once) as a new own theme after validating tokens and asset bytes.".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"url":{"type":"string"}},"additionalProperties":false}),
+        },
     ]
 }
 
@@ -109,6 +131,20 @@ struct PreviewArgs {
 #[serde(deny_unknown_fields)]
 struct ResetArgs {
     base: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    path: String,
+    theme_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportArgs {
+    path: Option<String>,
+    url: Option<String>,
 }
 
 fn refused(code: &str, error: impl Into<String>, problems: Vec<String>) -> RuntimeToolResult {
@@ -142,7 +178,10 @@ impl KernelRuntimeState {
     fn appearance_agent(
         &self,
         token: &str,
-    ) -> Result<Result<crate::agent::AgentInstance, RuntimeToolResult>, DaemonError> {
+    ) -> Result<
+        Result<(crate::agent::AgentInstance, Option<PathBuf>), RuntimeToolResult>,
+        DaemonError,
+    > {
         let runs = self
             .owned
             .provider_store
@@ -181,7 +220,7 @@ impl KernelRuntimeState {
                 vec![],
             )));
         }
-        Ok(Ok(agent))
+        Ok(Ok((agent, run.working_directory().cloned())))
     }
 
     /// The tools are listed for the owner's agents only; the dispatch checks again.
@@ -213,8 +252,8 @@ impl KernelRuntimeState {
         tool: &str,
         args: Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let agent = match self.appearance_agent(token)? {
-            Ok(agent) => agent,
+        let (agent, working_directory) = match self.appearance_agent(token)? {
+            Ok(caller) => caller,
             Err(refusal) => return Ok(refusal),
         };
         let tool = canonical(tool).unwrap_or(tool);
@@ -281,6 +320,16 @@ impl KernelRuntimeState {
                     Ok((writes, true, json!({"base": base.as_str()})))
                 })
                 .await
+            }
+            APPEARANCE_EXPORT => {
+                let args = parsed!(ExportArgs);
+                self.appearance_export(&agent, working_directory.as_deref(), args)
+                    .await
+            }
+            APPEARANCE_IMPORT => {
+                let args = parsed!(ImportArgs);
+                self.appearance_import(&agent, working_directory.as_deref(), args)
+                    .await
             }
             _ => Err(DaemonError::LocalTransport {
                 operation: "appearance",
@@ -456,6 +505,277 @@ impl KernelRuntimeState {
             payload.extend(extra.clone());
         }
         Ok(RuntimeToolResult { ok: true, payload })
+    }
+
+    async fn appearance_export(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        working_directory: Option<&Path>,
+        args: ExportArgs,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let resolved = match resolve_theme_archive_path(&args.path, working_directory) {
+            Ok(path) => path,
+            Err(message) => return Ok(refused("invalid_arguments", message, vec![])),
+        };
+        let path = resolved.display().to_string();
+        let view = self.person_doc_agent_view(agent.id())?;
+        let copy = HeldCopy::new(&view.entries);
+        let assets = self.person_assets();
+        let theme_id = args.theme_id;
+        let dest = resolved;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let exported = export_theme_archive(&copy, theme_id.as_deref(), &assets)?;
+            std::fs::write(&dest, &exported.zip_bytes).map_err(|error| {
+                (
+                    "write_failed".to_owned(),
+                    vec![format!("could not write {}: {error}", dest.display())],
+                )
+            })?;
+            Ok::<_, (String, Vec<String>)>(exported)
+        })
+        .await
+        .map_err(|join| DaemonError::LocalTransport {
+            operation: "appearance.export",
+            message: format!("appearance export task failed: {join}"),
+        })?;
+        match outcome {
+            Ok(exported) => {
+                let machine = self.appearance_machine();
+                Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: json!({
+                        "theme_id": exported.theme_id,
+                        "path": path,
+                        "assets": exported.asset_count,
+                        "bytes": exported.zip_bytes.len(),
+                        "note": format!(
+                            "exported \"{}\" ({} asset(s)) to {} on {machine}",
+                            exported.theme_id, exported.asset_count, path
+                        ),
+                    }),
+                })
+            }
+            Err((code, problems)) => Ok(refused(
+                &code,
+                "export failed: no .chariox-theme file was written",
+                problems,
+            )),
+        }
+    }
+
+    async fn appearance_import(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        working_directory: Option<&Path>,
+        args: ImportArgs,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let source = match (
+            args.path.filter(|p| !p.trim().is_empty()),
+            args.url.filter(|u| !u.trim().is_empty()),
+        ) {
+            (Some(raw_path), None) => {
+                let resolved = match resolve_theme_archive_path(&raw_path, working_directory) {
+                    Ok(path) => path,
+                    Err(message) => return Ok(refused("invalid_arguments", message, vec![])),
+                };
+                ImportSource::Path(resolved.to_string_lossy().into_owned())
+            }
+            (None, Some(url)) => ImportSource::Url(url),
+            _ => {
+                return Ok(refused(
+                    "invalid_arguments",
+                    "give either path or url, not both",
+                    vec![],
+                ))
+            }
+        };
+
+        let assets = self.person_assets();
+        let validated = tokio::task::spawn_blocking(move || {
+            let zip_bytes = load_import_bytes(&source)?;
+            parse_and_validate_theme_archive(&zip_bytes, &assets)
+                .map_err(|problems| ("refused".to_owned(), problems))
+        })
+        .await
+        .map_err(|join| DaemonError::LocalTransport {
+            operation: "appearance.import",
+            message: format!("appearance import task failed: {join}"),
+        })?;
+
+        let validated = match validated {
+            Ok(validated) => validated,
+            Err((code, problems)) => {
+                return Ok(refused(
+                    &code,
+                    "nothing was imported: fix each problem and try again",
+                    problems,
+                ))
+            }
+        };
+
+        let _writing = self.person_doc_agent_write().await;
+        let view = self.person_doc_agent_view(agent.id())?;
+        let copy = HeldCopy::new(&view.entries);
+        let theme_id = allocate_theme_id(&copy, &validated.requested_id);
+        let entries = plan_import_entries(
+            &copy,
+            &theme_id,
+            &validated,
+            &view.replica,
+            crate::session::unix_epoch_ms(),
+            &agent_name(agent),
+        )
+        .map_err(|message| DaemonError::LocalTransport {
+            operation: "appearance.import",
+            message,
+        })?;
+
+        let asset_count = validated.blobs.len();
+        let assets = self.person_assets();
+        let blobs = validated.blobs;
+        let stored = tokio::task::spawn_blocking(move || assets.store_validated_batch(&blobs))
+            .await
+            .map_err(|join| DaemonError::LocalTransport {
+                operation: "appearance.import",
+                message: format!("appearance import asset write failed: {join}"),
+            })?;
+        if let Err(error) = stored {
+            return Ok(refused(
+                "refused",
+                "nothing was imported: asset store rejected the files",
+                vec![error.to_string()],
+            ));
+        }
+
+        self.merge_person_doc(u64::MAX, entries, None)?;
+        let machine = self.appearance_machine();
+        Ok(RuntimeToolResult {
+            ok: true,
+            payload: json!({
+                "id": theme_id,
+                "name": validated.name,
+                "base": validated.base,
+                "assets": asset_count,
+                "note": saved_on(&machine),
+            }),
+        })
+    }
+}
+
+fn resolve_theme_archive_path(
+    raw: &str,
+    working_directory: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("give a non-empty path for the .chariox-theme file".to_owned());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "could not expand ~/: HOME is not set; pass an absolute path".to_owned()
+            })?;
+        let rest = trimmed.get(2..).unwrap_or("");
+        return Ok(if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        });
+    }
+    if trimmed.starts_with('~') {
+        return Err(format!(
+            "tilde expansion only supports ~/..., not {trimmed:?}; pass an absolute path"
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    match working_directory {
+        Some(cwd) if cwd.is_absolute() => Ok(cwd.join(path)),
+        _ => Err(
+            "relative path requires a workspace working directory; pass an absolute path or ~/"
+                .to_owned(),
+        ),
+    }
+}
+
+enum ImportSource {
+    Path(String),
+    Url(String),
+}
+
+fn load_import_bytes(source: &ImportSource) -> Result<Vec<u8>, (String, Vec<String>)> {
+    match source {
+        ImportSource::Path(path) => {
+            let meta = std::fs::metadata(path).map_err(|error| {
+                (
+                    "read_failed".to_owned(),
+                    vec![format!("could not open {path}: {error}")],
+                )
+            })?;
+            if meta.len() > PERSON_ASSETS_MAX_TOTAL_BYTES {
+                return Err((
+                    "refused".to_owned(),
+                    vec![format!(
+                        "archive {path} is {} bytes, over the 2 GiB total asset limit.",
+                        meta.len()
+                    )],
+                ));
+            }
+            std::fs::read(path).map_err(|error| {
+                (
+                    "read_failed".to_owned(),
+                    vec![format!("could not read {path}: {error}")],
+                )
+            })
+        }
+        ImportSource::Url(raw_url) => {
+            let parsed = url::Url::parse(raw_url).map_err(|error| {
+                (
+                    "invalid_arguments".to_owned(),
+                    vec![format!("invalid theme URL: {error}")],
+                )
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err((
+                    "invalid_arguments".to_owned(),
+                    vec![format!(
+                        "theme URL must use http or https, not {}",
+                        parsed.scheme()
+                    )],
+                ));
+            }
+            let agent = ureq::AgentBuilder::new()
+                .timeout(IMPORT_HTTP_TIMEOUT)
+                .build();
+            let response = agent.get(parsed.as_str()).call().map_err(|error| {
+                (
+                    "download_failed".to_owned(),
+                    vec![format!("could not download theme: {error}")],
+                )
+            })?;
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .take(PERSON_ASSETS_MAX_TOTAL_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| {
+                    (
+                        "download_failed".to_owned(),
+                        vec![format!("failed while reading downloaded theme: {error}")],
+                    )
+                })?;
+            if bytes.len() as u64 > PERSON_ASSETS_MAX_TOTAL_BYTES {
+                return Err((
+                    "refused".to_owned(),
+                    vec!["downloaded theme archive exceeds the 2 GiB total asset limit.".into()],
+                ));
+            }
+            Ok(bytes)
+        }
     }
 }
 

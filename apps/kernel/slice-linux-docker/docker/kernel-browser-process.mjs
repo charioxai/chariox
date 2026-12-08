@@ -13,7 +13,7 @@ import { LinuxOwnedDesktop, desktopCommand } from './linux-owned-desktop.mjs';
 import { connectCdpPipe } from './kernel-browser-cdp-pipe.mjs';
 import { fenceScreenshotPresentation } from './browser-capture-presentation.mjs';
 import { writePolicyLayer } from './kernel-browser-policy.mjs';
-import { browserLaunchFailureReason } from './kernel-browser-error-label.mjs';
+import { browserLaunchFailureReason, classifyBrowserExit, browserExitLogLine } from './kernel-browser-error-label.mjs';
 import { isOwnedAlive, validOwnedPid } from './linux-owned-process.mjs';
 import { requireBrowserMemory } from './browser-memory.mjs';
 import { rootBrowserUser } from './linux-browser-user.mjs';
@@ -122,6 +122,8 @@ export class HostChromium {
     this.environment = environment;
     this.child = null;
     this.browserPid = null;
+    this.lastExit = null;
+    this.activeLaunch = null;
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
     this.desktop = process.platform === "linux" ? new LinuxOwnedDesktop(root, { environment,
@@ -129,6 +131,17 @@ export class HostChromium {
     // MP-08/MP-10: on the shared owned desktop Chromium is one window at the
     // desktop's scale; only a private owned display may rescale it.
     this.scale = this.desktop ? 1 : geometry.dpr;
+  }
+  async awaitExitInfo(timeoutMs = 80, connection = null) {
+    const launch = connection?._launch ?? this.activeLaunch;
+    if (!launch || launch.exitResolved || launch.stopping) return connection?.exitInfo ?? this.lastExit;
+    await new Promise(resolve => {
+      const done = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      launch.exitWaiters.push(done);
+    });
+    return connection?.exitInfo ?? this.lastExit;
   }
   stopWatchingBrowser() {
     clearTimeout(this.browserWatch?.timer);
@@ -146,7 +159,7 @@ export class HostChromium {
       let live = true;
       try { live = await alive(identity); } catch {} // a temporary proc read failure is retried
       if (this.browserWatch !== watch || this.connection !== connection) return;
-      if (!live) { this.stopWatchingBrowser(); await connection.close(); return; }
+      if (!live) { this.stopWatchingBrowser(); await connection.close('browser_process_gone'); return; }
       watch.timer = setTimeout(check, interval); watch.timer.unref?.();
     };
     watch.timer = setTimeout(check, interval); watch.timer.unref?.();
@@ -221,22 +234,101 @@ export class HostChromium {
       ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot)
       : this.policy === "managed" ? linux.policyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, undefined, undefined, undefined, this.appStorageRoot) : { command: binary, args };
     const command = this.desktop?.binding() ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
+    const spawnEnv = this.desktop?.binding() ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
     const child = spawn(command.binary, command.args, {
-      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: environment,
+      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: spawnEnv,
     });
     this.child = child;
     child.on('error', () => {});
-    // MP-11: startup text remains bounded in memory and is never logged/replied.
+    // MP-11: startup and runtime stderr remain bounded in memory and raw text is never logged/replied.
     let startupStderr='', spawnCode;
-    const collectStderr=chunk=>{if(startupStderr.length<8192)startupStderr+=chunk.toString('utf8').slice(0,8192-startupStderr.length);};
-    child.stderr.on('data',collectStderr);
+    const launchState = {
+      started: false,
+      stopping: false,
+      stderr: '',
+      observedCode: null,
+      observedSignal: null,
+      cdpCloseReason: null,
+      loggedExit: false,
+      cdpTimer: null,
+      exitResolved: false,
+      exitWaiters: [],
+    };
+    this.activeLaunch = launchState;
+    const resolveExitWaiters = () => {
+      launchState.exitResolved = true;
+      for (const done of launchState.exitWaiters.splice(0)) done();
+    };
+    const recordUnexpectedExit = (code, signal) => {
+      if (!launchState.started || launchState.stopping) return;
+      const info = classifyBrowserExit({
+        code,
+        signal,
+        stderr: launchState.stderr,
+        cdpCloseReason: launchState.cdpCloseReason,
+      });
+      if (!info) return;
+      connection.exitInfo = info;
+      if (this.activeLaunch === launchState) this.lastExit = info;
+      const line = browserExitLogLine(info);
+      if (line && !launchState.loggedExit) {
+        launchState.loggedExit = true;
+        process.stderr.write(`CHARIOX-LOG ${line}\n`);
+      }
+    };
+    const collectStderr = chunk => {
+      const piece = chunk.toString('utf8');
+      if (!launchState.started && startupStderr.length < 8192) startupStderr += piece.slice(0, 8192 - startupStderr.length);
+      launchState.stderr = (launchState.stderr + piece).slice(-8192);
+      if (launchState.started && !launchState.stopping && launchState.observedCode === null) {
+        const match = /^CHARIOX-BROWSER-EXIT (?:signal=([A-Z0-9]+) )?code=(\d+)$/m.exec(launchState.stderr);
+        if (match) {
+          launchState.observedSignal = match[1] ?? null;
+          launchState.observedCode = Number(match[2]);
+          clearTimeout(launchState.cdpTimer); launchState.cdpTimer = null;
+          recordUnexpectedExit(launchState.observedCode, launchState.observedSignal);
+          resolveExitWaiters();
+        }
+      }
+    };
+    child.stderr.on('data', collectStderr);
     const connection = connectCdpPipe(child.stdio[3], child.stdio[4]);
+    connection._launch = launchState;
     connection.browserInstanceId = `pipe:${randomUUID()}`;
     if (this.desktop?.binding()) fenceScreenshotPresentation(connection);
     this.connection = connection;
     connection.browserUser = this.browserUser;
-    child.once('error', error => { spawnCode=error.code; void connection.close(); });
-    child.once('exit', () => { void connection.close(); });
+    connection.subscribe(event => {
+      if (event.method !== 'Chariox.browserDisconnected') return;
+      if (!launchState.cdpCloseReason) launchState.cdpCloseReason = event.params?.reason ?? connection.closeReason ?? null;
+      if (!launchState.started || launchState.stopping || launchState.exitResolved) return;
+      const info = classifyBrowserExit({
+        code: launchState.observedCode,
+        signal: launchState.observedSignal,
+        stderr: launchState.stderr,
+        cdpCloseReason: launchState.cdpCloseReason,
+      });
+      if (info) {
+        connection.exitInfo = info;
+        if (this.activeLaunch === launchState) this.lastExit = info;
+      }
+      if (!launchState.cdpTimer) {
+        launchState.cdpTimer = setTimeout(() => {
+          launchState.cdpTimer = null;
+          recordUnexpectedExit(launchState.observedCode, launchState.observedSignal);
+        }, 400);
+        launchState.cdpTimer.unref?.();
+      }
+    });
+    child.once('error', error => { spawnCode=error.code; resolveExitWaiters(); void connection.close('browser_exited'); });
+    child.once('exit', (code, signal) => {
+      clearTimeout(launchState.cdpTimer); launchState.cdpTimer = null;
+      const finalCode = launchState.observedCode ?? code;
+      const finalSignal = launchState.observedSignal ?? signal;
+      recordUnexpectedExit(finalCode, finalSignal);
+      resolveExitWaiters();
+      void connection.close('browser_exited');
+    });
     try {
       if (this.desktop?.binding()) await this.desktop.recordOwned(child, true);
       await connection.send('Browser.getVersion', {}, undefined, { timeoutMs: STARTUP_ANSWER_MS });
@@ -245,10 +337,13 @@ export class HostChromium {
         this.browserPid = ownedBrowserPid((await connection.send('SystemInfo.getProcessInfo')).processInfo, owned);
         this.watchBrowserProcess(connection, owned.find(item => item.pid === this.browserPid));
       } else this.browserPid = child.pid;
-      child.stderr.off('data',collectStderr);child.stderr.resume();startupStderr='';
+      launchState.started = true;
+      startupStderr = '';
+      this.lastExit = null;
       return connection;
     }
     catch(startupError){
+      launchState.stopping = true;
       await this.stop(this.connection, { preserveDesktop: keepDesktop });
       const code=browserLaunchFailureReason(startupStderr,spawnCode,startupError?.code);startupStderr='';
       // Once per failed launch, class only: the startup text itself is never logged.
@@ -258,6 +353,11 @@ export class HostChromium {
   }
   async stop(connection = this.connection, { preserveDesktop = false } = {}) {
     this.stopWatchingBrowser();
+    if (this.activeLaunch) {
+      this.activeLaunch.stopping = true;
+      clearTimeout(this.activeLaunch.cdpTimer);
+      this.activeLaunch.cdpTimer = null;
+    }
     const keepDesktop = preserveDesktop && this.desktop?.isLive?.() === true;
     const child = this.child;
     this.child = null;
@@ -284,7 +384,7 @@ export class HostChromium {
       child.kill("SIGKILL");
     }
     if (!exited()) await new Promise(resolve => child.once("exit", resolve));
-    await connection?.close();
+    await connection?.close('host_stop');
     if (keepDesktop) await this.desktop.stopBrowser(); else { await this.desktop?.stop(); this.display = null; }
     await retirePipeBrowserUploads(connection);
     await this.temporaryDirectory?.close(); this.temporaryDirectory = null;

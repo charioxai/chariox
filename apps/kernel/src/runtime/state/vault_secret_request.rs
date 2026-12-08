@@ -139,13 +139,19 @@ impl KernelRuntimeState {
         overwrite: bool,
     ) -> VaultSecretStatus {
         let Ok(resolution) = answer.await else {
-            return VaultSecretStatus::Cancelled;
+            return VaultSecretStatus::TimedOut;
         };
-        if resolution.status == "timed_out" {
+        if resolution.is_timed_out() {
             return VaultSecretStatus::TimedOut;
         }
-        let (Some("secret"), Some(value)) = (resolution.choice_id.as_deref(), resolution.reply)
-        else {
+        if resolution.explicit_choice() != Some("secret") {
+            return if resolution.explicit_choice() == Some("cancel") {
+                VaultSecretStatus::Cancelled
+            } else {
+                VaultSecretStatus::TimedOut
+            };
+        }
+        let Some(value) = resolution.reply else {
             return VaultSecretStatus::Cancelled;
         };
         let value = zeroize::Zeroizing::new(value);

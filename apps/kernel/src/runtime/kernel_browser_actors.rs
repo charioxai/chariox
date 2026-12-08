@@ -33,6 +33,7 @@ pub(crate) struct KernelBrowserActors {
     seen: BTreeMap<String, Instant>,
     ledger: EnvironmentActionLedger,
     active: BTreeMap<String, Arc<BrowserCancellation>>,
+    action_tabs: BTreeMap<String, (String, String)>,
     pointers: BTreeMap<String, EnvironmentPointer>,
     pointer_tabs: BTreeMap<String, String>,
     host_tabs: BTreeMap<String, String>,
@@ -70,6 +71,7 @@ impl Default for KernelBrowserActors {
             seen: BTreeMap::new(),
             ledger: EnvironmentActionLedger::new(256, 0),
             active: BTreeMap::new(),
+            action_tabs: BTreeMap::new(),
             pointers: BTreeMap::new(),
             pointer_tabs: BTreeMap::new(),
             host_tabs: BTreeMap::new(),
@@ -113,6 +115,7 @@ impl KernelBrowserActors {
             }
             self.ledger.invalidate_after_kernel_restart(&self.actors);
             self.active.clear();
+            self.action_tabs.clear();
             self.pointers.clear();
             self.pointer_tabs.clear();
             self.generation = generation;
@@ -283,10 +286,36 @@ impl KernelBrowserActors {
                 action.actor_id == actor_id && self.active.contains_key(&action.action_id)
             })
     }
+    /// Row 952: any agent may join and use any tab in the Room's browser unless another agent
+    /// is actively using it (in-flight mutation, active turn lease, or open browser card).
+    pub(crate) fn check_agent_tab_access(
+        &mut self,
+        actor_id: &str,
+        host_tab: &str,
+    ) -> Result<(), String> {
+        if let Some(other) =
+            self.tab_activity
+                .active_agent_conflict(actor_id, host_tab, Instant::now())
+        {
+            return Err(format!(
+                "MD-3: agent_tab_busy: another agent ({}) is actively using this tab; read it, use another tab, or wait until it finishes",
+                other.display_label
+            ));
+        }
+        Ok(())
+    }
     /// MP-08/MP-11: dialog answers cannot reserve the lane held by the action
-    /// that opened them, but still honor both active and pending human takeover.
-    pub(crate) fn check_dialog_takeover(&mut self, host_tab: &str) -> Result<(), String> {
+    /// that opened them, but still honor both active and pending human takeover
+    /// and active-agent tab conflict (Row 952).
+    pub(crate) fn check_dialog_takeover(
+        &mut self,
+        actor_id: Option<&str>,
+        host_tab: &str,
+    ) -> Result<(), String> {
         self.reclaim_idle_takeovers(Instant::now());
+        if let Some(agent_actor) = actor_id {
+            self.check_agent_tab_access(agent_actor, host_tab)?;
+        }
         let tab = InputTarget::BrowserTab(self.tab(host_tab)?);
         let targets = [tab, InputTarget::Desktop];
         if targets
@@ -303,6 +332,12 @@ impl KernelBrowserActors {
         Ok(())
     }
     pub(crate) fn dialog_answered(&mut self, actor: &EnvironmentActor, host_tab: &str) {
+        if actor.kind == EnvironmentActorKind::Human {
+            self.tab_activity.clear_tab_active_use(host_tab);
+        } else {
+            self.tab_activity
+                .touch_agent_use(actor, host_tab, Instant::now());
+        }
         self.tab_activity.acted(actor, host_tab);
     }
     pub(crate) fn begin(
@@ -316,6 +351,11 @@ impl KernelBrowserActors {
         self.adopt_orphaned_takeovers(&actor.actor_id);
         if let Some(host_tab) = params["tab_id"].as_str() {
             self.follow_person_takeover(&actor.actor_id, host_tab);
+            if actor.kind == EnvironmentActorKind::Agent {
+                self.check_agent_tab_access(&actor.actor_id, host_tab)?;
+            } else {
+                self.tab_activity.clear_tab_active_use(host_tab);
+            }
         }
         self.note_person_input(&actor.actor_id);
         let mut request = if let Some(host_tab) = params["tab_id"].as_str() {
@@ -435,6 +475,10 @@ impl KernelBrowserActors {
                 .map_err(|_| "MD-3: missing tab document")?;
             self.tab_activity
                 .remember_action(&action_id, &actor, tab, &binding.document_id);
+            self.tab_activity
+                .begin_agent_use(&actor, tab, Instant::now());
+            self.action_tabs
+                .insert(action_id.clone(), (actor.actor_id.clone(), tab.into()));
             self.tab_activity.acted(&actor, tab);
         }
         let cancellation = Arc::new(BrowserCancellation::default());
@@ -443,6 +487,10 @@ impl KernelBrowserActors {
     }
     pub(crate) fn finish(&mut self, action_id: &str, terminal: EnvironmentActionTerminal) {
         self.active.remove(action_id);
+        if let Some((actor_id, tab)) = self.action_tabs.remove(action_id) {
+            self.tab_activity
+                .end_agent_use(&actor_id, &tab, Instant::now());
+        }
         if terminal != EnvironmentActionTerminal::Completed {
             self.tab_activity.forget_action(action_id);
         }
@@ -728,6 +776,7 @@ impl KernelBrowserActors {
         }
         self.pointers.remove(actor_id);
         self.pointer_tabs.remove(actor_id);
+        self.tab_activity.disconnect_agent(actor_id);
     }
 
     /// An authenticated connection of the person came up, possibly under a new identity. It holds no Tab
@@ -868,17 +917,45 @@ impl KernelBrowserActors {
         self.tab_activity.persist_at(path);
     }
     pub(crate) fn opened_tab(&mut self, actor: EnvironmentActor, tab: &str) {
+        self.tab_activity
+            .touch_agent_use(&actor, tab, Instant::now());
         self.tab_activity.opened(actor, tab);
     }
     pub(crate) fn set_attention(&mut self, tabs: std::collections::BTreeSet<String>) {
         self.tab_activity.set_attention(tabs);
     }
+    pub(crate) fn set_card_holders(&mut self, holders: BTreeMap<String, EnvironmentActor>) {
+        self.tab_activity.set_card_holders(holders);
+    }
+    #[cfg(test)]
+    pub(crate) fn release_agent_tabs(&mut self, actor_id: &str) {
+        self.tab_activity.release_agent(actor_id);
+    }
+    pub(crate) fn held_idle_candidate_agent_ids(&self) -> Vec<String> {
+        self.tab_activity.idle_candidate_agent_ids()
+    }
+    pub(crate) fn release_idle_agent_ids(
+        &mut self,
+        idle_agent_ids: &std::collections::BTreeSet<String>,
+    ) {
+        self.tab_activity.release_idle_agent_ids(idle_agent_ids);
+    }
+    #[cfg(test)]
+    pub(crate) fn release_idle_agents(&mut self, is_active: impl Fn(&str) -> bool) {
+        self.tab_activity.release_idle_agents(is_active);
+    }
+    #[cfg(test)]
+    pub(crate) fn elapse_agent_tab_leases(&mut self) {
+        self.tab_activity.elapse_active_uses();
+    }
     pub(crate) fn agent_tab_groups(&self) -> Value {
-        self.tab_activity.agent_groups()
+        self.tab_activity.agent_groups(Instant::now())
     }
     pub(crate) fn project_tabs(&mut self, state: &mut Value) {
-        self.reclaim_idle_takeovers(Instant::now());
-        self.tab_activity.project(state);
+        let now = Instant::now();
+        self.reclaim_idle_takeovers(now);
+        self.tab_activity.prune_expired(now);
+        self.tab_activity.project(state, now);
         let held = self.person_held_tabs();
         if let Some(tabs) = state.get_mut("tabs").and_then(Value::as_array_mut) {
             for tab in tabs {
@@ -1665,6 +1742,7 @@ mod visible_tab_tests {
         let mut model = KernelBrowserActors::default();
         model.reconcile(&json!({"generation":1,"tabs":[{"tab_id":"source","document_id":"doc"},{"tab_id":"other","document_id":"other"}]})).unwrap();
         let a = completed(&mut model, "agent:a", "source");
+        model.release_agent_tabs("agent:a");
         // Even a later mutation on the same unchanged document cannot relabel it.
         completed(&mut model, "agent:c", "source");
         let b = completed(&mut model, "agent:b", "other");
@@ -1832,5 +1910,128 @@ mod visible_tab_tests {
             "generation": 3,
             "input": { "kind": "key", "key": "Enter" }
         })));
+    }
+    #[test]
+    fn row952_any_agent_joins_person_page_and_idle_agent_tabs_while_active_agent_conflicts_are_refused(
+    ) {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({
+                "generation": 1,
+                "tabs": [
+                    {"tab_id": "person-tab", "document_id": "d1"},
+                    {"tab_id": "page-popup", "document_id": "d2"}
+                ]
+            }))
+            .unwrap();
+        let mara = EnvironmentActor::new("agent:mara", EnvironmentActorKind::Agent, "Mara");
+        let noor = EnvironmentActor::new("agent:noor", EnvironmentActorKind::Agent, "Noor");
+        // 1. Agent Mara joins a person-opened tab and a page-opened tab with no opener restriction.
+        let (a1, _) = model
+            .begin(
+                mara.clone(),
+                &json!({"op": "navigate", "tab_id": "page-popup", "generation": 1}),
+            )
+            .unwrap();
+        // 2. While Mara has an in-flight mutation on page-popup, Noor is refused with agent_tab_busy.
+        let conflict = model
+            .begin(
+                noor.clone(),
+                &json!({"op": "input", "tab_id": "page-popup", "generation": 1}),
+            )
+            .err()
+            .expect("expected active-agent conflict");
+        assert!(
+            conflict.contains("agent_tab_busy"),
+            "expected agent_tab_busy, got {conflict}"
+        );
+        assert!(
+            conflict.contains("Mara"),
+            "expected active agent label in refusal: {conflict}"
+        );
+        model.finish(&a1, EnvironmentActionTerminal::Completed);
+
+        // 3. Even between actions while Mara's turn is still active (lease held), Noor is refused on page-popup,
+        //    but Noor can immediately use another free tab (person-tab).
+        let still_busy = model
+            .begin(
+                noor.clone(),
+                &json!({"op": "close", "tab_id": "page-popup", "generation": 1}),
+            )
+            .err()
+            .expect("expected active-agent lease conflict");
+        assert!(still_busy.contains("agent_tab_busy"), "got {still_busy}");
+        let (b1, _) = model
+            .begin(
+                noor.clone(),
+                &json!({"op": "navigate", "tab_id": "person-tab", "generation": 1}),
+            )
+            .unwrap();
+        model.finish(&b1, EnvironmentActionTerminal::Completed);
+        // Dialog answers also respect active-agent conflict.
+        assert!(model
+            .check_dialog_takeover(Some("agent:noor"), "page-popup")
+            .unwrap_err()
+            .contains("agent_tab_busy"));
+
+        // 4. Once Mara's turn ends (idle release), Noor can immediately join and mutate page-popup.
+        model.release_idle_agents(|id| id == "noor");
+        let (b2, _) = model
+            .begin(
+                noor.clone(),
+                &json!({"op": "navigate", "tab_id": "page-popup", "generation": 1}),
+            )
+            .unwrap();
+        let groups = model.agent_tab_groups();
+        assert!(groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["tab_id"] == "page-popup" && g["label"] == "Noor"));
+        model.finish(&b2, EnvironmentActionTerminal::Completed);
+
+        // 5. An open browser card held by Mara reserves the tab even while Mara is idle.
+        model.release_agent_tabs("agent:noor");
+        model.set_card_holders(
+            [("page-popup".to_string(), mara.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let card_busy = model
+            .begin(
+                noor.clone(),
+                &json!({"op": "input", "tab_id": "page-popup", "generation": 1}),
+            )
+            .err()
+            .expect("expected card-holder conflict");
+        assert!(card_busy.contains("agent_tab_busy") && card_busy.contains("Mara"));
+        model.set_card_holders(BTreeMap::new());
+        // After the lease expires, Noor can join again.
+        model.elapse_agent_tab_leases();
+        let (b3, _) = model
+            .begin(
+                noor,
+                &json!({"op": "input", "tab_id": "page-popup", "generation": 1}),
+            )
+            .unwrap();
+        model.finish(&b3, EnvironmentActionTerminal::Completed);
+
+        // 6. Human input always supersedes an active agent on the tab.
+        let human = EnvironmentActor::new("user:miguel", EnvironmentActorKind::Human, "Miguel");
+        let (h1, _) = model
+            .begin(
+                human,
+                &json!({"op": "input", "tab_id": "page-popup", "generation": 1}),
+            )
+            .unwrap();
+        model.finish(&h1, EnvironmentActionTerminal::Completed);
+        // After human input cleared Noor's active hold, Mara can join without waiting for Noor's lease.
+        let (a2, _) = model
+            .begin(
+                mara,
+                &json!({"op": "navigate", "tab_id": "page-popup", "generation": 1}),
+            )
+            .unwrap();
+        model.finish(&a2, EnvironmentActionTerminal::Completed);
     }
 }

@@ -150,13 +150,14 @@ impl AppPublisherControl {
                         ));
                         entry.step = Step::Cancel;
                     } else if let Ok(value) = decision {
-                        let accepted = value.status == "answered"
-                            && value.choice_id.as_deref() == Some("approve")
-                            && value.reply.as_deref() == Some("approve");
-                        entry.step = Step::Decide {
-                            challenge: challenge.clone(),
-                            accepted,
-                        };
+                        if let Some(accepted) = publisher_decision(&value) {
+                            entry.step = Step::Decide {
+                                challenge: challenge.clone(),
+                                accepted,
+                            };
+                        } else {
+                            entry.step = Step::Cancel;
+                        }
                     }
                 } else if !entry.busy
                     && entry.cancelled.load(Ordering::Acquire)
@@ -294,5 +295,49 @@ impl AppPublisherControl {
                     .await;
             }
         }
+    }
+}
+
+fn publisher_decision(resolution: &PendingInteractionResolution) -> Option<bool> {
+    match resolution.explicit_choice() {
+        Some("approve") if resolution.reply.as_deref() == Some("approve") => Some(true),
+        Some("decline" | "deny") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_out_or_withdrawn_publisher_card_does_not_decide_declined() {
+        let timed_out = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: None,
+            reply: None,
+        };
+        assert_eq!(publisher_decision(&timed_out), None);
+
+        let timed_out_default = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(publisher_decision(&timed_out_default), None);
+
+        let declined = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(publisher_decision(&declined), Some(false));
+
+        let approved = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("approve".into()),
+            reply: Some("approve".into()),
+        };
+        assert_eq!(publisher_decision(&approved), Some(true));
     }
 }

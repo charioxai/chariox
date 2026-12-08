@@ -72,6 +72,23 @@ pub(crate) struct ProviderNativeInteractionResolution {
     pub(crate) reply: Option<String>,
 }
 
+impl ProviderNativeInteractionResolution {
+    /// The choice selected by an explicit owner answer, or `None` when the card
+    /// timed out, was withdrawn, or closed without an explicit owner answer.
+    pub(crate) fn explicit_choice(&self) -> Option<&str> {
+        if self.status == "answered" {
+            self.choice_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the interaction ended by kernel timeout/withdrawal rather than an owner answer.
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.status == "timed_out"
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ProviderNativeInteractionBridgeStore {
     inner: Arc<Mutex<Option<Weak<dyn ProviderNativeInteractionBridge>>>>,

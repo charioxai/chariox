@@ -794,3 +794,111 @@ async fn cross_room_async_popup_wake() {
     assert_eq!(receipt.payload["public_answer"]["choice_id"], "yes");
     assert_eq!(receipt.payload["public_answer"]["reply"], "Ship it.");
 }
+
+/// Row 542: passing an unrecognized flag to `agent answer` or `agent pass` must fail with an
+/// explicit unknown-flag usage error instead of treating the flag as an interaction id.
+#[test]
+fn unrecognized_flags_return_usage_error_instead_of_unknown_interaction() {
+    run_large_stack_async_test(
+        "decision-commands-unknown-flags",
+        unknown_flags_are_rejected,
+    );
+}
+
+async fn unknown_flags_are_rejected() {
+    let world = world("decision-commands-unknown-flags").await;
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .update_agent_config(
+            &world.ids["b"],
+            None,
+            Some(Some(AgentPermissionLevel::Yolo)),
+            None,
+            None,
+        )
+        .unwrap();
+    launch(&world.app, &world.room, &world.ids["d"]).await;
+    let asked = RuntimeInteraction::new(
+        "perm-flag",
+        &world.ids["d"],
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Info,
+        Some("Question?".into()),
+        "Reply",
+        vec![RuntimeInteractionChoice::new(
+            "allow", "Allow", "allow", None,
+        )],
+        Some(crate::session::RuntimeInteractionCustomChoice::new(
+            "reply",
+            "Reply",
+            Some("free text".into()),
+            None,
+            None,
+        )),
+        None,
+        None,
+    );
+    let mut answer = world
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.room,
+            asked,
+        )
+        .await
+        .unwrap();
+
+    for (command, expected_flag) in [
+        (
+            "agent answer --interaction perm-flag allow",
+            "--interaction",
+        ),
+        (
+            "agent answer --interaction=perm-flag allow",
+            "--interaction=perm-flag",
+        ),
+        ("agent answer -i perm-flag allow", "-i"),
+        ("agent answer perm-flag --choice allow", "--choice"),
+        (
+            &format!(
+                "agent answer --interaction perm-flag allow --room {}",
+                world.room
+            ),
+            "--interaction",
+        ),
+        ("agent pass --interaction perm-flag", "--interaction"),
+        ("agent pass --bad", "--bad"),
+    ] {
+        let refused = room_command(&world, "b", command).await;
+        assert!(!refused.ok, "{command}: {refused:?}");
+        assert!(
+            refused.payload.get("response").is_none(),
+            "flag error must not return unknown_interaction response for {command}: {refused:?}"
+        );
+        let err = refused.payload["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected error string for {command}: {refused:?}"));
+        assert!(
+            err.contains(&format!("unknown flag `{expected_flag}`"))
+                && err.contains("usage: agent answer"),
+            "{command}: expected unknown flag `{expected_flag}` with usage, got: {err}"
+        );
+    }
+    assert!(answer.try_recv().is_err(), "no flag error settled the card");
+
+    // Genuine nonexistent card ids still return unknown_interaction.
+    let unknown = room_command(&world, "b", "agent answer no-such-card allow").await;
+    assert!(!unknown.ok);
+    assert_eq!(unknown.payload["response"]["status"], "unknown_interaction");
+
+    // `--` allows free-text replies that begin with `--`.
+    let literal = room_command(&world, "b", "agent answer perm-flag -- --literal-reply").await;
+    assert!(literal.ok, "{literal:?}");
+    assert_eq!(literal.payload["response"]["status"], "answered");
+    let resolved = answer.try_recv().unwrap();
+    assert_eq!(resolved.reply.as_deref(), Some("--literal-reply"));
+}

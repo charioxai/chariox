@@ -88,6 +88,22 @@ impl KernelRuntimeState {
         result
     }
 
+    /// Row 952: an agent holds its active browser tab for as long as its turn is running
+    /// (active prompt on its Room session or live processing flag), releasing as soon as the turn ends.
+    pub(super) fn is_agent_turn_active(&self, agent_id: &str) -> bool {
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| {
+                agent.is_processing()
+                    || self
+                        .owned
+                        .session_store
+                        .get_session(agent.session_id())
+                        .is_ok_and(|session| session.active_prompt_for_agent(agent_id).is_some())
+            })
+    }
+
     // Caller holds the scope's capture/input barrier for every protected operation.
     pub(super) async fn kernel_browser_bound_operation(
         &self,
@@ -97,10 +113,16 @@ impl KernelRuntimeState {
         params: Value,
         protect: bool,
     ) -> Result<Value, DaemonError> {
-        if method == "host.browser" {
+        if method == "host.browser" || method == "host.secret" {
             self.owned
                 .kernel_browser_host
                 .set_attention(user, self.pending_handoff_tabs(user));
+            self.owned
+                .kernel_browser_host
+                .set_card_holders(user, self.active_browser_card_holders(user));
+            self.owned
+                .kernel_browser_host
+                .release_idle_agents(user, |agent_id| self.is_agent_turn_active(agent_id));
         }
         let mut params = params;
         if method == "host.browser" && params["op"] == "input" {
@@ -1177,6 +1199,46 @@ mod tests {
             output["page_size"],
             json!({"css_width":1280,"css_height":800}),
             "find needs the tab's own page size to withhold a click point the input path refuses"
+        );
+    }
+    #[test]
+    fn row952_active_prompt_keeps_agent_turn_active_even_when_processing_flag_is_false() {
+        use super::super::browser_controller_action_execution_runtime_state::computer_input_reconcile_test_support::TestRoom;
+        let room = TestRoom::new("row952-active-prompt");
+        let agent = room
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&room.agent_id)
+            .unwrap();
+        assert!(!agent.is_processing());
+        assert!(!room.runtime.is_agent_turn_active(&room.agent_id));
+        let prompt = crate::session::PromptQueueItem::new(
+            "prompt-row952-1",
+            "att-1",
+            &room.agent_id,
+            "work on tab",
+            crate::session::PromptStatus::Running,
+        );
+        let _ = room.runtime.owned.session_store.mirror_agent_prompt_state(
+            &room.session_id,
+            &room.agent_id,
+            Some(prompt),
+            std::collections::VecDeque::new(),
+        );
+        assert!(
+            room.runtime.is_agent_turn_active(&room.agent_id),
+            "active prompt on the session must keep the agent's tab hold alive"
+        );
+        let _ = room.runtime.owned.session_store.mirror_agent_prompt_state(
+            &room.session_id,
+            &room.agent_id,
+            None,
+            std::collections::VecDeque::new(),
+        );
+        assert!(
+            !room.runtime.is_agent_turn_active(&room.agent_id),
+            "completing the prompt must immediately release the agent's tab hold"
         );
     }
 }

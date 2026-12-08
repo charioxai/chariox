@@ -18,6 +18,22 @@ pub(crate) struct AppBindingPermit {
     pub(super) provider_run_id: Option<String>,
 }
 
+pub(crate) enum AppBindingApproval {
+    Approved(Box<AppBindingPermit>),
+    Denied,
+    TimedOut,
+}
+
+impl AppBindingApproval {
+    #[cfg(test)]
+    pub(crate) fn into_permit(self) -> Option<AppBindingPermit> {
+        match self {
+            Self::Approved(permit) => Some(*permit),
+            Self::Denied | Self::TimedOut => None,
+        }
+    }
+}
+
 impl KernelRuntimeState {
     pub(super) fn app_binding_epoch(
         &self,
@@ -71,7 +87,8 @@ mod tests {
         )
         .await
         .expect("a live binding must not wait for a decision")
-        .unwrap();
+        .unwrap()
+        .into_permit();
         assert!(permit.is_some());
         let kept = state
             .grant_agent_app_for_tool(
@@ -108,7 +125,8 @@ mod tests {
         )
         .await
         .expect("binding a trusted App must not wait for a decision")
-        .expect("an agent may bind the owner's trusted App");
+        .expect("an agent may bind the owner's trusted App")
+        .into_permit();
         let bound = state
             .grant_agent_app_for_tool(
                 agent.id(),

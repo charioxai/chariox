@@ -75,17 +75,29 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
-                let Some(permit) = self
+                let permit = match self
                     .authorize_agent_app_binding(session_id, agent.id(), agent.id(), &args.name)
                     .await?
-                else {
-                    return Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                        ok: false,
-                        payload: serde_json::json!({
-                            "granted": false, "kind": "app", "name": args.name,
-                            "reason": {"kind": "permission_denied", "message": "The App binding was not approved."}
-                        }),
-                    });
+                {
+                    crate::runtime::state::AppBindingApproval::Approved(permit) => *permit,
+                    crate::runtime::state::AppBindingApproval::Denied => {
+                        return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                            ok: false,
+                            payload: serde_json::json!({
+                                "granted": false, "kind": "app", "name": args.name,
+                                "reason": {"kind": "permission_denied", "message": "The App binding was not approved."}
+                            }),
+                        });
+                    }
+                    crate::runtime::state::AppBindingApproval::TimedOut => {
+                        return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                            ok: false,
+                            payload: serde_json::json!({
+                                "granted": false, "kind": "app", "name": args.name,
+                                "reason": {"kind": "timed_out", "message": "The App binding approval timed out before the owner answered."}
+                            }),
+                        });
+                    }
                 };
                 let granted_agent = self
                     .grant_agent_app_for_tool(

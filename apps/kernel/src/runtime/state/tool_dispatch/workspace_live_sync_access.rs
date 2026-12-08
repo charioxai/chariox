@@ -73,21 +73,10 @@ impl KernelRuntimeState {
                 operation: "workspace_live_sync_permission_popup",
                 message: format!("workspace live sync approval dropped before resolution: {error}"),
             })?;
-        if resolution.choice_id.as_deref() == Some("allow") {
-            return Ok(None);
-        }
-        Ok(Some(crate::transport::runtime_tools::RuntimeToolResult {
-            ok: false,
-            payload: serde_json::json!({
-                "applied": false,
-                "interaction_id": interaction_id,
-                "reason": {
-                    "kind": "permission_denied",
-                    "message": "The workspace live sync operation was not approved."
-                },
-                "next_action": "Retry after approving the workspace live sync request, or switch the session/agent permissions to yolo.",
-            }),
-        }))
+        Ok(workspace_live_sync_permission_outcome(
+            &interaction_id,
+            &resolution,
+        ))
     }
 
     pub(super) async fn effective_permission_level_for_agent(
@@ -103,6 +92,41 @@ impl KernelRuntimeState {
             .effective_execution_config(&session, &agent, &self.owned.session_store)
             .permission_level)
     }
+}
+
+fn workspace_live_sync_permission_outcome(
+    interaction_id: &str,
+    resolution: &crate::runtime::state::PendingInteractionResolution,
+) -> Option<crate::transport::runtime_tools::RuntimeToolResult> {
+    if resolution.explicit_choice() == Some("allow") {
+        return None;
+    }
+    if resolution.is_timed_out() || resolution.explicit_choice().is_none() {
+        return Some(crate::transport::runtime_tools::RuntimeToolResult {
+            ok: false,
+            payload: serde_json::json!({
+                "applied": false,
+                "interaction_id": interaction_id,
+                "reason": {
+                    "kind": "timed_out",
+                    "message": "The workspace live sync approval timed out before the owner answered."
+                },
+                "next_action": "Retry the workspace live sync request when the owner can respond.",
+            }),
+        });
+    }
+    Some(crate::transport::runtime_tools::RuntimeToolResult {
+        ok: false,
+        payload: serde_json::json!({
+            "applied": false,
+            "interaction_id": interaction_id,
+            "reason": {
+                "kind": "permission_denied",
+                "message": "The workspace live sync operation was not approved."
+            },
+            "next_action": "Retry after approving the workspace live sync request, or switch the session/agent permissions to yolo.",
+        }),
+    })
 }
 
 fn workspace_live_sync_root_for_working_directory(working_directory: &Path) -> PathBuf {
@@ -181,5 +205,34 @@ mod tests {
             "git init should succeed in {}",
             path.display()
         );
+    }
+
+    #[test]
+    fn workspace_live_sync_timeout_returns_timed_out_not_permission_denied() {
+        let timed_out = crate::runtime::state::PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        let result = workspace_live_sync_permission_outcome("sync-1", &timed_out)
+            .expect("timeout should stop the mutation");
+        assert!(!result.ok);
+        assert_eq!(result.payload["reason"]["kind"], "timed_out");
+
+        let denied = crate::runtime::state::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        let result = workspace_live_sync_permission_outcome("sync-1", &denied)
+            .expect("explicit deny should stop the mutation");
+        assert_eq!(result.payload["reason"]["kind"], "permission_denied");
+
+        let approved = crate::runtime::state::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("allow".into()),
+            reply: Some("allow".into()),
+        };
+        assert!(workspace_live_sync_permission_outcome("sync-1", &approved).is_none());
     }
 }

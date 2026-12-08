@@ -23,8 +23,20 @@ pub(super) enum Answer {
     },
 }
 
+/// What the stand-in service does with a release it is asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ReleaseAnswer {
+    /// The machine is deleted at once.
+    Delete,
+    /// The machine starts deleting and stays so.
+    Deleting,
+    /// The machine is not touched: the record comes back as it was.
+    Ignore,
+}
+
 pub(super) struct Service {
     pub(super) api_url: String,
+    pub(super) release_answer: Arc<std::sync::Mutex<ReleaseAnswer>>,
     pub(super) acquires: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     /// The options the service lists; a test changes them to change the stock.
     pub(super) offers: Arc<std::sync::Mutex<Vec<MachineOption>>>,
@@ -71,6 +83,9 @@ pub(super) async fn service(
     let target = ready_target.clone();
     let owner_rentals = Arc::new(std::sync::Mutex::new(Vec::new()));
     let listed_rentals = owner_rentals.clone();
+    let release_answer = Arc::new(std::sync::Mutex::new(ReleaseAnswer::Delete));
+    let on_release = release_answer.clone();
+    let mut deleting = std::collections::BTreeSet::<String>::new();
     let mut accepted = BTreeMap::<String, (serde_json::Value, serde_json::Value, String)>::new();
     let mut closed = std::collections::BTreeSet::<String>::new();
     let mut released = std::collections::BTreeSet::<String>::new();
@@ -300,15 +315,30 @@ pub(super) async fn service(
                         .expect("known allocation_ref");
                     if request["action"] == "release" {
                         assert_eq!(request["expected_revision"], 1);
-                        released.insert(allocation_ref.to_owned());
+                        match *on_release.lock().unwrap() {
+                            ReleaseAnswer::Delete => {
+                                released.insert(allocation_ref.to_owned());
+                            }
+                            ReleaseAnswer::Deleting => {
+                                deleting.insert(allocation_ref.to_owned());
+                            }
+                            ReleaseAnswer::Ignore => {}
+                        }
                     }
                     let (state, revision, actions, target) = if released.contains(allocation_ref) {
                         ("deleted", 2, vec![], None)
+                    } else if deleting.contains(allocation_ref) {
+                        ("deleting", 2, vec![], None)
                     } else {
                         (
                             "ready",
                             1,
-                            vec!["stop", "release"],
+                            // Untouched by an ignored release: ready with nothing to do.
+                            if *on_release.lock().unwrap() == ReleaseAnswer::Ignore {
+                                vec![]
+                            } else {
+                                vec!["stop", "release"]
+                            },
                             target.lock().unwrap().clone(),
                         )
                     };
@@ -326,6 +356,7 @@ pub(super) async fn service(
     });
     Service {
         api_url,
+        release_answer,
         acquires,
         offers,
         answers,
@@ -639,6 +670,60 @@ async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() 
         .await
         .unwrap();
     assert_eq!(status.payload["state"], "deleted");
+}
+
+/// Row 965: the service answered a release of a ready rented machine with the record unchanged
+/// (ready, nothing to do). That is not a release: the tool says so, and what to do next.
+#[tokio::test]
+async fn a_release_the_service_leaves_ready_is_an_error_not_a_success() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"ignored-release"}),
+        )
+        .await
+        .unwrap();
+    let args =
+        serde_json::json!({"allocation_ref":acquired.payload["allocation"]["allocation_ref"]});
+    *service.release_answer.lock().unwrap() = ReleaseAnswer::Ignore;
+    let error = state
+        .machine_tool(&token, "chariox.machines.release", args.clone())
+        .await
+        .unwrap_err();
+    let DaemonError::MachineRequest { code, message } = error else {
+        panic!("release of an untouched machine must be a machine request error")
+    };
+    assert_eq!(code, "release_not_started", "{message}");
+    assert!(
+        message.contains("no available actions") && message.contains("chariox machine status"),
+        "the refusal must say what the service shows and what to do next: {message}"
+    );
+}
+
+/// Row 965: a release the service accepts into deleting is reported as deleting.
+#[tokio::test]
+async fn a_release_into_deleting_reports_deleting() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"deleting-release"}),
+        )
+        .await
+        .unwrap();
+    let args =
+        serde_json::json!({"allocation_ref":acquired.payload["allocation"]["allocation_ref"]});
+    *service.release_answer.lock().unwrap() = ReleaseAnswer::Deleting;
+    let release = state
+        .machine_tool(&token, "chariox.machines.release", args)
+        .await
+        .unwrap();
+    assert_eq!(release.payload["state"], "deleting");
 }
 
 /// Row 785: the kernel list (relay presence and Cloud status, sampled) can lag the relay. A

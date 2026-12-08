@@ -184,6 +184,105 @@ impl PersonAssetStore {
         })
     }
 
+    /// Reads the entire stored file `sha256` (up to `PERSON_ASSET_MAX_BYTES`).
+    pub(crate) fn read_all(&self, sha256: &str) -> Result<Vec<u8>, DaemonError> {
+        checked_address(sha256)?;
+        let path = blob_store::blob_path(&self.root, sha256);
+        let file = blob_store::open_regular(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                fail(
+                    NOT_FOUND,
+                    format!("This kernel does not hold the file {sha256}."),
+                )
+            } else {
+                store_failed("open", &error)
+            }
+        })?;
+        let size = file
+            .metadata()
+            .map_err(|error| store_failed("inspect", &error))?
+            .len();
+        if size > PERSON_ASSET_MAX_BYTES {
+            return Err(fail(
+                TOO_LARGE,
+                format!("The stored file {sha256} exceeds {PERSON_ASSET_MAX_BYTES} bytes."),
+            ));
+        }
+        let mut data = Vec::with_capacity(size as usize);
+        file.take(PERSON_ASSET_MAX_BYTES)
+            .read_to_end(&mut data)
+            .map_err(|error| store_failed("read", &error))?;
+        Ok(data)
+    }
+
+    /// Checks whether every new file in `batch` (`(sha256, size)`) fits within the 2 GiB total cap
+    /// without writing anything. Blobs already stored are not counted twice.
+    pub(crate) fn check_room_for_batch(&self, batch: &[(String, u64)]) -> Result<(), DaemonError> {
+        let _uploads = self.uploads.lock().expect("person asset uploads");
+        self.check_room_for_batch_locked(batch)
+    }
+
+    /// Atomically checks the 2 GiB cap for `batch` (`(sha256, bytes)`) and publishes every new blob.
+    pub(crate) fn store_validated_batch(
+        &self,
+        batch: &[(String, Vec<u8>)],
+    ) -> Result<(), DaemonError> {
+        let _uploads = self.uploads.lock().expect("person asset uploads");
+        let sizes: Vec<(String, u64)> = batch
+            .iter()
+            .map(|(sha256, bytes)| (sha256.clone(), bytes.len() as u64))
+            .collect();
+        self.check_room_for_batch_locked(&sizes)?;
+        let mut seen = BTreeSet::new();
+        for (sha256, bytes) in batch {
+            checked_address(sha256)?;
+            if !seen.insert(sha256.as_str()) {
+                continue;
+            }
+            if blob_store::blob_path(&self.root, sha256).exists() {
+                continue;
+            }
+            let size = bytes.len() as u64;
+            if size == 0 || size > PERSON_ASSET_MAX_BYTES {
+                return Err(fail(
+                    TOO_LARGE,
+                    format!(
+                        "A person's file may be at most {PERSON_ASSET_MAX_BYTES} bytes (64 MiB); this one is {size} bytes ({}).",
+                        mib(size)
+                    ),
+                ));
+            }
+            let staging = self
+                .root
+                .join("partial")
+                .join(format!("import-{sha256}-{:016x}", rand::random::<u64>()));
+            append_with(&staging, 0, bytes, |file, chunk| {
+                file.write_all(chunk)?;
+                file.sync_data()
+            })
+            .map_err(|error| store_failed("write", &error))?;
+            let kept = self.keep(sha256, size, &staging);
+            let _ = fs::remove_file(&staging);
+            kept?;
+        }
+        Ok(())
+    }
+
+    fn check_room_for_batch_locked(&self, batch: &[(String, u64)]) -> Result<(), DaemonError> {
+        let mut seen = BTreeSet::new();
+        let mut added = 0u64;
+        for (sha256, size) in batch {
+            if !seen.insert(sha256.as_str()) {
+                continue;
+            }
+            if is_sha256(sha256) && blob_store::blob_path(&self.root, sha256).exists() {
+                continue;
+            }
+            added = added.saturating_add(*size);
+        }
+        self.check_room(added)
+    }
+
     /// The hashes of `referenced` this kernel does not hold, in order.
     pub(crate) fn missing(&self, referenced: &BTreeSet<String>) -> Vec<String> {
         referenced

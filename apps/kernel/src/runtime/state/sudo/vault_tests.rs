@@ -2912,10 +2912,11 @@ async fn vflag_agent_removes_its_own_capture_and_the_value_is_no_longer_masked()
     let refused = call(f, REMOVE, json!({"credential_id": "owner-entry"}))
         .await
         .unwrap_err();
+    // remove_capture also allows removing this agent's own copy_for_use entries in the same session.
     assert!(
         refused
             .to_string()
-            .contains("only a capture that this agent made"),
+            .contains("only a capture or copy that this agent made"),
         "{refused}"
     );
     owner_credential(

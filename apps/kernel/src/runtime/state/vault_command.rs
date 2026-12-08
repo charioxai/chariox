@@ -17,7 +17,8 @@ mod use_env;
 
 pub(in crate::runtime::state) use capture::CaptureClaims;
 pub(in crate::runtime::state) use capture::{
-    capture_binding_schema, committed as committed_capture, service_host, Captured,
+    capture_binding_schema, committed as committed_capture, entry_name, not_this_request,
+    service_host, Captured,
 };
 pub(crate) use capture::{capture_command_spec, VAULT_CAPTURE_COMMAND};
 pub(in crate::runtime::state) use copy::site_bearer_use;

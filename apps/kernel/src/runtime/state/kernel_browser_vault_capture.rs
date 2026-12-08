@@ -26,6 +26,8 @@ const VALUE_LIMIT: usize = 16 * 1024;
 #[serde(deny_unknown_fields)]
 struct CaptureArgs {
     request_id: String,
+    #[serde(default)]
+    name: Option<String>,
     tab_id: String,
     generation: u64,
     document_id: String,
@@ -74,6 +76,7 @@ pub(super) fn capture_spec() -> RuntimeToolSpec {
         description: "store a secret a user-domain page shows (an API key, a webhook signing secret) in the owner's Vault without reading it. Point node_ref at the element that shows the value (text or input); if the page hides it behind a Reveal/Show button, pass that button as reveal_node_ref and do not click it yourself. For a copy-to-clipboard button, pass the button as node_ref with read=clipboard. To enrol an authenticator, set totp=true and point node_ref at the manual setup key text (or at the QR code image with read=qr): the value is stored as a TOTP seed and the kernel computes codes when you fill the observed code field with the credential. The kernel reveals, reads and masks the value for you; you receive only credential_id and label. use_on declares at most one exact site origin where the credential may be filled later (default: this page's origin). Instead of a site, use_binding declares one exact command environment variable, stdin or workspace file for chariox.vault.use_env / chariox.vault.write_file. Retrying with the same request_id returns the same credential.".into(),
         input_schema: json!({"type":"object","required":["request_id","tab_id","generation","document_id","node_ref"],"properties":{
             "request_id":{"type":"string","minLength":1,"maxLength":128},
+            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-google); an entry with that name is never replaced: your own earlier capture answers created:false (remove it with chariox.vault.remove_capture to capture a new value), any other entry is refused"},
             "tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},
             "node_ref":{"type":"string"},"reveal_node_ref":{"type":"string"},
             "read":{"type":"string","enum":["node","clipboard","qr"],"default":"node"},
@@ -165,7 +168,10 @@ impl KernelRuntimeState {
                 origin: use_on[0].clone(),
             }
         };
-        let handle = captured_handle(&turn, &args.request_id);
+        let handle = match args.name.as_deref() {
+            Some(name) => super::vault_command::entry_name(name)?,
+            None => captured_handle(&turn, &args.request_id),
+        };
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let destination = match &args.use_binding {
             Some(binding) => {
@@ -392,9 +398,9 @@ fn committed(
                     || binding.value_kind != crate::config::VaultValueKind::Secret
             })
     {
-        return Err(host_error(
-            "request_id already names a different credential; use a new request_id".into(),
-        ));
+        return Err(host_error(super::vault_command::not_this_request(
+            &existing.id,
+        )));
     }
     Ok(RuntimeToolResult {
         ok: true,

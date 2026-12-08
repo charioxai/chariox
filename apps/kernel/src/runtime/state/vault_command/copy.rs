@@ -12,12 +12,14 @@ use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 use sha2::{Digest, Sha256};
 
 pub(crate) const VAULT_COPY_FOR_USE: &str = "chariox.vault.copy_for_use";
-const COPIED_KIND: &str = "vault_copy";
+pub(super) const COPIED_KIND: &str = "vault_copy";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CopyArgs {
     request_id: String,
+    #[serde(default)]
+    name: Option<String>,
     from: String,
     use_binding: crate::config::VaultUseBinding,
     #[serde(default)]
@@ -30,6 +32,7 @@ pub(crate) fn copy_for_use_spec() -> RuntimeToolSpec {
         description: "Copy a Vault entry's value into a NEW entry for one other declared use, inside the Vault: the model sees only the new credential_id, never the value. use_binding declares the one destination of the copy: a site origin (an HTTPS API; the entry then sends `Authorization: Bearer <value>` to exactly that origin, for chariox.http_request_with_credential and App accounts), a command environment name and origin, a command stdin origin, or an absolute workspace file path. Payment cards, TOTP seeds and backup codes cannot be copied. Retrying with the same request_id returns the same credential.".into(),
         input_schema: serde_json::json!({"type":"object","required":["request_id","from","use_binding"],"properties":{
             "request_id":{"type":"string","minLength":1,"maxLength":128},
+            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-yahoo). An entry with that name is never replaced: your own earlier copy of the same source answers created:false; to put another value under that name, remove your copy first with chariox.vault.remove_capture; any other entry is refused"},
             "from":{"type":"string","minLength":1,"maxLength":128,"description":"credential_id or unique description of the entry to copy"},
             "use_binding": copy_binding_schema(),
             "label":{"type":"string","maxLength":200}},
@@ -111,7 +114,10 @@ impl KernelRuntimeState {
                 return Err(error("a site copy needs an https origin"));
             }
         }
-        let handle = copied_handle(actor, &args.request_id);
+        let handle = match args.name.as_deref() {
+            Some(name) => super::capture::entry_name(name)?,
+            None => copied_handle(actor, &args.request_id),
+        };
         let _claim = self.owned.vault_capture_claims.claim(&handle).await?;
         recheck()?;
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
@@ -276,14 +282,17 @@ fn committed(
         || metadata.and_then(|m| m.session_id.as_deref()) != Some(turn.session_id.as_str())
         || metadata.and_then(|m| m.use_binding.as_ref()) != Some(binding)
     {
-        return Err(error(
-            "request_id already names a different credential; use a new request_id",
-        ));
+        return Err(error(super::capture::not_this_request(&existing.id)));
     }
     if metadata.and_then(|m| m.copied_from.as_deref()) != Some(from) {
-        return Err(error(
-            "request_id already made a copy of a different entry; use a new request_id",
-        ));
+        return Err(error(if existing.id.starts_with("cpy-") {
+            "request_id already made a copy of a different entry; use a new request_id".into()
+        } else {
+            format!(
+                "the Vault entry named {} holds your copy of another entry; remove it first with chariox.vault.remove_capture, or choose another name",
+                existing.id
+            )
+        }));
     }
     Ok(RuntimeToolResult {
         ok: true,

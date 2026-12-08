@@ -1193,21 +1193,73 @@ impl KernelRuntimeState {
                         "The service returned another allocation",
                     ));
                 };
-                Ok(MachineAcquisitionResult::Machine(
-                    plane(
-                        ControlPlaneRequest::Release {
+                let mut answer = plane(
+                    ControlPlaneRequest::Release {
+                        allocation_ref: allocation_ref.clone(),
+                        capability_revision: capability.revision,
+                        request_id: format!("release:{allocation_ref}"),
+                        expected_revision: revision,
+                    },
+                    "machines:release".into(),
+                )
+                .await?;
+                // The service may take a moment to start deleting; its answer is the truth, so a
+                // machine that still shows another state afterwards was not released.
+                for _ in 0..RELEASE_POLLS {
+                    if release_started(&answer) {
+                        break;
+                    }
+                    tokio::time::sleep(RELEASE_POLL_INTERVAL).await;
+                    answer = plane(
+                        ControlPlaneRequest::Get {
                             allocation_ref: allocation_ref.clone(),
-                            capability_revision: capability.revision,
-                            request_id: format!("release:{allocation_ref}"),
-                            expected_revision: revision,
                         },
-                        "machines:release".into(),
+                        "machines:release:get".into(),
                     )
-                    .await?,
-                ))
+                    .await?;
+                }
+                if let crate::local::ControlPlaneResponse::Machine {
+                    state,
+                    available_actions,
+                    ..
+                } = &answer
+                {
+                    if !release_started(&answer) {
+                        let actions = if available_actions.is_empty() {
+                            "no available actions".to_owned()
+                        } else {
+                            format!("available actions {}", available_actions.join(", "))
+                        };
+                        return Err(acquisition_error(
+                            "release_not_started",
+                            &format!(
+                                "The service did not start deleting {allocation_ref}: it still shows the machine as {state} with {actions}. Check it with: chariox machine status {allocation_ref}; release it again later, and if it stays so report this allocation_ref to the service operator"
+                            ),
+                        ));
+                    }
+                }
+                Ok(MachineAcquisitionResult::Machine(answer))
             }
         }
     }
+}
+
+/// How long a release is followed for the service to start deleting: a fraction of the local
+/// request's own limit, so the caller always gets this answer rather than a timeout.
+const RELEASE_POLLS: u32 = 8;
+const RELEASE_POLL_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(1)
+};
+
+/// The service has taken the release: the machine is deleting or already gone.
+fn release_started(answer: &crate::local::ControlPlaneResponse) -> bool {
+    matches!(
+        answer,
+        crate::local::ControlPlaneResponse::Machine { state, .. }
+            if state == "deleting" || state == "deleted"
+    )
 }
 
 #[cfg(test)]

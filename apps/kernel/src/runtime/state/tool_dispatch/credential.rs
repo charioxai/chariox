@@ -313,7 +313,7 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
-                if resolution.status == "timed_out" {
+                if resolution.is_timed_out() {
                     return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                         ok: true,
                         payload: serde_json::json!({
@@ -322,12 +322,16 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
-                if resolution.choice_id.as_deref() != Some("secret") {
+                if resolution.explicit_choice() != Some("secret") {
                     return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                         ok: true,
                         payload: serde_json::json!({
                             "credential_id": credential.id,
-                            "status": "cancelled",
+                            "status": if resolution.explicit_choice() == Some("cancel") {
+                                "cancelled"
+                            } else {
+                                "timed_out"
+                            },
                         }),
                     });
                 }
@@ -1055,7 +1059,7 @@ impl KernelRuntimeState {
                 }),
             });
         }
-        if resolution.status == "timed_out" {
+        if resolution.is_timed_out() {
             return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                 ok: true,
                 payload: serde_json::json!({
@@ -1064,12 +1068,16 @@ impl KernelRuntimeState {
                 }),
             });
         }
-        if resolution.choice_id.as_deref() != Some("secret") {
+        if resolution.explicit_choice() != Some("secret") {
             return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                 ok: true,
                 payload: serde_json::json!({
                     "credential_id": credential.id,
-                    "status": "cancelled",
+                    "status": if resolution.explicit_choice() == Some("cancel") {
+                        "cancelled"
+                    } else {
+                        "timed_out"
+                    },
                 }),
             });
         }

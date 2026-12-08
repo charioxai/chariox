@@ -95,6 +95,31 @@ async fn cancel_stops_the_action_and_says_nothing_ran() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_expires_confirmation_instead_of_declining() {
+    let mut rig = rig();
+    rig.grant().await;
+    let context = backend_context(&rig);
+    let input = json!({"amount": 1200});
+    let ask = rig.runtime.ask_person_to_confirm(
+        rig.run.id(),
+        &rig.agent,
+        &context,
+        frame_with_rows(),
+        &input,
+    );
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = pending_confirmation(&rig).await;
+        rig.runtime
+            .timeout_runtime_interaction(&rig.session, card.id())
+            .await
+            .unwrap();
+    });
+    let expired = outcome.unwrap_err();
+    assert_eq!(expired.code, "confirmation_expired");
+    assert!(expired.message.contains("in time"), "{}", expired.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn neither_an_agent_nor_sudo_can_answer_the_card() {
     let mut rig = rig();
     rig.grant().await;

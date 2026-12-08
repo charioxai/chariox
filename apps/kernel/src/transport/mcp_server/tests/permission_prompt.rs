@@ -506,7 +506,7 @@ async fn claude_print_permission_prompt_fails_closed_and_closes_an_abandoned_pro
     .await;
     assert_eq!(null_input["error"]["code"], -32000, "{null_input:#}");
 
-    // An unanswered prompt times out to its default Deny choice.
+    // An unanswered prompt times out instead of counting as an explicit Deny.
     let (pending, interaction) =
         start_prompt(&router, CLAUDE_TOKEN, session.id(), "toolu_timeout").await;
     router
@@ -516,7 +516,7 @@ async fn claude_print_permission_prompt_fails_closed_and_closes_an_abandoned_pro
         .expect("permission interaction should time out");
     assert_eq!(
         decision(&pending.await.expect("permission prompt call should join")),
-        serde_json::json!({"behavior": "deny", "message": "Denied through Chariox."})
+        serde_json::json!({"behavior": "deny", "message": "Timed out waiting for Chariox approval."})
     );
 
     // Claude abandons the call: dropping the handler future closes the prompt.

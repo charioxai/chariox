@@ -191,10 +191,10 @@ impl KernelRuntimeState {
             }
         };
         let refusal = match &result {
-            Ok(VaultUnlockWait::Answered(resolution)) if resolution.status == "timed_out" => {
+            Ok(VaultUnlockWait::Answered(resolution)) if resolution.status != "answered" => {
                 Some("The Vault unlock card closed without an answer".to_owned())
             }
-            Ok(VaultUnlockWait::Answered(resolution)) if !matches!(resolution.choice_id.as_deref(), Some(choice) if choice != "cancel") => {
+            Ok(VaultUnlockWait::Answered(resolution)) if !matches!(resolution.explicit_choice(), Some(choice) if choice != "cancel") => {
                 Some("The Vault unlock was declined".to_owned())
             }
             Err(error) => Some(format!("The Vault unlock failed: {error}")),

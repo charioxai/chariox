@@ -1,6 +1,6 @@
 use super::*;
 use crate::extension::{ExtensionGrant, ExtensionKind};
-use crate::runtime::state::capability_grant_runtime::AppBindingPermit;
+use crate::runtime::state::capability_grant_runtime::{AppBindingApproval, AppBindingPermit};
 
 #[derive(PartialEq, Eq)]
 enum AppGrantOrigin {
@@ -516,7 +516,7 @@ impl KernelRuntimeState {
         initiating_agent_id: &str,
         target_agent_id: &str,
         installation_id: &str,
-    ) -> Result<Option<AppBindingPermit>, DaemonError> {
+    ) -> Result<AppBindingApproval, DaemonError> {
         ExtensionGrant::app(installation_id).validate_app_binding()?;
         let session = self.owned.session_store.get_session(session_id)?;
         let agent = self.owned.agent_store.get_agent(initiating_agent_id)?;
@@ -570,7 +570,7 @@ impl KernelRuntimeState {
                 )
                 .map_err(|_| app_binding_error("App installation is not trusted and available"))?;
             // Every agent may use the owner's trusted Apps, as it has the kernel browser.
-            return Ok(Some(permit));
+            return Ok(AppBindingApproval::Approved(Box::new(permit)));
         }
         if target.has_extension_grant(ExtensionKind::App, installation_id)
             || self
@@ -583,7 +583,7 @@ impl KernelRuntimeState {
                 .sudo_task_authorizes_agent(session.id(), agent.id())
                 .await
         {
-            return Ok(Some(permit));
+            return Ok(AppBindingApproval::Approved(Box::new(permit)));
         }
         let interaction = crate::session::RuntimeInteraction::new(
             format!(
@@ -635,7 +635,11 @@ impl KernelRuntimeState {
                 "App binding caller changed while approval was pending",
             ));
         }
-        Ok((resolution.choice_id.as_deref() == Some("allow")).then_some(permit))
+        Ok(match resolution.explicit_choice() {
+            Some("allow") => AppBindingApproval::Approved(Box::new(permit)),
+            Some(_) => AppBindingApproval::Denied,
+            None => AppBindingApproval::TimedOut,
+        })
     }
 }
 

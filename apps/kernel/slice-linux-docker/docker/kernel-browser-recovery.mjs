@@ -22,10 +22,15 @@ export class BrowserRecovery {
   watch(connection) {
     this.disarm();
     this.enabled = true;
-    this.stable = setTimeout(() => { this.attempts = 0; }, STABLE_MS);
+    this.stable = setTimeout(() => { this.attempts = 0; this.host.noteBrowserStable?.(); }, STABLE_MS);
     this.stable.unref?.();
     this.off = connection.subscribe(event => {
-      if (event.method === 'Chariox.browserDisconnected') this.schedule();
+      if (event.method === 'Chariox.browserDisconnected') {
+        if (!connection.exitInfo && this.host.browserExitInfo) {
+          connection.exitInfo = this.host.browserExitInfo(this.host.browser) ?? null;
+        }
+        this.schedule();
+      }
     });
     if (connection.isOpen?.() === false) this.schedule();
   }

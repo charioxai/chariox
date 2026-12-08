@@ -175,10 +175,11 @@ impl KernelRuntimeState {
             () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
         };
         let answer = match resolution {
-            Ok(answer) if answer.status == "answered" => {
-                ConfirmationAnswer::Choice(answer.choice_id.unwrap_or_default())
-            }
-            _ => ConfirmationAnswer::TimedOut,
+            Ok(answer) => match answer.explicit_choice() {
+                Some(choice) => ConfirmationAnswer::Choice(choice.to_owned()),
+                None => ConfirmationAnswer::TimedOut,
+            },
+            Err(_) => ConfirmationAnswer::TimedOut,
         };
         resolve_confirmation_outcome(context.binding.generation, context.binding.generation, answer)
             .map_err(|error| match error {

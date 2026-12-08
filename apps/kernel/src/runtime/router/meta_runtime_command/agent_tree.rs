@@ -825,7 +825,24 @@ impl CommandRouter {
                 ),
             ));
         }
+        let subcommand = tokens.get(1).map(String::as_str);
+        if let Some(flag) = unrecognized_child_decision_flag(subcommand, &mut args) {
+            return Ok(meta_command_failure_result(
+                command,
+                meta_command_error(format!(
+                    "unknown flag `{flag}`: usage: agent answer <interaction> <choice|text> [--room <room-id>] | agent pass <interaction>"
+                )),
+            ));
+        }
         if let Some(room) = room {
+            if args.len() < 2 {
+                return Ok(meta_command_failure_result(
+                    command,
+                    meta_command_error(
+                        "usage: agent answer <interaction> <choice|text> [--room <room-id>]; agent pass stays in this room",
+                    ),
+                ));
+            }
             if !self.runtime_state.caller_handles_room_child_decision(
                 session.id(),
                 caller.id(),
@@ -882,5 +899,31 @@ impl CommandRouter {
                 "response": {"type": "ChildDecision", "status": status},
             }),
         })
+    }
+}
+
+/// Returns the first unrecognized flag in `agent answer` / `agent pass` arguments so flag typos
+/// report a clear usage error instead of treating the flag as an interaction id (`unknown_interaction`).
+/// Supports an optional `--` separator after `<interaction>` when free text must start with `--`.
+fn unrecognized_child_decision_flag(
+    subcommand: Option<&str>,
+    args: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(first) = args.first().filter(|arg| arg.starts_with('-')) {
+        return Some(first.clone());
+    }
+    match subcommand {
+        Some("answer") => {
+            if args.get(1).map(String::as_str) == Some("--") {
+                args.remove(1);
+                return None;
+            }
+            args.iter()
+                .skip(1)
+                .find(|arg| arg.starts_with("--"))
+                .cloned()
+        }
+        Some("pass") => args.iter().find(|arg| arg.starts_with('-')).cloned(),
+        _ => None,
     }
 }
