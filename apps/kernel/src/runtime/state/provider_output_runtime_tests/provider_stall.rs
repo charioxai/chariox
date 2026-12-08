@@ -474,6 +474,394 @@ async fn row818_a_provider_silent_15_minutes_without_a_tool_still_raises_the_car
     assert_eq!(serde_json::to_value(on.kind).unwrap(), "provider");
 }
 
+/// Row 931: a provider-stall decision is not a payment or a secret; a granted external
+/// coordinator (local or forwarded via gateway) resolves it and settles the stalled turn,
+/// while real payments, secrets, passkey/sudo/access-grant cards, critical non-stall cards,
+/// forged stall IDs, and revoked grants remain strictly refused.
+#[tokio::test]
+async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_only_cards_refused() {
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonRequest, OnBehalfOf, RespondToInteractionRequest,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCallerKind};
+    use crate::runtime::kernel_access::Refusal;
+    use crate::session::{
+        RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionCustomChoice,
+        RuntimeInteractionKind, RuntimeInteractionLevel,
+    };
+
+    let fam = family("row931-stall-external", 2, None, true).await;
+    let stalled_child = &fam.kids[0].child;
+    let sibling = &fam.kids[1].child;
+    let stalled_at = crate::session::unix_epoch_ms() + 10 * 60 * 1000 + 5_000;
+    fam.runtime
+        .sweep_agent_lifecycle_at_for_test(stalled_at)
+        .await
+        .unwrap();
+    let room = fam
+        .runtime
+        .owned
+        .session_store
+        .get_session(&fam.room)
+        .unwrap();
+    let owner = room.owner_user_id().to_owned();
+    let stall_id = stall_cards(&room, stalled_child)[0].id().to_owned();
+    let grant = fam.runtime.insert_access_grant_for_test(&fam.room);
+
+    let respond = |id: &str, choice: &str| {
+        LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: fam.room.clone(),
+            interaction_id: id.to_owned(),
+            choice_id: choice.to_owned(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        })
+    };
+    let on_behalf_of = OnBehalfOf {
+        origin_kernel: "mac-coordinator".into(),
+        origin_name: Some("Mac".into()),
+        grant_id: grant.clone(),
+        harness: "codex".into(),
+    };
+
+    // Every recovery choice is admitted locally and across the gateway.
+    for choice in ["resume", "cancel", "start_fresh"] {
+        let req = respond(&stall_id, choice);
+        fam.runtime
+            .authorize_external_request(&grant, &req)
+            .unwrap_or_else(|err| {
+                panic!("granted external agent must be allowed to answer provider-stall ({choice}): {err}")
+            });
+        fam.runtime
+            .authorize_on_behalf_of_request(&on_behalf_of, &req)
+            .unwrap_or_else(|err| {
+                panic!("gateway-forwarded coordinator must be allowed to answer provider-stall ({choice}): {err}")
+            });
+    }
+
+    // Revoked / unknown grant is still refused.
+    assert!(
+        fam.runtime
+            .authorize_external_request("access-revoked", &respond(&stall_id, "cancel"))
+            .is_err(),
+        "an unknown or revoked grant must not answer provider-stall"
+    );
+
+    // Negative controls: real human-only cards and forged stall IDs remain strictly refused
+    // for the exact same granted external agent.
+    let payment_id = "vault-card-row931";
+    let _rx_payment = fam
+        .runtime
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &fam.room,
+            &owner,
+            RuntimeInteraction::for_kernel_operation(
+                payment_id,
+                payment_id,
+                "Approve card payment",
+                "Charge $10",
+                vec![
+                    RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
+                    RuntimeInteractionChoice::new("approve", "Pay", "approve", None)
+                        .requiring_passkey(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    let secret_id = "secret-card-row931";
+    let (tx_secret, _rx_secret) = tokio::sync::oneshot::channel();
+    fam.runtime
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                RuntimeInteraction::new(
+                    secret_id,
+                    sibling,
+                    RuntimeInteractionKind::Choice,
+                    RuntimeInteractionLevel::Info,
+                    Some("Enter API key".into()),
+                    "Enter secret value",
+                    vec![RuntimeInteractionChoice::new("deny", "Deny", "deny", None)],
+                    Some(RuntimeInteractionCustomChoice::secret(
+                        "value", "Key", None, None, None,
+                    )),
+                    Some(300),
+                    None,
+                ),
+            ),
+            &fam.room,
+            tx_secret,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let sudo_id = "sudo:row931";
+    let _rx_sudo = fam
+        .runtime
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &fam.room,
+            &owner,
+            RuntimeInteraction::for_kernel_operation(
+                sudo_id,
+                sudo_id,
+                "Sudo approval",
+                "Grant sudo window",
+                vec![
+                    RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
+                    RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
+                        .requiring_passkey(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    let forged_stall_id = "provider-stall-forged-agent-card";
+    let (tx_forged, _rx_forged) = tokio::sync::oneshot::channel();
+    fam.runtime
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                RuntimeInteraction::new(
+                    forged_stall_id,
+                    &fam.parent,
+                    RuntimeInteractionKind::Permission,
+                    RuntimeInteractionLevel::Critical,
+                    Some("Forged stall".into()),
+                    "Agent-subject critical permission pretending to be a stall",
+                    vec![RuntimeInteractionChoice::new(
+                        "allow", "Allow", "allow", None,
+                    )],
+                    None,
+                    Some(300),
+                    None,
+                ),
+            ),
+            &fam.room,
+            tx_forged,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let forged_op_stall_id = "provider-stall-forged-op-card";
+    let _rx_forged_op = fam
+        .runtime
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &fam.room,
+            &owner,
+            RuntimeInteraction::for_kernel_operation(
+                forged_op_stall_id,
+                "other-kernel-op",
+                "Forged stall op",
+                "Critical kernel op with mismatched operation id",
+                vec![RuntimeInteractionChoice::new(
+                    "allow", "Allow", "allow", None,
+                )],
+            )
+            .with_level(RuntimeInteractionLevel::Critical),
+        )
+        .await
+        .unwrap();
+
+    for (label, id, choice) in [
+        ("payment", payment_id, "deny"),
+        ("secret", secret_id, "deny"),
+        ("sudo/passkey", sudo_id, "deny"),
+        ("forged agent provider-stall", forged_stall_id, "allow"),
+        (
+            "forged mismatched-op provider-stall",
+            forged_op_stall_id,
+            "allow",
+        ),
+    ] {
+        let req = respond(id, choice);
+        let local_err = fam
+            .runtime
+            .authorize_external_request(&grant, &req)
+            .expect_err(&format!("{label} must stay human-only locally"));
+        assert_eq!(
+            Refusal::of(&local_err),
+            Refusal::HumanOnly,
+            "{label}: {local_err}"
+        );
+        let gw_err = fam
+            .runtime
+            .authorize_on_behalf_of_request(&on_behalf_of, &req)
+            .expect_err(&format!("{label} must stay human-only over gateway"));
+        assert_eq!(
+            Refusal::of(&gw_err),
+            Refusal::HumanOnly,
+            "{label}: {gw_err}"
+        );
+    }
+
+    // End-to-end answer as the granted external agent resolves the stall card and settles the turn.
+    let answerer = KernelCaller {
+        caller_id: grant.clone(),
+        caller_kind: KernelCallerKind::LocalClient,
+        connection_class: Some(KernelConnectionClass::ExternalAgent),
+        user_id: Some(owner.clone()),
+        ..KernelCaller::default()
+    };
+    fam.runtime
+        .with_interaction_answerer(&answerer)
+        .answer_terminal_runtime_interaction(
+            &fam.room,
+            &stall_id,
+            "cancel",
+            None,
+            Some(&owner),
+            None,
+            None,
+            Some(KernelConnectionClass::ExternalAgent),
+        )
+        .await
+        .expect("granted external agent answer settles provider-stall");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let revision = fam
+                .runtime
+                .session_projection_session_change_sequence(&fam.room);
+            let room = fam.runtime.owned.session_snapshot(&fam.room).unwrap();
+            if room.active_prompt_for_agent(stalled_child).is_none() {
+                break;
+            }
+            fam.runtime
+                .wait_for_session_projection_session_change_after(&fam.room, revision)
+                .await;
+        }
+    })
+    .await
+    .expect("external agent Cancel settles the stalled turn");
+
+    let room = fam
+        .runtime
+        .owned
+        .session_store
+        .get_session(&fam.room)
+        .unwrap();
+    assert!(stall_cards(&room, stalled_child).is_empty());
+    let audit = fam
+        .runtime
+        .owned
+        .durable_state_store
+        .load_subject_events_by_kind(&stall_id, "interaction.answered", 10)
+        .unwrap();
+    assert!(
+        audit[0].payload["answered_for_owner_by"].is_string(),
+        "audit must attribute the delegated owner answer: {:?}",
+        audit[0].payload
+    );
+}
+
+/// Row 931: an owner's Room agent acting through reach can also resolve a provider-stall
+/// decision via RespondToInteraction, while human-only cards stay person-only.
+#[tokio::test]
+async fn row931_owners_reach_agent_answers_provider_stall_decision() {
+    use crate::local::{LocalDaemonRequest, RespondToInteractionRequest};
+    use crate::runtime::kernel_access::Refusal;
+    use crate::session::{
+        RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionCustomChoice,
+        RuntimeInteractionKind, RuntimeInteractionLevel,
+    };
+
+    let fam = family("row931-stall-reach", 1, None, true).await;
+    let stalled_at = crate::session::unix_epoch_ms() + 10 * 60 * 1000 + 5_000;
+    fam.runtime
+        .sweep_agent_lifecycle_at_for_test(stalled_at)
+        .await
+        .unwrap();
+    let room = fam
+        .runtime
+        .owned
+        .session_store
+        .get_session(&fam.room)
+        .unwrap();
+    let child = &fam.kids[0].child;
+    let stall_id = stall_cards(&room, child)[0].id().to_owned();
+    let reach_id = format!("reach:{}", fam.parent_run);
+
+    let stall_answer = RespondToInteractionRequest {
+        session_id: fam.room.clone(),
+        interaction_id: stall_id.clone(),
+        choice_id: "cancel".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    };
+    assert!(
+        !fam.runtime.reach_answer_person_only(&stall_answer),
+        "provider-stall must not be person-only for reach callers"
+    );
+    fam.runtime
+        .authorize_reach_request(
+            &reach_id,
+            &LocalDaemonRequest::RespondToInteraction(stall_answer),
+        )
+        .expect("owner reach agent may answer provider-stall");
+
+    // Negative control: real secret card remains person-only for the same reach caller.
+    let secret_id = "secret-card-reach-row931";
+    let (tx_secret, _rx_secret) = tokio::sync::oneshot::channel();
+    fam.runtime
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                RuntimeInteraction::new(
+                    secret_id,
+                    &fam.parent,
+                    RuntimeInteractionKind::Choice,
+                    RuntimeInteractionLevel::Info,
+                    Some("Secret".into()),
+                    "Enter secret",
+                    vec![RuntimeInteractionChoice::new("deny", "Deny", "deny", None)],
+                    Some(RuntimeInteractionCustomChoice::secret(
+                        "value", "Secret", None, None, None,
+                    )),
+                    Some(300),
+                    None,
+                ),
+            ),
+            &fam.room,
+            tx_secret,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let secret_answer = RespondToInteractionRequest {
+        session_id: fam.room.clone(),
+        interaction_id: secret_id.into(),
+        choice_id: "deny".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    };
+    assert!(fam.runtime.reach_answer_person_only(&secret_answer));
+    let refused = fam
+        .runtime
+        .authorize_reach_request(
+            &reach_id,
+            &LocalDaemonRequest::RespondToInteraction(secret_answer),
+        )
+        .expect_err("secret card must remain human-only for reach callers");
+    assert_eq!(Refusal::of(&refused), Refusal::HumanOnly);
+}
+
 fn stall_cards<'a>(
     room: &'a crate::session::RuntimeSession,
     agent: &str,

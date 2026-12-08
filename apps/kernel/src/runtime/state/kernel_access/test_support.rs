@@ -320,6 +320,47 @@ impl KernelRuntimeState {
             self.raise_owner_cards_for_test(results).await;
             return;
         }
+        if action == "provider-stall" {
+            use crate::session::{
+                RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionLevel,
+            };
+            let id = "provider-stall-row931";
+            let interaction = RuntimeInteraction::for_kernel_operation(
+                id,
+                id,
+                "Agent stalled",
+                "access-vault-agent has been waiting for its provider for 10 minutes without progress.",
+                vec![
+                    RuntimeInteractionChoice::new("resume", "Resume", "resume", None),
+                    RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", None),
+                    RuntimeInteractionChoice::new(
+                        "start_fresh",
+                        "Start fresh from notes",
+                        "start_fresh",
+                        None,
+                    ),
+                ],
+            )
+            .without_timeout()
+            .with_related_agent_id("access-vault-agent".into())
+            .with_level(RuntimeInteractionLevel::Critical);
+            let answered = self
+                .create_kernel_operation_interaction(
+                    crate::runtime::state::InteractionSurface::PaneStatus,
+                    "access-session",
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    interaction,
+                )
+                .await
+                .unwrap();
+            let file = results.join(format!("answered-{id}"));
+            tokio::spawn(async move {
+                if let Ok(answer) = answered.await {
+                    std::fs::write(file, serde_json::json!(answer.choice_id).to_string()).unwrap();
+                }
+            });
+            return;
+        }
         if action == "deadline-reached" {
             // Row 754: an ended time limit with a queued message, on a top-level agent of the
             // access test Room (`SESSION` in runtime_transport/tests/kernel_access_grants.rs),
