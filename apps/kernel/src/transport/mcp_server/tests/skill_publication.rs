@@ -341,13 +341,15 @@ async fn mcp_skill_late_answer_withdraws_approval_without_publishing() {
         other => panic!("a completed prompt's late answer must be closed: {other}"),
     }
     let refused = result(call).await;
-    // Withdrawal sends a resolution with no choice, so this path is a denied tool result.
+    // Prompt completion withdraws the approval card with status `timed_out` and no explicit
+    // owner choice, so the tool fails closed with `timed_out` rather than misclassifying
+    // withdrawal as an explicit owner `permission_denied`.
     assert!(refused.get("error").is_none(), "{refused}");
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert_eq!(refused["result"]["structuredContent"]["published"], false);
     assert_eq!(
         refused["result"]["structuredContent"]["reason"],
-        "permission_denied"
+        "timed_out"
     );
     assert_eq!(fixture.revision().await, 0);
 
