@@ -60,6 +60,8 @@ pub enum OAuthErrorCode {
     RedirectRejected,
     StateMismatch,
     CallbackTimeout,
+    /// The kernel browser could not open or show the provider's sign-in page.
+    BrowserUnavailable,
     AccessDenied,
     NetworkError,
     ProviderError,
@@ -77,6 +79,7 @@ impl OAuthErrorCode {
             Self::RedirectRejected => "redirect_rejected",
             Self::StateMismatch => "state_mismatch",
             Self::CallbackTimeout => "callback_timeout",
+            Self::BrowserUnavailable => "browser_unavailable",
             Self::AccessDenied => "access_denied",
             Self::NetworkError => "network_error",
             Self::ProviderError => "provider_error",
@@ -1877,8 +1880,10 @@ impl AppOAuthFlowRegistry {
         Some(rec.notify.subscribe())
     }
 
-    /// Cancels an active OAuth flow, aborting the loopback listener/exchange
-    /// and waking any presentation task watching this flow.
+    /// Cancels an OAuth flow, aborting the loopback listener/exchange and waking
+    /// any presentation task watching this flow. After sign-in, while the owner
+    /// has not yet answered the binding card, cancelling denies the binding: the
+    /// presentation task then closes that card and removes the unbound credential.
     pub fn cancel_flow(&self, owner: &str, flow_id: &str) -> Option<OAuthFlowSnapshot> {
         let mut guard = self
             .flows
@@ -1888,19 +1893,48 @@ impl AppOAuthFlowRegistry {
         if rec.owner != owner {
             return None;
         }
+        match rec.snapshot.state {
+            OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging => {
+                Self::abort_record(rec, "cancelled", "OAuth sign-in was cancelled".to_owned());
+            }
+            OAuthFlowState::Completed
+                if rec.snapshot.binding_status
+                    == Some(crate::local::AppOAuthBindingStatus::AwaitingApproval) =>
+            {
+                rec.snapshot.binding_status = Some(crate::local::AppOAuthBindingStatus::Denied);
+                let _ = rec.notify.send(rec.snapshot.clone());
+            }
+            OAuthFlowState::Completed | OAuthFlowState::Failed => {}
+        }
+        Some(rec.snapshot.clone())
+    }
+
+    /// Ends a flow that has not received its callback yet with `err`, for a
+    /// failure the kernel finds outside the callback task (the sign-in browser).
+    pub fn fail_flow(&self, owner: &str, flow_id: &str, err: OAuthError) {
+        let mut guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.get_mut(flow_id).filter(|rec| rec.owner == owner) else {
+            return;
+        };
         if matches!(
             rec.snapshot.state,
             OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging
         ) {
-            if let Some(handle) = rec.abort_handle.take() {
-                handle.abort();
-            }
-            rec.snapshot.state = OAuthFlowState::Failed;
-            rec.snapshot.error_code = Some("cancelled".to_owned());
-            rec.snapshot.error_message = Some("OAuth sign-in was cancelled".to_owned());
-            let _ = rec.notify.send(rec.snapshot.clone());
+            Self::abort_record(rec, err.code.as_str(), err.message);
         }
-        Some(rec.snapshot.clone())
+    }
+
+    fn abort_record(rec: &mut OAuthFlowRecord, code: &str, message: String) {
+        if let Some(handle) = rec.abort_handle.take() {
+            handle.abort();
+        }
+        rec.snapshot.state = OAuthFlowState::Failed;
+        rec.snapshot.error_code = Some(code.to_owned());
+        rec.snapshot.error_message = Some(message);
+        let _ = rec.notify.send(rec.snapshot.clone());
     }
 
     /// Records the owner-approved binding handoff status on a flow snapshot.
@@ -2671,5 +2705,108 @@ mod tests {
             updated.binding_status,
             Some(crate::local::AppOAuthBindingStatus::Denied)
         );
+    }
+
+    async fn started_google_flow(
+        registry: &AppOAuthFlowRegistry,
+        credential: &str,
+    ) -> OAuthFlowSnapshot {
+        let vault = Arc::new(InMemoryVaultFlowStore::new());
+        vault.clients.lock().unwrap().insert(
+            "oauth-client-google".into(),
+            OAuthClientVaultConfig {
+                client_id: "test-google-client".into(),
+                client_secret: None,
+            },
+        );
+        registry
+            .start_flow(
+                StartOAuthFlowParams {
+                    owner: "owner-1".into(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: credential.into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into()],
+                    login_hint: None,
+                    callback_timeout: Some(Duration::from_secs(30)),
+                },
+                vault,
+            )
+            .await
+            .expect("flow should start")
+    }
+
+    /// Row 951: cancelling after sign-in, while the binding card still waits, denies the binding
+    /// and wakes the task holding that card instead of reporting a cancel that changed nothing.
+    #[tokio::test]
+    async fn cancelling_while_the_binding_card_waits_denies_the_binding() {
+        use crate::local::AppOAuthBindingStatus;
+        let registry = AppOAuthFlowRegistry::default();
+        let started = started_google_flow(&registry, "mail-google-bind").await;
+        AppOAuthFlowRegistry::mark_completed(
+            &registry.flows,
+            &started.flow_id,
+            "mail-google-bind".into(),
+        );
+        registry.set_binding_outcome(
+            "owner-1",
+            &started.flow_id,
+            AppOAuthBindingStatus::AwaitingApproval,
+            None,
+        );
+        let mut rx = registry
+            .subscribe_flow("owner-1", &started.flow_id)
+            .unwrap();
+        rx.borrow_and_update();
+
+        let cancelled = registry.cancel_flow("owner-1", &started.flow_id).unwrap();
+        assert_eq!(cancelled.state, OAuthFlowState::Completed);
+        assert_eq!(
+            cancelled.binding_status,
+            Some(AppOAuthBindingStatus::Denied)
+        );
+        rx.changed().await.expect("the binding task wakes");
+        assert_eq!(
+            rx.borrow().binding_status,
+            Some(AppOAuthBindingStatus::Denied)
+        );
+
+        // Once bound, a cancel changes nothing.
+        registry.set_binding_outcome(
+            "owner-1",
+            &started.flow_id,
+            AppOAuthBindingStatus::Bound,
+            None,
+        );
+        let after = registry.cancel_flow("owner-1", &started.flow_id).unwrap();
+        assert_eq!(after.binding_status, Some(AppOAuthBindingStatus::Bound));
+    }
+
+    /// Row 951: a sign-in browser that cannot show the provider's page ends the flow at once.
+    #[tokio::test]
+    async fn a_failed_sign_in_browser_ends_the_flow_as_browser_unavailable() {
+        let registry = AppOAuthFlowRegistry::default();
+        let started = started_google_flow(&registry, "mail-google-browser").await;
+        let failure = || {
+            OAuthError::new(
+                OAuthErrorCode::BrowserUnavailable,
+                Some("google"),
+                "The Chariox browser could not open the sign-in page",
+                true,
+            )
+        };
+        registry.fail_flow("other-owner", &started.flow_id, failure());
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &started.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::AwaitingCallback
+        );
+        registry.fail_flow("owner-1", &started.flow_id, failure());
+        let failed = registry.get_flow("owner-1", &started.flow_id).unwrap();
+        assert_eq!(failed.state, OAuthFlowState::Failed);
+        assert_eq!(failed.error_code.as_deref(), Some("browser_unavailable"));
     }
 }

@@ -681,43 +681,18 @@ impl KernelRuntimeOwnedState {
         expected: &RuntimeInteractionBrowserRegion,
         region: RuntimeInteractionBrowserRegion,
     ) -> Result<(), DaemonError> {
-        let _mutation = self
-            .pending_interactions
-            .mutation
-            .lock()
-            .map_err(|_| region_error("interaction store unavailable"))?;
-        let activity = self.begin_managed_activity_mutation();
-        let mut sessions = self.session_store.write();
-        let mut session = sessions.get_session(room)?;
-        let Some(card) = session.active_interactions().iter().find(|i| i.id() == id) else {
-            return Ok(());
-        };
-        if card.view().is_none_or(|v| v.browser_region != *expected) {
-            return Ok(());
-        }
-        // A rebind never creates or keeps a proof: the proof belonged to the old document, the card goes on without it.
-        if region.tab_id != expected.tab_id
-            || region.verification.is_some()
-            || region.done_text != expected.done_text
-        {
-            return Err(region_error(
-                "browser card rebind changed its Tab or its proof",
-            ));
-        }
-        let room_browser = card.view().and_then(|view| view.room_browser.clone());
-        session.update_active_interaction_view(
-            id,
-            RuntimeInteractionView {
-                room_browser,
-                browser_region: region,
-            },
-        );
-        sessions.restore_session(session);
-        drop(sessions);
-        activity.record();
-        self.session_snapshot(room)?;
-        self.terminal_stream.notify_terminal_projection_change(room);
-        Ok(())
+        self.replace_browser_region_card_view(room, id, expected, |_| {
+            // A rebind never creates or keeps a proof: the proof belonged to the old document, the card goes on without it.
+            if region.tab_id != expected.tab_id
+                || region.verification.is_some()
+                || region.done_text != expected.done_text
+            {
+                return Err(region_error(
+                    "browser card rebind changed its Tab or its proof",
+                ));
+            }
+            Ok(Some(region))
+        })
     }
 
     pub(super) fn update_browser_region_card(
@@ -727,31 +702,83 @@ impl KernelRuntimeOwnedState {
         expected: &RuntimeInteractionBrowserRegion,
         region: RuntimeInteractionBrowserRegion,
     ) -> Result<(), DaemonError> {
+        self.replace_browser_region_card_view(room, id, expected, |_| {
+            if expected == &region {
+                return Ok(None);
+            }
+            if region.tab_id != expected.tab_id
+                || region.reference != expected.reference
+                || region.generation != expected.generation
+                || region.document_id != expected.document_id
+                || region.verification != expected.verification
+            {
+                return Err(region_error(
+                    "browser card observation changed its document binding",
+                ));
+            }
+            Ok(Some(region))
+        })
+    }
+
+    /// Replaces the browser region of a pending card that still shows `expected`. A Room card
+    /// lives in its session; an unattached card (empty `room`, the kernel Notification Center)
+    /// lives in the pending decision itself and reaches the owner's clients through user views.
+    fn replace_browser_region_card_view(
+        &self,
+        room: &str,
+        id: &str,
+        expected: &RuntimeInteractionBrowserRegion,
+        next: impl FnOnce(
+            &RuntimeInteractionView,
+        ) -> Result<Option<RuntimeInteractionBrowserRegion>, DaemonError>,
+    ) -> Result<(), DaemonError> {
         let _mutation = self
             .pending_interactions
             .mutation
             .lock()
             .map_err(|_| region_error("interaction store unavailable"))?;
+        if room.is_empty() {
+            let mut pending = self.pending_interactions.write();
+            let Some(entry) = pending
+                .get_mut(id)
+                .filter(|p| p.belongs_to(&self.session_store))
+            else {
+                return Ok(());
+            };
+            let Some(card) = entry.user_domain_interaction.as_mut() else {
+                return Ok(());
+            };
+            let Some(view) = card.view().filter(|v| v.browser_region == *expected) else {
+                return Ok(());
+            };
+            let Some(region) = next(view)? else {
+                return Ok(());
+            };
+            let room_browser = view.room_browser.clone();
+            *card = card.clone().with_view(RuntimeInteractionView {
+                room_browser,
+                browser_region: region,
+            });
+            let owner = entry.kernel_operation_owner.clone();
+            drop(pending);
+            if let Some(owner) = owner {
+                self.app_control.user_views().record_change(&owner);
+            }
+            return Ok(());
+        }
         let activity = self.begin_managed_activity_mutation();
         let mut sessions = self.session_store.write();
         let mut session = sessions.get_session(room)?;
         let Some(card) = session.active_interactions().iter().find(|i| i.id() == id) else {
             return Ok(());
         };
-        if card.view().is_none_or(|v| v.browser_region != *expected) || expected == &region {
+        let Some(view) = card.view().filter(|v| v.browser_region == *expected) else {
             return Ok(());
-        }
-        if region.tab_id != expected.tab_id
-            || region.reference != expected.reference
-            || region.generation != expected.generation
-            || region.document_id != expected.document_id
-            || region.verification != expected.verification
-        {
-            return Err(region_error(
-                "browser card observation changed its document binding",
-            ));
-        }
-        let room_browser = card.view().and_then(|view| view.room_browser.clone());
+        };
+        let Some(region) = next(view)? else {
+            return Ok(());
+        };
+        let room_browser = view.room_browser.clone();
         session.update_active_interaction_view(
             id,
             RuntimeInteractionView {
@@ -798,6 +825,80 @@ mod tests {
             verification_result: None,
             done_text: done_text.map(str::to_owned),
         }
+    }
+
+    /// Row 951: a sign-in card in the kernel Notification Center (no Room) follows its page like a
+    /// Room card does: its region moves with the page and rebinds after a navigation.
+    #[tokio::test]
+    async fn an_unattached_browser_card_follows_its_page_and_rebinds_after_navigation() {
+        let app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let state = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+        let first = region(None, false);
+        let _answer = state
+            .create_kernel_operation_interaction(
+                crate::runtime::state::InteractionSurface::named("popup_browser_region"),
+                "",
+                "alice",
+                crate::session::RuntimeInteraction::for_kernel_operation(
+                    "oauth-card",
+                    "app_oauth:flow-1",
+                    "Sign in with Google",
+                    "Finish Google sign-in in the browser view below.",
+                    vec![crate::session::RuntimeInteractionChoice::new(
+                        "cancel", "Cancel", "cancel", None,
+                    )],
+                )
+                .with_card_type("popup_browser_region")
+                .with_view(RuntimeInteractionView {
+                    room_browser: None,
+                    browser_region: first.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let shown = |state: &KernelRuntimeState| {
+            state.owned.user_domain_interactions("alice")[0]
+                .view()
+                .expect("card keeps its view")
+                .browser_region
+                .clone()
+        };
+        let changes = state.app_control().user_views().cursor("alice");
+
+        let mut moved = first.clone();
+        moved.rect.y = 120;
+        state
+            .owned
+            .update_browser_region_card("", "oauth-card", &first, moved.clone())
+            .unwrap();
+        assert_eq!(shown(&state), moved, "the card follows its element");
+        assert!(state.app_control().user_views().cursor("alice") > changes);
+
+        let mut next_page = moved.clone();
+        next_page.document_id = "doc-two".into();
+        next_page.generation = 2;
+        next_page.reference = "backend:7".into();
+        state
+            .owned
+            .rebind_browser_region_card("", "oauth-card", &moved, next_page.clone())
+            .unwrap();
+        assert_eq!(
+            shown(&state),
+            next_page,
+            "the card rebinds to the next page"
+        );
+
+        // A stale observation changes nothing.
+        state
+            .owned
+            .update_browser_region_card("", "oauth-card", &first, moved)
+            .unwrap();
+        assert_eq!(shown(&state), next_page);
     }
 
     /// Rows 546 and 548: a navigation of the card's own Tab or a kernel restart is not the person's step ending: every person
