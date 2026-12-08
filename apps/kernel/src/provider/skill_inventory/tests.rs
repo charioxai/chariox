@@ -51,6 +51,7 @@ fn candidate(path: PathBuf) -> NativeSkillCandidate {
         exposure: NativeSkillExposure::Confirmed,
         supports_load_ack: true,
         observed_body_digest: None,
+        built_in_body: None,
         discovery_error: None,
         plugin: None,
     }
@@ -688,4 +689,245 @@ fn installed_codex_lists_its_skills_through_its_app_server_without_a_run() {
     let details = inventory.details(&inventory.entries[0].selection).unwrap();
     assert!(details.body.unwrap().contains("Inspect source."));
     assert_eq!(server.join().unwrap(), ["initialize", "skills/list"]);
+}
+
+fn spawn_opencode_mock(
+    skills: serde_json::Value,
+    agents: serde_json::Value,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let doc = serde_json::json!({
+        "paths": {
+            "/skill": { "get": { "operationId": "app.skills" } },
+            "/agent": { "get": { "operationId": "app.agents" } }
+        }
+    });
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            let body = if path.starts_with("/doc") {
+                doc.to_string()
+            } else if path.starts_with("/skill") {
+                skills.to_string()
+            } else if path.starts_with("/agent") {
+                agents.to_string()
+            } else {
+                "{}".to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (endpoint, server)
+}
+
+#[test]
+fn opencode_built_in_skill_verifies_from_official_inventory_with_manifest_and_delivery() {
+    let scratch = Scratch::new();
+    let description = "Use ONLY when editing opencode config: opencode.json or .opencode/.";
+    let built_in_body = "<!-- Built-in skill -->\n\n# Customizing opencode\n\n---\n\nValidate against https://opencode.ai/config.json.\n";
+    let skills = serde_json::json!([{
+        "name": "customize-opencode",
+        "description": description,
+        "location": "<built-in>",
+        "content": built_in_body,
+    }]);
+    let agents = serde_json::json!([{
+        "name": "build",
+        "permission": [{"permission": "*", "pattern": "*", "action": "allow"}]
+    }]);
+    let (endpoint, server) = spawn_opencode_mock(skills, agents);
+    let mut binding = scratch.binding("opencode");
+    binding.provider_version = "1.19.0".into();
+    let inventory = inventory_for_binding(
+        &binding,
+        &mut NativeSkillInventoryCache { cached: None },
+        ProviderListing {
+            client_id: "opencode-builtin-test",
+            endpoint: Some(&endpoint),
+            opencode_agent: "build",
+        },
+        &scratch.0,
+        &[],
+        false,
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(inventory.entries.len(), 1);
+    let entry = &inventory.entries[0];
+    assert_eq!(entry.exposure, NativeSkillExposure::Confirmed);
+    assert!(entry.complete_manifest);
+    assert!(entry.digest.is_some());
+    assert_eq!(entry.discovery_error, None);
+    let details = inventory.details(&entry.selection).unwrap();
+    assert_eq!(details.root, None);
+    assert!(details.built_in_package.is_some());
+    assert_eq!(details.manifest_digest, entry.digest);
+    assert_eq!(details.files.len(), 1);
+    assert_eq!(details.files[0].path, "SKILL.md");
+    let body = details.body.as_deref().expect("built-in SKILL.md body");
+    assert!(body.contains("# Customizing opencode"));
+    let frontmatter = parse_frontmatter(body).unwrap();
+    assert_eq!(frontmatter.name, "customize-opencode");
+    assert_eq!(frontmatter.description, description);
+    let context = SkillTurnContext {
+        catalog_revision: 1,
+        context_generation: "test".into(),
+        metadata: String::new(),
+        metadata_tokens_upper_bound: 0,
+        metadata_budget_tokens: 100,
+        omitted_auto_count: 0,
+        native_selections: vec![entry.selection.clone()],
+        loaded: vec![],
+    };
+    let delivery = crate::provider::skill_delivery::prepare_skill_delivery(
+        "opencode",
+        "$customize-opencode help",
+        &context,
+        &inventory,
+        std::slice::from_ref(&entry.selection),
+    )
+    .expect("confirmed OpenCode built-in skill must be deliverable");
+    assert!(delivery
+        .hidden_context
+        .contains("Load it using the official skill tool with name \"customize-opencode\""));
+
+    // Importing the verified built-in skill into Chariox produces the exact same digest
+    // and folds into the Chariox row via ProvidedBy without duplicating content.
+    let home = scratch.0.join("chariox-home");
+    fs::create_dir_all(&home).unwrap();
+    let journal =
+        crate::durable_state::DurableKernelStateStore::open(home.join("kernel.db")).unwrap();
+    let service = crate::skill::service::SkillCatalogService::new(
+        crate::skill::storage::SkillCatalogStorage::new(&home, journal).unwrap(),
+    );
+    let mutation = SkillCatalogMutation {
+        scope: SkillScope::Chariox,
+        expected_revision: 0,
+        actions: vec![SkillCatalogAction::Install {
+            source: SkillInstallSource::Native {
+                selection: entry.selection.clone(),
+            },
+            collision: SkillCollisionAction::Reject,
+            package_id: None,
+        }],
+    };
+    let native_sources = BTreeMap::from([(
+        0usize,
+        crate::skill::service::VerifiedNativeSkillSource {
+            selection: entry.selection.clone(),
+            payload: crate::skill::service::VerifiedNativeSkillPayload::BuiltIn {
+                package: details.built_in_package.clone().unwrap(),
+                locator: "built-in".into(),
+            },
+            digest: details.manifest_digest.clone().unwrap(),
+            source_machine: Some("machine-1".into()),
+        },
+    )]);
+    let SkillsV2Response::Preview { review_receipt, .. } = service
+        .preview_review_with_native_sources("owner", &mutation, &native_sources)
+        .unwrap()
+    else {
+        panic!("expected Preview response");
+    };
+    let published = service
+        .publish_reviewed("owner", &mutation, &review_receipt.id)
+        .unwrap();
+    let imported = &published.catalog(&SkillScope::Chariox).unwrap().skills[0];
+    assert_eq!(imported.name, "customize-opencode");
+    assert_eq!(Some(&imported.digest), entry.digest.as_ref());
+    assert_eq!(imported.provenance.locator.as_deref(), Some("built-in"));
+    let projected = crate::skill::resolver::projections(&published, None, &inventory.entries);
+    assert_eq!(projected[0].also_in_provider.as_deref(), Some("opencode"));
+    assert!(matches!(
+        projected[0].delivery,
+        SkillDelivery::ProvidedBy { ref provider, .. } if provider == "opencode"
+    ));
+}
+
+#[test]
+fn opencode_built_in_skill_respects_deny_missing_body_and_provider_boundary() {
+    let scratch = Scratch::new();
+    let denied = NativeSkillCandidate {
+        name: "customize-opencode".into(),
+        description: "Configure opencode".into(),
+        skill_file: PathBuf::from(OPENCODE_BUILT_IN_LOCATION),
+        exposure: NativeSkillExposure::Disabled,
+        supports_load_ack: true,
+        observed_body_digest: Some(hash(b"# Customizing opencode")),
+        built_in_body: Some("# Customizing opencode\n".into()),
+        discovery_error: None,
+        plugin: None,
+    };
+    let opencode_binding = scratch.binding("opencode");
+    let denied_inv =
+        NativeSkillInventory::from_candidates(&opencode_binding, vec![denied]).unwrap();
+    assert_eq!(
+        denied_inv.entries[0].exposure,
+        NativeSkillExposure::Disabled
+    );
+    assert!(denied_inv.entries[0].complete_manifest);
+    assert!(denied_inv
+        .native_path(&denied_inv.entries[0].selection)
+        .is_err());
+
+    let missing_description = NativeSkillCandidate {
+        name: "customize-opencode".into(),
+        description: String::new(),
+        skill_file: PathBuf::from(OPENCODE_BUILT_IN_LOCATION),
+        exposure: NativeSkillExposure::Confirmed,
+        supports_load_ack: true,
+        observed_body_digest: Some(hash(b"# Body")),
+        built_in_body: Some("# Body\n".into()),
+        discovery_error: None,
+        plugin: None,
+    };
+    let invalid_inv =
+        NativeSkillInventory::from_candidates(&opencode_binding, vec![missing_description])
+            .unwrap();
+    assert_eq!(
+        invalid_inv.entries[0].exposure,
+        NativeSkillExposure::Unverified
+    );
+    assert!(!invalid_inv.entries[0].complete_manifest);
+    assert_eq!(
+        invalid_inv.entries[0].discovery_error.as_deref(),
+        Some("OpenCode built-in skill metadata or body could not be verified")
+    );
+
+    // Non-OpenCode providers cannot verify an in-memory <built-in> candidate.
+    let spoofed = NativeSkillCandidate {
+        name: "customize-opencode".into(),
+        description: "Configure opencode".into(),
+        skill_file: PathBuf::from(OPENCODE_BUILT_IN_LOCATION),
+        exposure: NativeSkillExposure::Confirmed,
+        supports_load_ack: true,
+        observed_body_digest: Some(hash(b"# Body")),
+        built_in_body: Some("# Body\n".into()),
+        discovery_error: None,
+        plugin: None,
+    };
+    let codex_inv =
+        NativeSkillInventory::from_candidates(&scratch.binding("codex"), vec![spoofed]).unwrap();
+    assert_eq!(
+        codex_inv.entries[0].exposure,
+        NativeSkillExposure::Unverified
+    );
+    assert!(!codex_inv.entries[0].complete_manifest);
 }

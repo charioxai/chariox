@@ -28,6 +28,8 @@ pub struct NativeSkillDetails {
     pub entry: NativeSkillEntry,
     pub provenance: NativeSkillProvenance,
     pub root: Option<PathBuf>,
+    /// Verified single-file package for a harness built-in skill with no disk root.
+    pub built_in_package: Option<crate::skill::CharioxSkillPackage>,
     /// Full source SKILL.md; never a Chariox copy or a provider credential file.
     pub body: Option<String>,
     pub files: Vec<SkillFileManifest>,
@@ -56,6 +58,7 @@ impl NativeSkillInventory {
                 .is_absolute()
                 .then(|| path.parent().map(PathBuf::from))
                 .flatten(),
+            built_in_package: None,
             body: None,
             files: vec![],
             manifest_digest: None,
@@ -63,11 +66,16 @@ impl NativeSkillInventory {
         let Some(expected) = self.physical_digests.get(entry_id) else {
             return Ok(details);
         };
-        let root = details
-            .root
-            .as_ref()
-            .ok_or_else(|| failure("native source package root is unavailable"))?;
-        let package = package_skill_directory(root)?;
+        let package = if let Some(package) = self.built_in_packages.get(entry_id) {
+            details.built_in_package = Some(package.clone());
+            package.clone()
+        } else {
+            let root = details
+                .root
+                .as_ref()
+                .ok_or_else(|| failure("native source package root is unavailable"))?;
+            package_skill_directory(root)?
+        };
         if &package.version_hash != expected {
             return Err(failure(
                 "native package changed since inventory; refresh Details",
