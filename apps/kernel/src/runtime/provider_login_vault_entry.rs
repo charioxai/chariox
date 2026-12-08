@@ -120,7 +120,7 @@ async fn wait_for_key_prompt(
 
 /// opencode's password prompt: "Enter your API key". Colour codes and the
 /// terminal's line breaks do not change what the words say.
-fn asks_for_api_key(screen: &[u8]) -> bool {
+pub(super) fn asks_for_api_key(screen: &[u8]) -> bool {
     let mut words = String::new();
     let mut escape = false;
     for &byte in screen {

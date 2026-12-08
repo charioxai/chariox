@@ -297,6 +297,9 @@ async fn start_terminal_provider_auth(
         login.overwrite = overwrite;
         login
     });
+    let opencode_console_before = (provider == "opencode"
+        && operation == crate::runtime::state::ProviderAuthProcessOperation::Login)
+        .then(|| crate::local::provider_requests::opencode_console_key_fingerprints(&environment));
     let record = crate::runtime::state::ProviderLoginProcessRecord {
         owner_user_id: owner_user_id.to_string(),
         kernel_id: runtime_state.provider_login_kernel_id(),
@@ -308,6 +311,9 @@ async fn start_terminal_provider_auth(
         state: ProviderLoginProcessState::Running,
         backend: crate::runtime::state::ProviderLoginProcessBackend::Terminal,
         operation,
+        login_method: method.clone(),
+        opencode_console_before,
+        opencode_companion_synced: false,
         setup_token: setup_login.clone(),
         vault_origin: if operation == crate::runtime::state::ProviderAuthProcessOperation::Login {
             crate::account_profile::provider_enrollment_vault_origin(provider, method.as_deref())
@@ -656,21 +662,53 @@ pub(crate) async fn execute_get_provider_login_status_request(
         return Ok(LocalDaemonResponse::ProviderLoginStatus { login });
     }
     if process_state.is_exited() && status.state == ProviderLoginProcessState::Running {
+        if record.provider == "opencode"
+            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+            && matches!(
+                process_state,
+                crate::pty::PtyProcessState::Exited {
+                    exit_code: Some(0),
+                    ..
+                }
+            )
+            && runtime_state
+                .provider_login_process_store()
+                .claim_opencode_companion_sync(owner_user_id, &record.login_id)
+        {
+            super::opencode_console_login::sync_companion_service(
+                runtime_state,
+                owner_user_id,
+                &record,
+            )
+            .await;
+        }
         let registry = runtime_state.provider_account_profile_registry().clone();
         let owner = owner_user_id.to_string();
         let provider = record.provider.clone();
         let profile = record.account_profile.clone();
+        let login_method = record.login_method.clone();
+        let opencode_console_before = record.opencode_console_before;
         let config = runtime_state.config_snapshot().await;
         let refresh_result = tokio::task::spawn_blocking(move || {
             let refreshed =
                 crate::local::provider_requests::refresh_provider_account_profile_with_config(
                     &registry, &owner, &provider, &profile, &config,
                 )?;
+            let environment = registry
+                .resolve_environment(&owner, &provider, &profile)
+                .ok();
+            let login_authenticated = provider_login_profile_authenticated(
+                record.operation,
+                &provider,
+                login_method.as_deref(),
+                opencode_console_before,
+                environment.as_ref(),
+                &refreshed,
+            );
             if record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
-                && refreshed.auth_state
-                    == crate::account_profile::ProviderAccountAuthState::Authenticated
+                && login_authenticated
             {
-                refresh_provider_account_family_after_login(
+                let refreshed = refresh_provider_account_family_after_login(
                     &registry,
                     &owner,
                     &provider,
@@ -685,19 +723,24 @@ pub(crate) async fn execute_get_provider_login_status_request(
                             &config,
                         )
                     },
-                )
+                )?;
+                let final_authenticated = provider_login_profile_authenticated(
+                    record.operation,
+                    &provider,
+                    login_method.as_deref(),
+                    opencode_console_before,
+                    environment.as_ref(),
+                    &refreshed,
+                );
+                Ok((refreshed, final_authenticated))
             } else {
-                Ok(refreshed)
+                Ok((refreshed, login_authenticated))
             }
         })
         .await
         .map_err(|error| provider_auth_task_error("refresh provider login", error))?;
         let (authenticated, refresh_failed) = match refresh_result {
-            Ok(profile) => (
-                profile.auth_state
-                    == crate::account_profile::ProviderAccountAuthState::Authenticated,
-                false,
-            ),
+            Ok((_profile, login_authenticated)) => (login_authenticated, false),
             Err(error) => {
                 append_provider_login_refresh_failure(
                     runtime_state,
@@ -711,13 +754,15 @@ pub(crate) async fn execute_get_provider_login_status_request(
         };
         let succeeded =
             provider_auth_process_succeeded(record.operation, authenticated, refresh_failed);
-        if succeeded
-            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
-        {
+        if succeeded && record.provider == "opencode" {
             crate::provider::invalidate_opencode_account_endpoint(
                 owner_user_id,
                 &record.account_profile,
             );
+        }
+        if succeeded
+            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
+        {
             let _ = runtime_state
                 .provider_account_profile_registry()
                 .mark_logged_out(owner_user_id, &record.provider, &record.account_profile);
@@ -745,6 +790,52 @@ pub(crate) async fn execute_get_provider_login_status_request(
             .await;
     }
     Ok(LocalDaemonResponse::ProviderLoginStatus { login: status })
+}
+
+fn provider_login_profile_authenticated(
+    operation: crate::runtime::state::ProviderAuthProcessOperation,
+    provider: &str,
+    login_method: Option<&str>,
+    opencode_console_before: Option<(Option<[u8; 32]>, Option<[u8; 32]>)>,
+    environment: Option<&std::collections::BTreeMap<String, String>>,
+    profile: &crate::account_profile::ProviderAccountProfile,
+) -> bool {
+    use crate::account_profile::ProviderAccountAuthState;
+    if operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+        && provider == "opencode"
+    {
+        let required_service = match login_method {
+            Some("opencode_go_api_key") => Some("opencode-go"),
+            Some("opencode_zen_api_key") => Some("opencode"),
+            Some("terminal") | None => {
+                if let (Some((before_go, before_zen)), Some(env)) =
+                    (opencode_console_before, environment)
+                {
+                    let (after_go, after_zen) =
+                        crate::local::provider_requests::opencode_console_key_fingerprints(env);
+                    let go_changed = after_go.is_some() && after_go != before_go;
+                    let zen_changed = after_zen.is_some() && after_zen != before_zen;
+                    if go_changed && !zen_changed {
+                        Some("opencode-go")
+                    } else if zen_changed && !go_changed {
+                        Some("opencode")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(service_id) = required_service {
+            return profile.services.iter().any(|service| {
+                service.service_id == service_id
+                    && service.auth_state == ProviderAccountAuthState::Authenticated
+            });
+        }
+    }
+    profile.auth_state == ProviderAccountAuthState::Authenticated
 }
 
 fn provider_auth_process_succeeded(
@@ -1055,6 +1146,9 @@ pub(super) async fn execute_start_provider_login_with_overwrite(
                     state: ProviderLoginProcessState::Running,
                     backend: crate::runtime::state::ProviderLoginProcessBackend::CodexAppServer,
                     operation: crate::runtime::state::ProviderAuthProcessOperation::Login,
+                    login_method: Some("device_code".to_string()),
+                    opencode_console_before: None,
+                    opencode_companion_synced: false,
                     setup_token: None,
                     vault_origin: None,
                     typed_secret: None,
