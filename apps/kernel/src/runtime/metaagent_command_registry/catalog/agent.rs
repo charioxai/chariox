@@ -510,7 +510,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)",
         routed: true,
-        description: "Change your own settings, those of an agent below you, or a same-owner peer within your own authority. Applies now when idle, at_step_boundary mid-turn on the same provider family, or at_turn_end with --at-turn-end (or when switching provider family). Switching model or account re-reads the conversation with a cold prompt cache at full price; pass --reason to record why and prefer --at-turn-end when a running turn can finish first. For an agent above you, ask that agent, an agent above it, or the owner. Mode, permission and directory changes use a separate command.",
+        description: "Change your own settings, those of an agent below you, or a same-owner peer within your own authority. Applies now when idle, at_step_boundary mid-turn on the same provider family, or at_turn_end with --at-turn-end (or when switching provider family). Switching model or account re-reads the conversation with a cold prompt cache at full cost; pass --reason to record why and prefer --at-turn-end when a running turn can finish first. For an agent above you, ask that agent, an agent above it, or the owner. Mode, permission and directory changes use a separate command.",
     },
     MetaCommandDoc {
         name: "agent resume",
