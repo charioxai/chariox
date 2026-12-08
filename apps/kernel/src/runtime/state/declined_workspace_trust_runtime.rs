@@ -8,6 +8,9 @@ impl KernelRuntimeState {
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
+        if self.is_shutting_down() || crate::shutdown::in_progress() {
+            return Ok(());
+        }
         let owned = &self.owned;
         let run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
         crate::logging::info_with_fields(
@@ -25,11 +28,12 @@ impl KernelRuntimeState {
         let mut abort = None;
         if let Some((agent_id, prompt)) = &stopped {
             abort = owned
-                .cancel_local_prompt_if_matches(
+                .cancel_local_prompt_with_initiator(
                     session_id,
                     agent_id,
                     prompt.source_attachment_id(),
                     Some(prompt.id()),
+                    crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
                 )?
                 .and_then(|cancellation| cancellation.dispatch);
         }

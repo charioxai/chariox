@@ -18,7 +18,7 @@ impl KernelRuntimeState {
                     matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked")
                 })
             });
-            if !still_interrupted {
+            if !still_interrupted || self.delivery_still_in_flight(&event) {
                 continue;
             }
             let state = if self.turn_took_delivery(&event) {
@@ -39,6 +39,30 @@ impl KernelRuntimeState {
             }
         }
         Ok(())
+    }
+
+    /// A prompt that is still active and waiting on provider delivery — or marked interrupted on
+    /// a native decision at shutdown — is owned by live dispatch or restart recovery; the timeout
+    /// sweep must not prematurely classify it as accepted before the provider takes it.
+    fn delivery_still_in_flight(&self, event: &InboxEvent) -> bool {
+        let Some(prompt) = event.prompt_id.as_deref() else {
+            return false;
+        };
+        if event.target_prompt_id.is_some() {
+            return false;
+        }
+        self.owned
+            .session_store
+            .get_session(&event.room_id)
+            .is_ok_and(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &event.agent_id)
+                    .is_some_and(|active| {
+                        active.id() == prompt
+                            && (active.delivery_pending() || active.question_wait_stopped())
+                    })
+            })
     }
 
     /// The turn took the event when its prompt is queued, running, or owns a task: from there

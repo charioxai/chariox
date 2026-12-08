@@ -1044,6 +1044,24 @@ impl KernelRuntimeOwnedState {
         attachment_id: &str,
         expected: Option<&str>,
     ) -> Result<Option<crate::app::KernelPromptCancellation>, DaemonError> {
+        let initiator = self.cancel_initiator(attachment_id);
+        self.cancel_local_prompt_with_initiator(
+            session_id,
+            target_agent_id,
+            attachment_id,
+            expected,
+            initiator,
+        )
+    }
+
+    pub(super) fn cancel_local_prompt_with_initiator(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        attachment_id: &str,
+        expected: Option<&str>,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<Option<crate::app::KernelPromptCancellation>, DaemonError> {
         if expected.is_none()
             && !crate::scheduler::runtime::is_workflow_prompt_attachment(attachment_id)
         {
@@ -1088,11 +1106,11 @@ impl KernelRuntimeOwnedState {
         let provider_run = self.ensure_provider_run_in_session(session_id, provider_run.id())?;
 
         if active_prompt.status() == crate::session::PromptStatus::Cancelling {
-            self.note_turn_cancel(
+            self.note_turn_cancel_with_initiator(
                 session_id,
                 target_agent_id,
                 active_prompt.id(),
-                attachment_id,
+                initiator,
                 false,
             );
             let session = self.session_snapshot(session_id)?;
@@ -1117,11 +1135,11 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        self.note_turn_cancel(
+        self.note_turn_cancel_with_initiator(
             session_id,
             target_agent_id,
             prompt.id(),
-            attachment_id,
+            initiator,
             true,
         );
         self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;

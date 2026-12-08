@@ -865,6 +865,7 @@ where
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                router.runtime_state().mark_shutting_down();
                 let _ = quiescence_shutdown_tx.send(true);
                 if let Some(task) = quiescence_task {
                     task.abort();

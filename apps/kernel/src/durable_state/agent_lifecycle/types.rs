@@ -936,6 +936,15 @@ pub(crate) enum Operation {
         state: String,
         now: u64,
     },
+    /// Restart recovery ends a startup prompt whose delivery was never confirmed accepted:
+    /// message rows fail (notifying senders), while non-message wakes recover to pending so
+    /// resumed tasks' obligations remain open and settleable after owner Resume.
+    SettleInterruptedDelivery {
+        room: String,
+        agent: String,
+        sequence: u64,
+        now: u64,
+    },
     /// The agent could not start for this delivery: it is pending again, with the attempt, the
     /// error and the time of the next try kept.
     StartFailed {
