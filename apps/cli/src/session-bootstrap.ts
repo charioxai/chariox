@@ -383,7 +383,7 @@ async function hydrateAttachedHistory(
     ? Promise.resolve(initialOutline)
     : agentIds.length > 0
     ? deps.getSessionHistoryOutline(client, sessionId, agentIds)
-    : Promise.resolve({ agents: [] })
+    : Promise.resolve<SessionHistoryOutline>({ agents: [], notices: [] })
   const [outline, promptHistoryEntries] = await Promise.all([
     outlinePromise,
     deferPromptHistory ? Promise.resolve([]) : loadSessionPromptHistory(client, sessionId, deps),

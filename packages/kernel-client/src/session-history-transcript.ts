@@ -84,7 +84,7 @@ export type SessionHistoryTranscriptEntry = KernelTranscriptEntry & {
   historyBlobError?: string
   historyTurnCompletedAtMs?: number | null
   historyTurnLifecycle?: TranscriptHistoryTurnLifecycle
-  turnTracking?: "none" | string | null
+  turnTracking?: "none"
 }
 
 export type SessionHistoryTranscriptHydrateOptions = {

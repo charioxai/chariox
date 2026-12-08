@@ -254,14 +254,16 @@ export function createCliAgentPaneComposition(deps: CliAgentPaneCompositionDeps)
           deferredSessionHistoryRoomNotices(outlineAgent, outline.notices),
         )
       }
-      const includeRoomNotices = (cursor == null || outlineAgent?.next_cursor == null)
+      const roomNotices = (cursor == null || outlineAgent?.next_cursor == null)
         && agentId === deps.visibleTranscriptAgentId()
-        && Boolean(outline.notices?.length)
+        && outline.notices?.length
+        ? outline.notices
+        : undefined
       return {
         entries: outlineAgent
           ? hydrateSessionHistoryOutlineAgentEntries(
               outlineAgent,
-              includeRoomNotices ? { roomNotices: outline.notices } : undefined,
+              roomNotices ? { roomNotices } : undefined,
             )
           : [],
         nextCursor: outlineAgent?.next_cursor ?? null,

@@ -1,4 +1,5 @@
 import { createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
+import type { TranscriptEntry } from "./cli-types.js"
 import { onMount } from "solid-js"
 
 import { createAttachedSessionPrimeController } from "./attached-session-prime-controller.js"

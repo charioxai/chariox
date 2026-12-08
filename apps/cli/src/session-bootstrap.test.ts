@@ -491,7 +491,8 @@ test("bootstrapSession reattaches and hydrates missed output from history catch-
         }],
       }),
       resolveVisibleAgentId: () => "agent-a",
-      prepareHistoryOutlineAgent: hydrateSessionHistoryOutlineAgentEntries,
+      prepareHistoryOutlineAgent: (agent, _session, roomNotices) =>
+        hydrateSessionHistoryOutlineAgentEntries(agent, roomNotices ? { roomNotices } : undefined),
     },
   )
 

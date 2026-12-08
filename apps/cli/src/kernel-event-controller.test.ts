@@ -645,7 +645,7 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
   streamController.applyRuntimeNotices([
     { message: "Permission changed to yolo by you." },
   ] satisfies RuntimeNoticeRecord[])
-  assert.deepEqual(streamNotices, [], "initial catch-up batch deduplicates hydrated notice")
+  assert.equal(streamNotices.length, 0, "initial catch-up batch deduplicates hydrated notice")
   streamController.applyRuntimeNotices([
     { message: "Permission changed to yolo by you." },
   ] satisfies RuntimeNoticeRecord[])

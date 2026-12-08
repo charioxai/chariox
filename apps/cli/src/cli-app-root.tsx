@@ -926,7 +926,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
       || responseVisibleAgents().some(agent => agentPaneRuntimeStore.hasMountedSurface(agent.id)),
     () => client.requestStats()))
   const hydratedNotices = createHydratedNoticeDeduplicator()
-  hydratedNotices.recordFromEntries(props.bootstrap.historyEntries)
+  hydratedNotices.recordFromEntries(props.bootstrap.binding?.historyEntries ?? [])
   const {
     hydrateComposer, hydratePromptInputHistory, mountTranscriptEntry, reconcileMountedTranscript, updateTranscriptEntry, rebuildTranscript, flushDeferredRebuild,
     replaceTranscriptEntries, setDeferredRoomNotices, primeAttachedSessionBinding, bumpHistoryLoadGeneration, transcriptHistoryAutoloadController,
