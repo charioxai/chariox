@@ -163,6 +163,10 @@ impl OpenCodeRuntimeState {
         self.prompt_submitted_by_run
     }
 
+    pub(in crate::provider) fn has_active_prompt(&self) -> bool {
+        self.active_user_message_id.is_some()
+    }
+
     pub(super) fn note_unmatched_session_error(&mut self, message: String) {
         if self.active_user_message_id.is_some() {
             self.unmatched_session_error = Some(message);

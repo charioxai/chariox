@@ -36,6 +36,14 @@ pub(crate) fn provider_dispatch_failure(
         DaemonError::ProviderRefusal { message } => {
             Some(crate::provider::TurnOutcome::classify(adapter_key, message))
         }
+        DaemonError::ProviderProtocol { .. }
+            if crate::provider::is_opencode_server_stall_error(adapter_key, error) =>
+        {
+            Some(crate::provider::TurnOutcome::provider_failure(
+                crate::provider::TurnOutcomeKind::ProviderCrashed,
+                true,
+            ))
+        }
         _ => None,
     }
 }

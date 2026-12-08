@@ -514,3 +514,169 @@ async fn launch_over_a_reap_that_stays_pending_fails_after_its_bound() {
     fixture.hold.release();
     fixture.remove(&fixture.predecessor).await;
 }
+
+#[tokio::test]
+async fn idle_stall_redispatch_retires_predecessor_before_launching_replacement() {
+    let worktree = crate::test_support::TestWorktree::new("idle-stall-redispatch-fence");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let (session, _) = KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "client-idle-stall-redispatch",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let agent = KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("default"))
+        .unwrap();
+    let predecessor = app
+        .providers()
+        .start_run_provider_only(
+            LaunchProviderRequest::new(session.id(), "dev-stub", "dev-stub", "default", "default")
+                .with_agent_id(agent.id()),
+        )
+        .unwrap()
+        .into_run();
+    crate::app::ProviderLaunchProcessRuntime::new(&mut app)
+        .spawn_for_launch(&predecessor)
+        .unwrap();
+    app.providers_mut()
+        .mark_run_running(predecessor.id())
+        .unwrap();
+    app.sessions_mut()
+        .set_active_provider_run(session.id(), Some(predecessor.id().to_string()))
+        .unwrap();
+    let original_pid = app.pty().process_id(predecessor.id()).unwrap().unwrap();
+    let hold = app
+        .pty_mut()
+        .hold_retirement_for_test(predecessor.id())
+        .unwrap();
+
+    let prompt = PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "redispatch after idle stall",
+        PromptStatus::Queued,
+    );
+    let prompt_id = match app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    {
+        PromptSubmissionOutcome::Started { prompt } => prompt.id().to_string(),
+        PromptSubmissionOutcome::Queued { .. } => panic!("prompt should start immediately"),
+    };
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Dispatching,
+        Some(predecessor.id().to_string()),
+        None,
+    )
+    .unwrap();
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .owned
+        .connector_adapter_processes
+        .register_sleep_process_for_test(predecessor.id())
+        .await;
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_prompt_submit_for_test(
+            session.id().to_string(),
+            predecessor.id().to_string(),
+            agent.id().to_string(),
+            prompt_id,
+            Err(DaemonError::IdleProviderProcessExited {
+                provider_run_id: predecessor.id().to_string(),
+            }),
+        );
+    runtime.reap_structured_prompt_jobs_and_dispatch();
+
+    tokio::time::timeout(Duration::from_secs(3), hold.entered())
+        .await
+        .expect("predecessor retirement must enter the PTY retirement hold");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hold.attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("retirement retry should observe the hold");
+
+    {
+        let runs = runtime.owned.provider_store.list_runs();
+        assert_eq!(
+            runs.len(),
+            1,
+            "idle-stall redispatch must NOT create or launch a replacement run while predecessor retirement is still in progress: {runs:?}"
+        );
+        assert_eq!(runs[0].id(), predecessor.id());
+        assert!(app.lock().await.pty().has_process(predecessor.id()));
+    }
+
+    hold.release();
+
+    let replacement_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(run) = runtime
+                .owned
+                .provider_store
+                .get_run_for_agent(session.id(), agent.id())
+                .filter(|run| {
+                    run.id() != predecessor.id()
+                        && run.state() == crate::provider::ProviderRunState::Running
+                })
+            {
+                return run.id().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(
+        "replacement run should launch and become Running once predecessor retirement completes",
+    );
+
+    assert!(
+        !app.lock().await.pty().has_process(predecessor.id()),
+        "predecessor PTY process must be removed"
+    );
+    assert!(
+        !runtime
+            .owned
+            .provider_process_tracking
+            .read()
+            .run_processes
+            .contains_key(predecessor.id()),
+        "predecessor process tracking must be cleared"
+    );
+    assert!(
+        !runtime
+            .owned
+            .connector_adapter_processes
+            .has_run_for_test(predecessor.id())
+            .await,
+        "predecessor warm connector adapters must be shut down"
+    );
+    let replacement_pid = app
+        .lock()
+        .await
+        .pty()
+        .process_id(&replacement_id)
+        .unwrap()
+        .expect("replacement run should have a live PTY PID");
+    assert_ne!(replacement_pid, original_pid);
+
+    let _ = runtime
+        .finish_provider_process_retirement(&replacement_id)
+        .await;
+}
