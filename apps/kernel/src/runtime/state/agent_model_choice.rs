@@ -273,10 +273,9 @@ fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
         (Some("antigravity"), _) => info.id == "antigravity",
         (Some("claude"), "claude-headless") => info.id == "claude-headless",
         (Some("claude"), _) => info.id == "claude-p" || info.id == "claude",
-        (Some("opencode"), _) => !matches!(
-            info.id.as_str(),
-            "codex" | "claude" | "claude-headless" | "claude-p" | "antigravity"
-        ),
+        // OpenCode lists the models of every backend that is not itself a harness.
+        (Some("opencode"), _) => crate::provider::provider_descriptor_for_launch_id(&info.id)
+            .is_none_or(|descriptor| descriptor.id == "opencode"),
         _ => false,
     }
 }

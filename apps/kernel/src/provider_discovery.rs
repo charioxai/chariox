@@ -18,7 +18,6 @@ use crate::account_profile::{
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 
-const PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MACHINE_LOCATIONS_FILE: &str = ".config/chariox/provider-locations.json";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -134,7 +133,7 @@ fn discover_at(
     if crate::provider::managed_provider_isolation_required() {
         return outcome;
     }
-    for provider in PROVIDERS {
+    for provider in crate::provider::PROVIDER_IDS {
         if crate::shutdown::cancelled() {
             return outcome;
         }

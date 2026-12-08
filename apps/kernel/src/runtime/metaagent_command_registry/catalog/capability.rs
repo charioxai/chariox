@@ -172,7 +172,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
             "import provider mcp",
             "sync mcp from provider",
         ],
-        usage: "mcp import <codex|opencode|claude> [mcp-name]",
+        usage: "mcp import <provider> [mcp-name]",
         examples: &[
             "mcp import codex playwright",
             "mcp import opencode",
@@ -238,7 +238,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
             "import all provider capabilities",
             "import provider mcps",
         ],
-        usage: "extension import providers [--provider codex|opencode|claude] [--kind all|mcp] [--name <capability>] [--dry-run]",
+        usage: "extension import providers [--provider <provider>] [--kind all|mcp] [--name <capability>] [--dry-run]",
         examples: &[
             "extension import providers --dry-run",
             "extension import providers --provider codex --provider claude --kind all",
@@ -264,6 +264,6 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owned regular agents",
         routed: true,
-        description: "Discover and import Codex, OpenCode, and Claude MCP definitions using the existing MCP recency policy. Skills use explicit reviewed home catalog actions.",
+        description: "Discover and import provider MCP definitions using the existing MCP recency policy. Skills use explicit reviewed home catalog actions.",
     },
 ];

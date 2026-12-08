@@ -75,19 +75,16 @@ pub(crate) fn copy_uses_target_vault(provider: &str) -> bool {
 }
 
 pub(crate) fn provider_display_name(provider: &str) -> std::borrow::Cow<'_, str> {
-    match provider {
-        "codex" => std::borrow::Cow::Borrowed("Codex"),
-        "claude" => std::borrow::Cow::Borrowed("Claude"),
-        "opencode" => std::borrow::Cow::Borrowed("OpenCode"),
-        "antigravity" => std::borrow::Cow::Borrowed("Antigravity"),
-        other => match other.chars().next() {
-            Some(first) if first.is_ascii_lowercase() => std::borrow::Cow::Owned(format!(
-                "{}{}",
-                first.to_ascii_uppercase(),
-                &other[first.len_utf8()..]
-            )),
-            _ => std::borrow::Cow::Borrowed(other),
-        },
+    if let Some(descriptor) = crate::provider::provider_descriptor(provider) {
+        return std::borrow::Cow::Borrowed(descriptor.display_name);
+    }
+    match provider.chars().next() {
+        Some(first) if first.is_ascii_lowercase() => std::borrow::Cow::Owned(format!(
+            "{}{}",
+            first.to_ascii_uppercase(),
+            &provider[first.len_utf8()..]
+        )),
+        _ => std::borrow::Cow::Borrowed(provider),
     }
 }
 
