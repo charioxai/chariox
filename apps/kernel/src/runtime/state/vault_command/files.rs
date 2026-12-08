@@ -1,5 +1,5 @@
 //! VAUDIT S4: `chariox.vault.capture_file` stores a secret a tool already wrote
-//! into a workspace file (`.env.local`, a downloaded JSON key); optionally the
+//! into any file it can read (`.env.local`, a browser download); optionally the
 //! plaintext in the file becomes a `${chariox:<credential_id>}` handle.
 //! `chariox.vault.write_file` writes a file from a template whose placeholders
 //! the kernel fills with Vault values. The agent's own later reads of a file
@@ -47,11 +47,11 @@ struct WriteFileArgs {
 pub(crate) fn capture_file_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: VAULT_CAPTURE_FILE.into(),
-        description: "store a secret that a tool wrote into a file in your workspace (for example .env.local or a downloaded key) in the owner's Vault, without reading the file yourself. The result is an opaque credential_id with your label. extract picks the value: {\"kind\":\"whole\"} (whole file, the default), {\"kind\":\"json\",\"pointer\":\"/private_key\"} or {\"kind\":\"regex\",\"pattern\":\"^API_KEY=(.+)$\",\"group\":1}. With replace_with_handle the value in the file becomes ${chariox:<credential_id>}. host names the source service. use_binding declares one exact command environment, stdin or workspace file destination. Retrying with the same request_id returns the same credential.".into(),
+        description: "store a secret held in a file (for example .env.local, a downloaded key, or a kernel browser download: its absolute path is in the browser state's downloads) in the owner's Vault, without reading the file yourself. Any file you can read works, inside your workspace or not. The result is an opaque credential_id with your label. extract picks the value: {\"kind\":\"whole\"} (whole file, the default), {\"kind\":\"json\",\"pointer\":\"/private_key\"} or {\"kind\":\"regex\",\"pattern\":\"^API_KEY=(.+)$\",\"group\":1}. With replace_with_handle the value in the file becomes ${chariox:<credential_id>}. host names the source service. use_binding declares one exact command environment, stdin or workspace file destination. Retrying with the same request_id returns the same credential.".into(),
         input_schema: serde_json::json!({"type":"object","required":["request_id","path","host","use_binding"],"properties":{
             "use_binding": capture_binding_schema(),
             "request_id":{"type":"string","minLength":1,"maxLength":128},
-            "path":{"type":"string","description":"File inside your workspace, relative to it"},
+            "path":{"type":"string","description":"Absolute path of any readable file, or a path relative to your workspace"},
             "host":{"type":"string","description":"Host of the service the secret is for, such as api.example.com"},
             "label":{"type":"string","maxLength":200},
             "extract":{"type":"object","required":["kind"],"properties":{
@@ -120,7 +120,7 @@ impl KernelRuntimeState {
             }
         }
         validate_capture_binding(&context.run, &args.use_binding)?;
-        let path = existing_workspace_file(&context.run, &args.path)?;
+        let path = existing_readable_file(&context.run, &args.path)?;
         let content = Zeroizing::new(
             std::fs::read(&path).map_err(|e| error(format!("cannot read {}: {e}", args.path)))?,
         );
@@ -298,18 +298,30 @@ fn workspace_root(run: &crate::provider::RuntimeProviderRun) -> Result<PathBuf, 
         .ok_or_else(|| error("agent workspace unavailable"))
 }
 
-/// A regular file inside the workspace (symlinks resolved), at most 1 MiB.
-fn existing_workspace_file(
+/// A regular file of at most 1 MiB anywhere the agent can read (symlinks resolved): an
+/// absolute path as given, a relative one from the workspace. An agent reaches the whole
+/// machine (its browser downloads, other checkouts), so the Vault takes the file where it is.
+fn existing_readable_file(
     run: &crate::provider::RuntimeProviderRun,
-    relative: &str,
+    path: &str,
 ) -> Result<PathBuf, DaemonError> {
-    let root = workspace_root(run)?;
-    root.join(relative)
+    let requested = std::path::Path::new(path);
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        workspace_root(run)?.join(requested)
+    };
+    let resolved = joined
         .canonicalize()
-        .ok()
-        .filter(|p| p.starts_with(&root))
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= FILE_LIMIT))
-        .ok_or_else(|| error("path must be a file of at most 1 MiB inside the agent workspace"))
+        .map_err(|e| error(format!("cannot read {path}: {e}")))?;
+    let metadata =
+        std::fs::metadata(&resolved).map_err(|e| error(format!("cannot read {path}: {e}")))?;
+    if !metadata.is_file() || metadata.len() > FILE_LIMIT {
+        return Err(error(format!(
+            "{path} must be a regular file of at most 1 MiB"
+        )));
+    }
+    Ok(resolved)
 }
 
 /// A file to (re)write: its directory is inside the workspace and the name is

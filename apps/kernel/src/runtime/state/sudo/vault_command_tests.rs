@@ -427,6 +427,47 @@ async fn capture_file_replaces_only_the_selected_json_value() {
     }
 }
 
+/// Row 956: an agent reaches the whole machine, so the Vault takes a file from anywhere it can
+/// read (here a browser download outside the workspace), and says why when it cannot.
+#[tokio::test]
+async fn capture_file_takes_a_readable_file_outside_the_workspace() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    elevated(&f);
+    unlock(&f);
+    let downloads = crate::test_temp_dir::TestTempDir::new("r956-browser-downloads");
+    let download = downloads.path().join("client_secret.json");
+    std::fs::write(
+        &download,
+        format!("{{\"installed\":{{\"client_secret\":\"{SECRET}\"}}}}"),
+    )
+    .unwrap();
+    assert!(!download.starts_with(workspace(&f)));
+    let captured = call(&f, CAPTURE_FILE, json!({
+        "request_id":"browser-download", "path": download, "host":"oauth2.googleapis.com",
+        "use_binding":{"target":{"kind":"command_stdin","origin":"https://oauth2.googleapis.com"}},
+        "extract":{"kind":"json","pointer":"/installed/client_secret"}
+    })).await.unwrap();
+    assert!(!captured.to_string().contains(SECRET), "{captured}");
+    assert_eq!(
+        stored(&f, captured["credential_id"].as_str().unwrap()).as_str(),
+        SECRET
+    );
+    for (request_id, path) in [
+        ("missing", downloads.path().join("not-there.json")),
+        ("directory", downloads.path().to_path_buf()),
+    ] {
+        let refused = call(&f, CAPTURE_FILE, json!({
+            "request_id": request_id, "path": path, "host":"oauth2.googleapis.com",
+            "use_binding":{"target":{"kind":"command_stdin","origin":"https://oauth2.googleapis.com"}}
+        })).await.unwrap_err();
+        assert!(
+            refused.to_string().contains(&path.display().to_string()),
+            "{refused}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn capture_file_reports_replacement_only_after_a_real_change() {
     crate::test_support::isolated_env_test!();
