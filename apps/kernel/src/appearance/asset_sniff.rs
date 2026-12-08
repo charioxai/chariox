@@ -592,9 +592,7 @@ fn check_doctype_declarations(svg: &str) -> Option<String> {
     let lower = svg.to_ascii_lowercase();
     let mut at = 0usize;
     while at < svg.len() {
-        let Some(rel) = lower[at..].find("<!doctype") else {
-            return None;
-        };
+        let rel = lower[at..].find("<!doctype")?;
         let found = at + rel;
         let Some(end) = end_of_doctype(svg, found) else {
             return Some("SVG contains an unclosed DOCTYPE declaration.".into());
