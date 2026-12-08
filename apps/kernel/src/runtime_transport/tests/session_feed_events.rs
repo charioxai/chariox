@@ -215,7 +215,7 @@ impl Watched {
             None,
             &request,
         );
-        let LocalDaemonResponse::SessionHistoryOutline { agents } =
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
             self.router.dispatch(command, request).await.unwrap()
         else {
             panic!("expected a history outline");

@@ -47,6 +47,8 @@ type CliPollingControllerDeps = {
   pollRuntimeNotices: (sessionId: string, attachmentId: string) => Promise<RuntimeNoticeRecord[]>
   synchronizeRoomEnvironmentActivity: () => Promise<unknown>
   appendNotice: (message: string) => void
+  consumeHydratedNotice?: (message: string) => boolean
+  finishHydratedNoticeCatchup?: () => void
   getSessionState: (sessionId: string) => Promise<RuntimeSession>
   getWorkspaceLiveSyncStatus?: (sessionId: string) => Promise<WorkspaceLiveSyncStatus>
   setWorkspaceLiveSyncStatus?: (status: WorkspaceLiveSyncStatus | null) => void
@@ -148,8 +150,12 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           if (!runtimeNoticeShouldRenderInAgentPane(notice.message)) {
             continue
           }
+          if (deps.consumeHydratedNotice?.(notice.message)) {
+            continue
+          }
           deps.appendNotice(notice.message)
         }
+        deps.finishHydratedNoticeCatchup?.()
       },
     })
   }

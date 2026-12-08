@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1024,
+  "local_protocol": 1025,
   "task": {
     "CancelAgentWork": {
       "session_id": "room",

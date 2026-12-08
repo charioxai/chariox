@@ -410,9 +410,12 @@ async function bootstrapAttachedSessionWithRuntimeDeps(
         resolveMaxAgentsPerScreen(nextPreferences.ui?.maxAgentsPerScreen),
       ).visibleTranscriptAgentId
     },
-    prepareHistoryOutlineAgent: (agent, _session) => {
+    prepareHistoryOutlineAgent: (agent, _session, roomNotices) => {
       return reindexTranscriptEntries(
-        hydrateSessionHistoryOutlineAgentEntries(agent),
+        hydrateSessionHistoryOutlineAgentEntries(
+          agent,
+          roomNotices?.length ? { roomNotices } : undefined,
+        ),
         0,
       )
     },

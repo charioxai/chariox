@@ -960,7 +960,7 @@ async fn outline_pages_past_internal_prompt_windows() {
             )
             .await
             .expect("outline entry point");
-            let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+            let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
                 panic!("expected outline");
             };
             let agent = &agents[0];
@@ -1035,5 +1035,247 @@ async fn outline_pages_past_internal_prompt_windows() {
         for suffix in ["db", "db-wal", "db-shm"] {
             let _ = std::fs::remove_file(path.with_extension(suffix));
         }
+    }
+}
+
+#[test]
+fn row325_promptless_agent_notice_returns_in_outline_without_diagnostics() {
+    let path = std::env::temp_dir().join(format!(
+        "chariox-row325-promptless-notice-{}-{}.db",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
+    let context = HistoryEventTurnContext {
+        session_id: Some("session-1".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    let trust_notice = HistoryEvent::transcript(
+        10,
+        &SessionHistoryEntry::notice(
+            "session-1",
+            None,
+            Some("agent-1"),
+            "Chariox trusted /work/project for Claude Code.",
+        ),
+        context.clone(),
+    );
+    let diagnostic = HistoryEvent::transcript(
+        11,
+        &SessionHistoryEntry::notice(
+            "session-1",
+            None,
+            Some("agent-1"),
+            "Provider prompt dispatch failed: internal transport closed",
+        ),
+        context,
+    );
+    store.append(&trust_notice).expect("notice should append");
+    store.append(&diagnostic).expect("diagnostic should append");
+
+    let outline =
+        load_agent_outline(&store, "session-1", "agent-1", 4, None).expect("outline should load");
+    assert!(outline.turns.is_empty());
+    assert_eq!(outline.notices.len(), 1);
+    assert_eq!(outline.notices[0].entry_index, 10);
+    assert_eq!(
+        outline.notices[0].entry.kind,
+        SessionHistoryEntryKind::Notice
+    );
+    assert_eq!(
+        outline.notices[0].entry.text,
+        "Chariox trusted /work/project for Claude Code."
+    );
+
+    drop(store);
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn row325_pre_first_prompt_notice_returns_once_on_oldest_page_only() {
+    let path = std::env::temp_dir().join(format!(
+        "chariox-row325-paged-notice-{}-{}.db",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
+    let notice_ctx = HistoryEventTurnContext {
+        session_id: Some("session-1".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    store
+        .append(&HistoryEvent::transcript(
+            5,
+            &SessionHistoryEntry::notice(
+                "session-1",
+                None,
+                Some("agent-1"),
+                "Chariox trusted /work/project for Claude Code.",
+            ),
+            notice_ctx,
+        ))
+        .expect("leading notice should append");
+    for index in 1..=3 {
+        let seq = index * 10;
+        let ctx = HistoryEventTurnContext {
+            session_id: Some("session-1".to_string()),
+            agent_id: Some("agent-1".to_string()),
+            turn_id: Some(format!("turn-{index}")),
+            prompt_id: Some(format!("prompt-{index}")),
+            ..HistoryEventTurnContext::default()
+        };
+        store
+            .append(&HistoryEvent::transcript(
+                seq,
+                &SessionHistoryEntry::user_prompt(
+                    "session-1",
+                    &format!("att-{index}"),
+                    "agent-1",
+                    format!("prompt {index}"),
+                ),
+                ctx,
+            ))
+            .expect("prompt should append");
+    }
+
+    let newer =
+        load_agent_outline(&store, "session-1", "agent-1", 2, None).expect("newer page loads");
+    assert_eq!(newer.turns.len(), 2);
+    assert!(
+        newer.notices.is_empty(),
+        "pre-first-prompt notice waits for the oldest page so it is never duplicated"
+    );
+    let older = load_agent_outline(
+        &store,
+        "session-1",
+        "agent-1",
+        2,
+        newer.next_cursor.as_ref().map(|c| c.before_sequence),
+    )
+    .expect("oldest page loads");
+    assert_eq!(older.turns.len(), 1);
+    assert_eq!(older.next_cursor, None);
+    assert_eq!(older.notices.len(), 1);
+    assert_eq!(
+        older.notices[0].entry.text,
+        "Chariox trusted /work/project for Claude Code."
+    );
+
+    drop(store);
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[tokio::test]
+async fn row325_room_wide_notice_returns_on_initial_outline_only_and_advances_delta() {
+    let path = std::env::temp_dir().join(format!(
+        "chariox-row325-room-notice-{}-{}.db",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
+    store
+        .append(&HistoryEvent::transcript(
+            3,
+            &SessionHistoryEntry::notice(
+                "session-1",
+                None,
+                None,
+                "Kernel storage has space again. The kernel is saving changes again.",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some("session-1".to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        ))
+        .expect("room notice appends");
+    store
+        .append(&HistoryEvent::transcript(
+            4,
+            &SessionHistoryEntry::notice(
+                "session-1",
+                None,
+                Some("agent-1"),
+                "Chariox trusted /work/project for Claude Code.",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some("session-1".to_string()),
+                agent_id: Some("agent-1".to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        ))
+        .expect("agent notice appends");
+
+    let initial = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(4),
+            cursor: None,
+            after_sequence: Some(Default::default()),
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("initial outline loads");
+    let LocalDaemonResponse::SessionHistoryOutline { agents, notices } = initial else {
+        panic!("expected outline");
+    };
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].entry.text,
+        "Kernel storage has space again. The kernel is saving changes again."
+    );
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].notices.len(), 1);
+    assert_eq!(
+        agents[0].delta_cursor.as_ref().map(|c| c.after_sequence),
+        Some(4)
+    );
+
+    let paged = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(4),
+            cursor: Some(SessionHistoryOutlineCursor {
+                before_sequence: 10,
+            }),
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("paged outline loads");
+    let LocalDaemonResponse::SessionHistoryOutline { notices, .. } = paged else {
+        panic!("expected paged outline");
+    };
+    assert!(
+        notices.is_empty(),
+        "room-wide notices are not repeated when paging older agent turns"
+    );
+
+    drop(store);
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
     }
 }

@@ -15,7 +15,8 @@ export function reconcileCachedHistory(cached: CliCachedView | null, session: Ru
   if (cached.sequence > sequence) return { history, discard: true }
   // A null server cursor confirms there is no earlier visible history to restore.
   if (history.visibleAgentId !== cached.agentId || !history.nextHistoryCursor) return { history, discard: false }
-  const first = Math.min(...current.flatMap(historyEntrySequence))
+  const turnEntries = current.filter(entry => entry.turnId != null)
+  const first = Math.min(...(turnEntries.length ? turnEntries : current).flatMap(historyEntrySequence))
   if (!Number.isFinite(first)) return { history, discard: false }
   // A missing interval must still be fetched through the server cursor.
   const currentSequences = new Set(current.flatMap(historyEntrySequence))
