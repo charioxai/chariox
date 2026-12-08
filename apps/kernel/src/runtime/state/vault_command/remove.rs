@@ -1,7 +1,8 @@
-//! `chariox.vault.remove_capture` undoes a capture the same agent made by mistake (a label
-//! instead of the value). The last owner of its bytes releases observation protection.
+//! `chariox.vault.remove_capture` undoes a capture or copy the same agent made by mistake (a
+//! label instead of the value, or the wrong source under a named entry). The last owner of its bytes releases observation protection.
 //! No person approves it; the agent chose the capture itself.
 use super::capture::CAPTURED_KIND;
+use super::copy::COPIED_KIND;
 use super::*;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
@@ -16,7 +17,7 @@ struct RemoveArgs {
 pub(crate) fn remove_capture_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: VAULT_REMOVE_CAPTURE.into(),
-        description: "remove a Vault entry that this agent captured in this session (capture_browser, capture_command or capture_file), for example after capturing a label instead of the value. The entry's value stops being masked unless another Vault entry still owns the same value. The result names what was removed (credential_id, label, length); the value is never returned. Entries made by the owner, by another agent or by generate cannot be removed with this tool.".into(),
+        description: "remove a Vault entry that this agent captured or copied in this session (capture_browser, capture_command, capture_file or copy_for_use), for example after capturing a label instead of the value, or to free a name for a new value. The entry's value stops being masked unless another Vault entry still owns the same value. The result names what was removed (credential_id, label, length); the value is never returned. Entries made by the owner, by another agent or by generate cannot be removed with this tool.".into(),
         input_schema: serde_json::json!({"type":"object","required":["credential_id"],"properties":{
             "credential_id":{"type":"string","minLength":1,"maxLength":128}},
             "additionalProperties":false}),
@@ -59,13 +60,15 @@ impl KernelRuntimeState {
             error("no Vault entry has this credential_id; it may already be removed")
         })?;
         let own = entry.metadata.as_ref().is_some_and(|metadata| {
-            metadata.created_by_kind.as_deref() == Some(CAPTURED_KIND)
-                && metadata.created_by_id.as_deref() == Some(actor.agent_id.as_str())
+            matches!(
+                metadata.created_by_kind.as_deref(),
+                Some(CAPTURED_KIND | COPIED_KIND)
+            ) && metadata.created_by_id.as_deref() == Some(actor.agent_id.as_str())
                 && metadata.session_id.as_deref() == Some(actor.session_id.as_str())
         });
         if !own {
             return Err(error(
-                "only a capture that this agent made in this session can be removed with this tool",
+                "only a capture or copy that this agent made in this session can be removed with this tool",
             ));
         }
         let crate::config::UserCredentialSourceConfig::Vault { key } = &entry.source else {

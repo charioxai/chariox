@@ -955,6 +955,116 @@ async fn overlapping_capture_retry_retains_ownership_after_tool_drop() {
     assert_eq!(retried["created"], false);
 }
 
+/// Row 957: a capture may write the fixed entry an App reads (Mail reads `oauth-client-google`).
+/// The same agent asking again under that name gets its entry back (created: false); an entry
+/// with that name that is not this agent's capture is refused. Nothing is overwritten.
+#[tokio::test]
+async fn a_capture_can_write_the_named_entry_an_app_reads_and_never_replaces_it() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    elevated(&f);
+    unlock(&f);
+    let binding =
+        json!({"target":{"kind":"command_stdin","origin":"https://oauth2.googleapis.com"}});
+    let capture_named = |request_id: &'static str, name: &'static str, value: &'static str| {
+        call(
+            &f,
+            CAPTURE,
+            json!({"request_id": request_id, "name": name, "argv": printing(value),
+                "host": "oauth2.googleapis.com", "use_binding": binding.clone()}),
+        )
+    };
+    let named = capture_named("google-secret", "oauth-client-google", SECRET)
+        .await
+        .unwrap();
+    assert_eq!(named["credential_id"], "oauth-client-google");
+    assert!(!named.to_string().contains(SECRET), "{named}");
+    let service = f.state.home_runtime_secret_service().unwrap();
+    let app_reads = || {
+        service
+            .vault_secret_for_oauth_client("oauth-client-google")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        app_reads().as_str(),
+        SECRET,
+        "the App's fixed-name lookup finds it"
+    );
+
+    let retry = capture_named("google-secret", "oauth-client-google", SECRET)
+        .await
+        .unwrap();
+    assert_eq!(retry["created"], false);
+    // The same agent asking again under that name gets its entry back, never a silent overwrite.
+    let again = capture_named(
+        "google-secret-2",
+        "oauth-client-google",
+        "a-different-value",
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["created"], false);
+    assert_eq!(app_reads().as_str(), SECRET, "the entry is not overwritten");
+
+    let copied = call(
+        &f,
+        COPY_FOR_USE,
+        json!({"request_id": "to-yahoo", "name": "oauth-client-yahoo", "from": "oauth-client-google",
+            "use_binding": {"target":{"kind":"site","origin":"https://api.login.yahoo.com"}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(copied["credential_id"], "oauth-client-yahoo");
+    // An entry with that name that is not this agent's capture (here a copy) is refused.
+    let taken = capture_named("yahoo-secret", "oauth-client-yahoo", "a-different-value")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        taken.contains("a Vault entry named oauth-client-yahoo already exists"),
+        "{taken}"
+    );
+    // A named copy of the wrong source is undone by the agent itself, then redone.
+    let other_source = call(
+        &f,
+        CAPTURE,
+        json!({"request_id": "other-source", "argv": printing("other-source-value"),
+            "host": "oauth2.googleapis.com", "use_binding": binding.clone()}),
+    )
+    .await
+    .unwrap()["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let recopy = json!({"request_id": "to-yahoo-2", "name": "oauth-client-yahoo", "from": other_source,
+        "use_binding": {"target":{"kind":"site","origin":"https://api.login.yahoo.com"}}});
+    let wrong = call(&f, COPY_FOR_USE, recopy.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong.contains("the Vault entry named oauth-client-yahoo holds your copy of another entry"),
+        "{wrong}"
+    );
+    let removed = call(
+        &f,
+        "chariox.vault.remove_capture",
+        json!({"credential_id": "oauth-client-yahoo"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["removed"][0]["credential_id"], "oauth-client-yahoo");
+    let redone = call(&f, COPY_FOR_USE, recopy).await.unwrap();
+    assert_eq!(redone["credential_id"], "oauth-client-yahoo");
+    assert_eq!(redone["created"], true);
+
+    for bad in ["cap-1234", "cpy-1234", "Upper", "", "two words"] {
+        let refused = capture_named("bad-name", bad, SECRET).await;
+        assert!(refused.is_err(), "{bad:?} must be refused");
+    }
+}
+
 #[tokio::test]
 async fn copy_for_use_derives_an_api_entry_without_the_value_reaching_the_model() {
     crate::test_support::isolated_env_test!();

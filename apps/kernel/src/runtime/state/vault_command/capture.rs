@@ -91,6 +91,8 @@ pub(super) struct CaptureArgs {
     extract: Extract,
     #[serde(default)]
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -121,6 +123,7 @@ pub(crate) fn capture_command_spec() -> RuntimeToolSpec {
         input_schema: serde_json::json!({"type":"object","required":["request_id","argv","host","use_binding"],"properties":{
             "use_binding": capture_binding_schema(),
             "request_id":{"type":"string","minLength":1,"maxLength":128},
+            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-google); an entry with that name is never replaced: your own earlier capture answers created:false (remove it with chariox.vault.remove_capture to capture a new value), any other entry is refused"},
             "argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
             "cwd":{"type":"string","description":"Directory inside your workspace, relative to it"},
             "host":{"type":"string","description":"Host of the service the secret is for, such as api.example.com"},
@@ -240,7 +243,10 @@ impl KernelRuntimeState {
         let timeout = command_timeout(args.timeout_seconds)?;
         let env_uses = bound_env_uses(&args)?;
         let actor = context.actor();
-        let handle = captured_handle(&actor, &args.request_id);
+        let handle = capture_handle(&actor, &args.request_id, args.name.as_deref())?;
+        if args.name.is_some() && context.home.is_some() {
+            return Err(error(LEASED_NAME_REFUSAL));
+        }
         let _claim = self.owned.vault_capture_claims.claim(&handle).await?;
         self.recheck_vault_command_context(&context)?;
         let recheck = || self.recheck_vault_command_context(&context);
@@ -558,15 +564,55 @@ pub(in crate::runtime::state) fn committed(
         || existing.allowed_hosts != [host]
         || metadata.and_then(|m| m.use_binding.as_ref()) != Some(binding)
     {
-        return Err(error(
-            "request_id already names a different credential; use a new request_id",
-        ));
+        return Err(error(not_this_request(&existing.id)));
     }
     Ok(RuntimeToolResult {
         ok: true,
         payload: serde_json::json!({"credential_id": existing.id, "label": existing.description,
             "host": host, "created": false}),
     })
+}
+
+/// Why an entry that already exists is not this capture's retry.
+pub(in crate::runtime::state) fn not_this_request(id: &str) -> String {
+    if id.starts_with("cap-") || id.starts_with("cpy-") {
+        "request_id already names a different credential; use a new request_id".into()
+    } else {
+        format!("a Vault entry named {id} already exists and is not this request's; ask the owner to remove it, or choose another name")
+    }
+}
+
+pub(in crate::runtime::state) const LEASED_NAME_REFUSAL: &str =
+    "a named entry is written only by an agent on its own kernel; capture without name here";
+
+/// The entry a capture writes. Row 957: an App reads some secrets under a fixed name (Mail
+/// reads `oauth-client-google`), so the agent may name the entry; otherwise one handle per request.
+pub(in crate::runtime::state) fn capture_handle(
+    turn: &VaultActor,
+    request_id: &str,
+    name: Option<&str>,
+) -> Result<String, DaemonError> {
+    match name {
+        Some(name) => entry_name(name),
+        None => Ok(captured_handle(turn, request_id)),
+    }
+}
+
+pub(in crate::runtime::state) fn entry_name(name: &str) -> Result<String, DaemonError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with("cap-")
+        || name.starts_with("cpy-")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(error(
+            "name must be 1-128 lowercase letters, digits, '-', '_' or '.', not starting with cap- or cpy-",
+        ));
+    }
+    Ok(name.to_owned())
 }
 
 /// Deterministic per request so a lost acknowledgement never stores a second value.
@@ -697,6 +743,7 @@ mod unit_tests {
             label: None,
             extract: Extract::Stdout,
             timeout_seconds: None,
+            name: None,
         }
     }
 
