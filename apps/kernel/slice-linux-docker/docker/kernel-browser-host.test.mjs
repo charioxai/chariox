@@ -72,7 +72,7 @@ function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownI
       return {};
     },
   };
-  const chromium = { child: null, start: async () => { chromium.child = { exitCode: null, signalCode: null }; return "http://127.0.0.1:1"; }, stop: async () => { chromium.child = null; } };
+  const chromium = { child: null, start: async () => { chromium.child = { exitCode: null, signalCode: null }; connection.exitInfo = null; return "http://127.0.0.1:1"; }, stop: async () => { chromium.child = null; } };
   const webBotAuth={byTab:new Map()};
   const browserFactory = () => ({ connection, webBotAuth, configureWebBotAuth:async(tabId,signer)=>{if(signer===null||signer?.disabled===true)webBotAuth.byTab.delete(tabId);else webBotAuth.byTab.set(tabId,signer);return{configured:true,kid:'fixture-kid'};}, attachWebBotAuth:async(_tabId,_targetId,session)=>{await connection.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},session);},clearWebBotAuth:async(tabId)=>webBotAuth.byTab.delete(tabId), ensureConnection: async () => connection,ensureTargetSession:async (_connection,target)=>`session-${target}`, close: async () => {},
     reconcile: async viewport => { connection.density=viewport.device_scale_factor; return { tabs: [...pages].map(([target_id, tab]) => ({ target_id, document_id: `doc-${target_id}`, title: "fixture", ...tab })) }; },
@@ -2421,6 +2421,7 @@ test('MP-08/MP-10 interrupted old-browser actions settle without replay or stopp
   await askAfterBackoff(host);ended.resolve();
   const reply=await action;
   assert.equal(reply.ok,false);assert.equal(reply.error.code,'browser_unavailable');assert.match(reply.error.message,/disconnected.*not replayed/);
+  assert.match(reply.error.message,/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/);
   assert.equal(host.generation,opened.generation+1);assert(host.browser);assert.equal(chromium.child.signalCode,null);
   assert.equal(host.tabs.get(opened.tab_id).url,'https://www.wikipedia.org/');
 }));
@@ -2446,13 +2447,131 @@ test('MP-08/MP-10 a lost browser is not relaunched while nothing asks for it; th
   let starts=0;const start=chromium.start;chromium.start=async()=>{starts++;return start();};
   chromium.child.signalCode='SIGSEGV';
   for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
-  await assert.rejects(host.request({op:'state'}),{code:'browser_unavailable'},'a read inside the wait is refused');
+  await assert.rejects(host.request({op:'state'}),e=>e.code==='browser_unavailable'&&/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/.test(e.message),'a read inside the wait is refused with the real crash cause');
   await new Promise(r=>setTimeout(r,700));
   assert.equal(starts,0,'nobody is asking: no relaunch');
   assert.equal(host.recovery.enabled,true);
   const state=await host.request({op:'state'});
   assert.equal(starts,1,'a request is demand');
   assert.equal(state.generation,opened.generation+1);assert(state.tabs.some(tab=>tab.tab_id===opened.tab_id),'its tabs come back');
+}));
+
+test('Row 954: rapid crash loop quarantines tabs while preserving their URLs in tabs.json and allowing reload resume after stability', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const bad=await host.request({op:'open',url:'https://console.cloud.google.com/auth/clients'});
+  const logged=[];
+  const origWrite=process.stderr.write.bind(process.stderr);
+  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
+  try {
+    // 1st rapid crash -> restores both URLs once (transient crash keeps tabs intact).
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,300));
+    const after1=await host.request({op:'state'});
+    assert.equal(after1.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/');
+    assert.equal(after1.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients');
+
+    // 2nd consecutive rapid crash (<60s) -> quarantines the active crashing tab to about:blank while keeping other tabs AND preserving its real URL in tabs.json.
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,550));
+    const after2=await host.request({op:'state'});
+    assert.equal(after2.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','other tab still restored');
+    const quarantined=after2.tabs.find(t=>t.tab_id===bad.tab_id);
+    assert.equal(quarantined?.url,'about:blank','crashing active tab is not re-opened on crash loop');
+    assert.match(quarantined?.title??'',/held back after browser crash/i);
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
+    const saved2=JSON.parse(await readFile(path.join(host.root,'tabs.json'),'utf8'));
+    assert.equal(saved2.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json preserves quarantined tab URL');
+    assert.equal(saved2.rapid_crashes,2);
+
+    // 3rd consecutive rapid crash (<60s) -> quarantines all tabs while preserving every real URL in tabs.json.
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,1050));
+    const after3=await host.request({op:'state'});
+    assert.equal(after3.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'about:blank','remaining tab quarantined on 3rd rapid crash');
+    assert.equal(after3.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'about:blank','active tab remains quarantined on 3rd rapid crash');
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=all count=2 rapid_crashes=3')),`expected all-tabs quarantine log, got ${JSON.stringify(logged)}`);
+    const saved3=JSON.parse(await readFile(path.join(host.root,'tabs.json'),'utf8'));
+    assert.equal(saved3.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','tabs.json preserves safe tab URL on 3rd crash');
+    assert.equal(saved3.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json preserves active tab URL on 3rd crash');
+
+    // Stable reset clears rapid_crashes in tabs.json while preserving real URLs; reloading a held-back tab resumes its saved URL.
+    host.noteBrowserStable();
+    await host.saving;
+    const savedStable=JSON.parse(await readFile(path.join(host.root,'tabs.json'),'utf8'));
+    assert.equal(savedStable.rapid_crashes,undefined,'stable reset clears rapid_crashes');
+    assert.equal(savedStable.last_crash_at_ms,undefined,'stable reset clears last_crash_at_ms');
+    assert.equal(savedStable.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','tabs.json keeps safe URL after stable reset');
+    assert.equal(savedStable.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json keeps held-back URL after stable reset');
+
+    // Reloading via Ctrl+R (CDP bitmask modifiers: 2) resumes the held-back safe tab.
+    const safeTab=after3.tabs.find(t=>t.tab_id===safe.tab_id);
+    const resumed=await host.request({op:'input',tab_id:safe.tab_id,generation:after3.generation,document_id:safeTab.document_id,input:{kind:'key',key:'r',modifiers:2}});
+    assert.equal(resumed.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','Ctrl+R (modifiers bitmask 2) resumes a held-back tab');
+    assert.equal(host.quarantinedRestoreUrls.has(safe.tab_id),false,'resumed tab leaves quarantine');
+
+    // Web client Reload button sends navigate with the tab's current url (about:blank), which must also resume the held-back active tab instead of dropping its URL.
+    const resumedByNav=await host.request({op:'navigate',tab_id:bad.tab_id,generation:resumed.generation,url:'about:blank'});
+    assert.equal(resumedByNav.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','navigate(about:blank) reload resumes held-back tab');
+    assert.equal(host.quarantinedRestoreUrls.has(bad.tab_id),false,'reload-resumed tab leaves quarantine');
+  } finally {
+    process.stderr.write=origWrite;
+  }
+}));
+
+test('Row 954: persisted rapid_crashes survives a controller restart without quarantining on clean start, and preserves Web Bot Auth binding on quarantine', {timeout:10000}, () => using(async ({host,chromium,handlers}, root) => {
+  await writeFile(path.join(root,'tabs.json'),JSON.stringify({
+    generation:4,
+    active_tab_id:'host-tab-wba',
+    last_crash_at_ms:Date.now()-5000,
+    rapid_crashes:1,
+    tabs:[{tab_id:'host-tab-wba',url:'https://console.cloud.google.com/auth/clients',web_bot_auth:true,web_bot_auth_project_id:'proj-wba'}],
+  }));
+  // Clean controller start carries persisted rapid_crashes=1 without quarantining yet.
+  await host.request({op:'start'});
+  assert.equal(host.rapidCrashes,1,'controller restart carries persisted rapid crash count');
+  assert.equal(host.quarantinedRestoreUrls.size,0,'controller restart itself must not quarantine');
+  // One real crash within 60s raises the carried count to 2 -> quarantines while keeping web_bot_auth metadata in tabs.json.
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  await new Promise(r=>setTimeout(r,300));
+  const afterCrash=await host.request({op:'state'});
+  assert.equal(afterCrash.tabs.find(t=>t.tab_id==='host-tab-wba')?.url,'about:blank','2nd crash across controller restart quarantines active tab');
+  const saved=JSON.parse(await readFile(path.join(root,'tabs.json'),'utf8'));
+  const savedTab=saved.tabs.find(t=>t.tab_id==='host-tab-wba');
+  assert.equal(savedTab?.url,'https://console.cloud.google.com/auth/clients');
+  assert.equal(savedTab?.web_bot_auth,true,'quarantined tab preserves web_bot_auth flag in tabs.json');
+  assert.equal(savedTab?.web_bot_auth_project_id,'proj-wba','quarantined tab preserves web_bot_auth_project_id in tabs.json');
+}));
+
+test('Row 954: clean window closes, launch failures and normal restarts never quarantine tabs', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const active=await host.request({op:'open',url:'https://www.wikipedia.org/'});
+  // Two consecutive clean exits (code=0, e.g. person closing the Chrome window) within 60s must never quarantine.
+  for(const waitMs of [300, 550]){
+    chromium.child.exitCode=0;
+    chromium.child.signalCode=null;
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,waitMs));
+    const state=await host.request({op:'state'});
+    assert.equal(state.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/');
+    assert.equal(state.tabs.find(t=>t.tab_id===active.tab_id)?.url,'https://www.wikipedia.org/','clean close must not quarantine active tab');
+    assert.equal(host.rapidCrashes,0);
+  }
+  // One real crash followed by a transient launch failure still counts as only 1 crash (not 2).
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  await new Promise(r=>setTimeout(r,1050));
+  const origStart=chromium.start;
+  let failedOnce=false;
+  chromium.start=async(...args)=>{if(!failedOnce){failedOnce=true;throw Object.assign(new Error('MD-2: host Chromium launch failed'),{code:'browser_startup_timeout'});}return origStart(...args);};
+  await assert.rejects(host.request({op:'state'}),{code:'browser_startup_timeout'});
+  await new Promise(r=>setTimeout(r,2100));
+  const afterLaunchFail=await host.request({op:'state'});
+  assert.equal(host.rapidCrashes,1,'launch failure must not increment crash quarantine count');
+  assert.equal(afterLaunchFail.tabs.find(t=>t.tab_id===active.tab_id)?.url,'https://www.wikipedia.org/','1 crash + 1 launch failure must not quarantine');
 }));
 
 test('MP-08/MP-10 a cancelled viewer does not cancel shared browser recovery', () => using(async ({host,chromium}) => {

@@ -152,3 +152,100 @@ export function browserLaunchFailureReason(stderr, spawnCode, startupCode) {
  if(startupCode==='browser_cdp_timeout')return 'browser_startup_timeout';
  return 'browser_launch_failed';
 }
+
+const SIGNAL_NAMES=new Map([[1,'SIGHUP'],[2,'SIGINT'],[3,'SIGQUIT'],[4,'SIGILL'],[5,'SIGTRAP'],[6,'SIGABRT'],[7,'SIGBUS'],[8,'SIGFPE'],[9,'SIGKILL'],[11,'SIGSEGV'],[13,'SIGPIPE'],[14,'SIGALRM'],[15,'SIGTERM'],[31,'SIGSYS']]);
+const SIGNAL_CAUSES=new Map([['SIGSEGV','browser_crashed_sigsegv'],['SIGABRT','browser_crashed_sigabrt'],['SIGTRAP','browser_crashed_sigtrap'],['SIGBUS','browser_crashed_sigbus'],['SIGSYS','browser_crashed_sigsys'],['SIGILL','browser_crashed_sigill'],['SIGFPE','browser_crashed_sigfpe'],['SIGKILL','browser_killed_sigkill'],['SIGTERM','browser_terminated_sigterm']]);
+const VALID_SIGNALS=new Set([...SIGNAL_NAMES.values()]);
+const CDP_CLOSE_CAUSES=new Map([
+ ['cdp_pipe_oversized_event','browser_cdp_oversized_event'],
+ ['cdp_pipe_backpressure','browser_cdp_backpressure'],
+ ['cdp_pipe_write_error','browser_cdp_pipe_closed'],
+ ['cdp_pipe_read_error','browser_cdp_pipe_closed'],
+ ['cdp_pipe_eof','browser_cdp_pipe_closed'],
+ ['browser_process_gone','browser_process_gone'],
+]);
+for(const c of ['browser_exited_oom','browser_exited_disk_full','browser_dbus_disconnected','browser_x11_disconnected','browser_crashed_sigsegv','browser_crashed_sigabrt','browser_crashed_sigtrap','browser_crashed_sigbus','browser_crashed_sigsys','browser_crashed_sigill','browser_crashed_sigfpe','browser_crashed_signal','browser_killed_sigkill','browser_terminated_sigterm','browser_exited_cleanly','browser_exited_error','browser_cdp_oversized_event','browser_cdp_backpressure','browser_cdp_pipe_closed','browser_process_gone'])codes.add(c);
+
+export function decodeExitSignal(code, signal) {
+ if(typeof signal==='string'&&VALID_SIGNALS.has(signal))return signal;
+ if(Number.isSafeInteger(code)&&code>128&&code<192)return SIGNAL_NAMES.get(code-128)??`SIG${code-128}`;
+ return null;
+}
+
+// Extract only Chromium's compiled-in source path:line from a FATAL log line, never message text, URLs or secrets.
+export function extractChromiumFatalLocation(stderr) {
+ const text=typeof stderr==='string'?stderr.slice(-8192):'';
+ let last=null;
+ for(const match of text.matchAll(/\bFATAL:([a-zA-Z0-9_./-]{1,96}\.(?:cc|h|mm))(?::(\d{1,6})|\((\d{1,6})\))\]/g)){
+  const file=match[1], line=match[2]??match[3];
+  if(!file.startsWith('/')&&!file.includes('..'))last=`${file}:${line}`;
+ }
+ return last;
+}
+
+export function classifyBrowserExit({code=null, signal=null, stderr='', cdpCloseReason=null}={}) {
+ const text=typeof stderr==='string'?stderr.slice(-8192):'';
+ const normalizedCode=Number.isSafeInteger(code)?code:null;
+ let resolvedSignal=decodeExitSignal(normalizedCode,signal);
+ if(!resolvedSignal){
+  const sigMatch=/Received signal (\d{1,2})\b/.exec(text);
+  if(sigMatch)resolvedSignal=SIGNAL_NAMES.get(Number(sigMatch[1]))??`SIG${sigMatch[1]}`;
+ }
+ const fatalLocation=extractChromiumFatalLocation(text);
+ const cdp=typeof cdpCloseReason==='string'&&CDP_CLOSE_CAUSES.has(cdpCloseReason)?cdpCloseReason:null;
+ let cause=null;
+ if(/FatalProcessOutOfMemory|Cannot allocate memory|std::bad_alloc|Out of memory/i.test(text))cause='browser_exited_oom';
+ else if(/No space left on device/i.test(text))cause='browser_exited_disk_full';
+ else if(/D-Bus connection was disconnected|FATAL:dbus\/bus\.cc/i.test(text))cause='browser_dbus_disconnected';
+ else if(/X connection error|Fatal IO error|XIO:\s*fatal IO error/i.test(text))cause='browser_x11_disconnected';
+ else if(resolvedSignal)cause=SIGNAL_CAUSES.get(resolvedSignal)??'browser_crashed_signal';
+ else if(cdp==='cdp_pipe_oversized_event'||cdp==='cdp_pipe_backpressure')cause=CDP_CLOSE_CAUSES.get(cdp);
+ else if(normalizedCode===0)cause='browser_exited_cleanly';
+ else if(normalizedCode!==null&&normalizedCode>0)cause='browser_exited_error';
+ else if(cdp)cause=CDP_CLOSE_CAUSES.get(cdp);
+ if(!cause)return null;
+ return {cause,code:normalizedCode,signal:resolvedSignal,fatalLocation,cdp};
+}
+
+const NON_CRASH_CAUSES=new Set(['browser_exited_cleanly','browser_terminated_sigterm']);
+export function isCrashExit(exitInfo) {
+ return typeof exitInfo?.cause==='string'&&!NON_CRASH_CAUSES.has(exitInfo.cause);
+}
+
+export function browserExitLogLine(exitInfo) {
+ if(!exitInfo?.cause)return null;
+ const parts=[`browser_exited cause=${exitInfo.cause}`];
+ if(exitInfo.signal)parts.push(`signal=${exitInfo.signal}`);
+ if(Number.isSafeInteger(exitInfo.code))parts.push(`code=${exitInfo.code}`);
+ if(exitInfo.fatalLocation)parts.push(`fatal=${exitInfo.fatalLocation}`);
+ if(exitInfo.cdp)parts.push(`cdp=${exitInfo.cdp}`);
+ return parts.join(' ').slice(0,160);
+}
+
+export function browserExitSummary(exitInfo) {
+ if(!exitInfo?.cause)return null;
+ const loc=exitInfo.fatalLocation?` at ${exitInfo.fatalLocation}`:'';
+ const detail={
+  browser_exited_oom:`Chrome ran out of memory${loc}`,
+  browser_exited_disk_full:`Chrome hit a full disk${loc}`,
+  browser_dbus_disconnected:`Chrome lost its D-Bus connection${loc}`,
+  browser_x11_disconnected:`Chrome lost its X11 display connection${loc}`,
+  browser_crashed_sigsegv:`Chrome crashed with SIGSEGV${loc}`,
+  browser_crashed_sigabrt:`Chrome crashed with SIGABRT${loc}`,
+  browser_crashed_sigtrap:`Chrome crashed with SIGTRAP${loc}`,
+  browser_crashed_sigbus:`Chrome crashed with SIGBUS${loc}`,
+  browser_crashed_sigsys:`Chrome crashed with SIGSYS${loc}`,
+  browser_crashed_sigill:`Chrome crashed with SIGILL${loc}`,
+  browser_crashed_sigfpe:`Chrome crashed with SIGFPE${loc}`,
+  browser_crashed_signal:`Chrome crashed with ${exitInfo.signal??'a signal'}${loc}`,
+  browser_killed_sigkill:'Chrome was killed with SIGKILL',
+  browser_terminated_sigterm:'Chrome was terminated with SIGTERM',
+  browser_exited_cleanly:'Chrome exited with code 0',
+  browser_exited_error:`Chrome exited with code ${exitInfo.code??'non-zero'}${loc}`,
+  browser_cdp_oversized_event:'CDP pipe closed after an oversized event',
+  browser_cdp_backpressure:'CDP pipe closed after write backpressure',
+  browser_cdp_pipe_closed:'CDP pipe closed unexpectedly',
+  browser_process_gone:'Chrome process exited unexpectedly',
+ }[exitInfo.cause];
+ return detail?`cause=${exitInfo.cause}: ${detail}`:`cause=${exitInfo.cause}`;
+}

@@ -1,6 +1,6 @@
 // MP-11: supplementary diagnostics privacy regression.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason} from './kernel-browser-error-label.mjs';
+import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {nativeReadbackFailure} from './kernel-browser-native-readback.mjs';
 test('MP-11 ordinary unprefixed failures retain public source location without private data',()=>{
@@ -165,4 +165,53 @@ test('MP-08/MP-10 retired display diagnostics keep their navigation race label i
  const error=new UserDomainRefusal('stale_reference','display_retired');
  assert.equal(hostErrorLabel(error),'navigation_race display_retired');
  assert.match(hostFailureMessage(error),/\(navigation_race display_retired\)$/);
+});
+
+test('Row 954: runtime Chrome exit classifier decodes signals, 128+sig supervisor codes, fatal locations and CDP close reasons without leaking secrets',()=>{
+ assert.equal(decodeExitSignal(null,'SIGSEGV'),'SIGSEGV');
+ assert.equal(decodeExitSignal(133,null),'SIGTRAP');
+ assert.equal(decodeExitSignal(134,null),'SIGABRT');
+ assert.equal(decodeExitSignal(137,null),'SIGKILL');
+ assert.equal(decodeExitSignal(139,null),'SIGSEGV');
+ assert.equal(decodeExitSignal(0,null),null);
+ assert.equal(decodeExitSignal(1,null),null);
+
+ assert.equal(extractChromiumFatalLocation('[1:1:1207/140000:FATAL:chrome/browser/signin/dice_response_handler.cc:210] Check failed: private-canary https://secret.invalid'), 'chrome/browser/signin/dice_response_handler.cc:210');
+ assert.equal(extractChromiumFatalLocation('[1:1:1207/140000:FATAL:chrome/browser/ui/browser.cc(412)] Check failed: private-canary'), 'chrome/browser/ui/browser.cc:412');
+ assert.equal(extractChromiumFatalLocation('[1:1:FATAL:/etc/passwd.cc:1] bad'), null);
+ assert.equal(extractChromiumFatalLocation('[1:1:FATAL:../secret/file.cc:1] bad'), null);
+
+ const trap = classifyBrowserExit({
+  code: 133,
+  stderr: '[9:9:1207/144748:FATAL:chrome/browser/signin/dice.cc:42] Check failed: private-canary https://accounts.google.com/?token=secret123456',
+  cdpCloseReason: 'cdp_pipe_eof',
+ });
+ assert.equal(trap.cause, 'browser_crashed_sigtrap');
+ assert.equal(trap.signal, 'SIGTRAP');
+ assert.equal(trap.fatalLocation, 'chrome/browser/signin/dice.cc:42');
+ const logLine = browserExitLogLine(trap);
+ assert.equal(logLine, 'browser_exited cause=browser_crashed_sigtrap signal=SIGTRAP code=133 fatal=chrome/browser/signin/dice.cc:42 cdp=cdp_pipe_eof');
+ assert(!logLine.includes('private-canary'));
+ assert(!logLine.includes('secret123456'));
+ const summary = browserExitSummary(trap);
+ assert.equal(summary, 'cause=browser_crashed_sigtrap: Chrome crashed with SIGTRAP at chrome/browser/signin/dice.cc:42');
+
+ assert.equal(classifyBrowserExit({code:137}).cause,'browser_killed_sigkill');
+ assert.equal(classifyBrowserExit({code:0}).cause,'browser_exited_cleanly');
+ assert.equal(classifyBrowserExit({code:1}).cause,'browser_exited_error');
+ assert.equal(classifyBrowserExit({code:134,stderr:'FatalProcessOutOfMemory private-canary'}).cause,'browser_exited_oom');
+ assert.equal(classifyBrowserExit({code:133,stderr:'[1:1:FATAL:dbus/bus.cc:1245] D-Bus connection was disconnected. Aborting.'}).cause,'browser_dbus_disconnected');
+ assert.equal(classifyBrowserExit({cdpCloseReason:'cdp_pipe_oversized_event'}).cause,'browser_cdp_oversized_event');
+ assert.equal(classifyBrowserExit({code:0,cdpCloseReason:'cdp_pipe_oversized_event'}).cause,'browser_cdp_oversized_event');
+ assert.equal(classifyBrowserExit({code:0,cdpCloseReason:'cdp_pipe_backpressure'}).cause,'browser_cdp_backpressure');
+ assert.equal(classifyBrowserExit({cdpCloseReason:'cdp_pipe_backpressure'}).cause,'browser_cdp_backpressure');
+ assert.equal(classifyBrowserExit({cdpCloseReason:'cdp_pipe_eof'}).cause,'browser_cdp_pipe_closed');
+ assert.equal(classifyBrowserExit({cdpCloseReason:'browser_process_gone'}).cause,'browser_process_gone');
+ assert.equal(classifyBrowserExit({}),null);
+ assert.equal(isCrashExit(classifyBrowserExit({code:139})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({code:1})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({cdpCloseReason:'cdp_pipe_oversized_event'})),true);
+ assert.equal(isCrashExit(classifyBrowserExit({code:0})),false);
+ assert.equal(isCrashExit(classifyBrowserExit({signal:'SIGTERM'})),false);
+ assert.equal(isCrashExit(null),false);
 });

@@ -93,3 +93,26 @@ test('private CDP can wait for a handler beyond the default round trip', async (
   assert.deepEqual(await observed,{result:{done:true}});
  } finally { await connection.close(); }
 });
+
+test('Row 954: private CDP records distinct close reasons on EOF, oversized event and backpressure', async () => {
+ for (const [kind, expected] of [
+  ['eof', 'cdp_pipe_eof'],
+  ['oversized', 'cdp_pipe_oversized_event'],
+  ['backpressure', 'cdp_pipe_backpressure'],
+ ]) {
+  const { input, output, connection } = pipe();
+  const events = [];
+  connection.subscribe(ev => events.push(ev));
+  if (kind === 'eof') output.end();
+  if (kind === 'oversized') output.write(Buffer.alloc(16 * 1024 * 1024 + 1, 65));
+  if (kind === 'backpressure') {
+   input.write(Buffer.alloc(16 * 1024 * 1024, 65));
+   await assert.rejects(connection.send('Browser.getVersion'));
+  }
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(connection.closeReason, expected, kind);
+  const disc = events.find(ev => ev.method === 'Chariox.browserDisconnected');
+  assert.equal(disc?.params?.reason, expected, kind);
+  await connection.close();
+ }
+});

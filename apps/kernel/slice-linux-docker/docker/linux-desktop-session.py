@@ -42,6 +42,7 @@ def children():
 
 def reap(main_pid=None):
     code = None
+    adopted_error = None
     while True:
         try:
             pid, status = os.waitpid(-1, os.WNOHANG)
@@ -49,9 +50,12 @@ def reap(main_pid=None):
             break
         if not pid:
             break
+        exit_code = os.waitstatus_to_exitcode(status)
         if pid == main_pid:
-            code = os.waitstatus_to_exitcode(status)
-    return code
+            code = exit_code
+        elif exit_code != 0:
+            adopted_error = exit_code
+    return code, adopted_error
 
 
 def run(command):
@@ -72,6 +76,7 @@ def run(command):
     if os.getppid() != parent:
         return 128 + signal.SIGTERM
     # Forward only the existing readiness/CDP pipes; never inherit arbitrary FDs.
+    report_exit = os.environ.pop('CHARIOX_SUPERVISOR_REPORT_EXIT', None) == '1'
     descriptors = []
     for fd in [3, 4]:
         try:
@@ -83,16 +88,32 @@ def run(command):
     for fd in descriptors:
         os.close(fd)
     code = None
+    adopted_error = None
     try:
         while not stopping:
-            ended = reap(child.pid)
+            ended, adopted = reap(child.pid)
             if ended is not None:
                 code = ended
+            # Only attribute adopted-child failures after a clean (code=0) Exec launcher handoff;
+            # transient helper exits while the main process is still running must not override a later clean exit.
+            if code == 0 and adopted is not None:
+                adopted_error = adopted
             # A successful Exec launcher may hand its GUI to adopted children.
             # Keep owning them until they exit or this supervisor is cancelled.
             if code is not None and (code != 0 or not children()):
                 break
             time.sleep(.02)
+        if report_exit and not stopping and code is not None:
+            report_code = code if code != 0 else (adopted_error if adopted_error is not None else code)
+            if report_code < 0:
+                try:
+                    sig_name = signal.Signals(-report_code).name
+                except ValueError:
+                    sig_name = f'SIG{-report_code}'
+                sys.stderr.write(f'CHARIOX-BROWSER-EXIT signal={sig_name} code={128 - report_code}\n')
+            else:
+                sys.stderr.write(f'CHARIOX-BROWSER-EXIT code={report_code}\n')
+            sys.stderr.flush()
     finally:
         deadline = time.monotonic() + 1
         while children():
@@ -101,8 +122,9 @@ def run(command):
                 signal_child(item, value)
             reap(child.pid)
             time.sleep(.02)
-    child.returncode = code if code is not None else -signal.SIGTERM
-    return code if code is not None and code >= 0 else 128 - child.returncode
+    final_code = code if code is not None and code != 0 else (adopted_error if adopted_error is not None else code)
+    child.returncode = final_code if final_code is not None else -signal.SIGTERM
+    return final_code if final_code is not None and final_code >= 0 else 128 - child.returncode
 
 
 if __name__ == '__main__':
