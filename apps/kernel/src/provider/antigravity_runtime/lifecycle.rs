@@ -10,9 +10,11 @@ use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::antigravity::antigravity_acp_mcp_servers;
 use crate::provider::{
-    ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
-    ProviderResumeState, RuntimeProviderRun, TurnOutcome, TurnOutcomeKind,
+    ProviderAssistantCompletion, ProviderNativeInteractionBridge, ProviderPromptChunk,
+    ProviderPromptSignalBatch, ProviderResumeState, RuntimeProviderRun, TurnOutcome,
+    TurnOutcomeKind,
 };
+use crate::session::unix_epoch_ms;
 use crate::terminal::TerminalOutputKind;
 
 use super::events::{apply_antigravity_message, report_undelivered_steers};
@@ -30,7 +32,8 @@ use super::steer_hooks::{
     strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 use super::watchdog::{
-    antigravity_turn_stall_timeout, AntigravityTurnStallAction, AntigravityTurnWatchdog,
+    antigravity_idle_settle_grace, antigravity_turn_stall_timeout, AntigravityTurnStallAction,
+    AntigravityTurnWatchdog,
 };
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -117,6 +120,7 @@ fn initialize_antigravity_runtime_inner(
         active_prompt_request_id: None,
         active_prompt_retry: None,
         active_tool_ids: BTreeSet::new(),
+        turn_emitted_assistant_output: false,
         turn_watchdog: AntigravityTurnWatchdog::default(),
         cancel_requested_at: None,
         result_number: 1,
@@ -203,6 +207,7 @@ pub(crate) fn submit_antigravity_prompt(
         hidden_system_context_hash: hidden_hash,
     });
     state.active_tool_ids.clear();
+    state.turn_emitted_assistant_output = false;
     state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
@@ -935,6 +940,20 @@ pub(super) fn apply_antigravity_turn_stall_policy(
         state.turn_watchdog.record_runtime_message(Instant::now());
         return;
     }
+    // A final idle `Stop` (`fullyIdle: true`, `continuationActive !== true`) proves
+    // Antigravity has nothing running. If ACP still withholds the JSON-RPC `session/prompt`
+    // response beyond the idle-settle grace, settle the turn immediately (even if a tool
+    // terminal update was missed) so queued prompts can continue.
+    if let Some(idle_age) = state
+        .steer_channel
+        .as_ref()
+        .and_then(AntigravitySteerChannel::stop_allowed_age)
+    {
+        if idle_age >= antigravity_idle_settle_grace() {
+            settle_idle_stopped_antigravity_turn(state, batch, idle_age);
+            return;
+        }
+    }
     // A reported native tool still owns work while it runs silently; its completion
     // update, explicit cancellation, stdout close, or child exit settles it.
     if !state.active_tool_ids.is_empty() {
@@ -1011,6 +1030,7 @@ fn retry_stalled_antigravity_turn(
     state.active_prompt_request_id = Some(request_id);
     state.active_prompt_retry = Some(retry);
     state.active_tool_ids.clear();
+    state.turn_emitted_assistant_output = false;
     state.turn_watchdog.record_restart(Instant::now());
     batch.chunks.push(ProviderPromptChunk {
         kind: TerminalOutputKind::ProviderStatus,
@@ -1019,6 +1039,46 @@ fn retry_stalled_antigravity_turn(
             .into_bytes(),
     });
     Ok(())
+}
+
+fn settle_idle_stopped_antigravity_turn(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+    idle_age: Duration,
+) {
+    let unclaimed = state
+        .steer_channel
+        .as_ref()
+        .map(AntigravitySteerChannel::take_unclaimed_steers)
+        .unwrap_or_default();
+    if state.turn_emitted_assistant_output && unclaimed.is_empty() {
+        let message_id = state
+            .session_id
+            .as_ref()
+            .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
+            .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
+        preserve_antigravity_resume_state(state, batch);
+        retire_antigravity_child(state);
+        state.result_number = state.result_number.saturating_add(1);
+        batch.completions.push(ProviderAssistantCompletion {
+            message_id,
+            completed_at_ms: unix_epoch_ms(),
+        });
+        batch.prompt_completed = true;
+        return;
+    }
+    let reason = if state.turn_emitted_assistant_output {
+        format!(
+            "Antigravity finished its turn idle ({:.1} s after final Stop) without completing the active turn; the turn was settled so queued messages can continue",
+            idle_age.as_secs_f64()
+        )
+    } else {
+        format!(
+            "Antigravity finished its turn idle ({:.1} s after final Stop) without emitting a final assistant message; the turn was settled so queued messages can continue",
+            idle_age.as_secs_f64()
+        )
+    };
+    settle_stalled_antigravity_turn(state, batch, reason, unclaimed.len());
 }
 
 fn settle_stalled_antigravity_turn(
@@ -1057,6 +1117,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_request_id = None;
     state.active_prompt_retry = None;
     state.active_tool_ids.clear();
+    state.turn_emitted_assistant_output = false;
     state.cancel_requested_at = None;
     state.turn_watchdog.settle();
 }
@@ -1068,6 +1129,7 @@ fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
 fn retire_antigravity_child(state: &mut AntigravityRuntimeState) {
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
+        channel.clear_stop_allowed();
     }
     stop_child(&mut state.child);
     clear_active_antigravity_turn(state);
@@ -1165,6 +1227,7 @@ fn restart_antigravity_child(
     state.active_prompt_request_id = None;
     state.active_prompt_retry = None;
     state.active_tool_ids.clear();
+    state.turn_emitted_assistant_output = false;
     state.cancel_requested_at = None;
     state.stdout_closed = false;
     state.exit_reported = false;
