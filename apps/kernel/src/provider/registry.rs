@@ -125,7 +125,13 @@ impl ProviderRegistry {
         let mut ids = vec![DevStubAdapter::KEY.to_string()];
         for descriptor in &super::PROVIDERS {
             ids.push(descriptor.id.to_string());
-            ids.extend(descriptor.launch_variants.iter().map(|id| id.to_string()));
+            ids.extend(
+                descriptor
+                    .backends
+                    .iter()
+                    .filter(|backend| backend.id != descriptor.id)
+                    .map(|backend| backend.id.to_string()),
+            );
         }
         #[cfg(not(test))]
         return ids;
