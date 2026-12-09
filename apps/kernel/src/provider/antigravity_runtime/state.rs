@@ -6,7 +6,9 @@ use std::sync::mpsc::Receiver;
 use serde_json::Value;
 
 use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySignal};
-use crate::provider::{AgentExecutionMode, AgentPermissionLevel, ProviderCredentialEnvironment};
+use crate::provider::{
+    AgentExecutionMode, AgentPermissionLevel, ProviderCredentialEnvironment, ProviderSpawnGate,
+};
 use crate::runtime::process_resources::{ProcessDomain, Run};
 use crate::session::NativeInteractionOrigin;
 
@@ -39,6 +41,7 @@ pub struct AntigravityRuntimeState {
     pub(super) args: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) provider_credential_env: ProviderCredentialEnvironment,
+    pub(super) spawn_gate: ProviderSpawnGate,
     pub(super) env_remove: Vec<String>,
     pub(super) working_directory: Option<PathBuf>,
     pub(super) child: Child,
@@ -88,6 +91,14 @@ impl std::fmt::Debug for AntigravityRuntimeState {
 }
 
 impl AntigravityRuntimeState {
+    pub(crate) fn provider_credential_env(&self) -> &ProviderCredentialEnvironment {
+        &self.provider_credential_env
+    }
+
+    pub(crate) fn spawn_gate(&self) -> &ProviderSpawnGate {
+        &self.spawn_gate
+    }
+
     pub(crate) fn bind_output_ready(&self, run_id: String, signal: ProviderOutputReadySignal) {
         self.output_notifier.bind(run_id, signal);
     }

@@ -1251,8 +1251,12 @@ for line in sys.stdin:
         //    calling set_metadata_only_discovery first, the utility child must neither load
         //    --add-dir/env nor clear/delete the live run's hook directory on drop.
         let raw_utility = live_run.clone();
-        let mut util_binding = super::initialize_antigravity_utility_runtime(&raw_utility)
-            .expect("utility init should succeed");
+        let mut util_binding = super::initialize_antigravity_utility_runtime(
+            &raw_utility,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &crate::provider::ProviderSpawnGate::default(),
+        )
+        .expect("utility init should succeed");
         assert!(
             util_binding.state.steer_channel.is_none(),
             "utility runtime must never attach or own the live steer channel"
@@ -2191,6 +2195,59 @@ for line in sys.stdin:
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_closed_spawn_gate_refuses_the_antigravity_restart() {
+        let script = write_mock_acp_script("gate-restart");
+        let run = mock_run(&script, "gemini-4-neon", None);
+        let gate = crate::provider::ProviderSpawnGate::default();
+        let mut binding = super::initialize_antigravity_runtime_with_credentials(
+            &run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &gate,
+        )
+        .expect("init");
+        let _ = binding.state.child.kill();
+        let _ = binding.state.child.wait();
+
+        // Shutdown closes the store's gate before it ends the runs.
+        gate.close();
+        let env = PromptEnvelope::new("hi", "", Vec::new(), Default::default());
+        let error = submit_antigravity_prompt(&run, &mut binding.state, &env)
+            .expect_err("a stopping kernel must not restart agy");
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
+        );
+        assert!(
+            binding.state.child.try_wait().unwrap().is_some(),
+            "no replacement agy child may start after the gate closed"
+        );
+        drop(binding);
+        let _ = fs::remove_file(script);
+    }
+
+    #[test]
+    fn a_closed_spawn_gate_refuses_the_antigravity_utility_child() {
+        let script = write_mock_acp_script("gate-utility");
+        let mut run = mock_run(&script, "gemini-4-neon", None);
+        run.set_metadata_only_discovery(std::env::temp_dir());
+        let gate = crate::provider::ProviderSpawnGate::default();
+        gate.close();
+        let error = match super::initialize_antigravity_utility_runtime(
+            &run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &gate,
+        ) {
+            Ok(_) => panic!("a stopping kernel must not start a utility agy child"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
+        );
+        let _ = fs::remove_file(script);
+    }
+
     #[test]
     fn runtime_spawns_inside_process_domain_scrubs_ambient_secrets_and_reaps_subtree_on_drop() {
         let _guard = crate::env_lock::lock();

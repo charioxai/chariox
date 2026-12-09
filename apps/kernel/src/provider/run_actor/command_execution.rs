@@ -238,13 +238,22 @@ pub(super) fn execute_utility_command(
         });
     }
     if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         if policy.is_metadata_only() {
-            let mut utility = initialize_antigravity_utility_runtime(&run)?.state;
-            let result = run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
-            drop(utility);
+            // A fresh utility child, started through the run's spawn gate so a
+            // stopping kernel starts none.
+            let result = initialize_antigravity_utility_runtime(
+                &run,
+                state.provider_credential_env(),
+                state.spawn_gate(),
+            )
+            .and_then(|binding| {
+                let mut utility = binding.state;
+                run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout)
+            });
+            runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
             return result;
         }
-        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
         runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
         return result;

@@ -64,10 +64,10 @@ pub(crate) fn initialize_antigravity_runtime_with_credentials(
 
 pub(crate) fn initialize_antigravity_utility_runtime(
     run: &RuntimeProviderRun,
+    credentials: &ProviderCredentialEnvironment,
+    spawn_gate: &ProviderSpawnGate,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
-    let credentials = ProviderCredentialEnvironment::default();
-    let spawn_gate = ProviderSpawnGate::default();
-    initialize_antigravity_runtime_inner(run, &credentials, &spawn_gate, false)
+    initialize_antigravity_runtime_inner(run, credentials, spawn_gate, false)
 }
 
 fn initialize_antigravity_runtime_inner(
@@ -125,6 +125,7 @@ fn initialize_antigravity_runtime_inner(
         args,
         env,
         provider_credential_env: credentials.clone(),
+        spawn_gate: spawn_gate.clone(),
         env_remove,
         working_directory,
         child,
@@ -1200,19 +1201,22 @@ fn restart_antigravity_child(
     release_antigravity_resources_for_restart(run, state);
     let previous_domain_run = state.domain_run.take();
     stop_child(&mut state.child, previous_domain_run.as_ref(), false);
-    let (child, stdin, receiver, domain_run, resources) = spawn_antigravity_child(
-        run.id(),
-        &state.resource_unit,
-        state.bind_resource_key,
-        &state.program,
-        &state.args,
-        &state.env,
-        &state.provider_credential_env,
-        &state.env_remove,
-        state.working_directory.as_ref(),
-        &state.output_notifier,
-        "restart_antigravity_child",
-    )?;
+    let spawn_gate = state.spawn_gate.clone();
+    let (child, stdin, receiver, domain_run, resources) = spawn_gate.start(|| {
+        spawn_antigravity_child(
+            run.id(),
+            &state.resource_unit,
+            state.bind_resource_key,
+            &state.program,
+            &state.args,
+            &state.env,
+            &state.provider_credential_env,
+            &state.env_remove,
+            state.working_directory.as_ref(),
+            &state.output_notifier,
+            "restart_antigravity_child",
+        )
+    })?;
     state.child = child;
     state.domain_run = Some(domain_run);
     state.resources = Some(resources);
