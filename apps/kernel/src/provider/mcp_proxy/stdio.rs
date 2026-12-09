@@ -317,6 +317,16 @@ impl StdioMcpProcess {
             }
         }
 
+        if method == Some("server/discover") && self.initialize_response.is_none() {
+            return Ok(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": payload.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "error": {
+                    "code": -32601,
+                    "message": "Method not found"
+                }
+            }));
+        }
         if method == Some("initialize") {
             if let Some(response) = &self.initialize_response {
                 let mut response = response.clone();
