@@ -317,7 +317,11 @@ fn controls_in(snapshot: &Value, layout: &Layout<'_>, group: &str) -> Vec<Value>
     controls
 }
 
-pub(super) fn project(payload: Value, find: Value) -> Result<Value, DaemonError> {
+pub(super) fn project(
+    payload: Value,
+    find: Value,
+    acting_tab: Option<&str>,
+) -> Result<Value, DaemonError> {
     let snapshot = &payload["snapshot"];
     let document = snapshot["document_id"].as_str().ok_or_else(|| {
         host_error("find received no browser document; observe the tab again".into())
@@ -404,8 +408,13 @@ pub(super) fn project(payload: Value, find: Value) -> Result<Value, DaemonError>
     let total = nodes.len();
     let matches: Vec<_> = nodes.into_values().skip(offset).take(PAGE_SIZE).collect();
     let next = (offset + matches.len() < total).then_some(offset + matches.len());
+    let tab_id = payload["tab_id"]
+        .as_str()
+        .or(acting_tab)
+        .map(Value::from)
+        .unwrap_or(Value::Null);
     Ok(
-        json!({"tab_id":payload["tab_id"],"generation":payload["generation"],"document_id":document,
+        json!({"tab_id":tab_id,"generation":payload["generation"],"document_id":document,
         "query":find["query"],"kind":requested,"matches":matches,"total_matches":total,"next_offset":next,
         "snapshot_truncated":snapshot["accessibility_truncated"] == true || snapshot["dom_truncated"] == true,"guidance":"Use node_ref for Vault fill, wait or scroll. Click uses CSS x,y, not target: a match's click is its centre in viewport pixels (kind container finds a box and the Copy/Reveal buttons inside it, each with node_ref and bounds). To continue, repeat find with next_offset as offset and this document_id beside command; a changed page requires a fresh find."}),
     )
@@ -425,6 +434,7 @@ mod tests {
             let page = project(
                 snapshot.clone(),
                 json!({"query":"CARD","kind":"field","offset":offset,"document_id":"document"}),
+                Some("tab"),
             )
             .unwrap();
             assert!(page.to_string().len() < 16 * 1024);
@@ -440,7 +450,8 @@ mod tests {
         assert_eq!(references.len(), 21);
         assert!(project(
             snapshot,
-            json!({"query":"","kind":"any","offset":8,"document_id":"old-document"})
+            json!({"query":"","kind":"any","offset":8,"document_id":"old-document"}),
+            Some("tab"),
         )
         .is_err());
     }
@@ -500,6 +511,7 @@ mod tests {
         let page = project(
             token_page(),
             json!({"query":"token","kind":"container","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         let boxes = page["matches"].as_array().unwrap();
@@ -532,6 +544,7 @@ mod tests {
         let page = project(
             token_page(),
             json!({"query":"copy","kind":"button","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         let copy = &page["matches"][0];
@@ -544,6 +557,7 @@ mod tests {
         let page = project(
             token_page(),
             json!({"query":"copy","kind":"button","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         // Page y 806 + 16, scrolled 500 down: viewport y 322; x 620 + 20.
@@ -552,6 +566,7 @@ mod tests {
         let link = project(
             token_page(),
             json!({"query":"back","kind":"link","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         // Page y 10..30 is above a viewport scrolled 500 down: not clickable until scrolled to.
@@ -566,6 +581,7 @@ mod tests {
         let found = project(
             page,
             json!({"query":"token","kind":"container","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         // A box's text is its whole subtree: too big for a find page, and the agent reads the page
@@ -587,6 +603,7 @@ mod tests {
             project(
                 page.clone(),
                 json!({"query":query,"kind":"button","offset":0,"document_id":"document"}),
+                Some("tab"),
             )
             .unwrap()["matches"][0]
                 .clone()
@@ -620,6 +637,7 @@ mod tests {
         let found = project(
             page,
             json!({"query":"token-box","kind":"container","offset":0,"document_id":"document"}),
+            Some("tab"),
         )
         .unwrap();
         let token_box = &found["matches"][0];
@@ -634,5 +652,26 @@ mod tests {
         assert_eq!(controls[0]["node_ref"], "backend:21");
         assert_eq!(controls[0]["action"], "reveal");
         assert_eq!(controls[0]["click"], json!({"x":370,"y":125}));
+    }
+
+    #[test]
+    fn row_552_find_reports_acted_tab_id_even_when_snapshot_omits_it() {
+        let snapshot_without_tab_id = json!({
+            "generation": 2,
+            "snapshot": {
+                "document_id": "doc-1",
+                "accessibility_nodes": [{"node_ref": "backend:5", "role": "button", "name": "Submit"}]
+            }
+        });
+        let found = project(
+            snapshot_without_tab_id,
+            json!({"query": "submit", "kind": "button", "offset": 0, "document_id": null}),
+            Some("host-tab-acted"),
+        )
+        .unwrap();
+        assert_eq!(found["tab_id"], "host-tab-acted");
+        assert_eq!(found["generation"], 2);
+        assert_eq!(found["document_id"], "doc-1");
+        assert_eq!(found["matches"][0]["node_ref"], "backend:5");
     }
 }

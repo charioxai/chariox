@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { LocalIpcError } from "./ipc.js"
 import type { PromptAttachmentPart, RuntimeAttachment, RuntimeSession } from "./cli-types.js"
 import { createPromptSubmitCoordinator } from "./prompt-submit-coordinator.js"
 import { NO_FOCUS_AGENT_MESSAGE } from "./cli-runtime-tuning.js"
@@ -411,6 +412,8 @@ function createHarness(options: {
   session?: RuntimeSession
   hasAgent?: (agentId: string) => boolean
   submitPrompt?: NormalPromptSubmitControllerDeps["submitPrompt"]
+  formatError?: NormalPromptSubmitControllerDeps["formatError"]
+  useDefaultFormatError?: boolean
 } = {}) {
   const preparedAttachments: Array<{ attachments: PromptAttachmentPart[]; inlineLocalFiles: boolean }> = []
   const submissions: Array<{
@@ -524,7 +527,7 @@ function createHarness(options: {
     logInfo: (message, fields) => {
       logInfos.push({ message, fields })
     },
-    formatError: (error) => error instanceof Error ? error.message : String(error),
+    ...(options.useDefaultFormatError ? {} : { formatError: options.formatError ?? ((error) => error instanceof Error ? error.message : String(error)) }),
   })
 
   return {
@@ -695,6 +698,29 @@ test("MP-08/MP-10/MP-11 kernel auth rejection retains the addressed alias instea
   assert.deepEqual(targets, [{sessionId: "session-1", agentId: "agent-b"}])
   assert.equal(h.restoredSnapshots()[0]?.rawPrompt, "@agent-b read README")
   assert.equal(h.footerMessages().at(-1)?.message, "selected codex account b is not authenticated")
+})
+
+test("unauthenticated LocalIpcError refusal shows one plain state + Sign in action and logs raw transport detail", async () => {
+  const h = createHarness({
+    useDefaultFormatError: true,
+    submitPrompt: async () => {
+      throw new LocalIpcError(
+        "handle kernel response",
+        "claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+        "provider_profile_unauthenticated",
+        false,
+      )
+    },
+  })
+  await h.controller.submit("check status")
+  const shown = h.footerMessages().at(-1)?.message ?? ""
+  assert.equal(shown, "Claude is signed out. Choose Sign in in Provider Accounts, then try again.")
+  assert.equal(h.fatalErrors().at(-1), shown)
+  assert.doesNotMatch(shown, /kernel transport|handle kernel response|local transport|account `/i)
+  assert.match(
+    String(h.logErrors().at(-1)?.fields.error ?? ""),
+    /kernel transport `handle kernel response` failed: claude account `x`: not authenticated/,
+  )
 })
 
 // MP-08 / MP-09 / MP-10 / MP-11 EA2-80: Continue uses ordinary submission once.

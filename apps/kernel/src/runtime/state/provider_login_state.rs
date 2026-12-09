@@ -229,6 +229,8 @@ fn setup_token_retry_prompt(text: &str) -> bool {
     text.contains("OAutherror:Requestfailedwithstatuscode400") && text.contains("PressEntertoretry")
 }
 
+pub(crate) type OpenCodeConsoleKeyFingerprints = (Option<[u8; 32]>, Option<[u8; 32]>);
+
 #[derive(Clone)]
 pub(in crate::runtime) struct ProviderLoginProcessRecord {
     pub owner_user_id: String,
@@ -241,6 +243,9 @@ pub(in crate::runtime) struct ProviderLoginProcessRecord {
     pub state: ProviderLoginProcessState,
     pub backend: ProviderLoginProcessBackend,
     pub operation: ProviderAuthProcessOperation,
+    pub login_method: Option<String>,
+    pub opencode_console_before: Option<OpenCodeConsoleKeyFingerprints>,
+    pub opencode_companion_synced: bool,
     pub setup_token: Option<ClaudeSetupTokenLogin>,
     /// The origin a Vault entry must be bound to for this login to take its
     /// value; `None` when the login takes no API key.
@@ -391,6 +396,8 @@ impl ProviderLoginProcessRecord {
             "Open the Claude authorization link to sign in. If Claude gives you a code, paste it below."
         } else if self.provider == "claude" {
             "Open the sign-in link, then paste the whole code here."
+        } else if self.provider == "antigravity" {
+            "Open the sign-in link, then paste the authorization code or callback URL here."
         } else if self.backend == ProviderLoginProcessBackend::Terminal {
             "Choose the sign-in option shown by the provider."
         } else {
@@ -415,16 +422,16 @@ impl ProviderLoginProcessRecord {
             (self.backend == ProviderLoginProcessBackend::Terminal).then(|| {
                 crate::session::RuntimeInteractionCustomChoice::secret(
                     "provider-response",
-                    if self.provider == "claude" {
+                    if matches!(self.provider.as_str(), "claude" | "antigravity") {
                         "Sign-in code"
                     } else {
                         "Send response"
                     },
                     Some(
-                        if self.provider == "claude" {
-                            "Paste the whole code"
-                        } else {
-                            "Enter your response"
+                        match self.provider.as_str() {
+                            "claude" => "Paste the whole code",
+                            "antigravity" => "Paste the code or callback URL",
+                            _ => "Enter your response",
                         }
                         .to_string(),
                     ),
@@ -659,6 +666,21 @@ impl ProviderLoginProcessStore {
             .filter(|record| record.owner_user_id == owner_user_id)
             .cloned()
             .ok_or_else(|| login_error("provider login was not found"))
+    }
+
+    pub fn claim_opencode_companion_sync(&self, owner_user_id: &str, login_id: &str) -> bool {
+        let mut records = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(record) = records
+            .get_mut(login_id)
+            .filter(|record| record.owner_user_id == owner_user_id)
+        else {
+            return false;
+        };
+        if record.opencode_companion_synced {
+            return false;
+        }
+        record.opencode_companion_synced = true;
+        true
     }
 
     pub fn has_running_for_profile(
@@ -932,6 +954,9 @@ mod tests {
             state: ProviderLoginProcessState::Running,
             backend: ProviderLoginProcessBackend::Terminal,
             operation: ProviderAuthProcessOperation::Login,
+            login_method: None,
+            opencode_console_before: None,
+            opencode_companion_synced: false,
             setup_token: None,
             vault_origin: None,
             typed_secret: None,

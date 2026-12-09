@@ -206,6 +206,7 @@ impl Directory {
     fn merge(&self) {
         let now = crate::session::unix_epoch_ms();
         let live = self.source.kernels();
+        let linked = self.source.linked_kernels();
         let mut seen = self.seen.lock().expect("directory poisoned");
         for seen in seen.values_mut() {
             seen.online = false;
@@ -220,14 +221,24 @@ impl Directory {
                 },
             );
         }
+        if let Some(linked) = linked.as_ref() {
+            seen.retain(|id, entry| entry.online || linked.contains(id));
+        }
         let mut refused = self.refused.lock().expect("directory poisoned");
         // A kernel that updated and registered is live, not refused.
         refused.retain(|id, refused| {
             !seen.get(id).is_some_and(|seen| seen.online)
+                && linked.as_ref().is_none_or(|linked| linked.contains(id))
                 && crate::runtime::machine_presence::still_reconnecting(refused.last_seen_ms, now)
         });
         for kernel in self.source.update_needed_kernels() {
             if seen.get(&kernel.kernel_id).is_some_and(|seen| seen.online) {
+                continue;
+            }
+            if linked
+                .as_ref()
+                .is_some_and(|linked| !linked.contains(&kernel.kernel_id))
+            {
                 continue;
             }
             // One entry per kernel: the refusal is the newer word than an earlier live sighting.
@@ -1121,5 +1132,201 @@ mod tests {
         let listed = directory.kernels().await.unwrap();
         assert!(listed.iter().all(|m| m.name != "b3"), "{listed:?}");
         assert!(listed.iter().any(|m| m.name == "shared-host"));
+    }
+
+    struct LinkedDirectorySource {
+        live: Mutex<Vec<RelayKernelPresence>>,
+        refused: Mutex<Vec<UpdateNeededKernel>>,
+        linked: Mutex<Option<std::collections::BTreeSet<String>>>,
+    }
+
+    impl InventorySource for LinkedDirectorySource {
+        fn via(&self) -> GatewayKernelVia {
+            GatewayKernelVia::Hosted
+        }
+        fn kernels(&self) -> Vec<RelayKernelPresence> {
+            self.live.lock().unwrap().clone()
+        }
+        fn update_needed_kernels(&self) -> Vec<UpdateNeededKernel> {
+            self.refused.lock().unwrap().clone()
+        }
+        fn linked_kernels(&self) -> Option<std::collections::BTreeSet<String>> {
+            self.linked.lock().unwrap().clone()
+        }
+        fn is_fresh(&self) -> bool {
+            true
+        }
+        fn refreshed_within(&self, _max_age_ms: u64) -> bool {
+            true
+        }
+        fn refresh(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), crate::error::DaemonError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn id_set(ids: &[&str]) -> std::collections::BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    // Row 436: a kernel removed/unlinked in Cloud disappears on the next fresh directory refresh
+    // instead of lingering "offline" for the 10-minute reconnecting window, while a transiently
+    // offline kernel that Cloud still links remains listed offline.
+    #[tokio::test]
+    async fn an_unlinked_kernel_is_pruned_immediately_on_a_fresh_directory_read() {
+        let source = Arc::new(LinkedDirectorySource {
+            live: Mutex::new(vec![
+                kernel("k-kept", Some("kept"), "m-kept", true),
+                kernel("k-reboot", Some("reboot"), "m-reboot", true),
+                kernel("k-removed", Some("removed"), "m-removed", true),
+            ]),
+            refused: Mutex::new(vec![
+                UpdateNeededKernel {
+                    kernel_id: "k-refused-kept".into(),
+                    machine_id: "m-refused-kept".into(),
+                    machine_alias: Some("refused-kept".into()),
+                    protocol: Some(1011),
+                },
+                UpdateNeededKernel {
+                    kernel_id: "k-refused-removed".into(),
+                    machine_id: "m-refused-removed".into(),
+                    machine_alias: Some("refused-removed".into()),
+                    protocol: Some(1011),
+                },
+            ]),
+            linked: Mutex::new(Some(id_set(&[
+                "k-kept",
+                "k-reboot",
+                "k-removed",
+                "k-refused-kept",
+                "k-refused-removed",
+            ]))),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.kernels().await.unwrap().len(), 5);
+
+        // Fresh Cloud read: k-removed and k-refused-removed are unlinked; k-reboot and
+        // k-refused-kept are offline but still linked.
+        *source.live.lock().unwrap() = vec![kernel("k-kept", Some("kept"), "m-kept", true)];
+        source.refused.lock().unwrap().clear();
+        *source.linked.lock().unwrap() = Some(id_set(&["k-kept", "k-reboot", "k-refused-kept"]));
+
+        let listed = directory.kernels().await.unwrap();
+        assert!(
+            listed.iter().all(|k| k.kernel_id != "k-removed"),
+            "removed kernel must be pruned immediately: {listed:?}"
+        );
+        assert!(
+            listed.iter().all(|k| k.kernel_id != "k-refused-removed"),
+            "removed refused kernel must be pruned immediately: {listed:?}"
+        );
+        let kept = listed.iter().find(|k| k.kernel_id == "k-kept").unwrap();
+        assert_eq!(kept.status, GatewayKernelStatus::Online);
+        let reboot = listed.iter().find(|k| k.kernel_id == "k-reboot").unwrap();
+        assert_eq!(reboot.status, GatewayKernelStatus::Offline);
+        let refused_kept = listed
+            .iter()
+            .find(|k| k.kernel_id == "k-refused-kept")
+            .unwrap();
+        assert_eq!(refused_kept.status, GatewayKernelStatus::Offline);
+        assert_eq!(
+            directory.resolve("removed").await.unwrap_err().code(),
+            "kernel_unknown"
+        );
+        assert_eq!(
+            directory
+                .resolve("refused-removed")
+                .await
+                .unwrap_err()
+                .code(),
+            "kernel_unknown"
+        );
+    }
+
+    // Row 436: when Cloud did not answer freshly (cached fallback or self-hosted relay),
+    // `linked_kernels()` is None and previously seen kernels keep the 10-minute grace window.
+    #[tokio::test]
+    async fn an_unreachable_cloud_directory_keeps_previously_seen_kernels_for_reconnecting_window()
+    {
+        let source = Arc::new(LinkedDirectorySource {
+            live: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refused: Mutex::new(vec![UpdateNeededKernel {
+                kernel_id: "k-ancient".into(),
+                machine_id: "machine-pc".into(),
+                machine_alias: Some("pc".into()),
+                protocol: Some(1011),
+            }]),
+            linked: Mutex::new(Some(id_set(&["k-b3", "k-ancient"]))),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.kernels().await.unwrap().len(), 2);
+
+        source.live.lock().unwrap().clear();
+        source.refused.lock().unwrap().clear();
+        *source.linked.lock().unwrap() = None;
+
+        let listed = directory.kernels().await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(
+            listed
+                .iter()
+                .find(|k| k.kernel_id == "k-b3")
+                .unwrap()
+                .status,
+            GatewayKernelStatus::Offline
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .find(|k| k.kernel_id == "k-ancient")
+                .unwrap()
+                .status,
+            GatewayKernelStatus::Offline
+        );
+    }
+
+    // Row 437: Cloud's canonical display name carried in relay_alias is shown by kernels(),
+    // matched by resolve(), and retained while an offline kernel is still reconnecting.
+    #[tokio::test]
+    async fn directory_keeps_canonical_cloud_name_for_listing_resolution_and_offline_reconnecting_entries(
+    ) {
+        let aee8 = kernel("k-aee8", Some("ns3042610-7 (AEE8)"), "ns3042610", true);
+        let beef = kernel("k-beef", Some("ns3042610-8 (BEEF)"), "ns3042610", true);
+        let (directory, source) = directory(vec![aee8, beef.clone()]);
+
+        let listed = directory.kernels().await.unwrap();
+        let entry = listed.iter().find(|k| k.kernel_id == "k-aee8").unwrap();
+        assert_eq!(entry.name, "ns3042610-7 (AEE8)");
+        assert_eq!(entry.label, "ns3042610-7 (AEE8)");
+        assert_eq!(entry.status, GatewayKernelStatus::Online);
+        assert_eq!(
+            directory
+                .resolve("ns3042610-7 (AEE8)")
+                .await
+                .unwrap()
+                .kernel_id,
+            "k-aee8"
+        );
+
+        // k-aee8 disconnects while k-beef stays online with its stable canonical name.
+        *source.0.lock().unwrap() = vec![beef];
+        let listed = directory.kernels().await.unwrap();
+        let offline = listed.iter().find(|k| k.kernel_id == "k-aee8").unwrap();
+        assert_eq!(offline.name, "ns3042610-7 (AEE8)");
+        assert_eq!(offline.label, "ns3042610-7 (AEE8)");
+        assert_eq!(offline.status, GatewayKernelStatus::Offline);
+        let online = listed.iter().find(|k| k.kernel_id == "k-beef").unwrap();
+        assert_eq!(online.name, "ns3042610-8 (BEEF)");
+        assert_eq!(online.status, GatewayKernelStatus::Online);
+        assert_eq!(
+            directory
+                .resolve("ns3042610-8 (BEEF)")
+                .await
+                .unwrap()
+                .kernel_id,
+            "k-beef"
+        );
     }
 }

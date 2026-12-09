@@ -91,7 +91,7 @@ test('MP-08/MP-10/MP-11 navigation and detached CDP failures preserve safe cause
 });
 
 test('MP-08/MP-10/MP-11 normalized controller failures retain declared public codes',()=>{
- for(const code of ['browser_document_identity_missing','snapshot_frame_limit','browser_history_unavailable','browser_permission_origin_denied']){
+ for(const code of ['browser_document_identity_missing','snapshot_frame_limit','browser_history_unavailable','browser_permission_origin_denied','browser_capture_empty','browser_capture_failed','browser_capture_too_long']){
   const reply=hostFailureMessage({code,message:'private-canary',stack:'Error: private-canary\n at normalize (/private/browser-controller-cdp.mjs:72:22)'});
   assert(reply.includes(code));assert(!reply.includes('private-canary'));assert(!reply.includes('/private/'));
  }
@@ -214,4 +214,13 @@ test('Row 954: runtime Chrome exit classifier decodes signals, 128+sig superviso
  assert.equal(isCrashExit(classifyBrowserExit({code:0})),false);
  assert.equal(isCrashExit(classifyBrowserExit({signal:'SIGTERM'})),false);
  assert.equal(isCrashExit(null),false);
+});
+
+test('row 634: ResizeRefusal diagnostics preserve retired inventory reason without leaking arbitrary text',async()=>{
+ const {ResizeRefusal}=await import('./kernel-browser-refusal.mjs');
+ const error=new ResizeRefusal('window_lease_retired',Error('private-canary'));
+ assert.match(hostErrorLabel(error),/native_window_inventory_retired/);
+ assert.match(hostFailureMessage(error),/native_window_inventory_retired/);
+ assert(!hostErrorLabel(error).includes('private-canary'));
+ assert(!hostFailureMessage(error).includes('private-canary'));
 });

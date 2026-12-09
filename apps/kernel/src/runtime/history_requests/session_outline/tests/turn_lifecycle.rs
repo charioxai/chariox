@@ -77,7 +77,7 @@ async fn a_folded_receipt_replaces_its_initial_history_outcome_after_reopen() {
                 crate::provider::TurnOutcome::answered_in_turn(receipt.clone()),
             ))
             .unwrap();
-        let LocalDaemonResponse::SessionHistoryOutline { agents } =
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
             execute_session_history_outline_request(store, request())
                 .await
                 .unwrap()
@@ -97,7 +97,7 @@ async fn a_folded_receipt_replaces_its_initial_history_outcome_after_reopen() {
         );
     }
     let store = OperationalHistoryStore::open(path).unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } =
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
         execute_session_history_outline_request(store, request())
             .await
             .unwrap()
@@ -193,7 +193,7 @@ async fn settled_turn_after_store_reopen(
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
         panic!("expected history outline");
     };
     assert_eq!(agents.len(), 1);
@@ -2700,7 +2700,7 @@ async fn outline_hides_goal_completion_check_turn() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
         panic!("expected history outline");
     };
     let rendered = serde_json::to_string(&agents).expect("serialize outline");
@@ -2783,7 +2783,7 @@ async fn completion_check_turn_is_not_projected_into_the_outline() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
         panic!("expected history outline");
     };
     let text = serde_json::to_string(&agents[0].turns).expect("serialize turns");
@@ -2872,7 +2872,7 @@ async fn correction_prompt_is_not_projected_into_the_outline() {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
-        let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
             panic!("expected history outline");
         };
         let text = serde_json::to_string(&agents[0].turns).expect("serialize turns");
@@ -2941,7 +2941,7 @@ async fn r16_inbox_only_agent_shows_its_wake_prompt_as_a_system_prompt() {
             ),
         ])
         .unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } =
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
         execute_session_history_outline_request(
             store,
             GetSessionHistoryOutlineRequest {
@@ -3008,7 +3008,7 @@ async fn a_fired_trigger_is_a_system_prompt_and_a_typed_prompt_is_not() {
             HistoryEvent::transcript(2, &typed, context("typed-1")),
         ])
         .unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } =
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
         execute_session_history_outline_request(
             store,
             GetSessionHistoryOutlineRequest {
@@ -3137,7 +3137,7 @@ async fn r16_spanning_tool_blob_never_restores_internal_turn_text() {
     ));
     let store = OperationalHistoryStore::open(path.clone()).unwrap();
     store.append_many(&events).unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } =
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
         execute_session_history_outline_request(
             store.clone(),
             GetSessionHistoryOutlineRequest {
@@ -3259,7 +3259,7 @@ async fn internal_turn_outline_rehydrates_replies_without_instruction_text() {
         )
         .await
         .unwrap();
-        let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
             panic!("expected outline")
         };
         assert_eq!(agents[0].turns.len(), 1);

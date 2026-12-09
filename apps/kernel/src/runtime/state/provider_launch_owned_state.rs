@@ -527,6 +527,7 @@ impl KernelRuntimeOwnedState {
         let config = self.config_projection.snapshot();
         if config.user_config.credential_vault.backend
             != crate::config::CredentialVaultBackend::CharioxEncrypted
+            || crate::provider::canonical_provider_family(&request.provider) != Some("claude")
         {
             return Ok(false);
         }
@@ -2814,5 +2815,90 @@ mod tests {
                 .active_provider_run_id(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn dev_stub_workflow_launch_prepares_on_cloud_enrolled_kernel_with_encrypted_vault() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("dev-stub-cloud-workflow-launch");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "http://127.0.0.1:18786".into(),
+            relay_url: "ws://127.0.0.1:18787".into(),
+            user_id: "cloud-owner".into(),
+            ..Default::default()
+        });
+        let mut app = crate::app::DaemonApp::bootstrap(config).expect("daemon bootstrap");
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                crate::session::CreateSessionRequest::new(
+                    workspace.to_string_lossy(),
+                    workspace.to_string_lossy(),
+                )
+                .with_owner_user_id("cloud-owner"),
+            )
+            .expect("session");
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_owner_user_id("cloud-owner")
+                    .with_model("workflow-single-turn-node"),
+            )
+            .expect("dev-stub agent");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let launch_request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "dev-stub",
+            "default",
+            "workflow-single-turn-node",
+        )
+        .with_agent_id(agent.id().to_string())
+        .with_owner_user_id("cloud-owner");
+
+        let resolved = runtime
+            .resolve_provider_launch_account_authority(launch_request.clone())
+            .await
+            .expect("direct dev-stub launch authority should resolve on Cloud-enrolled kernel");
+        assert_eq!(
+            resolved.provider_account_owner_user_id.as_deref(),
+            Some("local")
+        );
+
+        let prepared = runtime
+            .owned
+            .prepare_workflow_provider_launch_request(
+                launch_request,
+                runtime.owned.config_projection.snapshot().runtime_mcp_url(),
+            )
+            .expect("workflow dev-stub launch should prepare on Cloud-enrolled kernel");
+        assert_eq!(prepared.provider, "dev-stub");
+        assert_eq!(prepared.owner_user_id, "cloud-owner");
+    }
+
+    #[test]
+    fn provider_dev_stub_disabled_refusal_names_supported_providers() {
+        let error_message = DaemonError::ProviderDevStubDisabled.to_string();
+        let boundary_message =
+            crate::error::actionable_refusal_message(crate::error::PROVIDER_DEV_STUB_DISABLED_CODE)
+                .expect("boundary refusal message");
+        assert_eq!(error_message, boundary_message);
+        for expected in [
+            "codex",
+            "claude",
+            "opencode",
+            "antigravity",
+            "CHARIOX_PROVIDER_DEV_STUB=1",
+        ] {
+            assert!(
+                error_message.contains(expected),
+                "expected `{expected}` in refusal: {error_message}"
+            );
+        }
     }
 }

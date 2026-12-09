@@ -151,6 +151,17 @@ impl KernelRuntimeOwnedState {
         if session.status() == crate::session::SessionStatus::Ended {
             return false;
         }
+        if self
+            .durable_state_store
+            .agent_deletion_recorded(&lifetime.agent_id)
+            .unwrap_or(false)
+            || self
+                .agent_store
+                .get_agent(&lifetime.agent_id)
+                .is_ok_and(|agent| agent.archived())
+        {
+            return false;
+        }
         if let Some(task_id) = &pending.async_task_id {
             return self.durable_state_store.agent_tasks(Some(session.id()), Some(&lifetime.agent_id))
                 .is_ok_and(|tasks| tasks.iter().any(|task| task.task_id == *task_id
@@ -542,12 +553,14 @@ impl KernelRuntimeOwnedState {
                     status: super::RESTART_INTERRUPTED_STATUS,
                     choice_id: None,
                     reply: Some(super::RESTART_INTERRUPTED_MESSAGE.into()),
+                    withdrawn: false,
                 }
             } else {
                 super::super::PendingInteractionResolution {
                     status: "timed_out",
                     choice_id: None,
                     reply: None,
+                    withdrawn: true,
                 }
             };
             let _ = sender.send(resolution);
@@ -572,6 +585,9 @@ impl KernelRuntimeOwnedState {
 
 impl KernelRuntimeState {
     pub(crate) fn close_provider_decisions_for_shutdown(&self) -> Result<(), DaemonError> {
+        // Mark shutdown before withdrawing decisions so unwinding waiters/dispatches do not
+        // misclassify shutdown teardown as a normal refusal or write stale receipts.
+        self.mark_shutting_down();
         let _mutation = self
             .owned
             .pending_interactions

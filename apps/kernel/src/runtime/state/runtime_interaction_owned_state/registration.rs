@@ -553,6 +553,7 @@ impl KernelRuntimeOwnedState {
                     status: "timed_out",
                     choice_id: None,
                     reply: None,
+                    withdrawn: false,
                 });
             }
             return Ok(());

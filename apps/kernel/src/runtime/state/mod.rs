@@ -746,9 +746,9 @@ mod claude_setup_token_vault;
 pub(in crate::runtime) use claude_setup_token_vault::ClaudeSetupTokenStoreOutcome;
 mod provider_login_state;
 pub(in crate::runtime) use provider_login_state::{
-    ClaudeSetupTokenLogin, ClaudeSetupTokenVaultPrompt, ProviderAuthProcessOperation,
-    ProviderLoginProcessBackend, ProviderLoginProcessRecord, ProviderLoginProcessStore,
-    PROVIDER_LOGIN_TIMEOUT_MS,
+    ClaudeSetupTokenLogin, ClaudeSetupTokenVaultPrompt, OpenCodeConsoleKeyFingerprints,
+    ProviderAuthProcessOperation, ProviderLoginProcessBackend, ProviderLoginProcessRecord,
+    ProviderLoginProcessStore, PROVIDER_LOGIN_TIMEOUT_MS,
 };
 mod provider_history_runtime;
 mod provider_mcp_continuation_runtime;

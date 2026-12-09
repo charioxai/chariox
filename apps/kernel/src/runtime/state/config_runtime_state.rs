@@ -223,8 +223,7 @@ impl KernelRuntimeState {
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
         let projection = self.owned.config_projection.clone();
         self.with_authorized_app_side_effect(move |app| {
-            app.configure_relay(relay_url, relay_token)?;
-            app.persist_cloud_relay_profile(profile)?;
+            app.configure_relay_with_cloud_profile(relay_url, relay_token, profile)?;
             if invalidate_provider_catalog {
                 app.invalidate_provider_catalog_cache();
             }

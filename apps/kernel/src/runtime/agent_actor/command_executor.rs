@@ -418,6 +418,17 @@ impl AgentRuntimeCommandExecutor {
             });
         }
 
+        crate::logging::warn_with_fields(
+            "daemon.prompt_steer",
+            "steer_active_prompt fell back to queued PromptSubmitted",
+            serde_json::json!({
+                "session_id": request.session_id,
+                "agent_id": request.target_agent_id,
+                "expected_active_prompt_id": request.expected_active_prompt_id,
+                "trace_id": trace_id,
+            }),
+        );
+
         let prompt = PromptQueueItem::new(
             format!("pending-draft:{trace_id}"),
             &request.attachment_id,

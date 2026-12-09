@@ -25,10 +25,18 @@ pub(crate) struct PendingAccess {
     deadline_ms: u64,
     description: Option<String>,
     agent_id: Option<String>,
+    asker_name: Option<String>,
     extend_notice_minutes: u32,
 }
 
 mod holder_exit;
+
+#[derive(Default)]
+struct AccessDecisionContext<'a> {
+    description: Option<String>,
+    agent_id: Option<&'a str>,
+    asker_name: Option<&'a str>,
+}
 
 impl KernelRuntimeState {
     fn access_owned_by(&self, owner: &str, recorded_owner: &str) -> bool {
@@ -764,15 +772,18 @@ impl KernelRuntimeState {
                 "Use a single line of up to 240 characters for the access reason.",
             ));
         }
-        let description = if let Some(agent) = &agent {
+        let (description, asker_name) = if let Some(agent) = &agent {
             let room = self.owned.session_store.get_session(agent.session_id())?;
             let lane = room.alias().unwrap_or_else(|| room.id());
             let name = agent.alias().unwrap_or_else(|| agent.agent_ref());
             let purpose = purpose.unwrap_or("Run commands on another of your kernels");
             let purpose = crate::secret_redaction::redact_secrets(purpose);
-            Some(format!("{name} in {lane} asks for access to this kernel and your other kernels. Their reason is “{purpose}”."))
+            (
+                Some(format!("{name} in {lane} asks for access to this kernel and your other kernels. Their reason is “{purpose}”.")),
+                Some(name.to_owned()),
+            )
         } else {
-            None
+            (None, None)
         };
         let daemon_config = self.owned.config_projection.snapshot();
         let config = daemon_config.user_config.kernel_access.clone();
@@ -849,6 +860,7 @@ impl KernelRuntimeState {
             deadline_ms,
             description,
             agent_id: agent.map(|agent| agent.id().to_owned()),
+            asker_name,
             extend_notice_minutes: config.grant_extend_notice_minutes,
         }))
     }
@@ -868,10 +880,21 @@ impl KernelRuntimeState {
             deadline_ms,
             description,
             agent_id,
+            asker_name,
             extend_notice_minutes,
         } = pending;
         let result = self
-            .access_decision(&summary, &holder, "grant", deadline_ms, description)
+            .access_decision(
+                &summary,
+                &holder,
+                "grant",
+                deadline_ms,
+                AccessDecisionContext {
+                    description,
+                    agent_id: agent_id.as_deref(),
+                    asker_name: asker_name.as_deref(),
+                },
+            )
             .await;
         let same_agent = agent_id.is_none_or(|id| {
             self.access_requester(&holder, Some(holder.pid))
@@ -1071,8 +1094,13 @@ impl KernelRuntimeState {
         holder: &ProcessIdentity,
         action: &str,
         deadline_ms: u64,
-        description: Option<String>,
+        context: AccessDecisionContext<'_>,
     ) -> Result<KernelAccessTerm, DaemonError> {
+        let AccessDecisionContext {
+            description,
+            agent_id,
+            asker_name,
+        } = context;
         self.audit_access(grant, "requested", Some(action))?;
         let timeout_ms = deadline_ms.saturating_sub(crate::session::unix_epoch_ms());
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
@@ -1091,7 +1119,7 @@ impl KernelRuntimeState {
         let (title, message) = description.map_or((title, message), |description| {
             ("Agent kernel access", description)
         });
-        let interaction = RuntimeInteraction::for_kernel_operation(
+        let mut interaction = RuntimeInteraction::for_kernel_operation(
             format!("{}-{action}", grant.grant_id),
             format!("access-{action}:{}", grant.grant_id),
             title,
@@ -1103,12 +1131,23 @@ impl KernelRuntimeState {
                     "refuse",
                     None,
                 ),
-                RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
-                    .requiring_passkey(),
+                RuntimeInteractionChoice::new(
+                    "approve",
+                    "Approve",
+                    "approve",
+                    Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
+                )
+                .requiring_passkey(),
             ],
         )
         .with_timeout_sec(timeout_ms.div_ceil(1000).max(1))
         .with_requester(requester);
+        if let Some(agent_id) = agent_id {
+            interaction = interaction.with_related_agent_id(agent_id.to_owned());
+        }
+        if let Some(asker_name) = asker_name {
+            interaction.set_asker_name(Some(asker_name.to_owned()));
+        }
         let rx = self
             .create_kernel_operation_interaction(
                 crate::runtime::state::InteractionSurface::named("kernel_access_grant"),
@@ -1198,7 +1237,13 @@ impl KernelRuntimeState {
                 let deadline_ms =
                     crate::session::unix_epoch_ms().saturating_add(left.as_millis() as u64);
                 let Ok(KernelAccessTerm::Minutes(minutes)) = runtime
-                    .access_decision(&summary, &holder, "extension", deadline_ms, None)
+                    .access_decision(
+                        &summary,
+                        &holder,
+                        "extension",
+                        deadline_ms,
+                        AccessDecisionContext::default(),
+                    )
                     .await
                 else {
                     return;

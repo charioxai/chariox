@@ -305,8 +305,18 @@ impl KernelRuntimeState {
             ControlPlaneRequest::Acquire { timeout_s, .. } => *timeout_s,
             _ => None,
         };
+        if let Err(error) = self.change_machine_receipts(&room, |session| {
+            session.withdraw_expired_machine_approval(&id)
+        }) {
+            tracing::warn!(%error, "could not clear expired machine approval receipt");
+        }
+        // Each card attempt gets a fresh interaction id (while kernel_operation_id stays `id`)
+        // so retrying the same request_id after a timed-out card raises a new card rather than
+        // colliding with the closed card's id, holder occurrence, or drop-cleanup.
+        let card_id = format!("{id}-{:016x}", rand::random::<u64>());
         let super::runtime_interaction_owned_state::InteractionRequest(kind, mut interaction) =
             super::runtime_interaction_owned_state::InteractionRequest::machine_acquisition(
+                &card_id,
                 &id,
                 &title,
                 description,
@@ -327,7 +337,7 @@ impl KernelRuntimeState {
         let wait = super::owner_wait::OwnerWait {
             room: room.clone(),
             agent: agent.map(str::to_owned),
-            card_id: id.clone(),
+            card_id: card_id.clone(),
             label: "Machine acquisition".into(),
             lifetime: Duration::from_secs(ACQUISITION_DECISION_SECONDS),
             // A job's own acquisition is no provider tool call: it waits for the whole card.
@@ -336,15 +346,27 @@ impl KernelRuntimeState {
         };
         let waited = self
             .wait_for_owner(wait, receiver, {
-                let (id, owner, agent, room) = (
+                let (id, card_id, owner, agent, room) = (
                     id.clone(),
+                    card_id.clone(),
                     owner.clone(),
                     agent.map(str::to_owned),
                     room.clone(),
                 );
                 let receipt_message = receipt_message.clone();
                 move |state, answer| {
-                    settle_acquisition(state, &room, &id, &owner, agent, receipt_message, answer)
+                    settle_acquisition(
+                        state,
+                        AcquisitionCard {
+                            room: &room,
+                            approval_id: &id,
+                            card_id: &card_id,
+                            owner: &owner,
+                        },
+                        agent,
+                        receipt_message,
+                        answer,
+                    )
                 }
             })
             .await?;
@@ -693,24 +715,35 @@ impl Drop for AcquirePurpose {
     }
 }
 
+struct AcquisitionCard<'a> {
+    room: &'a str,
+    approval_id: &'a str,
+    card_id: &'a str,
+    owner: &'a str,
+}
+
 /// Only an explicit Approve allows the acquisition, only an explicit Deny denies it, and a card
 /// that closed any other way is `timed_out`: nothing was decided. The approval is recorded here,
 /// so a retry with the same request_id finds it whether the agent waited in the call or not.
 fn settle_acquisition(
     state: &KernelRuntimeState,
-    room: &str,
-    id: &str,
-    owner: &str,
+    card: AcquisitionCard<'_>,
     agent: Option<String>,
     receipt_message: String,
     answer: super::owner_wait::OwnerAnswer,
 ) -> super::owner_wait::OwnerOutcome {
+    let AcquisitionCard {
+        room,
+        approval_id,
+        card_id,
+        owner,
+    } = card;
     use super::owner_wait::{OwnerAnswer, OwnerOutcome};
     match answer {
         OwnerAnswer::Chose(choice) if choice == "approve" => {
             match state.owned.durable_state_store.append_event(
                 "compute.acquisition_approved",
-                Some(id.to_owned()),
+                Some(approval_id.to_owned()),
                 serde_json::json!({"owner":owner,"approved_at_ms":crate::session::unix_epoch_ms()}),
             ) {
                 Ok(_) => OwnerOutcome {
@@ -729,25 +762,49 @@ fn settle_acquisition(
         },
         OwnerAnswer::Interrupted => OwnerOutcome {
             status: "interrupted",
-            message: format!("The kernel restarted while the owner's card {id} was open; nothing was decided and nothing was sent to the service. Call again with the same request_id to raise the card again."),
+            message: format!("The kernel restarted while the owner's card {card_id} was open; nothing was decided and nothing was sent to the service. Call again with the same request_id to raise the card again."),
         },
         OwnerAnswer::Unanswered { why, expired } => {
-            if expired {
-                // The card is gone and the agent's try ended: the receipt says when it ran out.
-                state.save_machine_receipt(
-                    room,
-                    MachineApprovalReceipt {
-                        id: id.to_owned(),
+            let already_approved = state
+                .owned
+                .durable_state_store
+                .load_subject_events_by_kind(approval_id, "compute.acquisition_approved", 1)
+                .ok()
+                .is_some_and(|events| events.iter().any(|event| event.payload["owner"] == owner));
+            if expired
+                && !already_approved
+                && state
+                    .owned
+                    .open_kernel_operation_card_id(room, approval_id)
+                    .is_none()
+            {
+                // The card is gone and no newer retry card is open: the receipt says when it ran out.
+                if let Err(error) = state.change_machine_receipts(room, |session| {
+                    if session.machine_approval_receipts().iter().any(|receipt| {
+                        receipt.id == approval_id
+                            && matches!(
+                                receipt.state,
+                                MachineApprovalReceiptState::Approving
+                                    | MachineApprovalReceiptState::Sent
+                            )
+                    }) {
+                        return false;
+                    }
+                    session.upsert_machine_approval_receipt(MachineApprovalReceipt {
+                        id: approval_id.to_owned(),
                         shown_in_agent_id: agent,
                         message: receipt_message,
                         state: MachineApprovalReceiptState::Expired,
                         expires_at_ms: Some(crate::session::unix_epoch_ms()),
-                    },
-                );
+                    });
+                    true
+                }) {
+                    tracing::warn!(%error, "could not save the expired machine approval receipt");
+                }
             }
             OwnerOutcome {
                 status: "timed_out",
-                message: format!("The owner's card {id} for this request closed without a decision: {why}. It was not sent to the service and nothing was allocated or charged; retry with the same request_id when the owner can answer."),
+                message: format!("The owner's card {card_id} for this request closed without a decision: {why}. It was not sent to the service and nothing was allocated or charged; retry with the same request_id when the owner can answer."),
             }
         }
     }

@@ -90,13 +90,20 @@ impl KernelRuntimeOwnedState {
     ) -> Result<bool, DaemonError> {
         if task.state != ExecutionState::Blocked
             || task.goal.as_ref().is_some_and(|goal| goal.paused)
+            || !self
+                .session_store
+                .get_session(&task.room_id)
+                .is_ok_and(|session| session.status() != crate::session::SessionStatus::Ended)
             // A usage-limit stop has its own status and its own resume, whatever its state.
             || self.agent_store.get_agent(&task.agent_id).is_ok_and(|agent| {
-                agent
-                    .usage_limit_stop()
-                    .is_some_and(|stop| stop.prompt_id == task.prompt_id)
+                agent.archived()
+                    || agent
+                        .usage_limit_stop()
+                        .is_some_and(|stop| stop.prompt_id == task.prompt_id)
             })
-            || self.durable_state_store.agent_deletion_recorded(&task.agent_id)?
+            || self
+                .durable_state_store
+                .agent_deletion_recorded(&task.agent_id)?
         {
             return Ok(false);
         }

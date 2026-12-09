@@ -266,7 +266,11 @@ mod tests {
     mod m23_metaagent_runtime_tools;
     mod normal_stack;
     #[cfg(unix)]
+    mod opencode_console_login;
+    #[cfg(unix)]
     mod provider_account_links;
+    #[cfg(unix)]
+    mod provider_antigravity_login;
     #[cfg(unix)]
     mod provider_device_login;
     #[cfg(unix)]

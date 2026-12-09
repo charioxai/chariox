@@ -930,11 +930,11 @@ async fn an_unchanged_viewport_health_refresh_names_a_codec_found_missing_after_
             .count()
     };
     let before = health_requests();
-    // The kernel's codec probe, with a load that refuses as an FFmpeg ABI mismatch does.
+    // The kernel's codec probe, with a load that refuses as a broken/missing bundled FFmpeg release library does.
     let mut load = std::process::Command::new("/bin/sh");
     load.args([
         "-c",
-        "echo 'MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI' >&2; exit 1",
+        "echo 'MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/lib/chariox/display-codecs/libavutil.so.59 (cannot open shared object file); reinstall the complete Chariox release' >&2; echo 'MD-DISPLAY: native stage native_codec_incompatible' >&2; exit 1",
     ]);
     native_codec::probe_in_background(move || {
         native_codec::run_native_codec_probe(load, std::env::vars_os(), Duration::from_secs(10))

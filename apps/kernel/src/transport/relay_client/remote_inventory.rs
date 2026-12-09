@@ -178,6 +178,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
             if verdict != LivePassVerdict::Publish {
                 return verdict;
             }
+            let mut fresh_linked_kernels = None;
             // Membership is the directory's: a machine Cloud no longer links (Remove unlinks it)
             // is forgotten by every kernel that remembers it through that directory, not only
             // the one that was asked. Records of a private relay or a pairing are no directory's.
@@ -192,6 +193,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
                     &runtime_config.host_machine_id,
                 );
                 if let Some(membership) = seen.fresh_membership {
+                    fresh_linked_kernels = Some(membership.linked.clone());
                     projection.record_directory_read(membership.linked);
                     projection.record_directory_machines(directory, membership.linked_machines);
                     let unlinked = projection.gone_machines(
@@ -212,7 +214,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
                 unix_epoch_ms(),
             );
             inventory.directory = directory.clone();
-            projection.publish_live(pass, inventory, seen.remote_kernels)
+            projection.publish_live(pass, inventory, seen.remote_kernels, fresh_linked_kernels)
         })?;
         match verdict {
             // A superseded pass has nothing to add: the newer list is the one shown.
@@ -243,6 +245,7 @@ async fn live_pass(
 ) -> Result<LivePassSeen, DaemonError> {
     let mut fresh_membership = None;
     let mut linked_kernel_ids = None;
+    let mut directory_names = std::collections::BTreeMap::new();
     let visible_kernel_ids = if let Some(profile) =
         crate::runtime::cloud_relay_control::active_cloud_profile(runtime_config)
     {
@@ -251,6 +254,7 @@ async fn live_pass(
             .map(|visible| {
                 fresh_membership = visible.fresh_membership;
                 linked_kernel_ids = Some(visible.linked);
+                directory_names = visible.names;
                 visible.online
             })
     } else {
@@ -278,14 +282,17 @@ async fn live_pass(
             &machine.machine_id,
         )
         .await?;
-        let kernels = kernels
-            .into_iter()
-            .filter(|k| {
-                visible_kernel_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&k.kernel_id))
-            })
-            .collect();
+        let kernels = apply_directory_names(
+            kernels
+                .into_iter()
+                .filter(|k| {
+                    visible_kernel_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&k.kernel_id))
+                })
+                .collect(),
+            &directory_names,
+        );
         remote_kernels
             .extend(validate_live_relay_kernels(runtime_config, &known_kernel_ids, kernels).await);
     }
@@ -316,6 +323,27 @@ async fn live_pass(
         remote_kernels,
         fresh_membership,
     })
+}
+
+/// Replaces the relay's ephemeral live-only numbering with Cloud's canonical target name when the
+/// Cloud directory provides one, falling back to the relay's alias otherwise (e.g. private relays).
+fn apply_directory_names(
+    kernels: Vec<chariox_relay::protocol::RelayKernelPresence>,
+    directory_names: &std::collections::BTreeMap<String, String>,
+) -> Vec<chariox_relay::protocol::RelayKernelPresence> {
+    kernels
+        .into_iter()
+        .map(|mut kernel| {
+            if let Some(name) = directory_names
+                .get(&kernel.kernel_id)
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+            {
+                kernel.relay_alias = Some(name.to_string());
+            }
+            kernel
+        })
+        .collect()
 }
 
 /// Kernels the relay refused because they are too old for it, by machine. They join their
@@ -567,5 +595,274 @@ mod tests {
         assert!(!requires_peer_probe(false, &config));
         config.cloud_relay = None;
         assert!(requires_peer_probe(true, &config));
+    }
+
+    #[test]
+    fn apply_directory_names_prefers_cloud_canonical_name_and_falls_back_to_relay_alias() {
+        let presence =
+            |id: &str, relay_alias: Option<&str>| chariox_relay::protocol::RelayKernelPresence {
+                kernel_id: id.into(),
+                machine_id: "m-ns".into(),
+                machine_alias: Some("ns3042610".into()),
+                relay_alias: relay_alias.map(Into::into),
+                kernel_alias: None,
+                available_providers: Vec::new(),
+                provider_accounts: Vec::new(),
+                capabilities: Vec::new(),
+                accepting_remote_leases: false,
+                leased_agent_count: 0,
+                local_session_count: 0,
+                public_key: format!("key-{id}"),
+                local_protocol: Some(1023),
+            };
+        let directory_names: BTreeMap<String, String> = [
+            ("k-aee8".into(), "ns3042610-7 (AEE8)".into()),
+            ("k-blank".into(), "   ".into()),
+            ("k-unnamed".into(), "builder-4".into()),
+        ]
+        .into_iter()
+        .collect();
+        let renamed = apply_directory_names(
+            vec![
+                presence("k-aee8", Some("ns3042610-3 (AEE8)")),
+                presence("k-fallback", Some("local-box-2")),
+                presence("k-blank", Some("local-box-3")),
+                presence("k-unnamed", None),
+            ],
+            &directory_names,
+        );
+        let aliases: Vec<(&str, Option<&str>)> = renamed
+            .iter()
+            .map(|k| (k.kernel_id.as_str(), k.relay_alias.as_deref()))
+            .collect();
+        assert_eq!(
+            aliases,
+            [
+                ("k-aee8", Some("ns3042610-7 (AEE8)")),
+                ("k-fallback", Some("local-box-2")),
+                ("k-blank", Some("local-box-3")),
+                ("k-unnamed", Some("builder-4")),
+            ]
+        );
+    }
+
+    // Row 437: Cloud's canonical target.name replaces the relay's ephemeral live-only
+    // numbering in live_pass, falling back to the relay alias when Cloud has no name,
+    // and retaining the canonical name across transient Cloud outages.
+    #[tokio::test]
+    async fn live_pass_applies_cloud_canonical_names_over_ephemeral_relay_aliases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let cloud_down = Arc::new(AtomicBool::new(false));
+        let cloud_down_flag = Arc::clone(&cloud_down);
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
+        let cloud_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cloud_listener.accept().await {
+                let is_down = cloud_down_flag.load(Ordering::Acquire);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let first_line = headers.lines().next().unwrap_or_default();
+                    let (status_line, body) = if first_line.starts_with("GET /relay/targets") {
+                        if is_down {
+                            (
+                                "HTTP/1.1 503 Service Unavailable",
+                                r#"{"error":"transient outage"}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"targets":[
+                                    {"daemonId":"k-aee8","machineId":"m-ns","name":"ns3042610-7 (AEE8)","status":"ONLINE"},
+                                    {"daemonId":"k-fallback","machineId":"m-ns","status":"ONLINE"}
+                                ]}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("POST /relay/token") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"token":"synthetic-metadata-grant","expiresAt":"2030-01-01T00:00:00Z"}"#,
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let reply = format!(
+                        "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://{}", relay_listener.local_addr().unwrap());
+        let relay_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = relay_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    let Some(Ok(Message::Text(text))) = socket.next().await else {
+                        return;
+                    };
+                    let Ok(RelayEnvelope::ClientMetadataRequest {
+                        request_id, query, ..
+                    }) = serde_json::from_str(&text)
+                    else {
+                        return;
+                    };
+                    let response = match query {
+                        chariox_relay::protocol::RelayMetadataQuery::ListLiveMachines => {
+                            RelayEnvelope::ClientMetadataResponse {
+                                request_id,
+                                machines: Some(vec![
+                                    chariox_relay::protocol::RelayMachinePresence {
+                                        machine_id: "m-ns".into(),
+                                        machine_alias: Some("ns3042610".into()),
+                                        kernel_count: 2,
+                                        available_providers: Vec::new(),
+                                        provider_accounts: Vec::new(),
+                                        update_needed_kernels: Vec::new(),
+                                    },
+                                ]),
+                                kernels: None,
+                                kernel: None,
+                                error: None,
+                            }
+                        }
+                        chariox_relay::protocol::RelayMetadataQuery::ListLiveKernelsForMachine {
+                            ..
+                        } => RelayEnvelope::ClientMetadataResponse {
+                            request_id,
+                            machines: None,
+                            kernels: Some(vec![
+                                chariox_relay::protocol::RelayKernelPresence {
+                                    kernel_id: "k-aee8".into(),
+                                    machine_id: "m-ns".into(),
+                                    machine_alias: Some("ns3042610".into()),
+                                    relay_alias: Some("ns3042610-3 (AEE8)".into()),
+                                    kernel_alias: None,
+                                    available_providers: Vec::new(),
+                                    provider_accounts: Vec::new(),
+                                    capabilities: vec!["kernel_gateway_v1".into()],
+                                    accepting_remote_leases: false,
+                                    leased_agent_count: 0,
+                                    local_session_count: 0,
+                                    public_key: "key-aee8".into(),
+                                    local_protocol: Some(1023),
+                                },
+                                chariox_relay::protocol::RelayKernelPresence {
+                                    kernel_id: "k-fallback".into(),
+                                    machine_id: "m-ns".into(),
+                                    machine_alias: Some("ns3042610".into()),
+                                    relay_alias: Some("ns3042610-4 (FALL)".into()),
+                                    kernel_alias: None,
+                                    available_providers: Vec::new(),
+                                    provider_accounts: Vec::new(),
+                                    capabilities: vec!["kernel_gateway_v1".into()],
+                                    accepting_remote_leases: false,
+                                    leased_agent_count: 0,
+                                    local_session_count: 0,
+                                    public_key: "key-fallback".into(),
+                                    local_protocol: Some(1023),
+                                },
+                            ]),
+                            kernel: None,
+                            error: None,
+                        },
+                        _ => return,
+                    };
+                    let _ = socket
+                        .send(Message::Text(
+                            serde_json::to_string(&response).unwrap().into(),
+                        ))
+                        .await;
+                });
+            }
+        });
+
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.relay_url = Some(relay_url.clone());
+        config.relay_token = Some("synthetic-runtime-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: cloud_url,
+            relay_url,
+            account_id: "account-row-437".into(),
+            realm_id: "realm-row-437".into(),
+            machine_id: Some("m-home".into()),
+            kernel_credential: Some("synthetic-enrollment".into()),
+            kernel_public_key_thumbprint: Some("synthetic-thumbprint".into()),
+            ..Default::default()
+        });
+
+        let projection = RemoteRelayInventoryProjectionStore::default();
+        let first = live_pass(&config, &projection, None).await.unwrap();
+        let first_by_id: BTreeMap<_, _> = first
+            .remote_kernels
+            .iter()
+            .map(|k| (k.kernel_id.as_str(), k.relay_alias.as_deref()))
+            .collect();
+        assert_eq!(
+            first_by_id.get("k-aee8"),
+            Some(&Some("ns3042610-7 (AEE8)")),
+            "Cloud canonical target.name must override ephemeral relay alias"
+        );
+        assert_eq!(
+            first_by_id.get("k-fallback"),
+            Some(&Some("ns3042610-4 (FALL)")),
+            "relay alias remains the fallback when Cloud omits target.name"
+        );
+
+        // Transient Cloud directory blip: cached canonical names stay in use.
+        cloud_down.store(true, Ordering::Release);
+        let second = live_pass(&config, &projection, None).await.unwrap();
+        let second_by_id: BTreeMap<_, _> = second
+            .remote_kernels
+            .iter()
+            .map(|k| (k.kernel_id.as_str(), k.relay_alias.as_deref()))
+            .collect();
+        assert_eq!(
+            second_by_id.get("k-aee8"),
+            Some(&Some("ns3042610-7 (AEE8)")),
+            "cached canonical target.name must survive a transient Cloud outage"
+        );
+
+        cloud_server.abort();
+        relay_server.abort();
     }
 }

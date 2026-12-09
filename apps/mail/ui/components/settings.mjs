@@ -70,6 +70,8 @@ export function buildHostOAuthStartPayload({
   };
 }
 
+const OAUTH_POLL_MAX_FAILURES = 5;
+
 export function describeOAuthErrorCode(errorCode, providerId) {
   const label = OAUTH_PROVIDER_LABELS[providerId] || providerId || 'this provider';
   switch (errorCode) {
@@ -83,7 +85,7 @@ export function describeOAuthErrorCode(errorCode, providerId) {
       return `OAuth client configuration for ${label} is not set in Chariox Vault yet. Add the OAuth client entry in Vault or switch to App Password / Vault Secret.`;
     case 'vault_locked':
       return 'Chariox Vault is locked. Unlock the Vault in Chariox and try signing in again.';
-    case 'timeout':
+    case 'callback_timeout':
       return `Sign-in with ${label} timed out before completion. Try again when ready.`;
     case 'reauth_required':
       return `${label} did not grant offline access. Try signing in again and approve offline mail access.`;
@@ -260,12 +262,18 @@ export function createSettingsController({
       let activeFlowId = null;
       let pollTimer = null;
       let pollInFlight = false;
+      let pollFailures = 0;
+      // Each sign-in attempt gets a number; stopping bumps it, so a start that
+      // resolves after the form closed or was cancelled knows it is stale.
+      let attempt = 0;
       const stopOAuthPoll = () => {
+        attempt += 1;
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
         }
         pollInFlight = false;
+        pollFailures = 0;
         activeFlowId = null;
         oauthBtn.disabled = false;
         cancelOAuthBtn.classList.add('hidden');
@@ -273,7 +281,6 @@ export function createSettingsController({
           activeOAuthCleanup = null;
         }
       };
-      activeOAuthCleanup = stopOAuthPoll;
 
       const registerAccount = async (accountLabelOverride) => {
         const email = emailInput.value.trim();
@@ -351,10 +358,21 @@ export function createSettingsController({
           },
           scopes: cfg.oauth?.scopes,
         });
+        stopOAuthPoll();
+        const thisAttempt = attempt;
+        activeOAuthCleanup = stopOAuthPoll;
         oauthBtn.disabled = true;
         statusMsg.textContent = `Opening ${providerLabel} sign-in in Chariox browser card…`;
         try {
           const started = await callBackend('chariox.oauth.start', payload);
+          if (thisAttempt !== attempt) {
+            // The form closed or the attempt was cancelled while the flow started:
+            // end the flow so no sign-in card stays open without a form to finish it.
+            if (started?.flow_id) {
+              await callBackend('chariox.oauth.cancel', { flow_id: started.flow_id }).catch(() => undefined);
+            }
+            return;
+          }
           if (started?.status === 'failed' || !started?.flow_id) {
             stopOAuthPoll();
             errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
@@ -369,13 +387,21 @@ export function createSettingsController({
             let flow;
             try {
               flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
-            } catch {
-              // Keep polling across transient hiccups until user cancels or flow settles.
+            } catch (err) {
               pollInFlight = false;
+              if (thisAttempt !== attempt) return;
+              // Ride out a few transient hiccups; a flow the kernel no longer knows
+              // (restart, eviction) or a run of failures ends the attempt.
+              pollFailures += 1;
+              if (err?.code === 'NOT_FOUND' || pollFailures >= OAUTH_POLL_MAX_FAILURES) {
+                stopOAuthPoll();
+                errBox.textContent = `Lost track of the ${providerLabel} sign-in. Try signing in again.`;
+              }
               return;
             }
+            pollFailures = 0;
             try {
-              if (!activeFlowId) return;
+              if (thisAttempt !== attempt || !activeFlowId) return;
               if (flow.status === 'exchanging') {
                 statusMsg.textContent = `Finishing ${providerLabel} token exchange…`;
               } else if (flow.status === 'failed') {
@@ -406,6 +432,7 @@ export function createSettingsController({
             }
           }, 800);
         } catch (err) {
+          if (thisAttempt !== attempt) return;
           stopOAuthPoll();
           errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
         }

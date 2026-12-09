@@ -99,6 +99,8 @@ pub(crate) struct VisibleDirectory {
     /// Every kernel the account links, online or not; the last answer when Cloud does not
     /// answer now. It grants and filters; only `fresh_membership` is evidence of removal.
     pub(crate) linked: std::collections::BTreeSet<String>,
+    /// Canonical display names Cloud assigns to linked kernels (`daemonId` -> `name`).
+    pub(crate) names: std::collections::BTreeMap<String, String>,
     /// Only a successful fetch provides new evidence of what the account still links.
     pub(crate) fresh_membership: Option<DirectoryMembership>,
 }
@@ -123,6 +125,7 @@ pub(crate) async fn visible_directory(
             Ok(VisibleDirectory {
                 online: cloud_directory_discovery_targets(&directory)?,
                 linked: linked.clone(),
+                names: cloud_directory_names(&directory),
                 fresh_membership: Some(DirectoryMembership {
                     linked,
                     linked_machines: cloud_directory_linked_machines(&directory),
@@ -135,17 +138,25 @@ pub(crate) async fn visible_directory(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match answer {
         Ok(targets) => {
-            last.insert(key, (targets.online.clone(), targets.linked.clone()));
+            last.insert(
+                key,
+                LastAnswer {
+                    online: targets.online.clone(),
+                    linked: targets.linked.clone(),
+                    names: targets.names.clone(),
+                },
+            );
             Ok(Some(targets))
         }
         // The list only decides which kernels to ask the relay about; a Cloud that does not
         // answer for a moment must not take the kernel list down once it has answered.
         Err(error) => last
             .get(&key)
-            .map(|(online, linked)| {
+            .map(|cached| {
                 Some(VisibleDirectory {
-                    online: online.clone(),
-                    linked: linked.clone(),
+                    online: cached.online.clone(),
+                    linked: cached.linked.clone(),
+                    names: cached.names.clone(),
                     fresh_membership: None,
                 })
             })
@@ -162,14 +173,39 @@ pub(crate) fn cloud_directory_key(profile: &crate::config::PersistedCloudRelayPr
     )
 }
 
-/// The online and the linked kernels of one answer.
-type LastAnswer = (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-);
+/// The online kernels, linked kernels, and canonical display names of one answer.
+struct LastAnswer {
+    online: std::collections::BTreeSet<String>,
+    linked: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeMap<String, String>,
+}
 /// Cloud's last answer to "which kernels are visible", by account and realm.
 static LAST_VISIBLE_TARGETS: std::sync::Mutex<std::collections::BTreeMap<String, LastAnswer>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to non-revoked kernels.
+fn cloud_directory_names(
+    directory: &serde_json::Value,
+) -> std::collections::BTreeMap<String, String> {
+    directory
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|target| {
+            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
+        })
+        .filter_map(|target| {
+            let daemon_id = target.get("daemonId").and_then(serde_json::Value::as_str)?;
+            let name = target
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            Some((daemon_id.to_string(), name.to_string()))
+        })
+        .collect()
+}
 
 /// Every kernel the account still links, whatever its status: an offline kernel stays; only a
 /// kernel that was removed (absent) or revoked is gone for good.
@@ -335,6 +371,52 @@ mod tests {
         assert!(visible_targets(&never_answered).await.is_err());
     }
 
+    // Row 436: only a fresh Cloud directory read carries `fresh_membership`; a cached fallback
+    // while Cloud is silent keeps routing with `linked`, with `fresh_membership == None`.
+    #[tokio::test]
+    async fn visible_directory_marks_only_fresh_answers_as_fresh_membership() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"},{"daemonId":"k-revoked","status":"REVOKED"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url,
+            account_id: "account-fresh-membership".into(),
+            kernel_credential: Some("synthetic-enrollment".into()),
+            ..Default::default()
+        };
+        let first = visible_directory(&profile).await.unwrap().unwrap();
+        let expected_linked: std::collections::BTreeSet<String> =
+            ["k-online".to_string(), "k-offline".to_string()].into();
+        assert_eq!(first.linked, expected_linked);
+        assert_eq!(
+            first.fresh_membership.map(|m| m.linked),
+            Some(expected_linked.clone())
+        );
+        serve.join().unwrap();
+
+        let fallback = visible_directory(&profile)
+            .await
+            .expect("the cached answer routes while Cloud is silent")
+            .unwrap();
+        assert_eq!(fallback.linked, expected_linked);
+        assert!(
+            fallback.fresh_membership.is_none(),
+            "a cached fallback must not claim fresh membership"
+        );
+    }
+
     #[test]
     fn malformed_directory_fails_closed() {
         assert!(cloud_directory_discovery_targets(&serde_json::json!({})).is_err());
@@ -354,5 +436,68 @@ mod tests {
         let visible =
             cloud_directory_discovery_targets(&serde_json::json!({"targets": targets})).unwrap();
         assert_eq!(visible, ["owner".to_string(), "worker".to_string()].into());
+    }
+
+    #[test]
+    fn cloud_directory_names_extracts_trimmed_non_empty_names_for_non_revoked_targets() {
+        let names = cloud_directory_names(&serde_json::json!({
+            "targets": [
+                {"daemonId": "k-aee8", "name": " ns3042610-7 (AEE8) ", "status": "ONLINE"},
+                {"daemonId": "k-offline", "name": "ns3042610-2", "status": "OFFLINE"},
+                {"daemonId": "k-stale", "name": "ns3042610-5", "status": "STALE"},
+                {"daemonId": "k-revoked", "name": "ns3042610-1", "status": "REVOKED"},
+                {"daemonId": "k-blank", "name": "   ", "status": "ONLINE"},
+                {"daemonId": "k-unnamed", "status": "ONLINE"},
+                {"name": "orphan", "status": "ONLINE"}
+            ]
+        }));
+        assert_eq!(
+            names,
+            [
+                ("k-aee8".to_string(), "ns3042610-7 (AEE8)".to_string()),
+                ("k-offline".to_string(), "ns3042610-2".to_string()),
+                ("k-stale".to_string(), "ns3042610-5".to_string()),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_cloud_retains_canonical_names_in_last_visible_directory() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"targets":[{"daemonId":"k-aee8","machineId":"m-1","name":"ns3042610-7 (AEE8)","status":"ONLINE"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url,
+            account_id: "account-last-names".into(),
+            kernel_credential: Some("synthetic-enrollment".into()),
+            ..Default::default()
+        };
+        let first = visible_directory(&profile).await.unwrap().unwrap();
+        assert_eq!(
+            first.names.get("k-aee8").map(String::as_str),
+            Some("ns3042610-7 (AEE8)")
+        );
+        assert!(first.fresh_membership.is_some());
+        serve.join().unwrap();
+        let second = visible_directory(&profile)
+            .await
+            .expect("the last directory answer keeps canonical names while Cloud is silent")
+            .unwrap();
+        assert_eq!(second.names, first.names);
+        assert!(second.fresh_membership.is_none());
     }
 }

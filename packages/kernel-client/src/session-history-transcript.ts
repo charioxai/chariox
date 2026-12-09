@@ -84,6 +84,7 @@ export type SessionHistoryTranscriptEntry = KernelTranscriptEntry & {
   historyBlobError?: string
   historyTurnCompletedAtMs?: number | null
   historyTurnLifecycle?: TranscriptHistoryTurnLifecycle
+  turnTracking?: "none"
 }
 
 export type SessionHistoryTranscriptHydrateOptions = {
@@ -285,18 +286,97 @@ export function hydrateSessionHistoryTranscriptEntries(
   return markDeferredHistoryTranscriptEntries(entries)
 }
 
+function outlineTurnStartSequence(turn: SessionHistoryOutlineTurn): number | null {
+  const candidates = [
+    ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
+    ...(turn.entries ?? []).map((entry) => entry.entry_index),
+    ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
+  ]
+  if (candidates.length === 0) {
+    return null
+  }
+  const earliest = Math.min(...candidates)
+  return Number.isFinite(earliest) ? earliest : null
+}
+
+function earliestOutlineTurnSequence(agent: SessionHistoryOutlineAgent): number | null {
+  if (agent.next_cursor == null) {
+    return null
+  }
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  if (orderedTurns.length === 0) {
+    return null
+  }
+  const earliest = Math.min(
+    ...orderedTurns
+      .map((turn) => outlineTurnStartSequence(turn))
+      .filter((sequence): sequence is number => sequence !== null),
+  )
+  return Number.isFinite(earliest) ? earliest : null
+}
+
+/** Room-wide notices older than the earliest loaded turn on a paginated page; held until the oldest page loads. */
+export function deferredSessionHistoryRoomNotices(
+  agent: SessionHistoryOutlineAgent,
+  roomNotices?: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  if (!roomNotices?.length) {
+    return []
+  }
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  if (earliestTurnSeq === null) {
+    return []
+  }
+  return roomNotices.filter((entry) => entry.entry_index < earliestTurnSeq)
+}
+
 export function hydrateSessionHistoryOutlineAgentEntries(
   agent: SessionHistoryOutlineAgent & {
     /** Blob contents loaded with the outline: their rows replace the placeholders. */
     readonly loadedBlobs?: readonly SessionHistoryBlobContent[]
   },
+  options: {
+    /** Room-wide turn-less notices from SessionHistoryOutline.notices. */
+    readonly roomNotices?: readonly SessionHistoryPageEntry[]
+  } = {},
 ): SessionHistoryTranscriptEntry[] {
   const loadedBlobs = new Map((agent.loadedBlobs ?? []).map((content) => [content.blob_id, content.entries]))
   const entries: SessionHistoryTranscriptEntry[] = []
   let nextId = 0
   let activeTurnId: number | null = null
 
-  orderedSessionHistoryOutlineTurns(agent.turns).forEach((turn, turnIndex) => {
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  const earliestTurnSeq = earliestOutlineTurnSequence(agent)
+  const scopedRoomNotices = earliestTurnSeq !== null
+    ? (options.roomNotices ?? []).filter((entry) => entry.entry_index >= earliestTurnSeq)
+    : (options.roomNotices ?? [])
+
+  const allNotices = deduplicateSortedNoticeEntries([
+    ...(agent.notices ?? []),
+    ...scopedRoomNotices,
+  ])
+  let nextNoticeIndex = 0
+  const appendNoticesBefore = (limitSequence: number | null) => {
+    const batch: SessionHistoryPageEntry[] = []
+    while (
+      nextNoticeIndex < allNotices.length
+      && (limitSequence === null || allNotices[nextNoticeIndex]!.entry_index < limitSequence)
+    ) {
+      batch.push(allNotices[nextNoticeIndex]!)
+      nextNoticeIndex += 1
+    }
+    if (batch.length > 0) {
+      for (const entry of hydrateSessionHistoryTranscriptEntries(batch)) {
+        entries.push({ ...entry, id: ++nextId, turnTracking: "none" })
+      }
+    }
+  }
+
+  orderedTurns.forEach((turn, turnIndex) => {
+    const turnStartSeq = outlineTurnStartSequence(turn)
+    if (turnStartSeq !== null) {
+      appendNoticesBefore(turnStartSeq)
+    }
     const turnId = sessionHistoryOutlineTurnDisplayId(turn, turnIndex)
     const completedAtMs = sessionHistoryOutlineTurnCompletedAtMs(turn)
     const lifecycle = sessionHistoryOutlineTurnLifecycle(turn)
@@ -347,7 +427,21 @@ export function hydrateSessionHistoryOutlineAgentEntries(
     appendPageEntries(adjacentPageEntries)
   })
 
+  appendNoticesBefore(null)
+
   return applyTranscriptDisplayState(entries, [], activeTurnId) as SessionHistoryTranscriptEntry[]
+}
+
+function deduplicateSortedNoticeEntries(
+  entries: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  const bySequence = new Map<number, SessionHistoryPageEntry>()
+  for (const entry of entries) {
+    if (!bySequence.has(entry.entry_index)) {
+      bySequence.set(entry.entry_index, entry)
+    }
+  }
+  return [...bySequence.values()].sort((left, right) => left.entry_index - right.entry_index)
 }
 
 // Placeholders are keyed by blob id: entry ids are renumbered whenever an

@@ -17,6 +17,15 @@ impl KernelRuntimeOwnedState {
         self.remove_orphaned_kernel_operation_interactions(shutdown);
     }
 
+    /// Reclaim expired or abandoned kernel decisions before checking whether a card is still open.
+    pub(in crate::runtime::state) fn reclaim_expired_kernel_decisions(&self) {
+        let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
+            return;
+        };
+        self.pending_interactions.prune_abandoned_kernel_owners();
+        self.reclaim_kernel_decisions_locked(false);
+    }
+
     /// Run under the decision mutation lock before counting slots or rejecting a request.
     pub(super) fn reclaim_kernel_decisions_locked(&self, shutdown: bool) {
         let now = std::time::Instant::now();

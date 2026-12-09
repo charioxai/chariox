@@ -26,6 +26,7 @@ pub enum RequiredFeature {
     EventRouting,
     Workspace,
     TcpTls,
+    Voice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +175,9 @@ impl ManifestV2 {
         }
         if self.capabilities.tcp.is_some() {
             features.push(RequiredFeature::TcpTls);
+        }
+        if !self.capabilities.voice.is_empty() {
+            features.push(RequiredFeature::Voice);
         }
         features.sort_unstable();
         features

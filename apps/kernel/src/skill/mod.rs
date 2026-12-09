@@ -34,7 +34,7 @@ pub(crate) mod turn_authority;
 pub mod v2;
 pub(crate) mod watch;
 
-pub(crate) use package::package_skill_directory;
+pub(crate) use package::{package_single_skill_md, package_skill_directory};
 pub use package::{CharioxSkillPackage, CharioxSkillPackageFile};
 pub use provider_import::{
     discover_provider_skill_import_candidates, ProviderSkillImportCandidate,

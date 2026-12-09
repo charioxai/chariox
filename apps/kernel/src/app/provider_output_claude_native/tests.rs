@@ -35,6 +35,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             status: "answered".to_string(),
             choice_id: Some("allow_once".to_string()),
             reply: Some("allow".to_string()),
+            withdrawn: false,
         })
     }
 }
@@ -94,6 +95,7 @@ impl StartupTrustBridge {
                 status: "answered".to_string(),
                 choice_id: Some(choice_id.to_string()),
                 reply: Some(reply.to_string()),
+                withdrawn: false,
             });
         wake.notify_all();
     }
@@ -107,6 +109,21 @@ impl StartupTrustBridge {
                 status: "timed_out".to_string(),
                 choice_id: Some("deny".to_string()),
                 reply: Some("deny".to_string()),
+                withdrawn: false,
+            });
+        wake.notify_all();
+    }
+
+    pub(crate) fn resolve_withdrawn(&self) {
+        let (lock, wake) = &*self.resolution;
+        *lock
+            .lock()
+            .expect("startup trust resolution should not be poisoned") =
+            Some(crate::provider::ProviderNativeInteractionResolution {
+                status: "timed_out".to_string(),
+                choice_id: None,
+                reply: None,
+                withdrawn: true,
             });
         wake.notify_all();
     }
@@ -4078,6 +4095,7 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
             status: "timed_out".into(),
             choice_id: None,
             reply: None,
+            withdrawn: false,
         })
     }
 }

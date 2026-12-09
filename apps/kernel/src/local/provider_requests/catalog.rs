@@ -569,6 +569,12 @@ fn refresh_provider_account_profile_observation(
             (status, usage)
         }
         Some("opencode") => {
+            if reload_codex_endpoint {
+                crate::provider::invalidate_opencode_account_endpoint(
+                    owner_user_id,
+                    &profile.profile_id,
+                );
+            }
             let observed_at_ms = crate::session::unix_epoch_ms();
             let go = opencode_go_usage(&environment, observed_at_ms);
             let services = observed_opencode_services(&environment, &go);
@@ -1014,10 +1020,32 @@ fn opencode_go_usage(
     let Some(key) = opencode_provider_api_key(environment, "opencode-go") else {
         return OpenCodeGoUsage::MissingKey;
     };
+    opencode_go_usage_for_key(&key, observed_at_ms)
+}
+
+fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage {
+    #[cfg(test)]
+    if let Ok(overrides) = std::env::var("CHARIOX_TEST_OPENCODE_KEY_STATUSES") {
+        for entry in overrides.split(',') {
+            if let Some((entry_key, status)) = entry.split_once('=') {
+                if entry_key.trim() == key {
+                    match status.trim() {
+                        "200" => return OpenCodeGoUsage::VerifiedWithoutMeters,
+                        "401" => return OpenCodeGoUsage::Rejected,
+                        "403" => return OpenCodeGoUsage::NotEntitled,
+                        "500" => return OpenCodeGoUsage::Unavailable,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     #[cfg(test)]
     match std::env::var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS").as_deref() {
         Ok("200") => return OpenCodeGoUsage::VerifiedWithoutMeters,
         Ok("401") => return OpenCodeGoUsage::Rejected,
+        Ok("403") => return OpenCodeGoUsage::NotEntitled,
+        Ok("500") => return OpenCodeGoUsage::Unavailable,
         _ => {}
     }
     let response = crate::outbound_dial::agent_builder()
@@ -1052,6 +1080,38 @@ fn opencode_go_usage(
         }
         Err(_) => OpenCodeGoUsage::Unavailable,
     }
+}
+
+/// Returns true only when OpenCode Go confirms this Console key has an active
+/// Go subscription (HTTP 200 on `/zen/go/v1/usage`).
+pub(crate) fn opencode_console_key_has_go_subscription(key: &str) -> bool {
+    matches!(
+        opencode_go_usage_for_key(key, crate::session::unix_epoch_ms()),
+        OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters
+    )
+}
+
+/// Returns true only when OpenCode Zen accepts this Console key (HTTP 2xx on
+/// `/zen/v1/models` with `Authorization: Bearer <key>`).
+pub(crate) fn opencode_console_key_accepted_by_zen(key: &str) -> bool {
+    #[cfg(test)]
+    match std::env::var("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS").as_deref() {
+        Ok("200") => return true,
+        Ok("401" | "403" | "500") => return false,
+        _ => match std::env::var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS").as_deref() {
+            Ok("200" | "403") => return true,
+            Ok("401" | "500") => return false,
+            _ => {}
+        },
+    }
+    crate::outbound_dial::agent_builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .get("https://opencode.ai/zen/v1/models")
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("User-Agent", "chariox-kernel/provider-usage")
+        .call()
+        .is_ok()
 }
 
 /// How far a copied OpenCode login could be checked before it was published.
@@ -1090,10 +1150,10 @@ pub(crate) fn check_copied_opencode_login(
     }
 }
 
-fn opencode_provider_api_key(
+pub(crate) fn opencode_provider_api_key(
     environment: &BTreeMap<String, String>,
     provider_id: &str,
-) -> Option<String> {
+) -> Option<zeroize::Zeroizing<String>> {
     let value = read_opencode_auth_document(environment)?;
     value
         .get(provider_id)?
@@ -1101,7 +1161,24 @@ fn opencode_provider_api_key(
         .as_str()
         .map(str::trim)
         .filter(|key| valid_opencode_secret(key))
-        .map(str::to_string)
+        .map(|key| zeroize::Zeroizing::new(key.to_string()))
+}
+
+/// Non-reversible SHA-256 fingerprints of stored OpenCode Go and Zen keys so
+/// interactive terminal logins can tell which Console service changed without
+/// retaining raw credentials in memory.
+pub(crate) fn opencode_console_key_fingerprints(
+    environment: &BTreeMap<String, String>,
+) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+    use sha2::{Digest as _, Sha256};
+    let hash = |service_id: &str| -> Option<[u8; 32]> {
+        let key = opencode_provider_api_key(environment, service_id)?;
+        let digest = Sha256::digest(key.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Some(out)
+    };
+    (hash("opencode-go"), hash("opencode"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1165,6 +1242,36 @@ fn observed_opencode_services(
             | OpenCodeGoUsage::MissingKey => ProviderAccountAuthState::Error,
             OpenCodeGoUsage::Unavailable => ProviderAccountAuthState::Unknown,
         };
+    }
+    // When Go fails (401 Rejected or 403 NotEntitled), verify whether the
+    // sibling Zen (`opencode`) key is still valid:
+    // - If Go and Zen share one Console API key, a 401 on Go means Zen is
+    //   equally revoked, while a 403 (lapsed Go subscription) leaves Zen intact.
+    // - If Go and Zen hold different keys (e.g. a failed Go re-sign-in overwrote
+    //   only `opencode-go` with an invalid key while leaving a previously revoked
+    //   key in `opencode`), re-verify Zen's own key so a revoked account cannot
+    //   flip back to Authenticated.
+    if matches!(go, OpenCodeGoUsage::Rejected | OpenCodeGoUsage::NotEntitled) {
+        let go_key = opencode_provider_api_key(environment, "opencode-go");
+        let zen_key = opencode_provider_api_key(environment, "opencode");
+        let zen_revoked = match (go_key.as_deref(), zen_key.as_deref()) {
+            (Some(go_key), Some(zen_key)) if go_key == zen_key => {
+                matches!(go, OpenCodeGoUsage::Rejected)
+            }
+            (_, Some(zen_key)) => matches!(
+                opencode_go_usage_for_key(zen_key, crate::session::unix_epoch_ms()),
+                OpenCodeGoUsage::Rejected
+            ),
+            _ => false,
+        };
+        if zen_revoked {
+            if let Some(zen_service) = services
+                .iter_mut()
+                .find(|service| service.service_id == "opencode")
+            {
+                zen_service.auth_state = ProviderAccountAuthState::Error;
+            }
+        }
     }
     services
 }
@@ -2954,11 +3061,15 @@ exit 2
             BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
         assert_eq!(
-            opencode_provider_api_key(&environment, "opencode-go").as_deref(),
+            opencode_provider_api_key(&environment, "opencode-go")
+                .as_deref()
+                .map(String::as_str),
             Some("go-selected-profile-key")
         );
         assert_eq!(
-            opencode_provider_api_key(&environment, "opencode").as_deref(),
+            opencode_provider_api_key(&environment, "opencode")
+                .as_deref()
+                .map(String::as_str),
             Some("zen-selected-profile-key")
         );
         let _ = fs::remove_dir_all(root);
@@ -3055,7 +3166,9 @@ exit 2
         )
         .expect("API auth file should write");
         assert_eq!(
-            opencode_provider_api_key(&environment, "opencode-go").as_deref(),
+            opencode_provider_api_key(&environment, "opencode-go")
+                .as_deref()
+                .map(String::as_str),
             Some("短鍵")
         );
         assert_eq!(

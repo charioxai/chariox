@@ -199,8 +199,7 @@ impl KernelRuntimeState {
                 account.detected_provider_version,
                 None,
             )?;
-            self.notify_provider_account_sign_in(&account, false)
-                .await?;
+            self.notify_provider_account_sign_in(&account).await?;
             let Some(agent_id) = run.agent_instance_id() else {
                 return Ok(false);
             };

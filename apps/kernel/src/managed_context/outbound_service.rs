@@ -1692,6 +1692,11 @@ fn fail_status(status: &mut ManagedContextOutboundOperationStatus, error: &Daemo
             status.failure_code = Some((*code).to_string());
             status.retryable = *retryable;
         }
+        DaemonError::RelayTransport { retryable, .. }
+        | DaemonError::ExternalRequestFailed { retryable, .. } => {
+            status.failure_code = Some("managed_context_transfer_failed".to_string());
+            status.retryable = *retryable;
+        }
         _ => {
             status.failure_code = Some("managed_context_transfer_failed".to_string());
             status.retryable = true;
@@ -1718,7 +1723,9 @@ fn fail_terminal_preflight_status(
 
 fn error_is_retryable(error: &DaemonError) -> bool {
     match error {
-        DaemonError::ManagedContext { retryable, .. } => *retryable,
+        DaemonError::ManagedContext { retryable, .. }
+        | DaemonError::RelayTransport { retryable, .. }
+        | DaemonError::ExternalRequestFailed { retryable, .. } => *retryable,
         _ => true,
     }
 }
@@ -3501,6 +3508,46 @@ mod tests {
             updated_at_ms: 0,
         };
         fail_status(&mut status, &error);
+        assert!(status.retryable);
+    }
+
+    #[test]
+    fn non_retryable_relay_transport_failure_is_terminal_and_not_retried() {
+        let terminal = DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: "unauthorized".to_string(),
+            message: "relay machine identity has expired".to_string(),
+            retryable: false,
+        };
+        assert!(!error_is_retryable(&terminal));
+        let mut status = ManagedContextOutboundOperationStatus {
+            context_id: "context-terminal-relay".to_string(),
+            plan_digest: "sha256:one".to_string(),
+            phase: ManagedContextOutboundOperationPhase::Preparing,
+            accepted_bytes: 0,
+            package_size_bytes: 2,
+            receipt: None,
+            failure_code: None,
+            failure_message: None,
+            retryable: true,
+            updated_at_ms: 0,
+        };
+        fail_status(&mut status, &terminal);
+        assert_eq!(status.phase, ManagedContextOutboundOperationPhase::Failed);
+        assert_eq!(
+            status.failure_code.as_deref(),
+            Some("managed_context_transfer_failed")
+        );
+        assert!(!status.retryable);
+
+        let retryable = DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: "target_not_connected".to_string(),
+            message: "target daemon is not connected to relay".to_string(),
+            retryable: true,
+        };
+        assert!(error_is_retryable(&retryable));
+        fail_status(&mut status, &retryable);
         assert!(status.retryable);
     }
 

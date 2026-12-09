@@ -91,7 +91,7 @@ try {
   await b.tui.send('submit_prompt',{prompt:'Call chariox.request_popup with wait:false, title "XROOM grant", message "Allow the disposable cross-room drill to proceed?", choices [{id:"allow",label:"Allow",reply:"XROOM_GRANTED"},{id:"deny",label:"Deny",reply:"XROOM_DENIED"}], timeout_sec:600. Finish with XROOM_CARD_ARMED. When its answer arrives in a later inbox turn, read the event, print XROOM_ANSWER_RECEIVED and its exact reply, and acknowledge it handled. Do not answer your own card.'})
   const pending=await until('grant card',b.session,s=>s.active_interactions?.some(i=>i.title==='XROOM grant'))
   const card=pending.active_interactions.find(i=>i.title==='XROOM grant');report.interaction_id=card.id
-  await until('asking task waiting',b.session,s=>s.agent_work?.some(t=>t.task_id===card.asking_task_id&&t.state==='waiting'))
+  await until('asking task waiting',b.session,s=>s.agent_work?.some(t=>t.work_id===(card.asking_work_id??card.asking_task_id)&&t.state==='waiting'))
   await record('01-card-visible-on-asking-client',publicSnapshot(await b.tui.send('snapshot')))
   if(process.env.XROOM_ENROLL_HELPER) {
     start(process.env.XROOM_ENROLL_HELPER,{...process.env,...env,XROOM_KERNEL_URL:url},'web',['observe',b.id,card.id])

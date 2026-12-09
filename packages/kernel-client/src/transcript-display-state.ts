@@ -35,7 +35,7 @@ export type TranscriptDisplayEntry = TranscriptTurnDisplayEntry & TranscriptRole
   readonly sourceText?: KernelTranscriptEntry["sourceText"] | null
   readonly historyTurnCompletedAtMs?: number | null
   readonly historyTurnLifecycle?: TranscriptHistoryTurnLifecycle
-  readonly turnTracking?: "none" | string | null
+  readonly turnTracking?: "none"
 }
 
 export type TranscriptHistoryTurnLifecycle = "open" | "completed" | "cancelled" | "failed"

@@ -281,6 +281,7 @@ impl KernelRuntimeState {
                                     super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
                                         .into(),
                                 ),
+                                withdrawn: false,
                             }
                         }
                         Err(error) => {
@@ -296,6 +297,7 @@ impl KernelRuntimeState {
                         status: resolution.status.to_string(),
                         choice_id: resolution.choice_id,
                         reply: resolution.reply,
+                        withdrawn: false,
                     }
                 };
                 if resolution.status
@@ -1033,6 +1035,7 @@ impl KernelRuntimeState {
                         super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
                             .into(),
                     ),
+                    withdrawn: false,
                 }
             }
             Err(error) => {

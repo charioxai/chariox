@@ -89,7 +89,8 @@ pub(crate) use account_credential::{
     validate_provider_account_credential_input, verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
-    antigravity_acp_login_args, antigravity_acp_profile_env, ANTIGRAVITY_GEMINI_DIR_ENV,
+    antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
+    ANTIGRAVITY_GEMINI_DIR_ENV,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
@@ -253,6 +254,9 @@ pub(crate) use termination::{
     sanitize_provider_diagnostic,
 };
 pub use termination::{ProviderRunTermination, ProviderRunTerminationCategory};
+pub(crate) use turn_outcome::{
+    is_opencode_idle_prewrite_transport_error, is_opencode_server_stall_error,
+};
 pub use turn_outcome::{AnsweredTurnReceipt, TurnOutcome, TurnOutcomeKind};
 pub(crate) use types::provider_workspace_live_sync_mode_for_session;
 pub use types::{

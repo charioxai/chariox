@@ -13,6 +13,42 @@ const QR_MIN_SIDE_PX = 400;
 const QR_MAX_SCALE = 4;
 const POLL_INTERVAL_MS = 100;
 
+// MP-08/MP-10/MP-11: closed set of fixed capture refusals that may cross the
+// host boundary to guide the agent; page text, URLs and secrets never appear.
+const PUBLIC_CAPTURE_REASONS = new Map([
+  ["browser_capture_empty", new Set([
+    "the copy button put no text on the clipboard; point at the button that copies the secret",
+    "the element showed no new value; pass the reveal button as reveal_node_ref or point at the element that holds the value",
+  ])],
+  ["browser_capture_too_long", new Set([
+    "the captured value is longer than 16 KiB",
+  ])],
+  ["browser_capture_failed", new Set([
+    "the QR image could not be captured",
+    "the element could not be read",
+    "the copy button could not be clicked; scroll it into view or take a fresh snapshot",
+    "the reveal button could not be clicked; scroll it into view or take a fresh snapshot",
+  ])],
+  ["browser_secret_target_changed", new Set([
+    "the page changed before capture; observe it again",
+  ])],
+  ["browser_action_invalid", new Set([
+    "capture read must be node, clipboard or qr",
+    "qr capture reads node_ref (the QR image) as shown; omit reveal_node_ref",
+    "clipboard capture clicks node_ref (the copy button) itself; omit reveal_node_ref",
+    "capture requires the observed document URL",
+    "the element has no visible box; point node_ref at the QR image",
+    "capture requires a top-level page node_ref from a fresh snapshot",
+  ])],
+]);
+const trustedCaptureFailures = new WeakSet();
+
+export function publicCaptureFailure(error) {
+  if (!trustedCaptureFailures.has(error)) return null;
+  if (!PUBLIC_CAPTURE_REASONS.get(error?.code)?.has(error?.message)) return null;
+  return { code: error.code, message: error.message };
+}
+
 export async function captureBrowserValue({
   connection,
   sessionId,
@@ -44,11 +80,11 @@ export async function captureBrowserValue({
       assertNotCancelled(signal);
       const value = await sample();
       if (value) {
-        if (value.length > VALUE_LIMIT) throw new BrowserActionError("browser_capture_too_long", "the captured value is longer than 16 KiB");
+        if (value.length > VALUE_LIMIT) throw captureFailure("browser_capture_too_long", "the captured value is longer than 16 KiB");
         return value;
       }
       if (now() - startedAt >= timeoutMs) {
-        throw new BrowserActionError(
+        throw captureFailure(
           "browser_capture_empty",
           read === "clipboard"
             ? "the copy button put no text on the clipboard; point at the button that copies the secret"
@@ -58,11 +94,26 @@ export async function captureBrowserValue({
       await sleep(POLL_INTERVAL_MS);
     }
   };
+  const clickTarget = async (ref, role) => {
+    try {
+      await click(ref);
+    } catch (error) {
+      if (error?.code === "browser_action_timeout") {
+        throw captureFailure(
+          "browser_capture_failed",
+          role === "copy"
+            ? "the copy button could not be clicked; scroll it into view or take a fresh snapshot"
+            : "the reveal button could not be clicked; scroll it into view or take a fresh snapshot",
+        );
+      }
+      throw error;
+    }
+  };
   if (read === "clipboard") {
     const slot = `__charioxCapture${randomUUID().replaceAll("-", "")}`;
     await callOnNode(connection, sessionId, backendNodeId, false, INSTALL_CLIPBOARD_RECORDER, [slot, expectedDocumentUrl]);
     try {
-      await click(nodeRef);
+      await clickTarget(nodeRef, "copy");
       return await poll(() => callOnNode(connection, sessionId, backendNodeId, false, `function(slot) { return this.ownerDocument?.defaultView?.[slot]?.text ?? null; }`, [slot]));
     } finally {
       await callOnNode(connection, sessionId, backendNodeId, false, `function(slot) { this.ownerDocument?.defaultView?.[slot]?.restore(); return true; }`, [slot]).catch(() => {});
@@ -70,7 +121,7 @@ export async function captureBrowserValue({
   }
   const shown = () => callOnNode(connection, sessionId, backendNodeId, true, READ_NODE_VALUE, [expectedDocumentUrl]);
   const before = revealNodeRef === null ? null : await shown();
-  if (revealNodeRef !== null) await click(revealNodeRef);
+  if (revealNodeRef !== null) await clickTarget(revealNodeRef, "reveal");
   return poll(async () => {
     const value = await shown();
     return value && value !== before ? value : null;
@@ -93,7 +144,7 @@ async function captureQrImage(connection, sessionId, backendNodeId) {
     clip: { x: Math.min(...xs) + cssVisualViewport.pageX, y: Math.min(...ys) + cssVisualViewport.pageY, width, height, scale },
   }, sessionId);
   if (typeof shot?.data !== "string" || shot.data.length > QR_IMAGE_LIMIT * 1.4) {
-    throw new BrowserActionError("browser_capture_failed", "the QR image could not be captured");
+    throw captureFailure("browser_capture_failed", "the QR image could not be captured");
   }
   return shot.data;
 }
@@ -173,9 +224,9 @@ async function callOnNode(connection, sessionId, backendNodeId, isolated, functi
       awaitPromise: false,
     }, sessionId);
     // Page exception text can quote the secret: report a fixed reason only.
-    if (response?.exceptionDetails) throw new BrowserActionError("browser_capture_failed", "the element could not be read");
+    if (response?.exceptionDetails) throw captureFailure("browser_capture_failed", "the element could not be read");
     const result = response?.result?.value;
-    if (result?.changed === true) throw new BrowserActionError("browser_secret_target_changed", "the page changed before capture; observe it again");
+    if (result?.changed === true) throw captureFailure("browser_secret_target_changed", "the page changed before capture; observe it again");
     return result && typeof result === "object" && "value" in result ? result.value : result;
   } finally {
     await connection.send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
@@ -189,6 +240,15 @@ function backendNode(nodeRef) {
   return Number(nodeRef.slice("backend:".length));
 }
 
+function captureFailure(code, message) {
+  if (!PUBLIC_CAPTURE_REASONS.get(code)?.has(message)) {
+    throw new TypeError(`Unknown public capture refusal: ${code}`);
+  }
+  const error = new BrowserActionError(code, message);
+  trustedCaptureFailures.add(error);
+  return error;
+}
+
 function invalid(message) {
-  return new BrowserActionError("browser_action_invalid", message);
+  return captureFailure("browser_action_invalid", message);
 }

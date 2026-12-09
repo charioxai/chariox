@@ -19,6 +19,10 @@ impl ProviderRunEndedOutcome {
         &self.run
     }
 
+    pub(crate) fn already_ended(&self) -> bool {
+        self.already_ended
+    }
+
     pub(crate) fn into_run(self) -> RuntimeProviderRun {
         self.run
     }

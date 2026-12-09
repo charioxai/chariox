@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin};
 use std::sync::mpsc::Receiver;
@@ -11,6 +11,14 @@ use crate::session::NativeInteractionOrigin;
 
 use super::process::{stop_child, AntigravityRuntimeMessage};
 use super::steer_hooks::AntigravitySteerChannel;
+use super::watchdog::AntigravityTurnWatchdog;
+
+#[derive(Debug, Clone)]
+pub(super) struct ActiveAntigravityPromptRetry {
+    pub(super) prompt_blocks: Vec<Value>,
+    pub(super) hidden_system_context: String,
+    pub(super) hidden_system_context_hash: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityRunSelection {
@@ -45,8 +53,12 @@ pub struct AntigravityRuntimeState {
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,
+    pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
+    pub(super) active_tool_ids: BTreeSet<String>,
+    pub(super) turn_watchdog: AntigravityTurnWatchdog,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
+    pub(super) stdout_closed: bool,
     pub(super) exit_reported: bool,
     pub(super) steer_channel: Option<AntigravitySteerChannel>,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,

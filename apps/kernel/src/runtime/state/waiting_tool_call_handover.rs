@@ -466,6 +466,7 @@ impl KernelRuntimeState {
                             status: RESTART_INTERRUPTED_STATUS,
                             choice_id: None,
                             reply: Some(RESTART_INTERRUPTED_MESSAGE.into()),
+                            withdrawn: false,
                         }
                     }
                     Err(_) => return,

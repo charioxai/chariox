@@ -353,6 +353,7 @@ impl CodexClient {
                 status: "timed_out".into(),
                 choice_id: None,
                 reply: None,
+                withdrawn: false,
             }
         })
     }
@@ -679,6 +680,7 @@ mod tests {
             status: "timed_out".into(),
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
         assert_eq!(
             CodexClient::codex_v2_approval_decision(&resolution),

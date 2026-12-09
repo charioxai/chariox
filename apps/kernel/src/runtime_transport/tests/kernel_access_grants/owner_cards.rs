@@ -176,3 +176,44 @@ async fn an_ended_time_limit_raises_no_person_card_and_the_holder_extends_or_cle
         "{cleared}"
     );
 }
+
+// Row 931: a provider-stall decision is marked critical for severity, not because it is a
+// payment or a secret; a granted external coordinator can resolve it (Resume / Cancel /
+// Start fresh) over the real access socket while real critical/passkey cards remain refused.
+#[tokio::test]
+async fn a_grant_holder_answers_a_provider_stall_decision_but_not_critical_cards() {
+    let mut kernel = Kernel::start().await;
+    let mut holder = Client::start(&kernel.root);
+    grant(&mut kernel, &mut holder).await;
+    kernel.control("provider-stall").await;
+
+    // PaneStatus stays excluded from ListOwnerInteractions; only real cards appear.
+    let listed = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
+    let cards = listed["response"]["OwnerInteractionsListed"]["interactions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert!(
+        cards
+            .iter()
+            .all(|card| card["interaction_id"] != "provider-stall-row931"),
+        "provider-stall pane status must stay excluded from card listings: {listed}"
+    );
+
+    // Granted external agent answers the provider-stall decision over the access socket.
+    let resolved = answer(&mut holder, "provider-stall-row931", "cancel");
+    assert!(resolved["error"].is_null(), "{resolved}");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &file_text(kernel.root.join("answered-provider-stall-row931")).await
+        )
+        .unwrap(),
+        "cancel"
+    );
+
+    // Negative control: a real critical passkey card stays strictly kernel_access_human_only.
+    let refused = answer(&mut holder, "critical-test", "deny");
+    assert_eq!(
+        refused["error"]["code"], "kernel_access_human_only",
+        "{refused}"
+    );
+}

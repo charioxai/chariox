@@ -61,6 +61,8 @@ impl RoomSecretObservations {
 struct KernelSnapshotResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tab_id: Option<String>,
     /// The tab's own page size from the host: two numbers, never page text, and `find` needs it
     /// to withhold a click point the input path would refuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]

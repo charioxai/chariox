@@ -99,8 +99,6 @@ pub(crate) use prompt_lifecycle::{
 pub(crate) use provider_output_claude_native::clear_claude_context_delivery_for_settled_prompt;
 #[cfg(test)]
 pub(crate) use provider_output_claude_native::tests::{startup_readiness_run, StartupTrustBridge};
-#[cfg(test)]
-pub(crate) use provider_output_claude_native::ProviderOutputClaudeNativeBridge;
 pub(crate) use provider_output_claude_native::{
     claude_headless_owner_decision_pending, claude_headless_prompt_queued_behind_running_turn,
     claude_headless_prompt_written, claude_headless_stuck_screen_line,
@@ -111,6 +109,10 @@ pub(crate) use provider_output_claude_native::{
     write_claude_hook_context_response, ClaudeNativeDispatchAttempt, ClaudeNativeProcessOutcome,
     ClaudeTrustDialog, ClaudeTrustKeys, NativePromptHandoffPolicy,
     CLAUDE_NATIVE_CONTEXT_REJECTION_MESSAGE,
+};
+#[cfg(test)]
+pub(crate) use provider_output_claude_native::{
+    finish_claude_workspace_trust_resolution, ProviderOutputClaudeNativeBridge,
 };
 pub(crate) use provider_tool_close::{
     background_calls, ended_background_call_ids, ended_background_provider_tool_rows,
@@ -200,7 +202,10 @@ pub struct DaemonApp {
     pub(crate) runtime_tool_call_activity: crate::runtime::state::RuntimeToolCallActivity,
     // MP-08 / MP-10 / MP-11: one authority across independently built runtime actors.
     pub(crate) kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
+    pub(crate) calls: Arc<crate::calls::CallService>,
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
+    pub(crate) voice: Arc<crate::voice::VoiceService>,
+    pub(crate) duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
     pub(crate) private_assessment_dispatch:
         Option<crate::runtime::state::PrivateAssessmentDispatch>,
     prompt_workspace_claims: PromptWorkspaceClaimStore,
@@ -457,9 +462,16 @@ impl DaemonApp {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
                 })?,
+            calls: crate::calls::CallService::new_with_mmcli(
+                config.private_runtime_state_root().join("calls"),
+            ),
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
             ),
+            voice: crate::voice::VoiceService::new(
+                config.private_runtime_state_root().join("voice"),
+            ),
+            duplex_sessions: crate::voice_capabilities::DuplexSessionManager::new(),
             private_assessment_dispatch: None,
             prompt_workspace_claims: PromptWorkspaceClaimStore::default(),
             prompt_state_owner: PromptStateOwner::default(),
@@ -619,6 +631,18 @@ impl DaemonApp {
 
     pub fn config(&self) -> &DaemonConfig {
         &self.config
+    }
+
+    pub fn calls(&self) -> Arc<crate::calls::CallService> {
+        Arc::clone(&self.calls)
+    }
+
+    pub fn voice(&self) -> &Arc<crate::voice::VoiceService> {
+        &self.voice
+    }
+
+    pub fn duplex_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
+        &self.duplex_sessions
     }
 
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {

@@ -10,6 +10,8 @@ mod permission;
 #[cfg(test)]
 mod retry_status_tests;
 mod snapshot;
+#[cfg(test)]
+mod stall_tests;
 mod state;
 #[cfg(test)]
 mod stopped_command_tests;

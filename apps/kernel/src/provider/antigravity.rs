@@ -396,6 +396,7 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+        assert_eq!(env.get("AGY_ACP_FORCE_FILE_STORAGE"), None);
     }
 
     #[test]

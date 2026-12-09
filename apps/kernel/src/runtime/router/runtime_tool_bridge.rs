@@ -289,6 +289,14 @@ impl CommandRouter {
             None,
             &request,
         );
+        if matches!(
+            &request,
+            crate::local::LocalDaemonRequest::StartProviderLogin(_)
+                | crate::local::LocalDaemonRequest::SendProviderLoginVaultEntry(_)
+        ) {
+            command.session_id = self.runtime_state.reach_agent_session_id(&reach.agent_id);
+            command.agent_id = Some(reach.agent_id.clone());
+        }
         command.caller = crate::runtime::command::KernelCaller::for_source(
             &crate::runtime::command::KernelCommandSource::LocalIpc,
         )

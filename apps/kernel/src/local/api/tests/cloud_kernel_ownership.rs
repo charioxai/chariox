@@ -224,6 +224,143 @@ fn cloud_enrollment_for_another_account_is_withdrawn_in_cloud() {
     drop(harness);
 }
 
+#[test]
+fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_notifying() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-dev-stub-atomic");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    std::env::set_var(crate::provider::DEV_STUB_ENV, "1");
+
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-dev-stub".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+
+    let harness = LocalRouterTestHarness::with_config(config);
+    let session_request = harness.fixture_session_request("dev-stub-pre-login");
+    let session_id = harness.with_app_mut(|app| {
+        let (session, _) = crate::app::KernelSessionService::new(app)
+            .create_session(session_request)
+            .unwrap();
+        session.id().to_string()
+    });
+    let projection_updates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let projection_updates_hook = std::sync::Arc::clone(&projection_updates);
+    harness.with_app(|app| {
+        app.config_projection_store().observe_updates(move |_| {
+            projection_updates_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let profile = serde_json::json!({
+        "email": "owner@example.test",
+        "accountId": "account-a",
+        "userId": "owner-a",
+        "accountSlug": "fixture",
+        "realmId": "realm-a",
+        "relayUrl": "wss://relay.example.test",
+        "issuerId": "fixture",
+        "kernelId": "kernel-dev-stub",
+        "machineId": "machine-fixture",
+        "publicKeyThumbprint": key,
+    });
+    let fixture = serve_cloud(
+        listener,
+        vec![(
+            "/auth/device/poll",
+            "200 OK",
+            serde_json::json!({
+                "status": "approved",
+                "profile": profile,
+                "kernelCredential": "synthetic-kernel-grant"
+            }),
+        )],
+    );
+
+    let err = harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: Some(true),
+            },
+        ))
+        .expect_err("hosted Cloud login must fail when CHARIOX_PROVIDER_DEV_STUB=1");
+    assert!(
+        matches!(
+            err,
+            DaemonError::InvalidConfig {
+                field: crate::provider::DEV_STUB_ENV,
+                ..
+            }
+        ),
+        "expected InvalidConfig for DEV_STUB_ENV, got {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("dev-stub is restricted to private development kernels"),
+        "{err}"
+    );
+
+    assert_eq!(
+        projection_updates.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "rejected PollCloudRelayLogin must never notify config projection / relay connector"
+    );
+    assert!(matches!(
+        harness
+            .dispatch(LocalDaemonRequest::CloudRelayStatus(
+                CloudRelayStatusRequest
+            ))
+            .unwrap(),
+        LocalDaemonResponse::CloudRelayStatus { profile: None }
+    ));
+    let relay_status = harness
+        .dispatch(LocalDaemonRequest::RelayStatus(
+            crate::local::RelayStatusRequest,
+        ))
+        .unwrap();
+    let LocalDaemonResponse::RelayStatus { status } = relay_status else {
+        panic!("expected RelayStatus response");
+    };
+    assert!(!status.configured);
+    assert!(!status.connected);
+    assert_eq!(status.relay_url, None);
+    assert!(!status.relay_token_configured);
+
+    assert!(
+        !root.join("a/cloud-relay.json").exists(),
+        "cloud-relay.json must not be created when PollCloudRelayLogin fails validation"
+    );
+    assert!(
+        !root.join("daemon/config.json").exists(),
+        "daemon/config.json must not be created when PollCloudRelayLogin fails validation"
+    );
+    harness.with_app(|app| {
+        assert_eq!(app.config().cloud_relay, None);
+        assert_eq!(app.config().relay_url, None);
+        assert_eq!(app.config().relay_token, None);
+        assert_eq!(
+            app.sessions()
+                .get_session(&session_id)
+                .unwrap()
+                .owner_user_id(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "local session must not be re-owned when PollCloudRelayLogin fails validation"
+        );
+    });
+
+    let requests = fixture.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    drop(harness);
+}
+
 fn device_start() -> serde_json::Value {
     serde_json::json!({"deviceCode":"synthetic-device", "userCode":"SAFE-CODE", "verificationUrl":"https://cloud.example.test/device", "expiresAt":"2099-01-01T00:00:00Z", "intervalSeconds":1})
 }

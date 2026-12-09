@@ -69,10 +69,20 @@ async fn an_agent_reaches_itself_below_and_the_owners_peers_within_its_own_autho
     let peer_config = room_command(&world, "b", "agent settings set s --mode plan").await;
     assert!(peer_config.ok, "{peer_config:?}");
 
-    // A child still cannot reach the agent above it.
-    let refused = room_command(&world, "b", "agent settings set a --model m-y").await;
+    // A child still cannot reach the agent above it, and the refusal names who can.
+    let refused = room_command(
+        &world,
+        "b",
+        &format!("agent settings set {} --model m-y", world.ids["a"]),
+    )
+    .await;
     assert!(!refused.ok, "b must not change a: {refused:?}");
-    assert!(!error_text(&refused).is_empty(), "{refused:?}");
+    let refused_text = error_text(&refused);
+    assert!(
+        refused_text.contains("agent above you")
+            && refused_text.contains("ask that agent, an agent above it, or the owner"),
+        "expected refusal to name who may change an ancestor's settings: {refused_text}"
+    );
 
     // A peer sets another agent only within its own authority.
     for target in ["b", "s"] {
@@ -108,6 +118,19 @@ async fn an_agent_cannot_take_its_own_usage_limit_decision_body() {
 
     let own = room_command(&world, "b", "agent resume b").await;
     assert!(!own.ok, "{own:?}");
+
+    let resume_ancestor =
+        room_command(&world, "b", &format!("agent resume {}", world.ids["a"])).await;
+    assert!(
+        !resume_ancestor.ok,
+        "b must not resume ancestor a: {resume_ancestor:?}"
+    );
+    let resume_text = error_text(&resume_ancestor);
+    assert!(
+        !resume_text.contains("change the settings of an agent above you")
+            && !resume_text.contains("ask that agent"),
+        "ancestor usage-limit resume must not be mislabeled as a settings change: {resume_text}"
+    );
 
     let not_stopped = room_command(&world, "a", "agent resume b").await;
     assert!(!not_stopped.ok, "{not_stopped:?}");

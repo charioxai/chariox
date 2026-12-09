@@ -1,0 +1,658 @@
+//! MP-08 / MP-09 / MP-10 / MP-11: Antigravity (`agy acp`) validates every MCP
+//! tool name as `mcp_<server>_<tool>` against `^[a-zA-Z0-9_-]{1,64}$`.
+//! With server name `chariox`, `mcp_chariox_` takes 12 chars, so every listed
+//! tool name must match `^[a-zA-Z0-9_-]{1,52}$` and `tools/call` must dispatch
+//! those wire names back to the canonical Chariox runtime tools.
+
+use std::collections::BTreeSet;
+
+use super::permission_prompt::rpc;
+use super::*;
+
+const AGY_TOKEN: &str = "antigravity-mcp-tools-token";
+const CODEX_TOKEN: &str = "codex-mcp-tools-token";
+const AGY_SERVER_PREFIX: &str = "mcp_chariox_";
+const AGY_MAX_FULL_NAME_LEN: usize = 64;
+
+fn is_valid_agy_mcp_tool_name(wire_name: &str) -> bool {
+    if wire_name.is_empty() {
+        return false;
+    }
+    let full = format!("{AGY_SERVER_PREFIX}{wire_name}");
+    full.len() <= AGY_MAX_FULL_NAME_LEN
+        && full
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn router_for_provider(
+    provider: &str,
+    model: &str,
+    token: &str,
+    working_dir: &std::path::Path,
+) -> (Arc<CommandRouter>, String, String) {
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(working_dir.to_string_lossy(), working_dir.to_string_lossy())
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    execution_mode: Some(crate::provider::AgentExecutionMode::Build),
+                    permission_level: Some(crate::provider::AgentPermissionLevel::Required),
+                    ..Default::default()
+                }),
+        )
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "agy-mcp-test-client",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should succeed");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        provider,
+        provider,
+        "default",
+        model,
+    )
+    .with_agent_id(agent.id())
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+    .with_execution_mode(crate::provider::AgentExecutionMode::Build)
+    .with_permission_level(crate::provider::AgentPermissionLevel::Required)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        token,
+    ));
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-agy-mcp-tools",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: format!("{provider}:acp"),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(working_dir.to_path_buf()),
+            structured_endpoint: Some(format!("stdio://{provider}")),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run);
+    let outcome = app
+        .prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                "agy-mcp-test-prompt",
+                attachment.id(),
+                agent.id(),
+                "Verify Antigravity runtime MCP tools",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("prompt should submit");
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+        panic!("prompt should start running");
+    };
+    let prompt_id = prompt.id().to_string();
+    let session_id = session.id().to_string();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    (router, session_id, prompt_id)
+}
+
+#[tokio::test]
+async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runtime_catalog() {
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-list");
+    let (agy_router, _, _) =
+        router_for_provider("antigravity", "gemini-3.1-pro-high", AGY_TOKEN, dir.path());
+    let (codex_router, _, _) = router_for_provider("codex", "gpt-6.2-sol", CODEX_TOKEN, dir.path());
+
+    let agy_init = rpc(
+        &agy_router,
+        AGY_TOKEN,
+        "initialize",
+        serde_json::json!({"protocolVersion": "2025-03-26"}),
+    )
+    .await;
+    let instructions = agy_init["result"]["instructions"]
+        .as_str()
+        .expect("antigravity initialize should explain underscore wire names");
+    assert!(
+        instructions.contains("chariox_request_popup")
+            && instructions.contains("chariox_vault_use_env"),
+        "instructions should point Antigravity at underscore wire names: {instructions}"
+    );
+
+    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
+        ["result"]["tools"]
+        .as_array()
+        .expect("antigravity tools should be an array")
+        .clone();
+    let codex_tools = rpc(
+        &codex_router,
+        CODEX_TOKEN,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await["result"]["tools"]
+        .as_array()
+        .expect("codex tools should be an array")
+        .clone();
+
+    assert_eq!(
+        agy_tools.len(),
+        codex_tools.len(),
+        "antigravity should receive the same full Chariox runtime catalog as Codex"
+    );
+
+    let mut seen = BTreeSet::new();
+    for tool in &agy_tools {
+        let name = tool["name"].as_str().expect("tool name should be a string");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "wire name `{name}` (`{AGY_SERVER_PREFIX}{name}`) would be rejected by agy"
+        );
+        assert!(
+            seen.insert(name.to_string()),
+            "duplicate wire name `{name}`"
+        );
+    }
+
+    for required in [
+        "chariox_request_popup",
+        "chariox_vault_use_env",
+        "chariox_vault_capture_command",
+        "chariox_agents_run",
+        "chariox_events_yield",
+        "chariox_events_inbox",
+        "chariox_jobs_run",
+        "chariox_list_skills",
+        "chariox_load_skill",
+        "chariox_send_agent_message",
+        "chariox_list_session_agents",
+        "chariox_kernel_request",
+        "patch_artifact",
+    ] {
+        assert!(
+            seen.contains(required),
+            "antigravity listing missing `{required}`"
+        );
+    }
+
+    // Codex keeps canonical dotted names unchanged.
+    let codex_names: BTreeSet<&str> = codex_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(codex_names.contains("chariox.request_popup"));
+    assert!(codex_names.contains("chariox.vault.use_env"));
+}
+
+#[tokio::test]
+async fn antigravity_tools_call_dispatches_popup_vault_env_and_room_tools_by_wire_name() {
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-call");
+    let (router, session_id, prompt_id) =
+        router_for_provider("antigravity", "gemini-3.1-pro-high", AGY_TOKEN, dir.path());
+
+    // 1. Raise a Question card via `chariox_request_popup` and resolve it as the owner.
+    let call_router = router.clone();
+    let popup_call = tokio::spawn(async move {
+        rpc(
+            &call_router,
+            AGY_TOKEN,
+            "tools/call",
+            serde_json::json!({
+                "name": "chariox_request_popup",
+                "arguments": {
+                    "title": "Confirm push branch",
+                    "message": "Should I push the verified branch?",
+                    "timeout_sec": 60,
+                    "choices": [
+                        {"id": "yes", "label": "Yes", "reply": "yes"},
+                        {"id": "no", "label": "No", "reply": "no"}
+                    ]
+                }
+            }),
+        )
+        .await
+    });
+    let popup_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let projection = router
+                .runtime_state()
+                .session_snapshot_projection(&session_id, 0)
+                .expect("session projection");
+            if let Some(interaction) = projection.session.active_interactions().iter().next() {
+                break interaction.id().to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("chariox_request_popup should open a Question card");
+    router
+        .runtime_state()
+        .resolve_runtime_interaction(&session_id, &popup_id, "yes", None)
+        .await
+        .expect("owner resolution should succeed");
+    let popup_reply = popup_call.await.expect("popup call should join");
+    assert_eq!(
+        popup_reply["result"]["isError"], false,
+        "chariox_request_popup should succeed: {popup_reply:#}"
+    );
+    assert_eq!(
+        popup_reply["result"]["structuredContent"]["choice_id"],
+        "yes"
+    );
+
+    // 2. Dispatch `chariox_vault_use_env` by wire name: verify it reaches
+    // `vault_use_env` (validation error from vault_use_env, NOT unknown tool).
+    let vault_reply = rpc(
+        &router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_vault_use_env",
+            "arguments": {
+                "origin": "https://github.com",
+                "argv": ["git", "push", "--dry-run"]
+            }
+        }),
+    )
+    .await;
+    let vault_error = vault_reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        vault_error.contains("name at least one credential in env or stdin"),
+        "chariox_vault_use_env must dispatch to vault_use_env, got: {vault_reply:#}"
+    );
+
+    // 3. Dispatch `chariox_list_skills` and confirm it reaches the skill
+    // dispatcher (turn-authority error, NOT unknown tool).
+    let skills_reply = rpc(
+        &router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_list_skills",
+            "arguments": {"origin_prompt_id": prompt_id}
+        }),
+    )
+    .await;
+    let skills_error = skills_reply["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        skills_error.contains("this turn has no admitted skill catalog"),
+        "chariox_list_skills must dispatch to skill runtime, got: {skills_reply:#}"
+    );
+
+    // 4. Dispatch `chariox_events_inbox` by wire name and confirm it reaches
+    // the events runtime (turn work_id validation, NOT unknown tool).
+    let inbox_reply = rpc(
+        &router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_events_inbox",
+            "arguments": {"work_id": prompt_id, "origin_prompt_id": prompt_id}
+        }),
+    )
+    .await;
+    let inbox_error = inbox_reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        inbox_error.contains("work_id unknown in this room and turn"),
+        "chariox_events_inbox must dispatch to events runtime, got: {inbox_reply:#}"
+    );
+
+    // 5. Dispatch `chariox_list_session_agents` and confirm ordered keys.
+    let agents_reply = rpc(
+        &router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_list_session_agents",
+            "arguments": {}
+        }),
+    )
+    .await;
+    assert_eq!(
+        agents_reply["result"]["isError"], false,
+        "chariox_list_session_agents should succeed: {agents_reply:#}"
+    );
+    let agents_text = agents_reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("agents text");
+    assert!(
+        agents_text.starts_with("{\"agents\":"),
+        "ordered keys should apply after wire-name decoding: {agents_text}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-http-live");
+    let workspace = dir.path().join("workspace");
+    let remote = dir.path().join("remote.git");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::create_dir_all(&remote).expect("remote dir");
+
+    // Set up a disposable local bare remote and workspace repo with one commit.
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .status()
+            .expect("git should execute");
+        assert!(status.success(), "git {args:?} failed with {status}");
+    };
+    run_git(&["init", "--bare", remote.to_str().unwrap()]);
+    run_git(&["init", "-b", "row911-test", workspace.to_str().unwrap()]);
+    run_git(&[
+        "-C",
+        workspace.to_str().unwrap(),
+        "config",
+        "user.email",
+        "row911@example.test",
+    ]);
+    run_git(&[
+        "-C",
+        workspace.to_str().unwrap(),
+        "config",
+        "user.name",
+        "Row911",
+    ]);
+    std::fs::write(workspace.join("README.md"), "row 911 dry run\n").expect("write README");
+    run_git(&["-C", workspace.to_str().unwrap(), "add", "README.md"]);
+    run_git(&[
+        "-C",
+        workspace.to_str().unwrap(),
+        "commit",
+        "-m",
+        "init row911",
+    ]);
+    run_git(&[
+        "-C",
+        workspace.to_str().unwrap(),
+        "remote",
+        "add",
+        "origin",
+        remote.to_str().unwrap(),
+    ]);
+
+    // Initialize and unlock a disposable encrypted Vault inside the test dir.
+    let vault_path = dir.path().join("vault").join("test-vault.json");
+    let passkey = "row911-disposable-passkey";
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, passkey)
+        .expect("disposable vault should be created");
+    crate::secret::unlock_chariox_encrypted_vault(
+        vault_path.display().to_string(),
+        passkey,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("disposable vault should unlock");
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault_path.display().to_string();
+    let mut app = crate::test_support::bootstrap_authenticated_app(config).expect("daemon boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                .with_owner_user_id("local")
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    execution_mode: Some(crate::provider::AgentExecutionMode::Build),
+                    permission_level: Some(crate::provider::AgentPermissionLevel::Required),
+                    ..Default::default()
+                }),
+        )
+        .expect("session created");
+    let token = "antigravity-http-live-token";
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "antigravity",
+        "antigravity",
+        "default",
+        "gemini-3.1-pro-high",
+    )
+    .with_agent_id(agent.id())
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+    .with_execution_mode(crate::provider::AgentExecutionMode::Build)
+    .with_permission_level(crate::provider::AgentPermissionLevel::Required)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:0/mcp",
+        token,
+    ));
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-agy-http-live",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(workspace.clone()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run);
+
+    let session_id = session.id().to_string();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback MCP listener");
+    let address = listener.local_addr().expect("listener addr");
+    let server_task = tokio::spawn(
+        crate::transport::mcp_server::run_mcp_http_server_on_listener(
+            Arc::clone(&router),
+            listener,
+        ),
+    );
+
+    let post_mcp = |method: &'static str, params: Value| async move {
+        let io = hyper_util::rt::TokioIo::new(
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect to MCP listener"),
+        );
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("HTTP/1 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .expect("serialize MCP request");
+        let response = sender
+            .send_request(
+                hyper::Request::builder()
+                    .method(hyper::Method::POST)
+                    .uri("/mcp")
+                    .header("Host", "127.0.0.1")
+                    .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("Accept", "application/json, text/event-stream")
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+                    .expect("build MCP request"),
+            )
+            .await
+            .expect("HTTP MCP request should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect MCP response")
+            .to_bytes();
+        conn_task.abort();
+        let text = String::from_utf8(bytes.to_vec()).expect("UTF-8 MCP response");
+        if content_type.contains("text/event-stream") {
+            let data = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .next_back()
+                .expect("SSE message");
+            serde_json::from_str::<Value>(data).expect("SSE JSON")
+        } else {
+            serde_json::from_str::<Value>(&text).expect("MCP JSON")
+        }
+    };
+
+    // 1. Over real HTTP /mcp: verify tools/list emits 100% agy-valid names.
+    let listed = post_mcp("tools/list", serde_json::json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    assert!(
+        tools.len() >= 100,
+        "expected full catalog, got {}",
+        tools.len()
+    );
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "HTTP /mcp returned invalid agy wire name `{name}`"
+        );
+    }
+
+    // 2. Over real HTTP /mcp: raise Question card via chariox_request_popup and resolve it.
+    let popup_fut = post_mcp(
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_request_popup",
+            "arguments": {
+                "title": "Row 911 Push Dry Run",
+                "message": "Approve running git push --dry-run with Vault env?",
+                "timeout_sec": 60,
+                "choices": [
+                    {"id": "approve_push", "label": "Approve", "reply": "approve_push"},
+                    {"id": "cancel", "label": "Cancel", "reply": "cancel"}
+                ]
+            }
+        }),
+    );
+    let resolve_router = Arc::clone(&router);
+    let resolve_session = session_id.clone();
+    let resolver = tokio::spawn(async move {
+        let popup_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let projection = resolve_router
+                    .runtime_state()
+                    .session_snapshot_projection(&resolve_session, 0)
+                    .expect("session projection");
+                if let Some(card) = projection
+                    .session
+                    .active_interactions()
+                    .iter()
+                    .find(|card| card.title() == Some("Row 911 Push Dry Run"))
+                {
+                    break card.id().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Question card should appear in active_interactions");
+        resolve_router
+            .runtime_state()
+            .resolve_runtime_interaction(&resolve_session, &popup_id, "approve_push", None)
+            .await
+            .expect("owner resolution");
+    });
+    let popup_reply = popup_fut.await;
+    resolver.await.expect("resolver joined");
+    assert_eq!(popup_reply["result"]["isError"], false, "{popup_reply:#}");
+    assert_eq!(
+        popup_reply["result"]["structuredContent"]["choice_id"],
+        "approve_push"
+    );
+
+    // 3. Over real HTTP /mcp: capture synthetic disposable push token into Vault
+    // and run `git push --dry-run` via `chariox_vault_use_env` with output masking.
+    let synthetic_secret = "ghp_synthetic_row911_test_998877";
+    let captured = post_mcp(
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_vault_capture_command",
+            "arguments": {
+                "request_id": "row911-http-live-push-token",
+                "argv": ["/bin/sh", "-c", format!("printf '%s' '{synthetic_secret}'")],
+                "host": "github.com",
+                "label": "Row 911 synthetic dry-run push token",
+                "use_binding": {
+                    "target": {
+                        "kind": "command_environment",
+                        "name": "GIT_PUSH_TOKEN",
+                        "origin": "https://github.com"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(captured["result"]["isError"], false, "{captured:#}");
+    assert!(!captured.to_string().contains(synthetic_secret));
+    let credential_id = captured["result"]["structuredContent"]["credential_id"]
+        .as_str()
+        .expect("credential_id")
+        .to_string();
+
+    let pushed = post_mcp(
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_vault_use_env",
+            "arguments": {
+                "origin": "https://github.com",
+                "env": { "GIT_PUSH_TOKEN": credential_id },
+                "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "test -n \"$GIT_PUSH_TOKEN\" && printf 'token=%s\\n' \"$GIT_PUSH_TOKEN\" && git push --dry-run origin row911-test 2>&1"
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pushed["result"]["isError"], false, "{pushed:#}");
+    assert!(!pushed.to_string().contains(synthetic_secret));
+    let sc = &pushed["result"]["structuredContent"];
+    assert_eq!(sc["exit_code"], 0, "git push --dry-run failed: {pushed:#}");
+    let stdout = sc["stdout"].as_str().expect("stdout");
+    assert!(
+        stdout.contains(&format!("[vault:{credential_id}]")) || stdout.contains("[redacted:"),
+        "injected Vault env should be masked: {stdout}"
+    );
+    assert!(
+        stdout.contains("row911-test -> row911-test"),
+        "git push --dry-run output missing ref update: {stdout}"
+    );
+
+    server_task.abort();
+}

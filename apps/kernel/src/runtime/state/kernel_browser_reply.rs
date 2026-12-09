@@ -6,12 +6,13 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// Tab ids an agent was last told about, kept per agent by the caller.
-pub(super) type SeenTabs = BTreeSet<String>;
+/// `None` means this agent has not yet received a baseline tab inventory.
+pub(super) type SeenTabs = Option<BTreeSet<String>>;
 
 /// Rewrites the host's reply for the agent. `op` is the command's op, `acting_tab` its `tab_id`.
 /// A read of the state (or a start, restart or stop) lists every tab; any other action answers with the acted tab,
-/// the tab count and, only when tabs opened or closed since the agent last heard, that change.
-/// Icons never reach the agent.
+/// `tab_count` only when establishing a baseline or when the tab count changed, and `tabs_changed` only when tabs
+/// opened or closed since the agent last heard. Icons never reach the agent.
 pub(super) fn slim_agent_reply(
     op: &str,
     acting_tab: Option<&str>,
@@ -35,31 +36,38 @@ pub(super) fn slim_agent_reply(
         tab.remove("forward_url");
     }
     let id = |tab: &Value| tab["tab_id"].as_str().map(str::to_owned);
-    let ids: SeenTabs = tabs.iter().filter_map(id).collect();
+    let ids: BTreeSet<String> = tabs.iter().filter_map(id).collect();
     if matches!(op, "state" | "start" | "restart" | "stop") {
         object.insert("tabs".into(), Value::Array(tabs));
-        *seen = ids;
+        *seen = Some(ids);
         return payload;
     }
-    object.insert("tab_count".into(), tabs.len().into());
     if let Some(tab) = tabs.iter().find(|tab| id(tab) == acting) {
         object.insert("tab".into(), tab.clone());
     }
-    if !seen.is_empty() {
-        let opened: Vec<Value> = tabs
-            .iter()
-            .filter(|tab| id(tab).is_some_and(|id| !seen.contains(&id)))
-            .cloned()
-            .collect();
-        let closed: Vec<&String> = seen.difference(&ids).collect();
-        if !opened.is_empty() || !closed.is_empty() {
-            object.insert(
-                "tabs_changed".into(),
-                serde_json::json!({"opened": opened, "closed": closed}),
-            );
+    match seen {
+        None => {
+            object.insert("tab_count".into(), tabs.len().into());
+        }
+        Some(previous) => {
+            let opened: Vec<Value> = tabs
+                .iter()
+                .filter(|tab| id(tab).is_some_and(|id| !previous.contains(&id)))
+                .cloned()
+                .collect();
+            let closed: Vec<&String> = previous.difference(&ids).collect();
+            if !opened.is_empty() || !closed.is_empty() {
+                object.insert(
+                    "tabs_changed".into(),
+                    serde_json::json!({"opened": opened, "closed": closed}),
+                );
+            }
+            if ids.len() != previous.len() {
+                object.insert("tab_count".into(), tabs.len().into());
+            }
         }
     }
-    *seen = ids;
+    *seen = Some(ids);
     payload
 }
 
@@ -106,7 +114,7 @@ mod tests {
 
     #[test]
     fn twenty_clicks_in_one_tab_with_fourteen_open_each_reply_under_one_k_tokens() {
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         // The first reply of an agent sets its baseline.
         let first = slim_agent_reply("input", Some("host-tab-3"), reply(14), &mut seen);
         assert!(
@@ -114,6 +122,7 @@ mod tests {
             "{}",
             first.to_string().len()
         );
+        assert_eq!(first["tab_count"], 14);
         for _ in 0..20 {
             let slim = slim_agent_reply("input", Some("host-tab-3"), reply(14), &mut seen);
             let text = slim.to_string();
@@ -123,15 +132,18 @@ mod tests {
                 slim.get("tabs_changed").is_none(),
                 "nothing opened or closed"
             );
+            assert!(
+                slim.get("tab_count").is_none(),
+                "unchanged tab count is not repeated"
+            );
             assert_eq!(slim["tab"]["tab_id"], "host-tab-3");
-            assert_eq!(slim["tab_count"], 14);
             assert_eq!(slim["generation"], 4);
         }
     }
 
     #[test]
     fn a_popup_shows_as_one_added_tab_and_a_close_as_one_removed() {
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         slim_agent_reply("input", Some("host-tab-3"), reply(14), &mut seen);
         let opened = slim_agent_reply("input", Some("host-tab-3"), reply(15), &mut seen);
         let added = opened["tabs_changed"]["opened"].as_array().unwrap();
@@ -143,24 +155,27 @@ mod tests {
         // The next action reports it once, not again.
         let quiet = slim_agent_reply("input", Some("host-tab-3"), reply(15), &mut seen);
         assert!(quiet.get("tabs_changed").is_none());
+        assert!(quiet.get("tab_count").is_none());
         let closed = slim_agent_reply("close", Some("host-tab-14"), reply(14), &mut seen);
         assert_eq!(closed["tabs_changed"]["closed"], json!(["host-tab-14"]));
+        assert_eq!(closed["tab_count"], 14);
     }
 
     #[test]
     fn an_explicit_state_read_lists_every_tab_without_icon_bytes() {
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         let state = slim_agent_reply("state", None, reply(14), &mut seen);
         assert_eq!(state["tabs"].as_array().unwrap().len(), 14);
         assert!(!state.to_string().contains("favicon"));
         // A read also sets the baseline: a later click reports only changes after it.
         let click = slim_agent_reply("input", Some("host-tab-0"), reply(14), &mut seen);
         assert!(click.get("tabs_changed").is_none());
+        assert!(click.get("tab_count").is_none());
     }
 
     #[test]
     fn a_reply_without_tabs_or_the_acting_tab_is_left_alone() {
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         let image = json!({"generation":2,"image_base64":"AAAA","tab_id":"t"});
         assert_eq!(
             slim_agent_reply("screenshot", Some("t"), image.clone(), &mut seen),
@@ -173,7 +188,7 @@ mod tests {
     #[test]
     fn a_start_a_restart_and_a_stop_answer_with_the_whole_tab_list_like_a_state_read() {
         for op in ["state", "start", "restart", "stop"] {
-            let mut seen = SeenTabs::new();
+            let mut seen = SeenTabs::default();
             let out = slim_agent_reply(op, None, reply(3), &mut seen);
             assert_eq!(
                 out["tabs"].as_array().map(Vec::len),
@@ -185,7 +200,7 @@ mod tests {
                 "{op} is not a compact action reply"
             );
         }
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         let stopped = slim_agent_reply(
             "stop",
             None,
@@ -198,7 +213,7 @@ mod tests {
             "a stop keeps its empty tab list"
         );
         for op in ["input", "open", "navigate", "close", "wait"] {
-            let mut seen = SeenTabs::new();
+            let mut seen = SeenTabs::default();
             let out = slim_agent_reply(op, Some("host-tab-1"), reply(3), &mut seen);
             assert!(
                 out.get("tabs").is_none(),
@@ -209,7 +224,7 @@ mod tests {
 
     #[test]
     fn agent_replies_omit_viewer_history_urls_in_both_directions() {
-        let mut seen = SeenTabs::new();
+        let mut seen = SeenTabs::default();
         let payload = json!({
             "generation": 4,
             "state": "running",
@@ -257,5 +272,63 @@ mod tests {
         );
         assert!(!action_text.contains("vault-secret-back"));
         assert!(!action_text.contains("vault-secret-fwd"));
+    }
+
+    #[test]
+    fn row_552_unchanged_navigation_omits_tab_count_and_changes_report_it() {
+        let mut seen = SeenTabs::default();
+        let initial = slim_agent_reply("open", Some("host-tab-0"), reply(1), &mut seen);
+        assert_eq!(initial["tab"]["tab_id"], "host-tab-0");
+        assert_eq!(initial["tab_count"], 1, "first baseline reports tab_count");
+
+        let nav_same = slim_agent_reply("navigate", Some("host-tab-0"), reply(1), &mut seen);
+        assert_eq!(nav_same["tab"]["tab_id"], "host-tab-0");
+        assert!(
+            nav_same.get("tab_count").is_none(),
+            "unchanged navigation must omit tab_count: {nav_same}"
+        );
+        assert!(nav_same.get("tabs_changed").is_none());
+
+        let opened = slim_agent_reply("open", Some("host-tab-1"), reply(2), &mut seen);
+        assert_eq!(opened["tab"]["tab_id"], "host-tab-1");
+        assert_eq!(opened["tab_count"], 2, "count increase reports tab_count");
+        assert_eq!(
+            opened["tabs_changed"]["opened"].as_array().unwrap().len(),
+            1
+        );
+
+        let nav_second = slim_agent_reply("navigate", Some("host-tab-1"), reply(2), &mut seen);
+        assert!(
+            nav_second.get("tab_count").is_none(),
+            "subsequent unchanged navigation omits tab_count: {nav_second}"
+        );
+
+        let closed = slim_agent_reply("close", Some("host-tab-1"), reply(1), &mut seen);
+        assert_eq!(closed["tab_count"], 1, "count decrease reports tab_count");
+        assert_eq!(closed["tabs_changed"]["closed"], json!(["host-tab-1"]));
+
+        let closed_last = slim_agent_reply("close", Some("host-tab-0"), reply(0), &mut seen);
+        assert_eq!(closed_last["tab_count"], 0, "closing last tab reports 0");
+        assert_eq!(closed_last["tabs_changed"]["closed"], json!(["host-tab-0"]));
+
+        let reopened = slim_agent_reply("open", Some("host-tab-0"), reply(1), &mut seen);
+        assert_eq!(reopened["tab_count"], 1, "reopening from 0 reports 1");
+        assert_eq!(
+            reopened["tabs_changed"]["opened"].as_array().unwrap().len(),
+            1
+        );
+
+        let swapped_payload = json!({
+            "generation": 4,
+            "state": "running",
+            "tabs": [tab(2)]
+        });
+        let swapped = slim_agent_reply("open", Some("host-tab-2"), swapped_payload, &mut seen);
+        assert_eq!(swapped["tabs_changed"]["closed"], json!(["host-tab-0"]));
+        assert_eq!(swapped["tabs_changed"]["opened"][0]["tab_id"], "host-tab-2");
+        assert!(
+            swapped.get("tab_count").is_none(),
+            "same-count swap reports tabs_changed without repeating tab_count"
+        );
     }
 }

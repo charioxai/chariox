@@ -26,6 +26,7 @@ pub(crate) async fn persist_cloud_profile(
     Ok(profile)
 }
 
+#[cfg(test)]
 pub(crate) async fn clear_cloud_profile(
     runtime_state: &KernelRuntimeState,
 ) -> Result<(), DaemonError> {

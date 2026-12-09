@@ -575,6 +575,7 @@ mod tests {
             status: "timed_out",
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
+            withdrawn: false,
         };
         let result = terminal_permission_rejection("term-1", &timed_out)
             .expect("timeout should reject terminal write");
@@ -585,6 +586,7 @@ mod tests {
             status: "answered",
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
+            withdrawn: false,
         };
         let result = terminal_permission_rejection("term-1", &denied)
             .expect("explicit deny should reject terminal write");

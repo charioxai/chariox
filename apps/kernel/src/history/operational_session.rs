@@ -188,6 +188,78 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
+    pub(crate) fn load_agent_notice_events_before(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json
+                 FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'notice'
+                   AND (?3 IS NULL OR sequence < ?3)
+                 ORDER BY sequence DESC
+                 LIMIT ?4",
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "prepare agent notice history load",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![
+                session_id,
+                agent_id,
+                before_sequence.map(|sequence| sequence as i64),
+                limit.max(1) as i64,
+            ])
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load agent notice history events",
+                message: error.to_string(),
+            })?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        events.reverse();
+        Ok(events)
+    }
+
+    pub(crate) fn load_room_notice_events(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json
+                 FROM history_events
+                 WHERE session_id = ?1 AND agent_id IS NULL AND kind = 'notice'
+                 ORDER BY sequence DESC
+                 LIMIT ?2",
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "prepare room notice history load",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![session_id, limit.max(1) as i64])
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load room notice history events",
+                message: error.to_string(),
+            })?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        events.reverse();
+        Ok(events)
+    }
+
     pub(crate) fn load_latest_provider_output_event(
         &self,
         session_id: &str,

@@ -109,6 +109,7 @@ impl RuntimeStateNativeInteractionBridge {
                 status: "timed_out".into(),
                 choice_id: None,
                 reply: None,
+                withdrawn: false,
             });
         };
         let session_id = session_id.to_string();
@@ -160,6 +161,7 @@ fn shutdown_resolution() -> ProviderNativeInteractionResolution {
         status: "timed_out".into(),
         choice_id: None,
         reply: None,
+        withdrawn: true,
     }
 }
 
@@ -265,6 +267,7 @@ fn timed_out_resolution() -> ProviderNativeInteractionResolution {
         status: "timed_out".into(),
         choice_id: None,
         reply: None,
+        withdrawn: false,
     }
 }
 
@@ -321,6 +324,7 @@ pub(crate) async fn request_provider_native_interaction(
             status: "timed_out".into(),
             choice_id: None,
             reply: None,
+            withdrawn: false,
         });
     };
     tokio::select! {
@@ -453,6 +457,7 @@ pub(crate) async fn forward_relay_native_interaction(
             status: "timed_out".into(),
             choice_id: None,
             reply: None,
+            withdrawn: false,
         });
     }
     // Refuse an invalid wire type before creating even a forwarded-decision receipt.
@@ -481,6 +486,7 @@ pub(crate) async fn forward_relay_native_interaction(
                 status: "timed_out".into(),
                 choice_id: None,
                 reply: None,
+                withdrawn: false,
             })
         }
     };
@@ -727,6 +733,7 @@ async fn request_runtime_interaction_holding(
                 status: "timed_out".into(),
                 choice_id: None,
                 reply: None,
+                withdrawn: false,
             });
         }
         let receiver = if let Some(request) = codex_approval {
@@ -797,6 +804,7 @@ async fn request_runtime_interaction_holding(
         status: resolution.status.to_string(),
         choice_id: resolution.choice_id,
         reply: resolution.reply,
+        withdrawn: resolution.withdrawn,
     })
 }
 
@@ -867,6 +875,7 @@ mod tests {
                 status: "answered".into(),
                 choice_id: Some("allow".into()),
                 reply: None,
+                withdrawn: false,
             })));
         ForwardedDecision {
             interaction: interaction(Some(300)),

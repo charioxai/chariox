@@ -43,6 +43,39 @@ impl ConnectorAdapterProcessPool {
             let _ = process.shutdown().await;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn register_sleep_process_for_test(&self, run_id: &str) {
+        let mut child = crate::process_spawn::async_command("/bin/sh")
+            .args(["-c", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("test connector adapter process should spawn");
+        let stdin = child.stdin.take().expect("test child stdin");
+        let stdout = child.stdout.take().expect("test child stdout");
+        let process = Arc::new(Mutex::new(WarmConnectorAdapterProcess {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            sequence: 0,
+        }));
+        self.processes
+            .lock()
+            .await
+            .insert(format!("{run_id}:test:adapter"), process);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn has_run_for_test(&self, run_id: &str) -> bool {
+        let prefix = format!("{run_id}:");
+        self.processes
+            .lock()
+            .await
+            .keys()
+            .any(|key| key.starts_with(&prefix))
+    }
 }
 
 impl WarmConnectorAdapterProcess {

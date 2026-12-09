@@ -213,6 +213,12 @@ fn spawn_contained_node(
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // The private tmp is the App's only writable scratch place under containment: Node's
+    // os.tmpdir() and SQLite's temp files (a spilled temp table or sort) must land there,
+    // not in /tmp or /var/tmp, which the sandbox refuses ("unable to open database file").
+    if let Some(tmp) = &tmp_dir {
+        cmd.env("TMPDIR", tmp);
+    }
     // Set CWD to the installation root before pre_exec/containment so relative
     // `data/...` and `tmp/...` paths match WASI preopens while `.migration` and
     // parent entries remain unreachable under Landlock/Seatbelt.

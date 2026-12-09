@@ -8,6 +8,7 @@ mod catalog;
 mod download;
 mod engine;
 mod remote;
+pub mod streaming;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,11 +18,15 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use self::audio::{pcm16_to_f32, AudioError, AudioUploads};
+pub(crate) use self::audio::pcm16_to_f32;
+use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
-pub(crate) use self::engine::SpeechEngine;
 use self::engine::Transcription;
-use self::engine::WhisperEngine;
+pub(crate) use self::engine::{SpeechEngine, WhisperEngine};
+pub use self::streaming::{
+    partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
+    PartialHypothesis, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES,
+};
 use crate::error::DaemonError;
 use crate::local::{
     DictationCommand, DictationKeyState, DictationModelState, DictationProvider, DictationResult,
@@ -51,9 +56,10 @@ struct Inner {
     download: Download,
     settings: Settings,
     uploads: AudioUploads,
+    partials: StreamingPartialTracker,
 }
 
-pub(crate) struct DictationService {
+pub struct DictationService {
     dir: PathBuf,
     spec: ModelSpec,
     engine: Arc<dyn SpeechEngine>,
@@ -96,6 +102,7 @@ impl DictationService {
                 download: Download::Idle,
                 settings,
                 uploads: AudioUploads::default(),
+                partials: StreamingPartialTracker::default(),
             }),
             transcribing: tokio::sync::Semaphore::new(1),
             model_use: Arc::new(AtomicU64::new(0)),
@@ -153,11 +160,23 @@ impl DictationService {
                 offset,
                 pcm_base64,
             } => {
-                let received_bytes = self
-                    .lock()
-                    .uploads
-                    .append(owner, &upload_id, offset, &pcm_base64)
-                    .map_err(audio_refusal)?;
+                let received_bytes = {
+                    let mut inner = self.lock();
+                    match inner.uploads.append(owner, &upload_id, offset, &pcm_base64) {
+                        Ok(received) => {
+                            if offset == 0 {
+                                inner.partials.clear(owner, &upload_id);
+                            }
+                            received
+                        }
+                        Err(error) => {
+                            if error == AudioError::TooLong {
+                                inner.partials.clear(owner, &upload_id);
+                            }
+                            return Err(audio_refusal(error));
+                        }
+                    }
+                };
                 Ok(DictationResult::AudioAccepted {
                     upload_id,
                     received_bytes,
@@ -363,6 +382,7 @@ impl DictationService {
         }
         let (pcm, language) = {
             let mut inner = self.lock();
+            inner.partials.clear(owner, upload_id);
             (
                 inner
                     .uploads
@@ -432,6 +452,139 @@ impl DictationService {
             language: heard.language,
         })
     }
+
+    /// Runs a bounded streaming partial transcription on the current upload snapshot
+    /// using the local Whisper engine without consuming the upload buffer.
+    pub async fn transcribe_partial(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+    ) -> Result<PartialHypothesis, DaemonError> {
+        if self.selected_service() != DictationProvider::Local {
+            return Err(refuse(
+                "dictation_partial_unsupported",
+                "Streaming partial transcription is available with local Whisper.",
+                false,
+            ));
+        }
+        if !self.model_ready() {
+            return Err(refuse(
+                "dictation_model_missing",
+                "The speech model is not downloaded. Download it, then dictate again.",
+                false,
+            ));
+        }
+        let (generation, language, cached) = {
+            let mut inner = self.lock();
+            let (generation, total_bytes) = inner
+                .uploads
+                .meta(owner, upload_id)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            let language = inner.settings.languages.get(owner).cloned();
+            let cached =
+                inner
+                    .partials
+                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64);
+            (generation, language, cached)
+        };
+        if let Some(mut hypothesis) = cached {
+            if hypothesis.language.is_empty() {
+                hypothesis.language = language.unwrap_or_default();
+            }
+            return Ok(hypothesis);
+        }
+        let _permit = match self.transcribing.try_acquire() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let mut inner = self.lock();
+                let mut hypothesis = inner.partials.latest(owner, upload_id, generation);
+                if hypothesis.language.is_empty() {
+                    hypothesis.language = inner
+                        .settings
+                        .languages
+                        .get(owner)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                return Ok(hypothesis);
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(refuse(
+                    "dictation_busy",
+                    "Dictation is shutting down. Try again.",
+                    true,
+                ));
+            }
+        };
+        let (generation, total_bytes, window_pcm, language) = {
+            let mut inner = self.lock();
+            let (generation, total_bytes) = inner
+                .uploads
+                .meta(owner, upload_id)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            let language = inner.settings.languages.get(owner).cloned();
+            if let Some(mut hypothesis) =
+                inner
+                    .partials
+                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
+            {
+                if hypothesis.language.is_empty() {
+                    hypothesis.language = language.unwrap_or_default();
+                }
+                return Ok(hypothesis);
+            }
+            let (snap_gen, snap_total, window_pcm) = inner
+                .uploads
+                .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            (snap_gen, snap_total as u64, window_pcm, language)
+        };
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        let model_language = language.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
+            service
+                .engine
+                .transcribe(
+                    &service.spec.path(&service.dir),
+                    &pcm16_to_f32(&window_pcm),
+                    model_language.as_deref(),
+                )
+                .map_err(|message| refuse("dictation_transcription_failed", &message, true))
+        })
+        .await;
+        self.release_model_when_idle();
+        let heard = attempt.map_err(|_| {
+            refuse(
+                "dictation_transcription_failed",
+                "Transcription stopped unexpectedly. Try again.",
+                true,
+            )
+        })??;
+        let cleaned = spoken_text(&heard.text);
+        let mut inner = self.lock();
+        if inner
+            .uploads
+            .meta(owner, upload_id)
+            .is_some_and(|(current_gen, _)| current_gen == generation)
+        {
+            Ok(inner.partials.record(
+                owner,
+                upload_id,
+                generation,
+                total_bytes,
+                &cleaned,
+                &heard.language,
+            ))
+        } else {
+            Ok(PartialHypothesis {
+                text: cleaned,
+                stable_prefix: String::new(),
+                language: heard.language,
+                processed_bytes: total_bytes,
+            })
+        }
+    }
 }
 
 impl DictationService {
@@ -496,7 +649,7 @@ fn read_key(
 }
 
 /// Drops whisper's non-speech annotations such as `[BLANK_AUDIO]` and `(music)`.
-fn spoken_text(raw: &str) -> String {
+pub(crate) fn spoken_text(raw: &str) -> String {
     let mut text = String::new();
     let mut rest = raw;
     while let Some(start) = rest.find(['[', '(']) {
@@ -528,5 +681,7 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod tests;

@@ -226,7 +226,7 @@ impl KernelRuntimeState {
         {
             specs.push(crate::transport::runtime_tools::RuntimeToolSpec {
                 name: sudo::SUDO_TOOL.into(),
-                description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels; no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. Refused: payments, opening the Vault, raw credentials, provider logins, pairing links, relay tokens.".into(),
+                description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels; no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
                 input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
             });
             specs.push(super::vault_generate::vault_generate_spec());

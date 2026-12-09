@@ -1,0 +1,896 @@
+//! Kernel voice: spoken output (text-to-speech) on the kernel the person is connected to.
+//!
+//! Raw agent replies are converted into concise spoken prose in the kernel and
+//! synthesized either locally with out-of-process Piper (Public Domain voices) or
+//! via an optional cloud voice service using the authenticated user's Vault key.
+//! Synthesized PCM lives only in bounded in-memory buffers until read, cancelled,
+//! or expired.
+pub mod catalog;
+pub mod download;
+pub mod engine;
+pub mod pipewire;
+pub mod remote;
+pub mod spoken;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use self::catalog::{RuntimeSpec, VoiceCatalog, VoiceSpec};
+use self::engine::{PiperEngine, TtsEngine};
+use self::remote::CloudVoiceServices;
+use crate::config::UserCredentialVaultConfig;
+use crate::error::DaemonError;
+
+/// Maximum decoded PCM bytes returned per `read_audio_chunk` call (128 KiB).
+pub const VOICE_MAX_CHUNK_BYTES: usize = 128 * 1024;
+/// How long an unread synthesized utterance remains buffered in memory.
+pub const VOICE_UTTERANCE_TTL: Duration = Duration::from_secs(120);
+/// Maximum concurrent buffered utterances held by the kernel across all owners.
+pub const VOICE_MAX_CONCURRENT_UTTERANCES: usize = 4;
+/// Idle duration after which local engine resources are released.
+pub const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
+/// Maximum character count accepted when `raw` bypasses spoken-text summarization.
+pub const MAX_RAW_SPEAK_CHARS: usize = 4_096;
+
+/// Speech synthesis backend selected for the kernel.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceProvider {
+    #[default]
+    Local,
+    Openai,
+    Elevenlabs,
+}
+
+/// Vault credential state for the selected voice service (metadata only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceKeyState {
+    NotRequired,
+    Locked,
+    Missing,
+    Saved,
+}
+
+/// Download and readiness state for the local Piper runtime and active voice model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum VoiceModelState {
+    NotDownloaded,
+    Downloading {
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    Ready,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Status snapshot for kernel voice configuration and local model availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceStatus {
+    pub configured: bool,
+    pub key_state: VoiceKeyState,
+    pub service: VoiceProvider,
+    pub vault_key: Option<String>,
+    pub model_id: String,
+    pub model_size_bytes: u64,
+    pub model: VoiceModelState,
+    pub voice: Option<String>,
+    pub language: Option<String>,
+    pub local_supported: bool,
+}
+
+/// Metadata returned once an utterance has been synthesized and buffered for chunked reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtteranceReady {
+    pub utterance_id: String,
+    pub spoken_text: String,
+    pub sample_rate_hz: u32,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Bounded PCM chunk returned by `VoiceService::read_audio_chunk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioChunk {
+    pub utterance_id: String,
+    pub offset: u64,
+    pub pcm_base64: String,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    configured: Option<bool>,
+    service: VoiceProvider,
+    voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
+    languages: HashMap<String, String>,
+}
+
+impl Settings {
+    fn voice_for(&self, owner: &str, provider: VoiceProvider) -> Option<String> {
+        self.voices
+            .get(owner)
+            .and_then(|by_provider| by_provider.get(&provider))
+            .cloned()
+    }
+
+    fn set_voice_for(&mut self, owner: &str, provider: VoiceProvider, voice: Option<String>) {
+        match voice {
+            Some(id) => {
+                self.voices
+                    .entry(owner.to_string())
+                    .or_default()
+                    .insert(provider, id);
+            }
+            None => {
+                if let Some(by_provider) = self.voices.get_mut(owner) {
+                    by_provider.remove(&provider);
+                    if by_provider.is_empty() {
+                        self.voices.remove(owner);
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Download {
+    Idle,
+    Running {
+        received: Arc<AtomicU64>,
+        total_bytes: u64,
+    },
+    Failed(String),
+}
+
+struct Utterance {
+    pcm: Vec<u8>,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct UtteranceStore {
+    utterances: HashMap<(String, String), Utterance>,
+}
+
+impl UtteranceStore {
+    fn prune_expired(&mut self, now: Instant) {
+        self.utterances
+            .retain(|_, utterance| now.duration_since(utterance.created) < VOICE_UTTERANCE_TTL);
+    }
+
+    fn insert(
+        &mut self,
+        owner: &str,
+        utterance_id: String,
+        pcm: Vec<u8>,
+    ) -> Result<(), DaemonError> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if self.utterances.len() >= VOICE_MAX_CONCURRENT_UTTERANCES {
+            return Err(refuse(
+                "voice_busy",
+                "Too many spoken replies are buffered. Try again in a moment.",
+                true,
+            ));
+        }
+        self.utterances.insert(
+            (owner.to_string(), utterance_id),
+            Utterance { pcm, created: now },
+        );
+        Ok(())
+    }
+
+    fn read_chunk(
+        &mut self,
+        owner: &str,
+        utterance_id: &str,
+        offset: u64,
+    ) -> Result<AudioChunk, DaemonError> {
+        self.prune_expired(Instant::now());
+        let key = (owner.to_string(), utterance_id.to_string());
+        let Some(utterance) = self.utterances.get(&key) else {
+            return Err(refuse(
+                "voice_utterance_unknown",
+                "The kernel has no spoken audio with this id.",
+                false,
+            ));
+        };
+        let total = utterance.pcm.len() as u64;
+        if offset > total {
+            return Err(refuse(
+                "voice_audio_out_of_order",
+                &format!("Requested offset {offset} exceeds spoken audio length {total}."),
+                false,
+            ));
+        }
+        let start = offset as usize;
+        let end = start
+            .saturating_add(VOICE_MAX_CHUNK_BYTES)
+            .min(utterance.pcm.len());
+        let slice = &utterance.pcm[start..end];
+        let eof = end >= utterance.pcm.len();
+        let pcm_base64 = base64::engine::general_purpose::STANDARD.encode(slice);
+        if eof {
+            self.utterances.remove(&key);
+        }
+        Ok(AudioChunk {
+            utterance_id: utterance_id.to_string(),
+            offset,
+            pcm_base64,
+            eof,
+        })
+    }
+
+    fn cancel(&mut self, owner: &str, utterance_id: Option<&str>) -> Option<String> {
+        self.prune_expired(Instant::now());
+        match utterance_id {
+            Some(id) => {
+                self.utterances.remove(&(owner.to_string(), id.to_string()));
+                Some(id.to_string())
+            }
+            None => {
+                self.utterances
+                    .retain(|(entry_owner, _), _| entry_owner != owner);
+                None
+            }
+        }
+    }
+}
+
+struct Inner {
+    download: Download,
+    settings: Settings,
+    utterances: UtteranceStore,
+    cancel_generations: HashMap<String, u64>,
+}
+
+/// Kernel-owned text-to-speech service for local Piper and optional cloud voice providers.
+pub struct VoiceService {
+    dir: PathBuf,
+    catalog: VoiceCatalog,
+    engine: Arc<dyn TtsEngine>,
+    services: CloudVoiceServices,
+    inner: Mutex<Inner>,
+    synthesizing: tokio::sync::Semaphore,
+    model_use: Arc<AtomicU64>,
+}
+
+pub(crate) fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
+    DaemonError::RelayTransport {
+        operation: "voice",
+        code: code.to_string(),
+        message: message.to_string(),
+        retryable,
+    }
+}
+
+impl VoiceService {
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Self::with_parts(
+            dir,
+            VoiceCatalog::pinned(),
+            Arc::new(PiperEngine),
+            CloudVoiceServices::default(),
+        )
+    }
+
+    pub fn with_parts(
+        dir: PathBuf,
+        catalog: VoiceCatalog,
+        engine: Arc<dyn TtsEngine>,
+        services: CloudVoiceServices,
+    ) -> Arc<Self> {
+        let settings = std::fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Arc::new(Self {
+            dir,
+            catalog,
+            engine,
+            services,
+            inner: Mutex::new(Inner {
+                download: Download::Idle,
+                settings,
+                utterances: UtteranceStore::default(),
+                cancel_generations: HashMap::new(),
+            }),
+            synthesizing: tokio::sync::Semaphore::new(1),
+            model_use: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn selected_service(&self) -> VoiceProvider {
+        self.lock().settings.service
+    }
+
+    pub fn voice_for(&self, owner: &str, provider: VoiceProvider) -> Option<String> {
+        self.lock().settings.voice_for(owner, provider)
+    }
+
+    pub fn status(&self, owner: &str, vault: Option<&UserCredentialVaultConfig>) -> VoiceStatus {
+        let mut status = self.status_without_vault(owner);
+        if let Some(key) = status.vault_key.as_deref() {
+            status.key_state = match read_key(vault, key) {
+                Ok(_) => VoiceKeyState::Saved,
+                Err(DaemonError::RelayTransport { code, .. }) if code == "voice_vault_locked" => {
+                    VoiceKeyState::Locked
+                }
+                Err(_) => VoiceKeyState::Missing,
+            };
+        }
+        status
+    }
+
+    fn status_without_vault(&self, owner: &str) -> VoiceStatus {
+        let inner = self.lock();
+        let service = inner.settings.service;
+        let voice_override = inner.settings.voice_for(owner, service);
+        let local_voice_override = inner.settings.voice_for(owner, VoiceProvider::Local);
+        let language = inner.settings.languages.get(owner).cloned();
+        let active_voice = self
+            .catalog
+            .resolve_voice(local_voice_override.as_deref(), language.as_deref());
+        let runtime_size = self
+            .catalog
+            .runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.archive.size_bytes);
+        let ready = self.model_ready_for(&active_voice);
+        let model = if ready {
+            VoiceModelState::Ready
+        } else {
+            match &inner.download {
+                Download::Running {
+                    received,
+                    total_bytes,
+                } => VoiceModelState::Downloading {
+                    received_bytes: received.load(Ordering::Relaxed),
+                    total_bytes: *total_bytes,
+                },
+                Download::Failed(reason) => VoiceModelState::Failed {
+                    reason: reason.clone(),
+                },
+                Download::Idle => VoiceModelState::NotDownloaded,
+            }
+        };
+        VoiceStatus {
+            configured: inner
+                .settings
+                .configured
+                .unwrap_or_else(|| inner.settings.service != VoiceProvider::Local || ready),
+            key_state: if inner.settings.service == VoiceProvider::Local {
+                VoiceKeyState::NotRequired
+            } else {
+                VoiceKeyState::Locked
+            },
+            service: inner.settings.service,
+            vault_key: vault_key(owner, inner.settings.service),
+            model_id: active_voice.id.clone(),
+            model_size_bytes: runtime_size + active_voice.total_size_bytes(),
+            model,
+            voice: voice_override,
+            language,
+            local_supported: self.catalog.runtime.is_some(),
+        }
+    }
+
+    fn model_ready_for(&self, voice: &VoiceSpec) -> bool {
+        let runtime_ok = self
+            .catalog
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.is_installed(&self.dir));
+        runtime_ok && voice.is_installed(&self.dir)
+    }
+
+    /// Starts or resumes the pinned Piper runtime + active voice model download.
+    pub fn download_model(
+        self: &Arc<Self>,
+        owner: &str,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        let runtime = self.catalog.runtime.clone().ok_or_else(|| {
+            refuse(
+                "voice_platform_unsupported",
+                "Local neural voice is not available on this platform. Choose a cloud voice in Settings -> Voice.",
+                false,
+            )
+        })?;
+        self.set_configured(true)?;
+
+        let active_voice = {
+            let inner = self.lock();
+            let local_voice = inner.settings.voice_for(owner, VoiceProvider::Local);
+            self.catalog.resolve_voice(
+                local_voice.as_deref(),
+                inner.settings.languages.get(owner).map(String::as_str),
+            )
+        };
+
+        let need_runtime = !runtime.is_installed(&self.dir);
+        let need_model = !std::fs::metadata(active_voice.model_path(&self.dir))
+            .is_ok_and(|meta| meta.len() == active_voice.model.size_bytes);
+        let need_config = !std::fs::metadata(active_voice.config_path(&self.dir))
+            .is_ok_and(|meta| meta.len() == active_voice.config.size_bytes);
+
+        if !need_runtime && !need_model && !need_config {
+            return Ok(self.status(owner, vault));
+        }
+
+        let total_bytes = (if need_runtime {
+            runtime.archive.size_bytes
+        } else {
+            0
+        }) + (if need_model {
+            active_voice.model.size_bytes
+        } else {
+            0
+        }) + (if need_config {
+            active_voice.config.size_bytes
+        } else {
+            0
+        });
+
+        let received = Arc::new(AtomicU64::new(0));
+        {
+            let mut inner = self.lock();
+            if matches!(inner.download, Download::Running { .. }) {
+                drop(inner);
+                return Ok(self.status(owner, vault));
+            }
+            inner.download = Download::Running {
+                received: received.clone(),
+                total_bytes,
+            };
+        }
+
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let outcome = run_download(&runtime, &active_voice, &service.dir, &received);
+            service.lock().download = match outcome {
+                Ok(()) => Download::Idle,
+                Err(reason) => Download::Failed(reason),
+            };
+        });
+
+        Ok(self.status(owner, vault))
+    }
+
+    pub fn set_service(
+        &self,
+        owner: &str,
+        service: VoiceProvider,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        {
+            let mut inner = self.lock();
+            let mut next = inner.settings.clone();
+            next.service = service;
+            next.configured = Some(true);
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(self.status(owner, vault))
+    }
+
+    pub fn clear_service(
+        &self,
+        owner: &str,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        self.set_configured(false)?;
+        Ok(self.status(owner, vault))
+    }
+
+    pub fn set_voice(
+        &self,
+        owner: &str,
+        voice: Option<String>,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        let normalized = match voice {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 64
+                    || !trimmed
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                {
+                    return Err(refuse(
+                        "voice_invalid",
+                        "Voice identifiers may only contain letters, digits, hyphens, and underscores.",
+                        false,
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        {
+            let mut inner = self.lock();
+            if inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_not_configured",
+                    "Choose a voice service before selecting a voice.",
+                    false,
+                ));
+            }
+            let mut next = inner.settings.clone();
+            let provider = next.service;
+            next.set_voice_for(owner, provider, normalized);
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(self.status(owner, vault))
+    }
+
+    pub fn set_language(
+        &self,
+        owner: &str,
+        language: Option<String>,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        if language
+            .as_deref()
+            .is_some_and(|code| !is_valid_language_code(code))
+        {
+            return Err(refuse(
+                "voice_language_invalid",
+                "Choose a two-letter language code such as `en` or `es`, or none for the default.",
+                false,
+            ));
+        }
+        {
+            let mut inner = self.lock();
+            let mut next = inner.settings.clone();
+            match language {
+                Some(code) => {
+                    next.languages.insert(owner.to_string(), code);
+                }
+                None => {
+                    next.languages.remove(owner);
+                }
+            }
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(self.status(owner, vault))
+    }
+
+    /// Prepares spoken text (unless `raw` is true), synthesizes PCM audio, and buffers
+    /// the utterance for chunked reading via `read_audio_chunk`.
+    pub async fn speak_text(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+    ) -> Result<UtteranceReady, DaemonError> {
+        let provider = self.selected_service();
+        self.speak_text_with_provider(owner, text, raw, vault, provider)
+            .await
+    }
+
+    /// Synthesizes text with a pre-selected provider, refusing cleanly if the active
+    /// service changed while waiting for Vault unlock.
+    pub async fn speak_text_with_provider(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+        provider: VoiceProvider,
+    ) -> Result<UtteranceReady, DaemonError> {
+        {
+            let inner = self.lock();
+            if inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_not_configured",
+                    "No voice service is configured. Choose a voice service in Settings -> Voice, then try again.",
+                    false,
+                ));
+            }
+            if inner.settings.service != provider {
+                return Err(refuse(
+                    "voice_service_changed",
+                    "The voice service changed while waiting for the Vault. Try speaking again.",
+                    true,
+                ));
+            }
+        }
+
+        let summary = if raw {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > MAX_RAW_SPEAK_CHARS {
+                return Err(refuse(
+                    "voice_text_too_long",
+                    "The spoken text exceeds the maximum length. Shorten the text and try again.",
+                    false,
+                ));
+            }
+            spoken::SpokenSummary {
+                text: trimmed.to_string(),
+                truncated: false,
+            }
+        } else {
+            spoken::prepare_spoken_text(text, spoken::DEFAULT_MAX_SPOKEN_CHARS)
+        };
+        if summary.text.is_empty() {
+            return Err(refuse(
+                "voice_empty_text",
+                "There is no spoken text in that reply.",
+                false,
+            ));
+        }
+
+        let (active_voice, voice_override, start_generation) = {
+            let inner = self.lock();
+            let voice_override = inner.settings.voice_for(owner, provider);
+            let language = inner.settings.languages.get(owner).cloned();
+            let active_voice = self
+                .catalog
+                .resolve_voice(voice_override.as_deref(), language.as_deref());
+            let generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
+            (active_voice, voice_override, generation)
+        };
+
+        if provider == VoiceProvider::Local && !self.model_ready_for(&active_voice) {
+            return Err(refuse(
+                "voice_model_missing",
+                "The local voice model is not downloaded. Download it, then try again.",
+                false,
+            ));
+        }
+
+        let _permit = self.synthesizing.acquire().await.map_err(|_| {
+            refuse(
+                "voice_busy",
+                "Voice synthesis is shutting down. Try again.",
+                true,
+            )
+        })?;
+
+        {
+            let inner = self.lock();
+            let current_generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
+            if current_generation != start_generation {
+                return Err(refuse(
+                    "voice_cancelled",
+                    "Speech synthesis was cancelled.",
+                    false,
+                ));
+            }
+            if inner.settings.service != provider || inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_service_changed",
+                    "The voice service changed while speech synthesis was queued. Try speaking again.",
+                    true,
+                ));
+            }
+        }
+
+        if provider == VoiceProvider::Local {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let service = self.clone();
+        let spoken_for_engine = summary.text.clone();
+        let key_handle = vault_key(owner, provider);
+        let attempt = tokio::task::spawn_blocking(move || {
+            if provider == VoiceProvider::Local {
+                return service
+                    .engine
+                    .synthesize(&service.dir, &active_voice, &spoken_for_engine);
+            }
+            let key = read_key(
+                vault.as_ref(),
+                key_handle
+                    .as_deref()
+                    .expect("cloud voice provider has a Vault handle"),
+            )?;
+            service.services.synthesize(
+                provider,
+                &key,
+                &spoken_for_engine,
+                voice_override.as_deref(),
+            )
+        })
+        .await;
+
+        if provider == VoiceProvider::Local {
+            self.release_model_when_idle();
+        }
+
+        let audio = attempt.map_err(|_| {
+            refuse(
+                "voice_synthesis_failed",
+                "Voice synthesis stopped unexpectedly. Try again.",
+                true,
+            )
+        })??;
+
+        let total_bytes = audio.pcm.len() as u64;
+        let utterance_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut inner = self.lock();
+            let current_generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
+            if current_generation != start_generation {
+                return Err(refuse(
+                    "voice_cancelled",
+                    "Speech synthesis was cancelled.",
+                    false,
+                ));
+            }
+            inner
+                .utterances
+                .insert(owner, utterance_id.clone(), audio.pcm)?;
+        }
+
+        Ok(UtteranceReady {
+            utterance_id,
+            spoken_text: summary.text,
+            sample_rate_hz: audio.sample_rate_hz,
+            total_bytes,
+            truncated: summary.truncated,
+        })
+    }
+
+    /// Reads up to 128 KiB of buffered PCM audio for `(owner, utterance_id)` at `offset`,
+    /// discarding the utterance automatically when `eof` is reached.
+    pub fn read_audio_chunk(
+        &self,
+        owner: &str,
+        utterance_id: &str,
+        offset: u64,
+    ) -> Result<AudioChunk, DaemonError> {
+        self.lock()
+            .utterances
+            .read_chunk(owner, utterance_id, offset)
+    }
+
+    /// Cancels a specific utterance or all utterances belonging to `owner`.
+    pub fn cancel_speak(&self, owner: &str, utterance_id: Option<&str>) -> Option<String> {
+        let mut inner = self.lock();
+        if utterance_id.is_none() {
+            let entry = inner
+                .cancel_generations
+                .entry(owner.to_string())
+                .or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+        inner.utterances.cancel(owner, utterance_id)
+    }
+
+    fn set_configured(&self, configured: bool) -> Result<(), DaemonError> {
+        let mut inner = self.lock();
+        let mut next = inner.settings.clone();
+        next.configured = Some(configured);
+        if !configured {
+            next.service = VoiceProvider::Local;
+        }
+        self.save_settings(&next)?;
+        inner.settings = next;
+        Ok(())
+    }
+
+    fn save_settings(&self, settings: &Settings) -> Result<(), DaemonError> {
+        let bytes = serde_json::to_vec(settings).map_err(|_| {
+            refuse(
+                "voice_settings_failed",
+                "Cannot encode the voice settings. Try again.",
+                false,
+            )
+        })?;
+        std::fs::create_dir_all(&self.dir)
+            .and_then(|()| {
+                crate::config::write_private_file(&self.dir.join("settings.json"), &bytes)
+            })
+            .map_err(|_| {
+                refuse(
+                    "voice_settings_failed",
+                    "Cannot save the voice settings. Check the kernel's disk space and permissions, then try again.",
+                    true,
+                )
+            })
+    }
+
+    fn release_model_when_idle(&self) {
+        let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
+        let engine = self.engine.clone();
+        let model_use = self.model_use.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RELEASE_MODEL_AFTER).await;
+            if model_use.load(Ordering::SeqCst) == latest {
+                engine.release();
+            }
+        });
+    }
+}
+
+fn run_download(
+    runtime: &RuntimeSpec,
+    voice: &VoiceSpec,
+    dir: &std::path::Path,
+    received: &AtomicU64,
+) -> Result<(), String> {
+    let mut base_received = 0_u64;
+    if !runtime.is_installed(dir) {
+        download::download_and_install_runtime(runtime, dir, received, base_received)?;
+        base_received += runtime.archive.size_bytes;
+    }
+    download::download_voice_model(voice, dir, received, base_received)
+}
+
+/// Owner-scoped Vault handle for a cloud voice provider (`voice-<sha256(owner)>-<provider>`).
+pub fn vault_key(owner: &str, provider: VoiceProvider) -> Option<String> {
+    let name = match provider {
+        VoiceProvider::Local => return None,
+        VoiceProvider::Openai => "openai",
+        VoiceProvider::Elevenlabs => "elevenlabs",
+    };
+    let owner_hash = Sha256::digest(owner.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(format!("voice-{owner_hash}-{name}"))
+}
+
+fn read_key(
+    vault: Option<&UserCredentialVaultConfig>,
+    key: &str,
+) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+    let missing = || {
+        refuse(
+            "voice_no_key",
+            "Add your voice service API key in Settings -> Voice, then try again.",
+            false,
+        )
+    };
+    let vault = vault.ok_or_else(missing)?;
+    let service = crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
+        .map_err(|_| missing())?;
+    service
+        .vault_secret_for_dictation(key)
+        .map_err(|error| {
+            if crate::secret::is_chariox_vault_locked_error(&error) {
+                refuse(
+                    "voice_vault_locked",
+                    "Unlock your kernel's Vault, then try voice again.",
+                    false,
+                )
+            } else {
+                missing()
+            }
+        })?
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(missing)
+}
+
+fn is_valid_language_code(code: &str) -> bool {
+    whisper_rs::get_lang_id(code).is_some()
+}
+
+#[cfg(test)]
+mod tests;

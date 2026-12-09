@@ -122,7 +122,7 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
-        self.recheck_vault_command_context(&context)?;
+        self.recheck_privileged_command_context(&context)?;
         let args: RunArgs = serde_json::from_value(arguments)
             .map_err(|e| error(format!("invalid privileged run arguments: {e}")))?;
         let run = Run::new(
@@ -147,11 +147,11 @@ impl KernelRuntimeState {
                 "privileged_run",
             )
             .await?;
-        self.recheck_vault_command_context(&context)?;
+        self.recheck_privileged_command_context(&context)?;
         let password = self
             .read_workspace_vault_value(&context, credential_id, &target)
             .await?;
-        self.recheck_vault_command_context(&context)?;
+        self.recheck_privileged_command_context(&context)?;
         let outcome = self
             .run_with_password(Some(context), run, credential_id, password)
             .await?;

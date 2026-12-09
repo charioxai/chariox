@@ -232,6 +232,18 @@ pub(crate) async fn apply_session_projection_refresh(
         context.provider_process_projection.invalidate();
     }
 
+    if let LocalDaemonResponse::SessionState { session, .. } = response {
+        context
+            .provider_launch_pending
+            .clear_if_settled(
+                context.app,
+                session.id(),
+                context.session_projection,
+                context.provider_run_projection,
+            )
+            .await;
+    }
+
     refreshed_session_ids.sort();
     refreshed_session_ids.dedup();
     for session_id in refreshed_session_ids {
@@ -254,7 +266,6 @@ pub(crate) fn response_sessions(response: &LocalDaemonResponse) -> Vec<RuntimeSe
         LocalDaemonResponse::RoomPinned { session }
         | LocalDaemonResponse::SessionCreated { session, .. }
         | LocalDaemonResponse::SessionResolved { session }
-        | LocalDaemonResponse::SessionState { session, .. }
         | LocalDaemonResponse::SessionConfigUpdated { session, .. }
         | LocalDaemonResponse::MetaagentTaskUpdated { session, .. }
         | LocalDaemonResponse::AgentAliased { session, .. }

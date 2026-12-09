@@ -70,7 +70,7 @@ async fn initial_outline_batches_three_agents_and_marks_budgeted_steers() {
     let response = execute_session_history_outline_request(store.clone(), request)
         .await
         .unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
         panic!("wrong response")
     };
     assert_eq!(agents.len(), 3);
@@ -228,7 +228,7 @@ async fn initial_outline_compacts_word_delta_metadata_before_relay_delivery() {
     )
     .await
     .unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = result else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = result else {
         panic!("outline")
     };
     let pages = agents[0].prefetched_blobs.as_ref().unwrap();

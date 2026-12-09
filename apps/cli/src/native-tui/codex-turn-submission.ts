@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { RuntimeProviderRun } from "../cli-types.js"
 import { LocalIpcClient } from "../ipc.js"
 import { cancelActivePromptRequest, submitPromptRequest } from "../ipc-requests.js"
+import { describeCliError } from "../runtime.js"
 import { preparePromptAttachmentsForSubmit } from "../prompt-attachment-transfer.js"
 import type { CodexJsonRpcMessage } from "./codex-json-rpc.js"
 import { extractCodexAttachments, extractCodexNativeSkillNames, extractCodexPrompt, extractCodexSkillNames } from "./codex-prompt.js"
@@ -92,11 +93,15 @@ export async function handleCodexNativeTurnStart(
     })
     options.debug("native_prompt_submitted", { agentId: options.agentId, prompt, attachmentCount: attachments.length })
   } catch (error) {
+    options.debug("native_prompt_submit_failed", {
+      agentId: options.agentId,
+      error: error instanceof Error ? error.message : String(error),
+    })
     sendClient({
       id: message.id,
       error: {
         code: -32000,
-        message: error instanceof Error ? error.message : String(error),
+        message: describeCliError(error),
       },
     })
   }
@@ -123,7 +128,7 @@ export async function handleCodexNativeTurnInterrupt(
   } catch (error) {
     sendClient({ id: message.id, error: {
       code: -32000,
-      message: error instanceof Error ? error.message : String(error),
+      message: describeCliError(error),
     } })
   }
 }

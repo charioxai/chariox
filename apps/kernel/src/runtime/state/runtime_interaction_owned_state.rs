@@ -775,6 +775,7 @@ impl KernelRuntimeOwnedState {
                 status: "answered",
                 choice_id: Some(choice_id.into()),
                 reply: Some(resolved_reply.clone()),
+                withdrawn: false,
             },
             caller_user_id,
             answerer,
@@ -860,12 +861,15 @@ impl KernelRuntimeOwnedState {
                 status: "answered",
                 choice_id: Some(choice_id.to_string()),
                 reply: Some(resolved_reply),
+                withdrawn: false,
             });
         }
         if pending.kernel_wide_interaction.is_none() {
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
+        } else {
+            self.person_inbox_changes.record_change();
         }
         crate::logging::debug_with_fields(
             "runtime.interaction",
@@ -1124,6 +1128,7 @@ impl KernelRuntimeOwnedState {
         }
         if let Some(interaction) = pending.kernel_wide_interaction.as_ref() {
             consume();
+            self.person_inbox_changes.record_change();
             if let Some(sender) = pending
                 .responder
                 .lock()
@@ -1200,16 +1205,19 @@ impl Settlement {
                 status: "answered",
                 choice_id: Some("unlocked".into()),
                 reply: Some(surface.as_str().into()),
+                withdrawn: false,
             },
             Self::ConditionMet(how) => super::PendingInteractionResolution {
                 status: "answered",
                 choice_id: Some("condition_met".into()),
                 reply: Some(how.clone()),
+                withdrawn: false,
             },
             Self::Unavailable(reason) => super::PendingInteractionResolution {
                 status: "unavailable",
                 choice_id: None,
                 reply: Some(reason.clone()),
+                withdrawn: false,
             },
         }
     }
@@ -1245,6 +1253,7 @@ fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
     }
     let Some(default_choice_id) = interaction.default_on_timeout() else {
@@ -1252,6 +1261,7 @@ fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
     };
     let Some(choice) = interaction.choice(default_choice_id) else {
@@ -1259,12 +1269,14 @@ fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
     };
     super::PendingInteractionResolution {
         status: "timed_out",
         choice_id: Some(choice.id().to_string()),
         reply: Some(choice.reply().to_string()),
+        withdrawn: false,
     }
 }
 
@@ -1437,6 +1449,7 @@ mod tests {
             status: "answered",
             choice_id: Some("deny".to_string()),
             reply: Some("deny".to_string()),
+            withdrawn: false,
         };
         assert_eq!(answered.explicit_choice(), Some("deny"));
         assert!(!answered.is_timed_out());
@@ -1445,6 +1458,7 @@ mod tests {
             status: "timed_out",
             choice_id: Some("deny".to_string()),
             reply: Some("deny".to_string()),
+            withdrawn: false,
         };
         assert_eq!(timed_out_with_default.explicit_choice(), None);
         assert!(timed_out_with_default.is_timed_out());
@@ -1453,6 +1467,7 @@ mod tests {
             status: "unavailable",
             choice_id: Some("deny".to_string()),
             reply: Some("replaced".to_string()),
+            withdrawn: false,
         };
         assert_eq!(unavailable.explicit_choice(), None);
         assert!(!unavailable.is_timed_out());

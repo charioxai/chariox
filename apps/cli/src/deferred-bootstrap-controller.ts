@@ -8,7 +8,7 @@ import type {
 } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
 import type { ProviderCommandCatalogs } from "./provider-command-catalog.js"
-import type { TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
+import type { SessionHistoryPageEntry, TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
 import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-preview"
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
 
@@ -34,6 +34,7 @@ export type DeferredBootstrapControllerDeps = {
   setPromptHistoryEntries: (entries: string[]) => void
   resetPromptHistoryNavigation: () => void
   setNextHistoryCursor: (cursor: SessionHistoryCursorState) => void
+  setDeferredRoomNotices?: (sessionId: string, agentId: string, notices: SessionHistoryPageEntry[]) => void
   setAgentPaneEntries: (agentId: string, entries: TranscriptEntry[]) => void
   setSessionHydratingState: (next: boolean) => void
   setAgentPanePreview: (agentId: string, preview: string) => void
@@ -73,6 +74,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
     }
 
     const visibleAgentId = history.visibleAgentId
+    deps.setDeferredRoomNotices?.(history.sessionId, visibleAgentId, history.deferredRoomNotices ?? [])
     const preparedEntries = cloneTranscriptEntries(history.historyEntries)
     if (preparedEntries.length === 0) {
       deps.setNextHistoryCursor(history.nextHistoryCursor)

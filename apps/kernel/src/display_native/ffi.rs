@@ -49,7 +49,7 @@ extern "C" {
     ) -> f64;
     pub(super) fn cx_codec_decoder_library() -> *const std::ffi::c_char;
     pub(super) fn cx_codec_probe_report() -> *const std::ffi::c_char;
-    pub(super) fn cx_codec_available() -> i32;
+    pub(super) fn cx_codec_probe_status() -> i32;
     #[cfg(test)]
     pub(super) fn cx_capture_difference(
         raw: *const u8,

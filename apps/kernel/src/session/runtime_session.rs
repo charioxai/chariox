@@ -777,6 +777,18 @@ impl RuntimeSession {
         self.collaboration_agent_counts = None;
     }
 
+    /// Projects runtime activity onto agents in place while preserving
+    /// `collaboration_agent_counts` on redacted read copies.
+    pub(crate) fn apply_projected_agent_activity(
+        &mut self,
+        activity: &BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>,
+    ) {
+        crate::runtime::projection::apply_runtime_activity_to_agents(
+            Arc::make_mut(&mut self.agents).as_mut_slice(),
+            activity,
+        );
+    }
+
     pub fn collaboration_agent_counts(&self) -> Option<&SessionCollaborationAgentCounts> {
         self.collaboration_agent_counts.as_ref()
     }
@@ -957,6 +969,15 @@ impl RuntimeSession {
         self.machine_approval_receipts.retain(|receipt| {
             receipt.state != MachineApprovalReceiptState::Approving
                 || id.is_some_and(|id| receipt.id != id)
+        });
+        self.machine_approval_receipts.len() != before
+    }
+
+    /// A retry after timeout raises a fresh card: clear the prior expired receipt for this request.
+    pub(crate) fn withdraw_expired_machine_approval(&mut self, id: &str) -> bool {
+        let before = self.machine_approval_receipts.len();
+        self.machine_approval_receipts.retain(|receipt| {
+            !(receipt.id == id && receipt.state == MachineApprovalReceiptState::Expired)
         });
         self.machine_approval_receipts.len() != before
     }

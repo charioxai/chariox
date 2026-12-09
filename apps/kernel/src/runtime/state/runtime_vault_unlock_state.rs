@@ -529,6 +529,7 @@ impl KernelRuntimeState {
                     // A queued late answer cannot extend an expired operation.
                     Ok(super::PendingInteractionResolution {
                         status: "timed_out", choice_id: None, reply: None,
+                        withdrawn: false,
                     })
                 }
                 result = &mut resolution_rx => result,
@@ -1519,6 +1520,7 @@ mod tests {
             status: "answered",
             choice_id: choice_id.map(ToOwned::to_owned),
             reply: reply.map(ToOwned::to_owned),
+            withdrawn: false,
         }
     }
 
@@ -1733,6 +1735,7 @@ mod tests {
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
         assert!(matches!(
             vault_unlock_answer(&card, withdrawn, "test"),
@@ -2834,6 +2837,7 @@ mod tests {
                 status: "unavailable",
                 choice_id: None,
                 reply: None,
+                withdrawn: false,
             },
             "test",
         )

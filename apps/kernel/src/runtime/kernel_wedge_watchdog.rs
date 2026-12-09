@@ -217,11 +217,10 @@ pub(crate) fn restarts_after_failed_exit(policy: &str) -> bool {
 }
 
 pub(crate) fn start(router: Arc<CommandRouter>) {
-    let runtime = tokio::runtime::Handle::try_current().ok();
     let router = Arc::downgrade(&router);
     let spawned = std::thread::Builder::new()
         .name("chariox-wedge-watch".into())
-        .spawn(move || watch(router, runtime, restart_supervisor));
+        .spawn(move || watch(router, restart_supervisor));
     if let Err(error) = spawned {
         crate::logging::warn_with_fields(
             "kernel.wedge_watchdog",
@@ -233,11 +232,7 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
 
 /// `supervision` names who would start the kernel again. It may start a bounded lookup, so it is
 /// asked only when a wedge begins and again right before an exit, never on a healthy tick.
-fn watch(
-    router: Weak<CommandRouter>,
-    runtime: Option<tokio::runtime::Handle>,
-    supervision: fn() -> Option<String>,
-) {
+fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
     let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
     let mut degraded = false;
     loop {
@@ -307,13 +302,11 @@ fn watch(
                         crate::logging::error_with_fields(
                             "kernel.wedge_watchdog",
                             "the kernel is degraded and stays up: nothing would start it again if it exited",
-                            serde_json::json!({ "holder_operation": holder.operation }),
-                        );
-                        notify_owner_detached(
-                            Arc::clone(&router),
-                            runtime.clone(),
-                            DEGRADED_TITLE,
-                            degraded_body(&reason),
+                            serde_json::json!({
+                                "holder_operation": holder.operation,
+                                "held_ms": reason.held_ms,
+                                "detail": degraded_body(&reason),
+                            }),
                         );
                     }
                 }
@@ -328,9 +321,6 @@ struct Reason {
     held_ms: u64,
     token_lifetime_ms: u64,
 }
-
-const RESTARTED_TITLE: &str = "This kernel restarted itself";
-const DEGRADED_TITLE: &str = "This kernel is held up";
 
 fn minutes(ms: u64) -> u64 {
     ms.div_ceil(60_000).max(1)
@@ -585,7 +575,7 @@ fn bounded_file_op(
     }
 }
 
-/// At start: a marker left by a self-restart becomes a notice for the owner.
+/// At start: log and remove any marker left by a self-restart.
 pub(crate) fn report_self_restart(router: &CommandRouter) {
     let config = router.relay_config_snapshot();
     let Some(reason) = take_marker(&config.private_runtime_state_root()) else {
@@ -598,9 +588,9 @@ pub(crate) fn report_self_restart(router: &CommandRouter) {
             "holder_operation": reason.holder_operation,
             "held_ms": reason.held_ms,
             "token_lifetime_ms": reason.token_lifetime_ms,
+            "detail": restarted_body(&reason),
         }),
     );
-    record_owner_notice(router, RESTARTED_TITLE, restarted_body(&reason));
 }
 
 /// Every attempt's leftovers go; the newest attempt's reason is the one told.
@@ -648,53 +638,6 @@ fn attempt_from_name(name: &str) -> Option<u64> {
         .or_else(|| rest.strip_suffix(".json.tmp"))?;
     digits.parse().ok()
 }
-
-fn notify_owner_detached(
-    router: Arc<CommandRouter>,
-    runtime: Option<tokio::runtime::Handle>,
-    title: &'static str,
-    body: String,
-) {
-    // Its own thread: the notice is durable and the disk may be what is stalled.
-    let _ = std::thread::Builder::new()
-        .name("chariox-wedge-notice".into())
-        .spawn(move || {
-            let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
-            record_owner_notice(&router, title, body);
-        });
-}
-
-fn record_owner_notice(router: &CommandRouter, title: &str, body: String) {
-    // The kernel's owner holds its accounts under the local identity: the Inbox shows a kernel
-    // notice to whoever acts for that identity, and to no guest.
-    let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
-    let runtime_state = router.runtime_state();
-    let created_at_ms = crate::session::unix_epoch_ms();
-    let stored = runtime_state.durable_state_store().record_person_notice(
-        crate::durable_state::StoredNotice {
-            card_id: format!("notice_{created_at_ms}_{:016x}", rand::random::<u64>()),
-            owner_user_id: owner,
-            session_id: crate::durable_state::WORKFLOW_RELINK_ORIGIN.to_owned(),
-            agent_id: crate::durable_state::WORKFLOW_RELINK_ORIGIN.to_owned(),
-            title: title.to_owned(),
-            body: Some(body),
-            link: None,
-            priority: crate::local::PersonInboxPriority::High,
-            created_at_ms,
-            read: false,
-            folded: 0,
-        },
-    );
-    match stored {
-        Ok(_) => runtime_state.record_person_inbox_change(),
-        Err(error) => crate::logging::warn_with_fields(
-            "kernel.wedge_watchdog",
-            "the owner notice could not be saved",
-            serde_json::json!({ "error": error.to_string() }),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

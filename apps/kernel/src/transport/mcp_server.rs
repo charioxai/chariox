@@ -23,6 +23,7 @@ const JSON_RPC_VERSION: &str = "2.0";
 
 type HttpBody = UnsyncBoxBody<Bytes, Infallible>;
 
+mod antigravity_names;
 mod catalog;
 mod catalog_stream;
 #[cfg(test)]
@@ -451,7 +452,11 @@ async fn handle_json_rpc_value_with_handover(
                 .filter(|version| matches!(*version, "2025-03-26" | "2025-06-18" | "2025-11-25"))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
             let instructions = tool_loading::ClaudeLoading::for_run(&router, auth_token)
-                .map(tool_loading::ClaudeLoading::instructions);
+                .map(tool_loading::ClaudeLoading::instructions)
+                .or_else(|| {
+                    antigravity_names::is_antigravity_run(&router, auth_token)
+                        .then_some(antigravity_names::SERVER_INSTRUCTIONS)
+                });
             let mut result = serde_json::json!({
                         "protocolVersion": protocol_version,
                         "capabilities": {
@@ -498,6 +503,11 @@ async fn handle_json_rpc_value_with_handover(
             let tools = match lean_tools::LeanListing::for_run(&router, auth_token) {
                 Some(lean) => lean.view(auth_token, tools),
                 None => tools,
+            };
+            let tools = if antigravity_names::is_antigravity_run(&router, auth_token) {
+                antigravity_names::encode_tool_specs(tools)
+            } else {
+                tools
             };
             // An invalidation during discovery cannot be acknowledged by an
             // older list. Record only successful discovery for the same run.
@@ -567,7 +577,7 @@ async fn handle_json_rpc_value_with_handover(
         )),
         "tools/call" => {
             let params = payload.get("params").cloned().unwrap_or(Value::Null);
-            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+            let Some(requested_tool_name) = params.get("name").and_then(Value::as_str) else {
                 return Ok(json_rpc_error_response(id, -32602, "missing tool name"));
             };
             let arguments = params
@@ -581,6 +591,38 @@ async fn handle_json_rpc_value_with_handover(
                 }
                 None => catalog::listing(&router, auth_token).await,
             };
+            let resolved_tool_name = if antigravity_names::is_antigravity_run(&router, auth_token) {
+                let resolved_from_cached = previous_catalog.as_deref().and_then(|entries| {
+                    let names: Vec<&str> = entries.iter().map(|entry| entry.0.as_str()).collect();
+                    antigravity_names::resolve_canonical_name(
+                        requested_tool_name,
+                        &names,
+                        lean.is_some().then_some(lean_tools::FIND_TOOL),
+                    )
+                });
+                match resolved_from_cached {
+                    Some(canonical) => canonical,
+                    None => {
+                        let authoritative = router
+                            .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
+                            .await
+                            .map(tool_loading::without_alias_twins)?;
+                        let names: Vec<&str> = authoritative
+                            .iter()
+                            .map(|spec| spec.name.as_str())
+                            .collect();
+                        antigravity_names::resolve_canonical_name(
+                            requested_tool_name,
+                            &names,
+                            lean.is_some().then_some(lean_tools::FIND_TOOL),
+                        )
+                        .unwrap_or_else(|| requested_tool_name.to_owned())
+                    }
+                }
+            } else {
+                requested_tool_name.to_owned()
+            };
+            let tool_name = resolved_tool_name.as_str();
             let result = match &lean {
                 Some(lean) if tool_name == lean_tools::FIND_TOOL => {
                     let catalog = router

@@ -48,6 +48,24 @@ fn registration_retry_delay(attempt: usize, daemon_id: &str) -> Duration {
         ))
 }
 
+fn refusal_next_step(reason: &str, token_refused: bool) -> &'static str {
+    if token_refused {
+        "renew the relay connection credentials"
+    } else if reason.starts_with("update needed:")
+        || reason.starts_with("upgrade required:")
+        || reason.starts_with("Update Chariox:")
+        || reason.contains("missing registration proof")
+    {
+        "update this kernel"
+    } else if reason == "relay did not acknowledge registration"
+        || reason.contains("offered no registration challenge")
+    {
+        "update the relay and check its health"
+    } else {
+        "check the relay and kernel configuration"
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RefusalBackoff {
     current: Option<(String, RelayRegistrationRefusal)>,
@@ -75,19 +93,7 @@ impl RefusalBackoff {
             self.attempt = 0;
             self.owner_notified = false;
         }
-        let next_step = if token_refused {
-            "renew the relay connection credentials"
-        } else if reason.starts_with("upgrade required:")
-            || reason.contains("missing registration proof")
-        {
-            "update this kernel"
-        } else if reason == "relay did not acknowledge registration"
-            || reason.contains("offered no registration challenge")
-        {
-            "update the relay and check its health"
-        } else {
-            "check the relay and kernel configuration"
-        };
+        let next_step = refusal_next_step(&reason, token_refused);
         let delay = registration_retry_delay(self.attempt, &router.relay_daemon_id());
         self.attempt = (self.attempt + 1).min(REGISTRATION_RETRY_SECONDS.len() - 1);
         let refusal = RelayRegistrationRefusal {
@@ -158,6 +164,46 @@ mod tests {
         assert!(
             attempts_in_ten_minutes <= 21,
             "{attempts_in_ten_minutes} attempts in ten minutes"
+        );
+    }
+
+    #[test]
+    fn outdated_kernel_refusals_tell_the_owner_to_update_this_kernel() {
+        for reason in [
+            "update needed: this kernel runs protocol 1011 and is older than the relay; update Chariox on this machine and restart the kernel",
+            "update needed: this kernel reports no protocol and is older than the relay; update Chariox on this machine and restart the kernel",
+            "upgrade required: protocol 1011 < minimum 1012",
+            "upgrade required: protocol unknown, minimum 1012",
+            "Update Chariox: relay requires chunks-v2 (protocol 532 / peer 140)",
+            "invalid relay registration: missing registration proof",
+        ] {
+            assert_eq!(
+                refusal_next_step(reason, false),
+                "update this kernel",
+                "reason: {reason}"
+            );
+        }
+        assert_eq!(
+            refusal_next_step("invalid relay token", true),
+            "renew the relay connection credentials"
+        );
+        assert_eq!(
+            refusal_next_step("relay did not acknowledge registration", false),
+            "update the relay and check its health"
+        );
+        assert_eq!(
+            refusal_next_step(
+                "the relay offered no registration challenge; update the relay",
+                false
+            ),
+            "update the relay and check its health"
+        );
+        assert_eq!(
+            refusal_next_step(
+                "daemon identity key changed; reconnect to register it",
+                false
+            ),
+            "check the relay and kernel configuration"
         );
     }
 }

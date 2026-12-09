@@ -12,6 +12,7 @@ import { fallbackProviderCommandCatalogs, type ProviderCommandCatalogs } from ".
 import { selectAttachableSession, decideBootstrapAction } from "./sessions.js"
 import { settleAttachProviderRun, type AttachProviderRunSettlement } from "./attach-provider-run.js"
 import { sessionHistoryCursorForVisibleAgent } from "@chariox/kernel-client/session-history-outline"
+import { deferredSessionHistoryRoomNotices } from "@chariox/kernel-client/session-history-transcript"
 
 import type {
   AttachLaunch,
@@ -90,7 +91,11 @@ export type BootstrapDeps = {
     sessionId: string,
   ) => Promise<{ entries: PromptInputHistoryEntry[] }>
   resolveVisibleAgentId: (session: RuntimeSession, preferences: CharioxPreferences) => string | null
-  prepareHistoryOutlineAgent: (agent: SessionHistoryOutlineAgent, session: RuntimeSession) => TranscriptEntry[]
+  prepareHistoryOutlineAgent: (
+    agent: SessionHistoryOutlineAgent,
+    session: RuntimeSession,
+    roomNotices?: SessionHistoryOutline["notices"],
+  ) => TranscriptEntry[]
 }
 
 export async function bootstrapSession(
@@ -378,16 +383,26 @@ async function hydrateAttachedHistory(
     ? Promise.resolve(initialOutline)
     : agentIds.length > 0
     ? deps.getSessionHistoryOutline(client, sessionId, agentIds)
-    : Promise.resolve({ agents: [] })
+    : Promise.resolve<SessionHistoryOutline>({ agents: [], notices: [] })
   const [outline, promptHistoryEntries] = await Promise.all([
     outlinePromise,
     deferPromptHistory ? Promise.resolve([]) : loadSessionPromptHistory(client, sessionId, deps),
   ])
   const agentEntries = Object.fromEntries(outline.agents.map((agent) => [
     agent.agent_id,
-    deps.prepareHistoryOutlineAgent(agent, session),
+    deps.prepareHistoryOutlineAgent(
+      agent,
+      session,
+      agent.agent_id === visibleAgentId ? outline.notices : undefined,
+    ),
   ]))
   const historyEntries = visibleAgentId ? agentEntries[visibleAgentId] ?? [] : []
+  const visibleOutlineAgent = visibleAgentId
+    ? outline.agents.find((agent) => agent.agent_id === visibleAgentId)
+    : undefined
+  const deferredRoomNotices = visibleOutlineAgent
+    ? deferredSessionHistoryRoomNotices(visibleOutlineAgent, outline.notices)
+    : []
   return {
     sessionId,
     visibleAgentId,
@@ -396,6 +411,7 @@ async function hydrateAttachedHistory(
     promptHistoryEntries,
     includesPromptHistory: !deferPromptHistory,
     nextHistoryCursor: sessionHistoryCursorForVisibleAgent(outline, visibleAgentId),
+    deferredRoomNotices,
   }
 }
 

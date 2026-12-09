@@ -169,9 +169,12 @@ async fn sudo_watched_process_keeps_worker_mode_and_write_fences() {
         "restricted calls published worker process intents: {replies:?}"
     );
     assert!(
-        replies
-            .iter()
-            .all(|reply| reply.contains("unrestricted build run")),
-        "each restriction must be refused by the worker mode gate: {replies:?}"
+        replies.iter().all(|reply| {
+            reply.contains("This Room cannot run this command")
+                && reply.contains("Build access")
+                && !reply.contains("watched processes")
+                && !reply.contains("unrestricted build run")
+        }),
+        "each restriction must be refused by the worker mode gate with plain Build access wording: {replies:?}"
     );
 }

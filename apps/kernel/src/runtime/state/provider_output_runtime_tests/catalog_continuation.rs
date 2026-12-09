@@ -440,7 +440,7 @@ async fn a_person_steer_into_the_catalog_continuation_stays_visible() {
         steer.prompt_id
     );
     for include_prefetched_content in [false, true] {
-        let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents } =
+        let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
             crate::runtime::history_requests::execute_session_history_outline_request(
                 runtime.owned.operational_history_store.clone(),
                 crate::local::GetSessionHistoryOutlineRequest {

@@ -180,8 +180,11 @@ impl PendingInteraction {
             Some("it needs the passkey")
         } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
             Some("it changes the agent’s time limit")
-        } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical {
+        } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
+            && !super::provider_stall::is_provider_stall_decision(interaction)
+        {
             // A critical decision is the risky, irreversible kind the passkey guards.
+            // A provider stall uses Critical for visibility, not human-only custody.
             Some("it is a critical decision")
         } else {
             None
@@ -219,6 +222,9 @@ pub(in crate::runtime) struct PendingInteractionResolution {
     pub(crate) status: &'static str,
     pub(crate) choice_id: Option<String>,
     pub(crate) reply: Option<String>,
+    /// True only when an already-admitted card was withdrawn (turn stop, agent/session end, or shutdown),
+    /// not on admission refusal or timeout.
+    pub(crate) withdrawn: bool,
 }
 
 impl PendingInteractionResolution {
@@ -245,6 +251,7 @@ impl std::fmt::Debug for PendingInteractionResolution {
             .field("status", &self.status)
             .field("choice_id", &self.choice_id)
             .field("reply", &self.reply.as_ref().map(|_| "[REDACTED]"))
+            .field("withdrawn", &self.withdrawn)
             .finish()
     }
 }

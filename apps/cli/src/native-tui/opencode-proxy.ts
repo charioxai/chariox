@@ -6,6 +6,7 @@ import {
   type RuntimeProviderRun,
 } from "../cli-types.js"
 import { LocalIpcClient } from "../ipc.js"
+import { describeCliError } from "../runtime.js"
 import {
   cancelActivePromptRequest,
   submitPromptRequest,
@@ -72,11 +73,13 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   }
   const server = http.createServer((request, response) => {
     handleProxyRequest(request, response, options, state).catch((error) => {
+      options.debug("proxy_request_failed", { error: formatError(error) })
+      const message = describeCliError(error)
       if (!response.headersSent) {
         // OpenCode's toast prints the status line, so the reason goes there.
-        response.writeHead(502, httpReasonPhrase(formatError(error)), { "content-type": "application/json" })
+        response.writeHead(502, httpReasonPhrase(message), { "content-type": "application/json" })
       }
-      response.end(JSON.stringify({ error: formatError(error) }))
+      response.end(JSON.stringify({ error: message }))
     })
   })
   await new Promise<void>((resolve, reject) => {

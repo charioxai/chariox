@@ -110,14 +110,24 @@ function emit(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
+function clearStopAllowed() {
+  try {
+    unlinkSync(stopAllowedPath);
+  } catch {
+    // Fence file was not present or was already cleared.
+  }
+}
+
 const input = readInput();
 const eventName =
   typeof input.hookEventName === "string" ? input.hookEventName : "";
 
 if (eventName === "PreInvocation") {
+  clearStopAllowed();
   const steps = buildInjectSteps(claimPendingSteers());
   emit(steps.length > 0 ? { injectSteps: steps } : {});
 } else if (eventName === "PostInvocation") {
+  clearStopAllowed();
   const steps = buildInjectSteps(claimPendingSteers());
   emit(
     steps.length > 0
@@ -126,12 +136,24 @@ if (eventName === "PreInvocation") {
   );
 } else if (eventName === "Stop") {
   const canContinue = input.terminationReason === "NO_TOOL_CALL";
+  // Antigravity fires Stop with fullyIdle=false (or continuationActive=true)
+  // when pausing mid-turn for background tasks/timers/subagents within the same
+  // session/prompt turn; only a final idle Stop should raise stop-allowed.
+  const isFinalStop =
+    input.fullyIdle !== false && input.continuationActive !== true;
   if (canContinue) {
     const reason = formatStopReason(claimPendingSteers());
     if (reason.length > 0) {
+      clearStopAllowed();
       emit({ decision: "continue", reason });
       process.exit(0);
     }
+  }
+
+  if (!isFinalStop) {
+    clearStopAllowed();
+    emit({ decision: "allow" });
+    process.exit(0);
   }
 
   // Publish stop-allowed before a final pending re-check so a concurrent
@@ -145,11 +167,7 @@ if (eventName === "PreInvocation") {
   if (canContinue) {
     const lateReason = formatStopReason(claimPendingSteers());
     if (lateReason.length > 0) {
-      try {
-        unlinkSync(stopAllowedPath);
-      } catch {
-        // Fence file was already cleared for the next turn.
-      }
+      clearStopAllowed();
       emit({ decision: "continue", reason: lateReason });
       process.exit(0);
     }

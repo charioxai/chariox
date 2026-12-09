@@ -9,7 +9,7 @@ use crate::runtime::cloud_api_client::{
     post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse, CloudDeviceStartResponse,
 };
 use crate::runtime::cloud_relay_logout::request_cloud_logout;
-use crate::runtime::cloud_relay_profile_store::{clear_cloud_profile, persist_cloud_profile};
+use crate::runtime::cloud_relay_profile_store::persist_cloud_profile;
 use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime::state::KernelRuntimeState;
 
@@ -120,8 +120,9 @@ pub(crate) async fn execute_logout_cloud_relay_request(
         post_cloud_acknowledged(api_url, path, body)
     })
     .await?;
-    runtime_state.configure_relay(None, None, true).await?;
-    clear_cloud_profile(runtime_state).await?;
+    runtime_state
+        .configure_relay_with_cloud_profile(None, None, None, true)
+        .await?;
     Ok(LocalDaemonResponse::CloudRelayLoggedOut)
 }
 

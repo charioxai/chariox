@@ -133,7 +133,14 @@ impl KernelRuntimeOwnedState {
             dispatch: None,
         })
     }
+}
 
+pub(super) struct FailedDeliveryOutcome {
+    pub(super) failure: crate::provider::TurnOutcome,
+    pub(super) provider_termination: Option<crate::provider::ProviderRunTermination>,
+}
+
+impl KernelRuntimeOwnedState {
     pub(super) fn settle_failed_local_prompt_without_advance(
         &self,
         session_id: &str,
@@ -141,7 +148,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
         provider_run_id: &str,
         message: &str,
-        failure: Option<crate::provider::TurnOutcome>,
+        outcome: Option<FailedDeliveryOutcome>,
     ) -> Result<Option<bool>, DaemonError> {
         let session = self.session_store.get_session(session_id)?;
         let Some(active_prompt) = self
@@ -175,6 +182,10 @@ impl KernelRuntimeOwnedState {
         let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
         let stopped_by_person = active_prompt.status() == crate::session::PromptStatus::Cancelling
             && !active_prompt.cancelling_for_delivery_failure();
+        let (failure, provider_termination) = outcome
+            .filter(|_| !stopped_by_person)
+            .map(|outcome| (Some(outcome.failure), outcome.provider_termination))
+            .unwrap_or((None, None));
         self.end_turn(
             session_id,
             agent_id,
@@ -183,8 +194,9 @@ impl KernelRuntimeOwnedState {
             super::prompt_cancellation_owned_state::TurnEnding {
                 provider_run_id: Some(provider_run_id.to_string()),
                 // A person's Stop that reached the turn first owns its end.
-                failure: failure.filter(|_| !stopped_by_person),
+                failure,
                 step_failure: Some(message.to_string()),
+                provider_termination,
                 ..Default::default()
             },
         )?;

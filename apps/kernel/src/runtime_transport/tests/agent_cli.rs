@@ -625,17 +625,9 @@ async fn a_job_that_starts_after_its_run_was_replaced_gets_no_credential() {
 /// (`CHARIOX_DAEMON_SOCKET`) that `chariox access` uses, reachable inside the job.
 #[tokio::test]
 async fn an_agents_job_gets_the_command_and_access_socket_of_the_agents_shell() {
-    use std::os::unix::fs::PermissionsExt;
-
     let _environment = crate::env_lock::lock();
-    let folder = std::env::temp_dir().join(format!("job-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let cli = folder.join("chariox");
-    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let previous = std::env::var_os("CHARIOX_CLI_BIN");
-    std::env::set_var("CHARIOX_CLI_BIN", &cli);
-    let command = cli.canonicalize().unwrap();
+    let cli = InstalledCli::install();
+    let command = cli.path().to_path_buf();
 
     let kernel = AgentCliKernel::start();
     let socket = kernel.router.kernel_local_socket_path();
@@ -654,11 +646,7 @@ async fn an_agents_job_gets_the_command_and_access_socket_of_the_agents_shell() 
     );
     let (environment, _) = kernel.job_environment(room, &exec_id).await;
     kernel.stop().await;
-    match previous {
-        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
-        None => std::env::remove_var("CHARIOX_CLI_BIN"),
-    }
-    let _ = std::fs::remove_dir_all(&folder);
+    drop(cli);
     assert!(environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
     assert_eq!(
         environment.get("CHARIOX_CLI").map(PathBuf::from),
@@ -733,17 +721,9 @@ print("JOB_ENV_END", flush=True)
 /// the job speaks for no agent run and is refused like any other kernel child.
 #[tokio::test]
 async fn an_agents_job_asks_for_its_kernel_access_as_the_run_that_started_it() {
-    use std::os::unix::fs::PermissionsExt;
-
     // The job names the access socket only beside an installed `chariox`, as the shell does.
     let _environment = crate::env_lock::lock();
-    let folder = std::env::temp_dir().join(format!("job-access-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let cli = folder.join("chariox");
-    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let previous = std::env::var_os("CHARIOX_CLI_BIN");
-    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+    let _cli = InstalledCli::install();
 
     let kernel = AgentCliKernel::start();
     let socket = kernel.router.kernel_local_socket_path();
@@ -798,11 +778,6 @@ async fn an_agents_job_asks_for_its_kernel_access_as_the_run_that_started_it() {
         "a job whose run ended speaks for no agent: {ended}"
     );
     kernel.stop().await;
-    match previous {
-        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
-        None => std::env::remove_var("CHARIOX_CLI_BIN"),
-    }
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Row 614: a job's local access grant serves its open connections only while the run
@@ -861,6 +836,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
 /// the environment lock for the guard's whole life.
 struct InstalledCli {
     _folder: crate::test_temp_dir::TestTempDir,
+    path: PathBuf,
     previous: Option<std::ffi::OsString>,
 }
 
@@ -872,12 +848,18 @@ impl InstalledCli {
         let cli = folder.join("chariox");
         std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = cli.canonicalize().unwrap();
         let previous = std::env::var_os("CHARIOX_CLI_BIN");
         std::env::set_var("CHARIOX_CLI_BIN", &cli);
         Self {
             _folder: folder,
+            path,
             previous,
         }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
     }
 }
 
@@ -1145,6 +1127,8 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
+        // `true` keeps the shell from replacing itself with `sleep`, so the job's process
+        // keeps one executable once its wrapper has started the command.
         "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
@@ -1155,6 +1139,11 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
         .expect("the kernel knows the job's own process");
     let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
         .expect("the job's shell is running");
+    assert_eq!(
+        (job.pid, job.uid, job.start),
+        (root.pid, root.uid, root.start),
+        "the same process the kernel recorded as the job's root"
+    );
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
@@ -1217,6 +1206,10 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
         answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
         "the queued reply becomes the subscription's ending receipt: {answer}"
     );
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["value"]["reason"], "run_ended",
+        "the ending receipt reports that the job's run ended: {answer}"
+    );
     assert!(
         connection.lock().await.outside_wait_requests.is_empty(),
         "no wait is left to hold the connection open"
@@ -1236,6 +1229,8 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
+        // `true` keeps the shell from replacing itself with `sleep`, so the job's process
+        // keeps one executable once its wrapper has started the command.
         "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
@@ -1246,6 +1241,11 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
         .expect("the kernel knows the job's own process");
     let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
         .expect("the job's shell is running");
+    assert_eq!(
+        (job.pid, job.uid, job.start),
+        (root.pid, root.uid, root.start),
+        "the same process the kernel recorded as the job's root"
+    );
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
     state
         .outside_store()
@@ -1299,10 +1299,10 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
             state.revoke_kernel_access(None, Some(&grant), "revoked")
         })
     };
-    tokio::task::spawn_blocking(move || reached.recv())
+    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5)))
         .await
         .unwrap()
-        .expect("the revocation took the grant away");
+        .expect("the revocation took the grant away before timeout");
     let mut written = Vec::new();
     let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
     let (sent, ()) = tokio::join!(outbound.send(&mut writer, reply("wait-1")), async {
@@ -1310,8 +1310,9 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
         tokio::task::yield_now().await;
         release.send(()).unwrap();
     });
-    revoking
+    timeout(Duration::from_secs(5), revoking)
         .await
+        .expect("revocation finished writing the grant's end before timeout")
         .unwrap()
         .expect("the revocation writes the grant's end");
     let text = match written.as_slice() {
@@ -1323,6 +1324,10 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     assert_eq!(
         answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
         "the reply becomes the subscription's ending receipt: {answer}"
+    );
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["value"]["reason"], "revoked",
+        "the ending receipt reports that the grant was revoked: {answer}"
     );
     assert_eq!(
         connection

@@ -133,6 +133,7 @@ pub(crate) mod metaagent_guides;
 pub(crate) mod metaagent_trace;
 pub(crate) mod native_interaction_bridge;
 pub(crate) mod notes;
+mod opencode_console_login;
 pub(crate) mod owned_process_signals;
 pub(crate) mod pairing_invite_executor;
 pub(crate) mod pane_feed;

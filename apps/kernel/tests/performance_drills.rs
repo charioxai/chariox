@@ -124,7 +124,7 @@ async fn performance_drill_session_history_outline() {
         .expect("outline response should serialize")
         .len();
     let (returned_turns, returned_entries, returned_blobs, first_blob) = match &response {
-        LocalDaemonResponse::SessionHistoryOutline { agents } => {
+        LocalDaemonResponse::SessionHistoryOutline { agents, .. } => {
             let first_blob = agents.iter().find_map(|agent| {
                 agent.turns.iter().find_map(|turn| {
                     turn.blobs
@@ -217,7 +217,7 @@ async fn performance_drill_session_history_outline_delta() {
     let full = execute_session_history_outline_request(store.clone(), request.clone())
         .await
         .unwrap();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = &full else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = &full else {
         panic!("expected the session history outline")
     };
     let cursor = agents[0]
@@ -236,7 +236,7 @@ async fn performance_drill_session_history_outline_delta() {
     .await
     .unwrap();
     let delta_bytes = serde_json::to_vec(&delta).unwrap().len();
-    let LocalDaemonResponse::SessionHistoryOutline { agents } = delta else {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = delta else {
         panic!("expected the session history outline")
     };
     let changes = agents[0].turn_deltas.as_ref().expect("expected a delta");

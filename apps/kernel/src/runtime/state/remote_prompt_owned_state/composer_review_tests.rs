@@ -208,6 +208,7 @@ async fn leased_composer_native_selection_uses_the_real_adapter_before_receipt()
             exposure: NativeSkillExposure::Confirmed,
             supports_load_ack: false,
             observed_body_digest: None,
+            built_in_body: None,
             discovery_error: None,
             plugin: None,
         }],
@@ -353,6 +354,7 @@ async fn leased_composer_keeps_a_plugin_namespace_in_a_typed_native_name() {
             exposure: NativeSkillExposure::Confirmed,
             supports_load_ack: false,
             observed_body_digest: None,
+            built_in_body: None,
             discovery_error: None,
             plugin: Some("review".into()),
         }],
@@ -450,6 +452,7 @@ async fn leased_composer_restores_several_folded_claude_skills_with_one_native_c
             exposure: NativeSkillExposure::Confirmed,
             supports_load_ack: false,
             observed_body_digest: None,
+            built_in_body: None,
             discovery_error: None,
             plugin: None,
         });

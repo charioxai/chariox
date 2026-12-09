@@ -193,6 +193,7 @@ mod tests {
             v2::RequiredFeature::EventRouting,
             v2::RequiredFeature::Workspace,
             v2::RequiredFeature::TcpTls,
+            v2::RequiredFeature::Voice,
         ]);
         assert_eq!(
             v2::verify(&signed, &policy)

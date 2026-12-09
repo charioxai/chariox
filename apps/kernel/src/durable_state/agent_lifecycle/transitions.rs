@@ -894,6 +894,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::BindSubmission { .. }
         | Operation::WithdrawRetiredSend { .. }
         | Operation::Receipt { .. }
+        | Operation::SettleInterruptedDelivery { .. }
         | Operation::StartFailed { .. }
         | Operation::Ack { .. }
         | Operation::AckEach { .. }) => super::delivery::apply(tx, op),

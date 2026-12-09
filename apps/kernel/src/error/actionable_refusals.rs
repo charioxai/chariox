@@ -1,7 +1,7 @@
 //! MP-08 / MP-10 / MP-11: constant remediations safe at every external boundary.
 pub(crate) const PROVIDER_DEV_STUB_DISABLED_CODE: &str = "provider_dev_stub_disabled";
 pub(super) const PROVIDER_DEV_STUB_DISABLED_MESSAGE: &str =
-    "dev-stub is disabled. For a private development kernel, start it with CHARIOX_PROVIDER_DEV_STUB=1.";
+    "dev-stub is disabled. Use a supported provider (codex, claude, opencode, or antigravity), or for a private development kernel start it with CHARIOX_PROVIDER_DEV_STUB=1.";
 
 pub(crate) fn message(code: &str) -> Option<&'static str> {
     if crate::provider_account_copy::is_public_code(code) {
