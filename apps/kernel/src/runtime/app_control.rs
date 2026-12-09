@@ -312,6 +312,12 @@ impl AppControlService {
         &self.schedule_capabilities_cache
     }
 
+    pub(crate) fn scheduled_events_path(&self) -> std::path::PathBuf {
+        self.store
+            .path()
+            .with_extension("app-scheduled-events.sqlite")
+    }
+
     pub(crate) fn scheduled_events(
         &self,
     ) -> Result<
@@ -321,10 +327,7 @@ impl AppControlService {
         if let Some(existing) = self.scheduled_events.get() {
             return Ok(existing);
         }
-        let path = self
-            .store
-            .path()
-            .with_extension("app-scheduled-events.sqlite");
+        let path = self.scheduled_events_path();
         let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path)?;
         Ok(self.scheduled_events.get_or_init(|| opened))
     }

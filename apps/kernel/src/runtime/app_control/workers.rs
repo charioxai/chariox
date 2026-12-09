@@ -478,11 +478,29 @@ impl Drop for DormantReservation {
 
 impl AppControlService {
     /// Cloud enrollment handed the App records of `old` to `new`.
-    pub(crate) fn enroll_owner(&self, old: &str, new: &str) {
+    /// Migrates both live worker projections and any durable scheduled-events sidecar
+    /// database (opening it even before lazy `OnceLock` initialization when the file
+    /// already exists on disk) and invalidates cached schedule capabilities.
+    pub(crate) fn enroll_owner(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> Result<(), crate::error::DaemonError> {
+        if self.scheduled_events.get().is_some() || self.scheduled_events_path().exists() {
+            self.scheduled_events()
+                .and_then(|store| store.enroll_owner(old, new))
+                .map_err(|error| crate::error::DaemonError::LocalTransport {
+                    operation: "app.scheduled_events.enroll",
+                    message: error.to_string(),
+                })?;
+        }
+        self.schedule_capabilities_cache.invalidate_owner(old);
+        self.schedule_capabilities_cache.invalidate_owner(new);
         self.workers.enroll_owner(old, new, |installation| {
             self.store.active_app_event_catalog(new, installation).ok()
         });
         self.lifecycle.release_owner(old);
+        Ok(())
     }
 
     /// The blocking lifecycle owner publishes only after the exact process's

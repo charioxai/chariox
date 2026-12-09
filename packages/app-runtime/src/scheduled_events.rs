@@ -598,6 +598,15 @@ impl ScheduledEventStore {
         store::list_tracked_installations(&conn)
     }
 
+    /// Atomically re-owns every schedule, outbox item, filter rule, and subscription
+    /// standing of `old_owner` to `new_owner` (used during Cloud enrollment).
+    pub fn enroll_owner(&self, old_owner: &str, new_owner: &str) -> Result<usize> {
+        validate_identifier(old_owner, "old_owner")?;
+        validate_identifier(new_owner, "new_owner")?;
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::enroll_owner(&mut conn, old_owner, new_owner)
+    }
+
     /// Validates a schedule registration request (including `schedule_id` <= 96 bytes,
     /// cadence bounds, and per-installation cap) WITHOUT mutating SQLite.
     pub fn validate_schedule_request(
@@ -1344,5 +1353,89 @@ mod grant_reconciliation_tests {
         assert_eq!(disabled, 1);
         let list = store.list_schedules("alice", "inst-1").unwrap();
         assert!(list.iter().all(|s| !s.enabled));
+    }
+
+    #[test]
+    fn enroll_owner_migrates_all_four_tables_atomically_and_is_idempotent() {
+        let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+        store
+            .set_subscription_active("local", "inst-1", true, 1_000)
+            .unwrap();
+        store
+            .upsert_schedule(
+                UpsertScheduleRequest {
+                    owner_id: "local".into(),
+                    installation_id: "inst-1".into(),
+                    schedule_id: "s1".into(),
+                    event_name: "tick".into(),
+                    spec: ScheduleSpec::Interval {
+                        interval_ms: 60_000,
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        // Produce a pending outbox row.
+        let due = store.poll_due_occurrences(61_000).unwrap();
+        assert_eq!(due.len(), 1);
+        store
+            .upsert_filter_rule_with_route(
+                UpsertFilterRuleRequest {
+                    owner_id: "local".into(),
+                    installation_id: "inst-1".into(),
+                    rule_id: "r1".into(),
+                    source_event: "github.push".into(),
+                    target_event: "filtered_push".into(),
+                    filter: EventFilterExpr::Eq {
+                        field: "branch".into(),
+                        value: serde_json::json!("main"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                Some("filter:r1"),
+                2_000,
+            )
+            .unwrap();
+
+        let migrated = store.enroll_owner("local", "cloud-owner").unwrap();
+        assert!(migrated >= 4, "all four tables must migrate rows");
+        // Second call is idempotent.
+        assert_eq!(store.enroll_owner("local", "cloud-owner").unwrap(), 0);
+
+        assert!(store.list_schedules("local", "inst-1").unwrap().is_empty());
+        assert!(store
+            .list_filter_rules("local", "inst-1")
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .subscription_standing("local", "inst-1")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            store.list_schedules("cloud-owner", "inst-1").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_filter_rules("cloud-owner", "inst-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .subscription_standing("cloud-owner", "inst-1")
+            .unwrap()
+            .is_some_and(|s| s.is_eligible()));
+        let pending = store.list_pending_occurrences().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].owner_id, "cloud-owner");
+        assert_eq!(
+            store.list_tracked_installations().unwrap(),
+            vec![("cloud-owner".to_string(), "inst-1".to_string())]
+        );
     }
 }

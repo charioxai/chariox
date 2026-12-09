@@ -300,6 +300,99 @@ async fn routes() {
 }
 
 #[test]
+fn schedule_routes_do_not_collide_with_event_routing_quota_listing_or_removal() {
+    on_runtime(schedule_routes_isolated_from_event_routing);
+}
+
+async fn schedule_routes_isolated_from_event_routing() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state();
+    let client = crate::runtime::event_catalog_control::AegsManagementHttpClient::default();
+    let scope = scope(1);
+    fixture.grant().await;
+
+    // Seed two synthetic `sched:*` routes (`app_managed: true`, `source: None`)
+    // owned by `capabilities.schedules`, exceeding `capabilities.eventRouting.max_routes = 1`.
+    for schedule_id in ["sched:s1", "sched:s2"] {
+        state
+            .durable_state_store()
+            .app_inbox(
+                crate::durable_state::app_inbox::AppInboxOperation::CreateRoute {
+                    route: chariox_app_runtime::app_inbox::InboxRoute {
+                        route_id: schedule_id.into(),
+                        owner_id: "local".into(),
+                        installation_id: "installed".into(),
+                        event_name: "received".into(),
+                        source_event_type: "chariox.schedule".into(),
+                        source_event_version: 1,
+                        active: true,
+                        paused: false,
+                        app_managed: true,
+                        source: None,
+                    },
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+    }
+
+    // `routing.list_routes` and `routing.connection_status` must not expose `sched:*` routes.
+    assert!(
+        state
+            .app_routing_list_routes(&scope)
+            .await
+            .unwrap()
+            .is_empty(),
+        "sched:* routes must not appear in routing.list_routes"
+    );
+    let status = state.app_routing_connection_status(&scope).await.unwrap();
+    assert_eq!(
+        status.routes, 0,
+        "sched:* routes must not count toward routing status"
+    );
+
+    // `routing.remove_route` and `routing.set_route_active` must refuse `sched:*` routes.
+    assert_eq!(
+        state.app_routing_remove_route(&scope, "sched:s1").await,
+        Err(RoutingError::RouteNotFound)
+    );
+    assert_eq!(
+        state
+            .app_routing_set_route_active(&scope, "sched:s1", false)
+            .await,
+        Err(RoutingError::RouteNotFound)
+    );
+
+    // `routing.ensure_route` must still succeed up to `max_routes = 1` despite 2 `sched:*` routes.
+    let created = state
+        .app_routing_ensure_route(&client, &scope, spec("r1", "default"))
+        .await
+        .unwrap();
+    assert_eq!(created.route_id, "r1");
+    assert_eq!(
+        state.app_routing_list_routes(&scope).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        state
+            .app_routing_connection_status(&scope)
+            .await
+            .unwrap()
+            .routes,
+        1
+    );
+    // A second generator route hits `max_routes = 1`.
+    assert_eq!(
+        state
+            .app_routing_ensure_route(&client, &scope, spec("r2", "second"))
+            .await,
+        Err(RoutingError::RouteLimit)
+    );
+
+    fixture.stop().await;
+}
+
+#[test]
 fn authorization_and_resources_come_from_the_granted_connection_only() {
     on_runtime(authorization);
 }

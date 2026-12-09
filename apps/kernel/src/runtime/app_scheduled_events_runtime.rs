@@ -103,6 +103,12 @@ impl ScheduleCapabilitiesCache {
         Ok(sched_cap)
     }
 
+    pub(crate) fn invalidate_owner(&self, owner_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|k, _| k.owner_id != owner_id);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn verify_count(&self) -> usize {
         self.verify_count.load(std::sync::atomic::Ordering::Relaxed)
@@ -6037,5 +6043,199 @@ mod tests {
             matches!(route_after, AppInboxOutcome::Route(None)),
             "schedule route must be completely removed after retry"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_enrollment_migrates_scheduled_events_sidecar_and_preserves_filter_rules_and_schedules(
+    ) {
+        let mut config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let t0: i64 = crate::session::unix_epoch_ms() as i64;
+        let fire_at = t0 + 60_000;
+
+        // 1. Set up a local installation with a schedule, pending outbox row, filter rule,
+        //    and subscription standing under `"local"`, then drop the kernel to simulate restart.
+        {
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let store = app.durable_state_store();
+            install_scheduled_test_app(&store, "local", "installed");
+
+            let router =
+                CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+            let state = router.runtime_state();
+            state
+                .register_app_schedule(
+                    UpsertScheduleRequest {
+                        owner_id: "local".into(),
+                        installation_id: "installed".into(),
+                        schedule_id: "enroll-sched".into(),
+                        event_name: "scheduled_tick".into(),
+                        spec: ScheduleSpec::Interval {
+                            interval_ms: 60_000,
+                        },
+                        enabled: true,
+                        attestation_ref: None,
+                    },
+                    t0,
+                )
+                .await
+                .unwrap();
+
+            // Create a pending outbox row by polling due schedules directly on the sidecar store.
+            let sched_store = state.app_control().scheduled_events().unwrap();
+            let due = sched_store.poll_due_occurrences(fire_at + 1_000).unwrap();
+            assert_eq!(due.len(), 1);
+
+            // Grant the connection and create a filtered inbox route + filter rule under `"local"`.
+            store
+                .app_connection_grant(ConnectionGrantCommand::Grant {
+                    owner: "local".into(),
+                    installation: "installed".into(),
+                    generator_id: "github".into(),
+                    connection_id: "conn-1".into(),
+                    event_owner_id: "local".into(),
+                    now_ms: t0 as u64,
+                })
+                .unwrap();
+            store
+                .app_inbox(AppInboxOperation::CreateRoute {
+                    route: InboxRoute {
+                        route_id: "filter:enroll-rule".into(),
+                        owner_id: "local".into(),
+                        installation_id: "installed".into(),
+                        event_name: "scheduled_tick".into(),
+                        source_event_type: "github.pull_request".into(),
+                        source_event_version: 1,
+                        active: true,
+                        paused: false,
+                        app_managed: true,
+                        source: Some(InboxSource {
+                            generator_id: "github".into(),
+                            connection_id: "conn-1".into(),
+                            connection_scope: "org/repo".into(),
+                            filter_json: "null".into(),
+                            payload_schema_json: None,
+                            manifest_digest: None,
+                        }),
+                    },
+                    now_ms: t0 as u64,
+                })
+                .unwrap();
+            let route_instance_id = match store
+                .app_inbox(AppInboxOperation::RouteInstance {
+                    owner: "local".into(),
+                    installation: "installed".into(),
+                    route_id: "filter:enroll-rule".into(),
+                })
+                .unwrap()
+            {
+                AppInboxOutcome::RouteInstance(Some((_, inst_id))) => Some(inst_id),
+                other => panic!("expected RouteInstance, got {other:?}"),
+            };
+            sched_store
+                .upsert_filter_rule_with_route_instance(
+                    UpsertFilterRuleRequest {
+                        owner_id: "local".into(),
+                        installation_id: "installed".into(),
+                        rule_id: "enroll-rule".into(),
+                        source_event: "github.pull_request".into(),
+                        target_event: "scheduled_tick".into(),
+                        filter: EventFilterExpr::Eq {
+                            field: "priority".into(),
+                            value: json!("high"),
+                        },
+                        enabled: true,
+                        attestation_ref: None,
+                    },
+                    Some("filter:enroll-rule"),
+                    route_instance_id.as_deref(),
+                    false,
+                    t0,
+                )
+                .unwrap();
+        }
+
+        // 2. Restart with Cloud enrollment configured BEFORE `scheduled_events()` is lazily opened.
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: "cloud-owner-932".into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(config.daemon_id.clone()),
+            ..Default::default()
+        });
+        let app = DaemonApp::bootstrap(config).unwrap();
+        // Second call verifies idempotency and cache invalidation.
+        app.enroll_existing_local_state().unwrap();
+
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+
+        // 3. Immediately after enrollment, filter rules MUST evaluate under the enrolled owner
+        //    (never bypassed as `NotFiltered`).
+        let dropped = state
+            .evaluate_route_filter_delivery(
+                "cloud-owner-932",
+                "installed",
+                "filter:enroll-rule",
+                "github.pull_request",
+                Some(("github", "conn-1")),
+                &json!({"priority": "low"}),
+            )
+            .unwrap();
+        assert!(
+            matches!(dropped, RouteFilterDecision::Suppressed),
+            "non-matching delivery must be suppressed after enrollment, got {dropped:?}"
+        );
+        let matched = state
+            .evaluate_route_filter_delivery(
+                "cloud-owner-932",
+                "installed",
+                "filter:enroll-rule",
+                "github.pull_request",
+                Some(("github", "conn-1")),
+                &json!({"priority": "high"}),
+            )
+            .unwrap();
+        assert!(
+            matches!(matched, RouteFilterDecision::Matched(_)),
+            "matching delivery must match migrated rule after enrollment, got {matched:?}"
+        );
+
+        // 4. Maintenance standing sync MUST NOT wipe schedules, outbox items, or filter rules.
+        let skipped = state
+            .sync_all_tracked_event_standings(fire_at + 2_000)
+            .await
+            .unwrap();
+        assert!(
+            skipped.is_empty(),
+            "enrolled installation must remain valid"
+        );
+
+        let sched_store = state.app_control().scheduled_events().unwrap();
+        assert!(sched_store
+            .list_schedules("local", "installed")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            sched_store
+                .list_schedules("cloud-owner-932", "installed")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            sched_store
+                .list_filter_rules("cloud-owner-932", "installed")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(sched_store
+            .subscription_standing("cloud-owner-932", "installed")
+            .unwrap()
+            .is_some_and(|s| s.is_eligible()));
+        let pending = sched_store.list_pending_occurrences().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].owner_id, "cloud-owner-932");
     }
 }

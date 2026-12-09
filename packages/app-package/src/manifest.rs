@@ -149,7 +149,7 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_routing: Option<EventRouting>,
     /// Durable cadence schedules the App may manage against its own incoming
-    /// events (kernel protocol 1024). Only the App world 1.1.0 has the import
+    /// events (kernel protocol 1025). Only the App world 1.1.0 has the import
     /// that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedules: Option<ScheduleAccess>,

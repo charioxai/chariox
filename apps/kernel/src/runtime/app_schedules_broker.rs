@@ -1,4 +1,4 @@
-//! Protocol 1024 SDK calls (`schedules.*`): an App whose signed manifest
+//! Protocol 1025 SDK calls (`schedules.*`): an App whose signed manifest
 //! declares `capabilities.schedules` registers, lists, and removes durable
 //! cadence schedules against its own declared incoming events within its
 //! signed schedule cap.

@@ -204,7 +204,7 @@ retryable only when the App supplied `idempotencyKey`. Any other
 `CONNECTION_ACTION_FAILED` is retryable unless the generator refused the action
 itself.
 
-`routing.*` (kernel protocol 1011; `routing.upsert_filter_rule` added in protocol 1024; only an App whose signed manifest declares
+`routing.*` (kernel protocol 1011; `routing.upsert_filter_rule` added in protocol 1025; only an App whose signed manifest declares
 `capabilities.eventRouting`, in the 1.1.0 world; the WIT `event-routing` interface carries the same
 calls): `routing.ensure_route {routeId, event, repository, sourceEventType, sourceEventVersion}`,
 `routing.remove_route {routeId}`, `routing.set_route_active {routeId, active}` and
@@ -225,7 +225,7 @@ itself. Errors: `EVENT_NOT_DECLARED`, `CONNECTION_NOT_GRANTED`, `CONNECTION_AMBI
 `INVALID_FILTER`, `FILTER_TOO_DEEP`, `FILTER_TOO_COMPLEX`, `INVALID_ATTESTATION_REF`,
 `INSTALLATION_NOT_ACTIVE`.
 
-`schedules.*` (kernel protocol 1024; only an App whose signed manifest declares
+`schedules.*` (kernel protocol 1025; only an App whose signed manifest declares
 `capabilities.schedules`, in the 1.1.0 world; the WIT `chariox:app/schedules@1.1.0` interface
 carries the same calls): `schedules.upsert_schedule {scheduleId, eventName, spec, enabled?,
 attestationRef?}` registers or updates a durable interval/cron cadence schedule against one of the

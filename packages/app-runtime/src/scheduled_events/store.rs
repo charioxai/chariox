@@ -1337,6 +1337,37 @@ fn parse_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueOccurrence> 
     })
 }
 
+const SCHEDULED_EVENT_OWNER_TABLES: &[&str] = &[
+    "app_event_schedules",
+    "app_event_schedule_outbox",
+    "app_event_filter_rules",
+    "app_event_subscriptions",
+];
+
+/// Re-owns every scheduled-event, outbox, filter-rule, and subscription-standing row
+/// of `old_owner` to `new_owner` in one transaction. Idempotent: a second pass finds
+/// nothing owned by `old_owner`. Any row `new_owner` already holds under the same key
+/// wins without being overwritten.
+pub(super) fn enroll_owner(
+    conn: &mut Connection,
+    old_owner: &str,
+    new_owner: &str,
+) -> Result<usize> {
+    if old_owner == new_owner {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut updated = 0usize;
+    for table in SCHEDULED_EVENT_OWNER_TABLES {
+        updated += tx.execute(
+            &format!("UPDATE OR IGNORE {table} SET owner_id = ?1 WHERE owner_id = ?2"),
+            params![new_owner, old_owner],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 fn parse_filter_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventFilterRuleRecord> {
     Ok(EventFilterRuleRecord {
         owner_id: row.get(0)?,
