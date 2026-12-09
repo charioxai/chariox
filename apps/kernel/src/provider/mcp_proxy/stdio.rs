@@ -297,6 +297,19 @@ impl StdioMcpProcess {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
         let method = payload.get("method").and_then(serde_json::Value::as_str);
+        // Antigravity probes `server/discover`, which stdio MCP servers do not
+        // implement and strict ones exit on. The proxy answers it for every agent of
+        // a shared process and never forwards it to a child, fresh or replaced.
+        if method == Some("server/discover") {
+            return Ok(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": payload.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "error": {
+                    "code": -32601,
+                    "message": "Method not found"
+                }
+            }));
+        }
         // MP-08 / MP-10: provider clients keep their established HTTP MCP
         // connection across a failed stdio request or a changed value. A replacement
         // child must restore that handshake before accepting the next request.
@@ -317,16 +330,6 @@ impl StdioMcpProcess {
             }
         }
 
-        if method == Some("server/discover") && self.initialize_response.is_none() {
-            return Ok(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": payload.get("id").cloned().unwrap_or(serde_json::Value::Null),
-                "error": {
-                    "code": -32601,
-                    "message": "Method not found"
-                }
-            }));
-        }
         if method == Some("initialize") {
             if let Some(response) = &self.initialize_response {
                 let mut response = response.clone();
