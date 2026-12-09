@@ -10,8 +10,12 @@ export function createWaitingRoomBootstrapDefaultsController(deps: {
   isAttached(): boolean
   apply(state: WaitingRoomState): void
   savedPreferences?: (providerId: string) => { model?: string; effort?: string } | undefined
+  useConfiguredModel?: boolean
+  useConfiguredEffort?: boolean
 }) {
   const revision = deps.ownershipRevision()
+  const useConfiguredModel = deps.useConfiguredModel ?? true
+  const useConfiguredEffort = deps.useConfiguredEffort ?? true
   return {
     apply(defaults: WaitingRoomBootstrapDefaults) {
       if (deps.isAttached() || deps.ownershipRevision() !== revision) return
@@ -19,10 +23,12 @@ export function createWaitingRoomBootstrapDefaultsController(deps: {
       const resolvedProvider = defaults.provider ? normalizeBackendProviderId(defaults.provider) : undefined
       const providerChanged = Boolean(resolvedProvider && state.providerId && state.providerId !== resolvedProvider)
       const saved = resolvedProvider ? deps.savedPreferences?.(resolvedProvider) : undefined
-      const modelId = defaults.model
-        ?? (saved?.model ? saved.model : providerChanged ? "default" : undefined)
-      const effort = defaults.effort
-        ?? (saved?.effort ? saved.effort : providerChanged ? "" : undefined)
+      const modelId = useConfiguredModel
+        ? (defaults.model ?? (saved?.model ? saved.model : providerChanged ? "default" : undefined))
+        : undefined
+      const effort = useConfiguredEffort
+        ? (defaults.effort ?? (saved?.effort ? saved.effort : providerChanged ? "" : undefined))
+        : undefined
       deps.apply({ ...state,
         ...(resolvedProvider ? { providerId: resolvedProvider } : {}),
         ...(modelId !== undefined ? { modelId } : {}),

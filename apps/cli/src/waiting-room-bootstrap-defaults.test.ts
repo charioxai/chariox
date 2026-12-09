@@ -53,3 +53,57 @@ test("bootstrap defaults load saved provider preferences when providerCommandCat
   assert.equal(state.modelId, "codex/gpt-6.1-sol")
   assert.equal(state.effort, "high")
 })
+
+test("bootstrap defaults preserve explicit --model and --effort flags when --provider is omitted", () => {
+  // Case 1: configured defaults arrive before providerCommandCatalogs (providerId === ""), saved prefs exist.
+  let stateBeforeCatalog = makeState([], testProviderCatalog(), "", "codex/gpt-explicit", "max")
+  const c1 = makeController({
+    state: () => stateBeforeCatalog,
+    ownershipRevision: () => 0,
+    isAttached: () => false,
+    apply: next => { stateBeforeCatalog = next },
+    savedPreferences: providerId => providerId === "codex"
+      ? { model: "codex/gpt-saved", effort: "low" }
+      : undefined,
+    useConfiguredModel: false,
+    useConfiguredEffort: false,
+  })
+  c1.apply({ provider: "codex" })
+  assert.equal(stateBeforeCatalog.providerId, "codex")
+  assert.equal(stateBeforeCatalog.modelId, "codex/gpt-explicit")
+  assert.equal(stateBeforeCatalog.effort, "max")
+
+  // Case 2: providerCommandCatalogs arrived first (providerChanged === true), no saved prefs.
+  let stateAfterCatalog = makeState([], testProviderCatalog(), "antigravity", "codex/gpt-explicit", "max")
+  const c2 = makeController({
+    state: () => stateAfterCatalog,
+    ownershipRevision: () => 0,
+    isAttached: () => false,
+    apply: next => { stateAfterCatalog = next },
+    savedPreferences: () => undefined,
+    useConfiguredModel: false,
+    useConfiguredEffort: false,
+  })
+  c2.apply({ provider: "codex" })
+  assert.equal(stateAfterCatalog.providerId, "codex")
+  assert.equal(stateAfterCatalog.modelId, "codex/gpt-explicit")
+  assert.equal(stateAfterCatalog.effort, "max")
+
+  // Case 3: explicit --model only (effort unspecified) keeps model and applies saved effort.
+  let stateModelOnly = makeState([], testProviderCatalog(), "", "codex/gpt-explicit", "")
+  const c3 = makeController({
+    state: () => stateModelOnly,
+    ownershipRevision: () => 0,
+    isAttached: () => false,
+    apply: next => { stateModelOnly = next },
+    savedPreferences: providerId => providerId === "codex"
+      ? { model: "codex/gpt-saved", effort: "high" }
+      : undefined,
+    useConfiguredModel: false,
+    useConfiguredEffort: true,
+  })
+  c3.apply({ provider: "codex" })
+  assert.equal(stateModelOnly.providerId, "codex")
+  assert.equal(stateModelOnly.modelId, "codex/gpt-explicit")
+  assert.equal(stateModelOnly.effort, "high")
+})
