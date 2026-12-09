@@ -10,8 +10,8 @@ mod watchdog;
 pub(crate) use lifecycle::initialize_antigravity_runtime;
 pub(crate) use lifecycle::{
     abort_antigravity_turn, drain_antigravity_events,
-    initialize_antigravity_runtime_with_credentials, initialize_antigravity_utility_runtime,
-    run_antigravity_utility_prompt, submit_antigravity_prompt,
+    initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
+    submit_antigravity_prompt,
 };
 pub(crate) use state::{
     AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState,
@@ -1247,16 +1247,14 @@ for line in sys.stdin:
         submit_antigravity_prompt(&live_run, &mut live_binding.state, &steer)
             .expect("live steer should enqueue");
 
-        // 3. Even if a caller runs initialize_antigravity_utility_runtime on a clone WITHOUT
+        // 3. Even if a caller starts a metadata utility on a clone WITHOUT
         //    calling set_metadata_only_discovery first, the utility child must neither load
         //    --add-dir/env nor clear/delete the live run's hook directory on drop.
         let raw_utility = live_run.clone();
-        let mut util_binding = super::initialize_antigravity_utility_runtime(
-            &raw_utility,
-            &crate::provider::ProviderCredentialEnvironment::default(),
-            &crate::provider::ProviderSpawnGate::default(),
-        )
-        .expect("utility init should succeed");
+        let mut util_binding = live_binding
+            .state
+            .start_metadata_utility(&raw_utility)
+            .expect("utility init should succeed");
         assert!(
             util_binding.state.steer_channel.is_none(),
             "utility runtime must never attach or own the live steer channel"
@@ -2228,15 +2226,18 @@ for line in sys.stdin:
     #[test]
     fn a_closed_spawn_gate_refuses_the_antigravity_utility_child() {
         let script = write_mock_acp_script("gate-utility");
-        let mut run = mock_run(&script, "gemini-4-neon", None);
-        run.set_metadata_only_discovery(std::env::temp_dir());
+        let run = mock_run(&script, "gemini-4-neon", None);
         let gate = crate::provider::ProviderSpawnGate::default();
-        gate.close();
-        let error = match super::initialize_antigravity_utility_runtime(
+        let live = super::initialize_antigravity_runtime_with_credentials(
             &run,
             &crate::provider::ProviderCredentialEnvironment::default(),
             &gate,
-        ) {
+        )
+        .expect("live init");
+        gate.close();
+        let mut utility_run = run.clone();
+        utility_run.set_metadata_only_discovery(std::env::temp_dir());
+        let error = match live.state.start_metadata_utility(&utility_run) {
             Ok(_) => panic!("a stopping kernel must not start a utility agy child"),
             Err(error) => error,
         };
@@ -2244,7 +2245,76 @@ for line in sys.stdin:
             error.to_string().contains("the kernel is stopping"),
             "{error}"
         );
+        drop(live);
         let _ = fs::remove_file(script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_metadata_utility_child_gets_no_project_environment_values() {
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("agy-utility-credentials");
+        let report = temp.path().join("report.jsonl");
+        let script = temp.path().join("mock-agy.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open({report:?}, "a") as f:
+    f.write(json.dumps({{"secret": os.environ.get("R_PROJECT_SECRET")}}) + "\n")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg.get("id"), "result": {{"protocolVersion": 1}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+                report = report.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = mock_run(&script, "gemini-4-neon", None);
+        // The run's credential environment carries Project Environment and Vault values.
+        let mut credentials = crate::provider::ProviderCredentialEnvironment::default();
+        credentials.insert(
+            "R_PROJECT_SECRET",
+            zeroize::Zeroizing::new("project-value".to_string()),
+        );
+        let live = super::initialize_antigravity_runtime_with_credentials(
+            &run,
+            &credentials,
+            &crate::provider::ProviderSpawnGate::default(),
+        )
+        .expect("live init");
+        let mut utility_run = run.clone();
+        utility_run.set_metadata_only_discovery(temp.path().to_path_buf());
+        let utility = live
+            .state
+            .start_metadata_utility(&utility_run)
+            .expect("utility init");
+        drop(utility);
+        drop(live);
+
+        let starts: Vec<serde_json::Value> = fs::read_to_string(&report)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(
+            starts[0]["secret"], "project-value",
+            "the live child keeps its values"
+        );
+        assert!(
+            starts[1]["secret"].is_null(),
+            "the metadata-only utility child must get no Project Environment value: {starts:?}"
+        );
     }
 
     #[cfg(unix)]

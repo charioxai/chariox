@@ -62,12 +62,22 @@ pub(crate) fn initialize_antigravity_runtime_with_credentials(
     )
 }
 
-pub(crate) fn initialize_antigravity_utility_runtime(
-    run: &RuntimeProviderRun,
-    credentials: &ProviderCredentialEnvironment,
-    spawn_gate: &ProviderSpawnGate,
-) -> Result<AntigravityRuntimeBinding, DaemonError> {
-    initialize_antigravity_runtime_inner(run, credentials, spawn_gate, false)
+impl AntigravityRuntimeState {
+    /// A fresh utility child for a metadata-only prompt, started through this run's
+    /// spawn gate. MP-08 MetadataOnlyDiscovery: it gets none of the run's Project
+    /// Environment or Vault values; agy signs in through its profile, which
+    /// `set_metadata_only_discovery` keeps.
+    pub(crate) fn start_metadata_utility(
+        &self,
+        run: &RuntimeProviderRun,
+    ) -> Result<AntigravityRuntimeBinding, DaemonError> {
+        initialize_antigravity_runtime_inner(
+            run,
+            &ProviderCredentialEnvironment::default(),
+            &self.spawn_gate,
+            false,
+        )
+    }
 }
 
 fn initialize_antigravity_runtime_inner(

@@ -91,14 +91,6 @@ impl std::fmt::Debug for AntigravityRuntimeState {
 }
 
 impl AntigravityRuntimeState {
-    pub(crate) fn provider_credential_env(&self) -> &ProviderCredentialEnvironment {
-        &self.provider_credential_env
-    }
-
-    pub(crate) fn spawn_gate(&self) -> &ProviderSpawnGate {
-        &self.spawn_gate
-    }
-
     pub(crate) fn bind_output_ready(&self, run_id: String, signal: ProviderOutputReadySignal) {
         self.output_notifier.bind(run_id, signal);
     }
