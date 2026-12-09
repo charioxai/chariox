@@ -2949,9 +2949,9 @@ async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancel
     let follow_ups = runtime.owned.reap_structured_prompt_jobs();
     assert!(
         follow_ups
-            .provider_run_retirements
-            .values()
-            .any(|ids| ids.iter().any(|id| id == run.id())),
+            .retired_provider_runs
+            .iter()
+            .any(|id| id == run.id()),
         "stalled OpenCode dispatch must schedule process retirement for the wedged server"
     );
 

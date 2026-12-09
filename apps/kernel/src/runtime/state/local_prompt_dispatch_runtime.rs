@@ -1713,22 +1713,6 @@ impl KernelRuntimeState {
         self.spawn_detached_workflow_provider_launch_after_retiring(provider_run_id, Vec::new());
     }
 
-    async fn retire_workflow_provider_process(
-        &self,
-        retired_provider_run_id: &str,
-    ) -> Result<(), DaemonError> {
-        let (_, process_key) = self
-            .finish_provider_process_retirement(retired_provider_run_id)
-            .await?;
-        self.owned
-            .remove_provider_process_tracking_for_run(retired_provider_run_id, process_key);
-        self.owned
-            .connector_adapter_processes
-            .shutdown_run(retired_provider_run_id)
-            .await;
-        Ok(())
-    }
-
     fn spawn_retired_workflow_provider_cleanup(&self, retired_provider_run_ids: Vec<String>) {
         if retired_provider_run_ids.is_empty() {
             return;
@@ -1750,16 +1734,24 @@ impl KernelRuntimeState {
         });
     }
 
-    /// Retires a run's managed process and drops process tracking only once
-    /// retirement succeeds; a failed or retained retirement keeps tracking so
-    /// kernel maintenance finishes it.
+    /// Retires a run's managed process, shuts down any warm connector adapters
+    /// for the run, and drops process tracking only once retirement succeeds; a
+    /// failed or retained retirement keeps tracking so kernel maintenance finishes it.
     pub(super) async fn retire_provider_run_process(
         &self,
         provider_run_id: &str,
     ) -> Result<bool, DaemonError> {
-        let (removed, process_key) = self
+        self.owned
+            .workspace_identity_monitor
+            .remove_provider_run(provider_run_id);
+        let result = self
             .finish_provider_process_retirement(provider_run_id)
-            .await?;
+            .await;
+        self.owned
+            .connector_adapter_processes
+            .shutdown_run(provider_run_id)
+            .await;
+        let (removed, process_key) = result?;
         self.owned
             .remove_provider_process_tracking_for_run(provider_run_id, process_key);
         Ok(removed)
@@ -2099,7 +2091,7 @@ impl KernelRuntimeState {
                 .await;
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .retire_workflow_provider_process(&retired_provider_run_id)
+                    .retire_provider_run_process(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
