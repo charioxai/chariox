@@ -656,3 +656,157 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
 
     server_task.abort();
 }
+
+fn find_unsupported_agy_schema_keyword(value: &Value) -> Option<String> {
+    const FORBIDDEN: &[&str] = &[
+        "additionalProperties",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minProperties",
+        "maxProperties",
+        "default",
+        "examples",
+        "title",
+        "not",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "const",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if FORBIDDEN.contains(&key.as_str()) {
+                    return Some(key.clone());
+                }
+                if key == "type" && child.is_array() {
+                    return Some("type:array".to_owned());
+                }
+                if key == "properties" {
+                    if let Value::Object(props) = child {
+                        for prop_schema in props.values() {
+                            if let Some(found) = find_unsupported_agy_schema_keyword(prop_schema) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(found) = find_unsupported_agy_schema_keyword(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_unsupported_agy_schema_keyword),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-schemas");
+    let (agy_router, _, _) =
+        router_for_provider("antigravity", "gemini-4-neon", AGY_TOKEN, dir.path());
+    let (codex_router, _, _) = router_for_provider("codex", "gpt-6.2-sol", CODEX_TOKEN, dir.path());
+
+    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
+        ["result"]["tools"]
+        .as_array()
+        .expect("antigravity tools should be an array")
+        .clone();
+    let codex_tools = rpc(
+        &codex_router,
+        CODEX_TOKEN,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await["result"]["tools"]
+        .as_array()
+        .expect("codex tools should be an array")
+        .clone();
+
+    assert_eq!(agy_tools.len(), codex_tools.len());
+
+    let mut total_agy_wire_bytes = 0usize;
+    for tool in &agy_tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["type"], "object",
+            "tool `{name}` must expose an object root inputSchema"
+        );
+        assert_eq!(
+            find_unsupported_agy_schema_keyword(schema),
+            None,
+            "tool `{name}` still contained an unsupported Antigravity JSON Schema keyword: {schema}"
+        );
+        total_agy_wire_bytes += serde_json::to_vec(&serde_json::json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["inputSchema"],
+        }))
+        .expect("serialize agy tool")
+        .len();
+    }
+    assert!(
+        total_agy_wire_bytes <= super::super::antigravity_schemas::ANTIGRAVITY_WIRE_BUDGET_BYTES,
+        "Antigravity full catalog wire size ({total_agy_wire_bytes} B) exceeded budget ({} B)",
+        super::super::antigravity_schemas::ANTIGRAVITY_WIRE_BUDGET_BYTES
+    );
+
+    // Every previously dropped high-value tool retains its callable parameters.
+    let find_agy = |name: &str| {
+        agy_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing Antigravity tool `{name}`"))
+    };
+    let capture_cmd = find_agy("chariox_vault_capture_command");
+    let target = &capture_cmd["inputSchema"]["properties"]["use_binding"]["properties"]["target"];
+    assert_eq!(target["type"], "object");
+    assert!(target["properties"]["kind"]["enum"].is_array());
+    assert!(target["properties"]["name"].is_object());
+    assert!(target["properties"]["path"].is_object());
+
+    let use_env = find_agy("chariox_vault_use_env");
+    assert!(use_env["inputSchema"]["properties"]["argv"].is_object());
+    assert!(use_env["inputSchema"]["properties"]["env"].is_object());
+    assert!(use_env["inputSchema"]["properties"]["origin"].is_object());
+
+    let jobs_run = find_agy("chariox_jobs_run");
+    assert!(jobs_run["inputSchema"]["properties"]["command"].is_object());
+    assert!(jobs_run["inputSchema"]["properties"]["work_id"].is_object());
+    assert!(jobs_run["inputSchema"]["properties"]["origin_prompt_id"].is_object());
+
+    let agents_run = find_agy("chariox_agents_run");
+    assert!(
+        agents_run["inputSchema"]["properties"]["workers"]["items"]["properties"]["brief"]
+            .is_object()
+    );
+
+    let popup = find_agy("chariox_request_popup");
+    assert!(
+        popup["inputSchema"]["properties"]["choices"]["items"]["properties"]["label"].is_object()
+    );
+
+    // Codex keeps its raw JSON Schema keywords untouched.
+    let codex_use_env = codex_tools
+        .iter()
+        .find(|tool| tool["name"] == "chariox.vault.use_env")
+        .expect("codex should list chariox.vault.use_env");
+    assert!(
+        find_unsupported_agy_schema_keyword(&codex_use_env["inputSchema"]).is_some(),
+        "Codex schema should remain raw and unnormalized"
+    );
+}

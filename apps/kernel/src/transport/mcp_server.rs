@@ -24,6 +24,7 @@ const JSON_RPC_VERSION: &str = "2.0";
 type HttpBody = UnsyncBoxBody<Bytes, Infallible>;
 
 mod antigravity_names;
+mod antigravity_schemas;
 mod catalog;
 mod catalog_stream;
 #[cfg(test)]
@@ -363,11 +364,17 @@ async fn handle_proxy_json_rpc_request(
     {
         return Ok(empty_response(StatusCode::ACCEPTED));
     }
+    let is_tools_list = payload.get("method").and_then(Value::as_str) == Some("tools/list");
     match router
         .dispatch_authenticated_mcp_proxy_call(&auth_token, &name, payload)
         .await
     {
-        Ok(response) => Ok(json_response(StatusCode::OK, response)),
+        Ok(mut response) => {
+            if is_tools_list && antigravity_names::is_antigravity_run(&router, &auth_token) {
+                antigravity_schemas::normalize_proxy_tools_list_response(&mut response);
+            }
+            Ok(json_response(StatusCode::OK, response))
+        }
         Err(error) => Ok(json_rpc_error_response(
             id,
             -32000,
@@ -505,7 +512,9 @@ async fn handle_json_rpc_value_with_handover(
                 None => tools,
             };
             let tools = if antigravity_names::is_antigravity_run(&router, auth_token) {
-                antigravity_names::encode_tool_specs(tools)
+                antigravity_schemas::normalize_tool_specs(antigravity_names::encode_tool_specs(
+                    tools,
+                ))
             } else {
                 tools
             };
