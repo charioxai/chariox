@@ -281,3 +281,36 @@ test('V1-B moveCrop retires frames before crop RPC, re-projects Vault masks, and
   assert.equal(source.region.pageLeft,120);assert.equal(order.length,orderLen);
  }finally{NativeRegionProtection.prototype.measure=measure;}
 });
+
+test('o#2089 P1: moveCrop retires frames again after async crop RPC before swapping this.regions so in-flight publish drops stale-offset masks',async()=>{
+ const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const measure=NativeRegionProtection.prototype.measure;
+ NativeRegionProtection.prototype.measure=async()=>[[200,180,80,30]];
+ try{
+  const order=[];
+  const source=new NativeWindowRegionCapture({surface:'page',window:{id:42,width:1280,height:888},rect:{left:20,top:108,width:320,height:180},contentHeight:800,contentRect:{left:0,top:88,width:1280,height:800},scale:1,
+   isCurrent:()=>true,allowed:()=>true,connection:{},tab:{tab_id:'t',document_id:'d'},policy:{targets:[],values:[]},browser:{},timing:()=>{}});
+  source.valid=()=>true;source.attested=true;
+  source.regions=source.protection();
+  const origRetire=source.retireFrames.bind(source);
+  source.retireFrames=()=>{order.push(`retire:${source.regionRevision+1}`);origRetire();};
+  source.wake=force=>{order.push(`wake:${force}`);};
+  let revDuringCrop=null;
+  source.nativeWorker={
+   retireState(){},
+   request:async(op,params)=>{
+    order.push(`${op}:${params.left},${params.top}`);
+    // Simulate an in-flight publish() starting during the async crop RPC wait: it captures
+    // `regionRevision` after the pre-crop retireFrames().
+    revDuringCrop=source.regionRevision;
+    return {ok:true};
+   },
+  };
+  assert.equal(await source.moveCrop({left:120,top:208}),true);
+  assert.ok(revDuringCrop!==null);
+  assert.ok(source.regionRevision>revDuringCrop,`regionRevision must advance again after crop RPC before swapping regions (during=${revDuringCrop}, after=${source.regionRevision}, order=${order.join(',')})`);
+  const cropIdx=order.indexOf('crop:120,208');
+  const postCropRetireIdx=order.findIndex((entry,idx)=>idx>cropIdx&&entry.startsWith('retire:'));
+  assert.ok(postCropRetireIdx>cropIdx,`expected a second retireFrames() after crop RPC, got ${order.join(',')}`);
+ }finally{NativeRegionProtection.prototype.measure=measure;}
+});
