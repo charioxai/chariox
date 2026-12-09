@@ -246,6 +246,9 @@ impl SessionRuntimeCommandExecutor {
             LocalDaemonRequest::RestoreProject(request) => {
                 Box::pin(async move { self.store.restore_project(request, caller_user_id).await })
             }
+            LocalDaemonRequest::RestoreSession(request) => {
+                Box::pin(async move { self.store.restore_session(request, caller_user_id).await })
+            }
             LocalDaemonRequest::AttachToSession(request) => Box::pin(async move {
                 self.store
                     .attach_to_session(request, caller_user_id, terminal_caller)

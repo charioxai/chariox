@@ -1,0 +1,23 @@
+{
+  "local_protocol": 1030,
+  "peer_protocol": 461,
+  "archived_rooms": {
+    "rooms": [
+      {
+        "id": "room-2",
+        "alias": "newer-notes",
+        "project_id": "project-1",
+        "archived_at_ms": 1764800000000
+      },
+      {
+        "id": "room-1",
+        "project_id": "project-1"
+      }
+    ]
+  },
+  "restore": {
+    "RestoreSession": {
+      "session_id": "room-1"
+    }
+  }
+}

@@ -173,6 +173,7 @@ pub enum LocalDaemonResponse {
     ProjectArchived { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectDeleted { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectRestored { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
+    SessionRestored { session: RuntimeSession, },
     SessionsListed { sessions: Vec<RuntimeSession>, },
     SessionResolved { session: RuntimeSession, },
     /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation; local 1023 names it work.

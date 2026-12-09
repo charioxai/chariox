@@ -580,6 +580,24 @@ impl SessionService {
         })
     }
 
+    /// Every ended Room, resident or retired to durable state.
+    pub fn ended_sessions(&self) -> Result<Vec<RuntimeSession>, DaemonError> {
+        let mut sessions = BTreeMap::new();
+        if let Some(state) = &self.durable_state {
+            for session in state.retired_sessions(&self.host_daemon_id)? {
+                sessions.insert(session.id().to_owned(), session);
+            }
+        }
+        for session in self
+            .store
+            .iter()
+            .filter(|session| session.status() == SessionStatus::Ended)
+        {
+            sessions.insert(session.id().to_owned(), session.clone());
+        }
+        Ok(sessions.into_values().collect())
+    }
+
     pub fn set_project_pinned(
         &mut self,
         project_id: &str,

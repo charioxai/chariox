@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::local::{
     AnswerUiActionRequest, CancelActivePromptRequest, KernelConnectionClass, LocalDaemonRequest,
-    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind,
+    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind, UpdateUiStateRequest,
 };
 use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
@@ -933,6 +933,443 @@ fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
         assert_eq!(
             read["client"], "relay-client-9",
             "reads see the queued prompt's sender"
+        );
+    });
+}
+
+impl World {
+    /// The Room owner's browser `client` pushes the whole state of its tab at `revision`.
+    fn push_state(&self, client: &str, surface: &str, revision: u64, state: Value) {
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .update_state(
+                &owners_client(client),
+                UpdateUiStateRequest {
+                    surface_id: surface.into(),
+                    revision,
+                    state,
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn ui_changes_answers_what_changed_since_a_revision_and_waits_for_the_next() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mine, surface) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            1,
+            json!({"focused_at_ms": 1, "windows": ["vault"], "theme": "dark"}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "windows": ["vault"]}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "stale": true}),
+        );
+
+        let (ok, read) = world
+            .tool(
+                "chariox.ui_changes",
+                json!({"target": {"name": "mac · chrome"}, "since": 0}),
+            )
+            .await;
+        assert!(ok, "{read}");
+        assert_eq!(
+            (&read["client"], &read["revision"], &read["reset"]),
+            (&json!("relay-client-7"), &json!(2), &json!(false))
+        );
+        assert_eq!(
+            read["changes"],
+            json!([
+                {"revision": 1, "changed": {"windows": ["vault"], "theme": "dark"}, "removed": []},
+                {"revision": 2, "changed": {}, "removed": ["theme"]},
+            ]),
+            "the top-level keys each newer state changed; an older revision changes nothing"
+        );
+        let started = tokio::time::Instant::now();
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 1, "wait_ms": 30000}))
+            .await;
+        assert_eq!(read["changes"].as_array().map(Vec::len), Some(1), "{read}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a newer change answers at once"
+        );
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!(
+            (&read["revision"], &read["changes"]),
+            (&json!(2), &json!([])),
+            "up to date and no wait: nothing"
+        );
+
+        // A wait ends with the next change.
+        let wait = world.tool("chariox.ui_changes", json!({"since": 2, "wait_ms": 10000}));
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                3,
+                json!({"focused_at_ms": 1, "windows": ["vault", "files"]}),
+            );
+        };
+        let ((ok, read), ()) = tokio::join!(wait, person);
+        assert!(ok, "{read}");
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 3, "changed": {"windows": ["vault", "files"]}, "removed": []}])
+        );
+        let started = tokio::time::Instant::now();
+        let (ok, read) = world
+            .tool("chariox.ui_changes", json!({"since": 3, "wait_ms": 300}))
+            .await;
+        assert!(ok && read["changes"] == json!([]), "{read}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "it waited wait_ms for a change"
+        );
+
+        // 256 changes are kept: a `since` older than them answers the whole state.
+        for revision in 4..260 {
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                revision,
+                json!({"focused_at_ms": 1, "count": revision}),
+            );
+        }
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 3})).await;
+        assert_eq!(
+            (
+                read["reset"].clone(),
+                read["changes"].as_array().map(Vec::len)
+            ),
+            (json!(false), Some(256))
+        );
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!(read["reset"], true, "{read}");
+        assert_eq!(
+            (&read["revision"], &read["state"]),
+            (&json!(259), &json!({"focused_at_ms": 1, "count": 259}))
+        );
+        assert!(read.get("changes").is_none());
+
+        // A change over 16 KiB is not kept: reads from before it answer the whole state.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            260,
+            json!({"focused_at_ms": 1, "count": 259, "draft": "x".repeat(17 * 1024)}),
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 259}))
+            .await;
+        assert_eq!(
+            (&read["reset"], &read["revision"]),
+            (&json!(true), &json!(260))
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            261,
+            json!({"focused_at_ms": 1, "count": 259}),
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 260}))
+            .await;
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 261, "changed": {}, "removed": ["draft"]}])
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 9000}))
+            .await;
+        assert_eq!(
+            read["reset"], true,
+            "a revision this tab never had (another tab's, an earlier registration's)"
+        );
+
+        // The screen closes during the wait.
+        let wait = world.tool(
+            "chariox.ui_changes",
+            json!({"since": 261, "wait_ms": 10000}),
+        );
+        let close = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(mine);
+        };
+        let ((ok, read), ()) = tokio::join!(wait, close);
+        assert!(!ok);
+        assert_eq!(read["code"], "UI_CLIENT_GONE", "{read}");
+    });
+}
+
+impl World {
+    /// The screen `client` answers its next call: ok with `value`, else failed with `code`.
+    async fn answers(
+        &self,
+        stream: &mut UiSurfaceStream,
+        client: &str,
+        outcome: Result<Value, &str>,
+    ) -> String {
+        let (call_id, action, _) = pushed_call(stream).await;
+        let answer = match outcome {
+            Ok(value) => AnswerUiActionRequest {
+                call_id,
+                ok: true,
+                value: Some(value),
+                code: None,
+                message: None,
+            },
+            Err(code) => AnswerUiActionRequest {
+                call_id,
+                ok: false,
+                value: None,
+                code: Some(code.into()),
+                message: Some("no such control".into()),
+            },
+        };
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .answer(&owners_client(client), answer)
+            .unwrap();
+        action
+    }
+
+    /// The `ui_tool` log lines of this world's agent for `chariox.ui_batch`: (action, outcome).
+    fn batch_log(&self, capture: &crate::logging::capture::LogCapture) -> Vec<(String, String)> {
+        capture
+            .records()
+            .iter()
+            .filter_map(|record| record.strip_prefix("daemon.ui_tools ui_tool "))
+            .filter_map(|fields| serde_json::from_str::<Value>(fields).ok())
+            .filter(|fields| fields["tool"] == "ui_batch" && fields["agent"] == self.agent.as_str())
+            .map(|fields| {
+                (
+                    fields["action"].as_str().unwrap().to_owned(),
+                    fields["outcome"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn logged(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(action, outcome)| ((*action).to_owned(), (*outcome).to_owned()))
+        .collect()
+}
+
+#[test]
+fn ui_batch_runs_its_steps_in_order_and_stops_at_the_first_failure() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let three = json!({"steps": [
+            {"action": "app.open", "input": {"app": "vault"}},
+            {"tool": "point", "control": "dock.vault", "label": "here"},
+            {"tool": "highlight", "control": "dock.vault"},
+        ]});
+        let (ok, refused) = world.tool("chariox.ui_batch", three.clone()).await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "no_active_turn", "{refused}");
+        world.person_prompts("relay-client-7").await;
+
+        let batch = world.tool("chariox.ui_batch", three);
+        let screen = async {
+            let mut ran = Vec::new();
+            for value in ["opened", "pointed", "ringed"] {
+                ran.push(
+                    world
+                        .answers(&mut mine, "relay-client-7", Ok(json!(value)))
+                        .await,
+                );
+            }
+            ran
+        };
+        let ((ok, payload), ran) = tokio::join!(batch, screen);
+        assert!(ok, "{payload}");
+        assert_eq!(ran, ["app.open", "ui.point", "ui.highlight"]);
+        assert_eq!(
+            payload,
+            json!({"ok": true, "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "opened"},
+                {"action": "ui.point", "outcome": "ok", "value": "pointed"},
+                {"action": "ui.highlight", "outcome": "ok", "value": "ringed"},
+            ]})
+        );
+
+        // The screen fails the second step: the third is not run.
+        let batch = world.tool(
+            "chariox.ui_batch",
+            json!({"target": {"name": "Mac · Chrome"}, "steps": [
+                {"action": "app.open", "input": {"app": "files"}},
+                {"tool": "highlight", "control": "nowhere"},
+                {"action": "app.open", "input": {"app": "vault"}},
+            ]}),
+        );
+        let screen = async {
+            world
+                .answers(&mut mine, "relay-client-7", Ok(json!("files")))
+                .await;
+            world
+                .answers(&mut mine, "relay-client-7", Err("control_not_found"))
+                .await;
+        };
+        let ((ok, payload), ()) = tokio::join!(batch, screen);
+        assert!(!ok);
+        assert_eq!(
+            payload,
+            json!({"ok": false, "stopped_at": 1, "code": "control_not_found", "message": "no such control", "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "files"},
+                {"action": "ui.highlight", "outcome": "control_not_found", "message": "no such control"},
+                {"action": "app.open", "outcome": "not_run"},
+            ]})
+        );
+        assert!(
+            mine.events.try_recv().is_err(),
+            "the step after the failure never reached the screen"
+        );
+
+        // Every step passes the gates of chariox.ui_invoke before the first runs.
+        for (step, code) in [
+            (
+                json!({"action": "vault.unlock", "input": {}}),
+                "unknown_action",
+            ),
+            (
+                json!({"action": "app.open", "input": {"app": "nowhere"}}),
+                "invalid_input",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": "x", "starred": true}}),
+                "action_not_registered",
+            ),
+            (json!({"tool": "point", "label": "where?"}), "invalid_input"),
+            (
+                json!({"tool": "click", "control": "dock"}),
+                "invalid_arguments",
+            ),
+        ] {
+            let (ok, payload) = world
+                .tool(
+                    "chariox.ui_batch",
+                    json!({"steps": [{"action": "app.open", "input": {"app": "vault"}}, step]}),
+                )
+                .await;
+            assert!(!ok);
+            assert_eq!(
+                (&payload["stopped_at"], &payload["code"]),
+                (&json!(1), &json!(code)),
+                "{payload}"
+            );
+            assert_eq!(
+                payload["steps"][0],
+                json!({"action": "app.open", "outcome": "not_run"}),
+                "{payload}"
+            );
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "a refused batch runs nothing"
+        );
+        let (ok, refused) = world
+            .tool(
+                "chariox.ui_batch",
+                json!({"steps": vec![json!({"tool": "highlight", "control": "dock"}); 17]}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "invalid_arguments", "{refused}");
+
+        let log = world.batch_log(&capture);
+        assert_eq!(
+            log[..9],
+            logged(&[
+                ("-", "no_active_turn"),
+                ("app.open", "ok"),
+                ("ui.point", "ok"),
+                ("ui.highlight", "ok"),
+                ("app.open", "ok"),
+                ("ui.highlight", "control_not_found"),
+                ("app.open", "not_run"),
+                ("app.open", "not_run"),
+                ("vault.unlock", "unknown_action"),
+            ])[..],
+            "one line per step: {log:?}"
+        );
+    });
+}
+
+#[test]
+fn the_agents_stop_ends_the_batch_step_in_flight_and_runs_nothing_after() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        let batch = world.tool(
+            "chariox.ui_batch",
+            json!({"steps": [
+                {"action": "app.open", "input": {"app": "vault"}},
+                {"tool": "highlight", "control": "dock.vault"},
+            ]}),
+        );
+        let stop = async {
+            let (call_id, action, _) = pushed_call(&mut mine).await;
+            assert_eq!(action, "app.open");
+            let request = world.stop();
+            let _ = world
+                .router
+                .dispatch(from_person("relay-client-7", &request), request)
+                .await;
+            call_id
+        };
+        let ((ok, payload), call_id) = tokio::join!(batch, stop);
+        assert!(!ok);
+        assert_eq!(
+            (&payload["stopped_at"], &payload["code"]),
+            (&json!(0), &json!("CANCELLED")),
+            "{payload}"
+        );
+        assert_eq!(payload["steps"][0]["outcome"], "CANCELLED");
+        assert_eq!(
+            payload["steps"][1],
+            json!({"action": "ui.highlight", "outcome": "not_run"})
+        );
+        match mine.events.try_recv() {
+            Ok(KernelEvent::UiActionCancelled {
+                call_id: cancelled,
+                code,
+                ..
+            }) => {
+                assert_eq!((cancelled, code.as_str()), (call_id, "CANCELLED"));
+            }
+            other => panic!("expected ui_action_cancelled, got {other:?}"),
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing after the stopped step was sent"
+        );
+        assert_eq!(
+            world.batch_log(&capture),
+            logged(&[("app.open", "CANCELLED"), ("ui.highlight", "not_run")])
         );
     });
 }
