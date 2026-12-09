@@ -52,6 +52,7 @@ function parseArgs(argv) {
     switchPeerModel: null,
     switchPeerEffort: null,
     remoteMachine: null,
+    withSlice: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     tempDir: null,
     jsonOut: null,
@@ -87,6 +88,7 @@ function parseArgs(argv) {
     else if (arg === '--switch-peer-model') opts.switchPeerModel = argv[++i]
     else if (arg === '--switch-peer-effort') opts.switchPeerEffort = argv[++i]
     else if (arg === '--remote-machine') opts.remoteMachine = argv[++i]
+    else if (arg === '--with-slice') opts.withSlice = true
     else if (arg === '--timeout-ms') opts.timeoutMs = Number(argv[++i])
     else if (arg === '--temp-dir') opts.tempDir = argv[++i]
     else if (arg === '--json-out') opts.jsonOut = argv[++i]
@@ -123,6 +125,7 @@ function printHelp() {
     '  --switch-peer-model <id>        Peer model id for PC-23',
     '  --switch-peer-effort <level>    Peer effort for PC-23',
     '  --remote-machine <alias>        Optional remote worker machine alias for PC-31 live leased turn',
+    '  --with-slice                    Enable live local Docker slice execution checks for PC-32',
     `  --timeout-ms <ms>               Per-turn timeout (default: ${DEFAULT_TIMEOUT_MS})`,
     '  --temp-dir <dir>                Base directory for disposable drill workspaces/kernels (avoid /tmp tmpfs)',
     '  --json-out <path>               Write full JSON report with per-cell evidence to this path',
@@ -266,6 +269,7 @@ async function main() {
       switchPeerModel: opts.switchPeerModel,
       switchPeerEffort: opts.switchPeerEffort,
       remoteMachine: opts.remoteMachine,
+      withSlice: opts.withSlice,
       timeoutMs: opts.timeoutMs,
       tempRoot,
       repoRoot,

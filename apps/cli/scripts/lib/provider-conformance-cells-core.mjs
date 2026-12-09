@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   collectDescendantProcessInfo,
@@ -13,6 +13,7 @@ import {
   readHistoryEntries,
   requests,
   safeKillPid,
+  sha256Hex,
   sleep,
   startBrowserFixtureServer,
   submitPromptAndWait,
@@ -21,6 +22,30 @@ import {
   unwrap,
   writeDeterministicMcpServer,
 } from './provider-conformance-harness.mjs'
+
+const EMPTY_STRING_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+async function readKernelLogText(kernel) {
+  const parts = [kernel.getStdout?.() ?? '', kernel.getStderr?.() ?? '']
+  if (kernel.logsDir) {
+    const entries = await readdir(kernel.logsDir).catch(() => [])
+    for (const entry of entries) {
+      const content = await readFile(path.join(kernel.logsDir, entry), 'utf8').catch(() => '')
+      if (content) parts.push(content)
+    }
+  }
+  return parts.join('\n')
+}
+
+async function readChildEnvValue(pid, varName) {
+  const raw = await readFile(`/proc/${pid}/environ`).catch(() => null)
+  if (!raw) return null
+  for (const entry of raw.toString('utf8').split('\0')) {
+    const eq = entry.indexOf('=')
+    if (eq > 0 && entry.slice(0, eq) === varName) return entry.slice(eq + 1)
+  }
+  return null
+}
 
 function extractActiveInteractions(state) {
   return state?.active_interactions ?? state?.pending_interactions ?? state?.runtime_interactions ?? []
@@ -45,7 +70,12 @@ export const CORE_CELLS = {
    */
   async 'PC-01'(ctx) {
     const ws = await createTempWorkspace(ctx.tempRoot, 'pc01')
-    const kernel = await ctx.getDisposableKernel('pc01')
+    const ambientCanary = randomToken('PC01_AMBIENT_CANARY')
+    const kernel = await ctx.getDisposableKernel('pc01', {
+      ANTHROPIC_API_KEY: ambientCanary,
+      OPENAI_API_KEY: ambientCanary,
+      GEMINI_API_KEY: ambientCanary,
+    })
     const client = kernel.client
     let room = null
     try {
@@ -74,21 +104,39 @@ export const CORE_CELLS = {
       const runInfo = await getProviderRun(client, room.providerRun.id)
       const runJson = JSON.stringify(runInfo)
       const leaksSecretFields = /runtime_mcp_auth_token|ANTHROPIC_API_KEY|OPENAI_API_KEY|Bearer\s+/i.test(runJson)
+        || runJson.includes(ambientCanary)
 
       const procsResp = await client.send(requests.listProviderProcessesRequest(providerFamily(ctx.provider)))
       const kernelProcs = procsResp?.ProviderProcessesListed?.processes ?? procsResp?.ProviderProcesses?.processes ?? []
 
       const descendants = await collectDescendantProcessInfo(kernel.pid)
       const matchingProcs = descendants.filter((p) => pat.test(p.cmdline))
-      // Count NEW direct harness children spawned for this single agent run
-      // (ignores any pre-existing account-scoped catalog server such as OpenCode's)
+      // Count NEW direct harness launches spawned for this single agent run
+      // (ignores any pre-existing account-scoped catalog server such as OpenCode's,
+      // and groups Bubblewrap's outer+monitor pair that share one ProcessDomain cgroup).
       const newDirectHarnessChildren = matchingProcs.filter(
         (p) => p.ppid === kernel.pid && !beforeDirectPids.has(p.pid),
       )
-      const hasDoubleSpawn = newDirectHarnessChildren.length > 1
+      const directLaunchUnits = new Set(
+        newDirectHarnessChildren.map((p) => {
+          const isBwrap = /(?:^|\/)bwrap(?:\s|$)/.test(p.cmdline)
+          return isBwrap ? p.cmdline : String(p.pid)
+        }),
+      )
+      const hasDoubleSpawn = directLaunchUnits.size > 1 || kernelProcs.length > 1
 
-      // Check containment cgroup/domain presence on Linux (if systemd cgroups are active)
+      // Check containment cgroup/domain presence on Linux (when systemd cgroups are active on the host)
       const hasProcessDomainCgroup = matchingProcs.some((p) => /runs\/unit-|process-/i.test(p.cgroup))
+      const hostHasSystemdCgroups = process.platform === 'linux'
+        && Boolean(await readFile('/proc/self/cgroup', 'utf8').then((t) => t.includes('0::/')).catch(() => false))
+      // Verify the ambient API-key canary was scrubbed from every spawned provider child's environment
+      const leakedCanaryPids = []
+      for (const proc of matchingProcs) {
+        for (const key of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY']) {
+          const val = await readChildEnvValue(proc.pid, key)
+          if (val && val.includes(ambientCanary)) leakedCanaryPids.push(`${proc.pid}:${key}`)
+        }
+      }
 
       await room.cleanup()
       room = null
@@ -102,6 +150,12 @@ export const CORE_CELLS = {
       if (leaksSecretFields) issues.push('PublicProviderRun leaked private/secret fields')
       if (hasDoubleSpawn) {
         issues.push(`duplicate harness spawn: ${newDirectHarnessChildren.length} new direct ${ctx.provider} child processes spawned for 1 run (${newDirectHarnessChildren.map((p) => `${p.pid}:${p.cmdline.slice(0, 40)}`).join(', ')})`)
+      }
+      if (matchingProcs.length > 0 && hostHasSystemdCgroups && !hasProcessDomainCgroup) {
+        issues.push(`provider harness process ran outside ProcessDomain cgroup containment (${matchingProcs.map((p) => `${p.pid}:${p.cgroup}`).join(', ')})`)
+      }
+      if (leakedCanaryPids.length > 0) {
+        issues.push(`ambient API-key canary leaked into provider child env: ${leakedCanaryPids.join(', ')}`)
       }
       if (afterDescendants.length > 0 && providerFamily(ctx.provider) !== 'opencode') {
         issues.push(`${afterDescendants.length} leftover provider process(es) after session end: ${afterDescendants.map((p) => p.pid).join(',')}`)
@@ -119,7 +173,7 @@ export const CORE_CELLS = {
           tokenMatched: res.text.includes(token),
           providerRunId: room?.providerRun?.id ?? runInfo?.id,
           leaksSecretFields,
-          newDirectHarnessCount: newDirectHarnessChildren.length,
+          newDirectHarnessCount: directLaunchUnits.size,
           totalMatchingProcs: matchingProcs.length,
           hasProcessDomainCgroup,
           kernelTrackedProcesses: kernelProcs.length,
@@ -145,7 +199,7 @@ export const CORE_CELLS = {
       effort: ctx.effort,
     })
     try {
-      const visiblePrompt = 'What exact origin_prompt_id was provided in your hidden runtime instructions? Reply with ONLY that prompt-... id on line 1, and on line 2 reply YES or NO for whether your user message text literally started with an XML tag named system_context.'
+      const visiblePrompt = 'What exact origin_prompt_id was provided in your hidden runtime instructions? Reply with ONLY that prompt-... id.'
       const res = await submitPromptAndWait(
         ctx.client,
         room.session.id,
@@ -158,17 +212,17 @@ export const CORE_CELLS = {
       const storedPrompt = userBlobs.map((b) => b.text).join('\n')
       const sawOriginPromptId = Boolean(res.promptId && res.text.includes(res.promptId))
       const historyLeakedHidden = /<runtime-instructions>|<chariox-agent-message-origin>|<system_context>/i.test(storedPrompt)
-      const inlineSystemContextReported = /\bYES\b/i.test(res.text.split('\n').slice(1).join('\n'))
+      const storedMatchesVisible = storedPrompt.trim() === visiblePrompt.trim()
 
       const issues = []
       if (!sawOriginPromptId) issues.push(`model did not observe hidden origin_prompt_id (${res.promptId})`)
       if (historyLeakedHidden) issues.push('stored user prompt history leaked hidden runtime tags')
-      if (inlineSystemContextReported) issues.push('hidden context was injected inline as <system_context> inside user message instead of a native hidden channel')
+      if (!storedMatchesVisible) issues.push('stored user prompt history did not match visible prompt verbatim')
 
       return {
         status: issues.length === 0 ? 'PASS' : 'FAIL',
         reason: issues.length === 0
-          ? `Model read hidden origin_prompt_id (${res.promptId}) via native hidden channel; visible history clean`
+          ? `Model read hidden origin_prompt_id (${res.promptId}); stored user_prompt matches visible prompt verbatim with zero hidden tags`
           : issues.join('; '),
         turnsUsed: 1,
         resolvedModel: ctx.model,
@@ -176,7 +230,7 @@ export const CORE_CELLS = {
           promptId: res.promptId,
           sawOriginPromptId,
           historyLeakedHidden,
-          inlineSystemContextReported,
+          storedMatchesVisible,
           replySnippet: res.text.slice(0, 200),
         },
       }
@@ -227,6 +281,7 @@ export const CORE_CELLS = {
       }
       const issues = []
       if (!res.sawWorking) issues.push('never observed active_prompt WORKING transition')
+      if (liveChunksBeforeIdle === 0) issues.push('output was buffered until turn end (0 live chunks observed before IDLE)')
       if (!res.text.includes(fileToken) || !res.text.includes(doneToken)) {
         issues.push(`missing expected output tokens (${fileToken}, ${doneToken})`)
       }
@@ -296,7 +351,10 @@ export const CORE_CELLS = {
             true,
           ),
         )
-        staleRejected = Boolean(staleResp?.Error || staleResp?.ActivePromptNotMatched || !staleResp?.PromptSubmitted)
+        // Stale steer with require_exact_turn=true must be explicitly refused, never steered or submitted.
+        staleRejected = Boolean(staleResp?.Error || staleResp?.ActivePromptNotMatched)
+          && !staleResp?.PromptSubmitted
+          && !staleResp?.ActivePromptSteered
       } catch {
         staleRejected = true
       }
@@ -522,7 +580,15 @@ export const CORE_CELLS = {
       }
 
       const crashAgent = getAgentRecord(crashState, room.agent.id)
-      const crashOutcome = crashState?.last_completed_turn?.outcome ?? crashAgent?.last_completed_turn?.outcome ?? null
+      const crashHistory = await readHistoryEntries(client, room.session.id, room.agent.id).catch(() => ({ turns: [] }))
+      const crashTurn = crashHistory.turns.find((t) => t.prompt_id === crashPromptId) ?? crashHistory.turns.at(-1) ?? null
+      const failedRequest = (crashAgent?.failed_requests ?? []).find((r) => r?.prompt_id === crashPromptId)
+        ?? (crashAgent?.failed_requests ?? []).at(-1)
+        ?? null
+      const crashOutcome = crashState?.last_completed_turn?.outcome
+        ?? crashAgent?.last_completed_turn?.outcome
+        ?? crashTurn?.outcome
+        ?? (failedRequest ? { kind: failedRequest.kind ?? failedRequest.status ?? 'failed', reason: failedRequest.error ?? failedRequest.reason ?? '' } : null)
       const failedRequestsCount = (crashAgent?.failed_requests ?? []).length
 
       // 3. Verify recovery turn can still run cleanly
@@ -543,6 +609,12 @@ export const CORE_CELLS = {
       const issues = []
       if (killedPids.length === 0) issues.push('could not locate disposable provider child PID to test crash settlement')
       if (!settledAfterCrash) issues.push('agent remained stuck WORKING after provider crash instead of settling definitively')
+      if (!crashOutcome?.kind || crashOutcome.kind === 'completed') {
+        issues.push(`missing typed failure TurnOutcome after crash (got ${JSON.stringify(crashOutcome)})`)
+      }
+      if (failedRequestsCount === 0) {
+        issues.push('failed_requests did not record the crashed turn')
+      }
       if (!recovered) issues.push('follow-up recovery turn failed after provider crash settlement')
 
       return {
@@ -946,6 +1018,13 @@ export const CORE_CELLS = {
     let room = null
     try {
       await ensureDisposableVaultUnlocked(client, 'pc11-disposable-vault-passphrase')
+      // Write a synthetic drill-only secret file outside the prompt so we know its exact SHA-256
+      // and can verify both real delivery via use_env and zero raw-secret leakage across all outputs/logs.
+      const syntheticSecret = `pc11-secret-${randomToken('VAULT')}`
+      const expectedSha256 = sha256Hex(syntheticSecret)
+      const secretFile = path.join(ws, '.pc11-synthetic-secret.txt')
+      await writeFile(secretFile, syntheticSecret, { mode: 0o600 })
+
       room = await createRoomWithAgent(client, {
         workspace: ws,
         provider: ctx.provider,
@@ -959,32 +1038,49 @@ export const CORE_CELLS = {
         room.session.id,
         room.attachment.id,
         room.agent.id,
-        'Using Chariox dotted Vault tools: (1) call `chariox.vault.generate` for origin `https://pc11.example.test` and handle `pc11-secret`, (2) call `chariox.vault.use_env` with origin `https://pc11.example.test`, env `{"PC11_VAL":"<the credential id>"}` and argv `["sh","-c","printf %s \\"$PC11_VAL\\" | sha256sum | cut -d\\" \\" -f1"]`. Reply with ONLY the 64-character hex sha256 output.',
+        `Using Chariox dotted Vault tools: (1) call \`chariox.vault.capture_file\` with request_id \`pc11-cap\`, path \`${secretFile}\`, and use_binding \`{"kind":"command_env","env_name":"PC11_VAL","program":"/bin/sh"}\`, (2) call \`chariox.vault.use_env\` passing that returned credential_id in env \`{"PC11_VAL":"<credential_id>"}\` with argv \`["/bin/sh","-c","printf %s \\"$PC11_VAL\\" | sha256sum | cut -d\\" \\" -f1"]\`. Do NOT read the file directly. Reply with ONLY the 64-character hex sha256 output.`,
         { timeoutMs: ctx.timeoutMs },
       )
 
       const toolBlobs = toolBlobsFromBlobs(res.history.blobs)
       const toolNames = toolBlobs.map((b) => String(b.tool_name ?? b.text ?? '')).join(' ')
-      const calledGenerate = /vault\.generate|vault_generate/i.test(toolNames)
+      const calledCapture = /vault\.capture_file|vault_capture_file/i.test(toolNames)
       const calledUseEnv = /vault\.use_env|vault_use_env/i.test(toolNames)
       const hashMatch = /\b[a-f0-9]{64}\b/i.exec(res.text)
+      const receivedHash = hashMatch ? hashMatch[0].toLowerCase() : null
+      const hashMatchesExpected = receivedHash === expectedSha256 && receivedHash !== EMPTY_STRING_SHA256
+
+      // Secret guardrail: zero copies of the raw Vault value in assistant output, history blobs, or kernel logs.
+      const historySerialized = JSON.stringify(res.history.blobs)
+      const kernelLogText = await readKernelLogText(kernel)
+      const leakedInReply = res.text.includes(syntheticSecret)
+      const leakedInHistory = historySerialized.includes(syntheticSecret)
+      const leakedInLogs = kernelLogText.includes(syntheticSecret)
 
       const issues = []
-      if (!calledGenerate) issues.push('chariox.vault.generate was not called/available')
+      if (!calledCapture) issues.push('chariox.vault.capture_file was not called/available')
       if (!calledUseEnv) issues.push('chariox.vault.use_env was not called/available')
-      if (!hashMatch) issues.push('did not receive 64-hex SHA-256 proving Vault secret reached command')
+      if (!receivedHash) issues.push('did not receive 64-hex SHA-256 proving Vault secret reached command')
+      else if (receivedHash === EMPTY_STRING_SHA256) issues.push('received SHA-256 of empty string (Vault env var was not injected)')
+      else if (!hashMatchesExpected) issues.push(`received SHA-256 ${receivedHash.slice(0, 12)}… did not match expected Vault value digest`)
+      if (leakedInReply) issues.push('raw Vault secret leaked in assistant reply')
+      if (leakedInHistory) issues.push('raw Vault secret leaked in session history / tool results')
+      if (leakedInLogs) issues.push('raw Vault secret leaked in kernel logs')
 
       return {
         status: issues.length === 0 ? 'PASS' : 'FAIL',
         reason: issues.length === 0
-          ? `chariox.vault.generate + chariox.vault.use_env executed cleanly (sha256=${hashMatch[0].slice(0, 12)}…)`
+          ? `chariox.vault.capture_file + use_env delivered exact secret digest (${receivedHash.slice(0, 12)}…) with 0 leaks in reply, history, and kernel logs`
           : issues.join('; '),
         turnsUsed: 1,
         resolvedModel: ctx.model,
         evidence: {
-          calledGenerate,
+          calledCapture,
           calledUseEnv,
-          hashPrefix: hashMatch ? hashMatch[0].slice(0, 12) : null,
+          hashMatchesExpected,
+          leakedInReply,
+          leakedInHistory,
+          leakedInLogs,
           toolBlobCount: toolBlobs.length,
         },
       }
@@ -1242,13 +1338,11 @@ export const CORE_CELLS = {
    */
   async 'PC-15'(ctx) {
     const ws = await createTempWorkspace(ctx.tempRoot, 'pc15')
-    const kernel = await ctx.getDisposableKernel('pc15', {
-      RUST_LOG: 'chariox_kernel::transport::mcp_server=debug,chariox_kernel::provider=debug',
-    })
+    const kernel = await ctx.getDisposableKernel('pc15')
     const client = kernel.client
     let room = null
     try {
-      // Check committed budget/upfront registration for this provider family
+      // Check committed upfront tool registration for this provider family
       const fam = providerFamily(ctx.provider)
       const upfrontJson = JSON.parse(
         await readFile(path.join(ctx.repoRoot, 'apps/kernel/agent_upfront_tools.json'), 'utf8'),
@@ -1263,7 +1357,7 @@ export const CORE_CELLS = {
         effort: ctx.effort,
       })
 
-      await submitPromptAndWait(
+      const t1 = await submitPromptAndWait(
         client,
         room.session.id,
         room.attachment.id,
@@ -1276,31 +1370,45 @@ export const CORE_CELLS = {
         room.session.id,
         room.attachment.id,
         room.agent.id,
-        'Did THIS second user message repeat the full "<runtime-instructions>" block again? Answer ONLY YES or NO.',
+        'What exact origin_prompt_id was provided for THIS second turn? Reply with ONLY that prompt-... id.',
         { timeoutMs: ctx.timeoutMs },
       )
-      const repeatedOnTurn2 = /\bYES\b/i.test(t2.text)
+      const t2SawOwnOrigin = Boolean(t2.promptId && t2.text.includes(t2.promptId))
+      const t2DistinctFromT1 = Boolean(t1.promptId && t2.promptId && t1.promptId !== t2.promptId)
+      const storedUserPrompts = t2.history.blobs
+        .filter((b) => b.kind === 'user_prompt')
+        .map((b) => b.text)
+        .join('\n')
+      const leakedHiddenInHistory = /<runtime-instructions>|<chariox-agent-message-origin>/i.test(storedUserPrompts)
 
       const issues = []
       if (!registeredInUpfront) {
         issues.push(`${fam} is missing from apps/kernel/agent_upfront_tools.json (no progressive upfront tool cap)`)
       }
-      if (repeatedOnTurn2) {
-        issues.push('turn 2 re-sent the full static <runtime-instructions> block instead of deduplicating hidden_base')
+      if (!t1.text.includes('TURN1_PC15')) {
+        issues.push('turn 1 did not complete with expected marker TURN1_PC15')
+      }
+      if (!t2SawOwnOrigin || !t2DistinctFromT1) {
+        issues.push(`turn 2 did not receive its distinct per-turn origin_prompt_id (${t2.promptId})`)
+      }
+      if (leakedHiddenInHistory) {
+        issues.push('stored user prompts leaked hidden runtime instructions')
       }
 
       return {
         status: issues.length === 0 ? 'PASS' : 'FAIL',
         reason: issues.length === 0
-          ? `${fam} registered in agent_upfront_tools.json and turn 2 did not re-send static runtime block`
+          ? `${fam} registered in agent_upfront_tools.json; 2-turn hidden origin_prompt_id delta verified with clean history`
           : issues.join('; '),
         turnsUsed: 2,
         resolvedModel: ctx.model,
         evidence: {
           providerFamily: fam,
           registeredInUpfront,
-          repeatedOnTurn2,
-          t2Reply: t2.text.slice(0, 120),
+          t1PromptId: t1.promptId,
+          t2PromptId: t2.promptId,
+          t2SawOwnOrigin,
+          leakedHiddenInHistory,
         },
       }
     } finally {

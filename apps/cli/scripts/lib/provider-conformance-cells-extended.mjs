@@ -281,7 +281,7 @@ export const EXTENDED_CELLS = {
 
   /**
    * PC-21: Live hot-reload handover (SIGUSR2)
-   * ALWAYS runs on a fresh disposable L18.2 drill kernel (NEVER signals 20A7!).
+   * ALWAYS runs on a fresh disposable drill kernel (never signals an existing kernel).
    */
   async 'PC-21'(ctx) {
     const ws = await createTempWorkspace(ctx.tempRoot, 'pc21')
@@ -342,7 +342,7 @@ export const EXTENDED_CELLS = {
       const statePreReload = await getSessionState(k.client, room.session.id)
       const wasActiveBeforeReload = Boolean(statePreReload?.active_prompt)
 
-      // Request an in-place hot reload via RestartKernel (same safe-point path as SIGUSR2, NEVER touches 20A7!)
+      // Request an in-place hot reload via RestartKernel (same safe-point path as SIGUSR2, on the disposable drill kernel)
       const pidBefore = k.pid
       const reloadRequestedAt = Date.now()
       let restartReply = null
@@ -799,31 +799,53 @@ export const EXTENDED_CELLS = {
   async 'PC-26'(ctx) {
     const fam = providerFamily(ctx.provider)
     try {
-      const preflightResp = await ctx.client.send({
-        PreflightProviderAccountPortability: {
-          provider: fam,
-          account_profile: ctx.accountProfile ?? 'default',
-        },
-      }).catch((err) => ({ Error: err.message }))
+      const preflightResp = await ctx.client.send(
+        requests.preflightProviderAccountPortabilityRequest(
+          {
+            kind: 'selected',
+            accounts: [{ provider: fam, accountProfile: ctx.accountProfile ?? 'default' }],
+          },
+          'empty',
+        ),
+      ).catch((err) => ({ Error: err.message }))
 
       const offersResp = await ctx.client.send(requests.listProviderAccountCopyOffersRequest()).catch((err) => ({ Error: err.message }))
 
-      // Check kernel account-copy capability directly via Preflight + ListOffers
+      // Check kernel account-copy capability via Preflight + ListOffers.
+      // Single-kernel drills cannot perform a live two-kernel CopyProviderAccountToKernel round-trip,
+      // so we FAIL if preflight or offers fail and otherwise report N/A naming the missing two-kernel copy.
       const preflightOk = Boolean(preflightResp && !preflightResp.Error)
       const offersOk = Boolean(offersResp && !offersResp.Error)
 
       const issues = []
       if (!offersOk) issues.push(`ListProviderAccountCopyOffers failed: ${truncateJson(offersResp, 200)}`)
+      if (!preflightOk) issues.push(`PreflightProviderAccountPortability failed: ${truncateJson(preflightResp, 200)}`)
+
+      if (issues.length > 0) {
+        return {
+          status: 'FAIL',
+          reason: issues.join('; '),
+          turnsUsed: 0,
+          resolvedModel: ctx.model,
+          evidence: {
+            provider: fam,
+            preflightOk,
+            offersOk,
+            preflightSummary: truncateJson(preflightResp, 260),
+            offersSummary: truncateJson(offersResp, 200),
+          },
+        }
+      }
 
       return {
-        status: issues.length === 0 ? 'PASS' : 'FAIL',
-        reason: issues.length === 0
-          ? `Account copy subsystem & portability check operational for ${fam} (preflightOk=${preflightOk})`
-          : issues.join('; '),
+        status: 'N/A',
+        reason: `Preflight and copy offers succeeded for ${fam}, but single-kernel drill does not execute a live two-kernel CopyProviderAccountToKernel round-trip (verify with two-kernel account-copy drill)`,
         turnsUsed: 0,
         resolvedModel: ctx.model,
         evidence: {
           provider: fam,
+          preflightOk,
+          offersOk,
           preflightSummary: truncateJson(preflightResp, 260),
           offersSummary: truncateJson(offersResp, 200),
         },
@@ -1265,19 +1287,32 @@ export const EXTENDED_CELLS = {
    */
   async 'PC-32'(ctx) {
     const fam = providerFamily(ctx.provider)
+    if (!ctx.withSlice) {
+      return {
+        status: 'N/A',
+        reason: `Live local Docker slice execution and managed Workspace Live Sync write-refusal checks require --with-slice (not verified in host-only drill for ${fam})`,
+        turnsUsed: 0,
+        resolvedModel: ctx.model,
+        evidence: {
+          provider: fam,
+          withSlice: false,
+        },
+      }
+    }
     const ws = await createTempWorkspace(ctx.tempRoot, 'pc32')
     const kernel = await ctx.getDisposableKernel('pc32')
     const client = kernel.client
     let room = null
     try {
-      // 1. Check slice provider auth support in kernel code/RPC (never starts Docker slice on b3 host without --with-slice!)
-      const sliceSource = await readFile(path.join(ctx.repoRoot, 'apps/kernel/src/slice/local_docker.rs'), 'utf8')
-      const fnIdx = sliceSource.indexOf('fn inspect_local_docker_slice_provider_auth')
-      const sliceSupportsProvider = fnIdx >= 0 && new RegExp(`"${fam}"`).test(
-        sliceSource.slice(fnIdx, fnIdx + 2500),
-      )
+      // Live Workspace Live Sync (tracked mode) check plus live slice auth RPC probe on drill kernel.
+      const sliceProbe = await client.send({
+        ImportSliceProviderAuth: {
+          slice_ref: 'pc32-nonexistent-slice',
+          provider: fam,
+        },
+      }).catch((err) => ({ Error: String(err?.message ?? err) }))
+      const unsupportedSliceProvider = /unsupported slice provider/i.test(JSON.stringify(sliceProbe))
 
-      // 2. Live Workspace Live Sync (tracked mode) check on drill kernel
       const targetFile = path.join(ws, 'pc32-sync.txt')
       const syncToken = randomToken('PC32SYNC')
       room = await createRoomWithAgent(client, {
@@ -1301,23 +1336,36 @@ export const EXTENDED_CELLS = {
       const trackedWriteOk = written.includes(syncToken)
 
       const issues = []
-      if (!sliceSupportsProvider) {
-        issues.push(`local Docker slice auth inspection/import rejects provider "${fam}" (missing from slice_provider_auth / local_docker.rs)`)
+      if (unsupportedSliceProvider) {
+        issues.push(`local Docker slice auth RPC rejected provider "${fam}" as unsupported`)
       }
       if (!trackedWriteOk) {
         issues.push(`Workspace Live Sync tracked turn did not write ${syncToken}`)
       }
+      if (issues.length > 0) {
+        return {
+          status: 'FAIL',
+          reason: issues.join('; '),
+          turnsUsed: 1,
+          resolvedModel: ctx.model,
+          evidence: {
+            unsupportedSliceProvider,
+            trackedWriteOk,
+            sliceProbe: truncateJson(sliceProbe, 180),
+            syncStatusSnippet: truncateJson(syncStatus, 180),
+          },
+        }
+      }
 
       return {
-        status: issues.length === 0 ? 'PASS' : 'FAIL',
-        reason: issues.length === 0
-          ? `Slice auth supports ${fam} and Workspace Live Sync tracked turn succeeded (Docker container launch skipped on shared b3 host unless --with-slice)`
-          : issues.join('; '),
+        status: 'N/A',
+        reason: `Slice auth RPC accepted ${fam} and tracked Workspace Live Sync write succeeded, but full Docker container turn + managed write refusal requires a provisioned local Docker slice`,
         turnsUsed: 1,
         resolvedModel: ctx.model,
         evidence: {
-          sliceSupportsProvider,
+          unsupportedSliceProvider,
           trackedWriteOk,
+          sliceProbe: truncateJson(sliceProbe, 180),
           syncStatusSnippet: truncateJson(syncStatus, 180),
         },
       }

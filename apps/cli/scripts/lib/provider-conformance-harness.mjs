@@ -234,17 +234,19 @@ export async function linkProfilesOnKernel(client, linkProfiles = {}, claudeToke
         ?? resp?.ProviderAccountProfile?.profile
         ?? null
       if (profile?.profile_id) {
-        await client.send(requests.refreshProviderAccountProfileRequest(family, profile.profile_id)).catch(() => {})
-        await client.send(requests.setDefaultProviderAccountProfileRequest(family, profile.profile_id)).catch(() => {})
+        await client.send(requests.refreshProviderAccountProfileRequest(family, profile.profile_id))
+        await client.send(requests.setDefaultProviderAccountProfileRequest(family, profile.profile_id))
         linked[family] = profile.profile_id
+      } else {
+        throw new Error(`linkProviderAccountProfile(${family}, ${dirPath}) returned no profile_id`)
       }
     } catch (error) {
       // If directory is already registered as an existing profile (e.g., default native dir), reuse that profile id.
       const match = /already registered as `[^`]+` \(([^)]+)\)/.exec(String(error?.message ?? error))
       if (match?.[1]) {
         linked[family] = match[1]
-        await client.send(requests.refreshProviderAccountProfileRequest(family, match[1])).catch(() => {})
-        await client.send(requests.setDefaultProviderAccountProfileRequest(family, match[1])).catch(() => {})
+        await client.send(requests.refreshProviderAccountProfileRequest(family, match[1]))
+        await client.send(requests.setDefaultProviderAccountProfileRequest(family, match[1]))
       } else {
         throw error
       }
@@ -277,19 +279,18 @@ export async function ensureDisposableVaultUnlocked(client, passphrase = 'drill-
   const statusResp = await client.send({ GetCredentialVaultStatus: null })
   const inner = statusResp?.CredentialVaultStatus?.status ?? statusResp?.CredentialVaultStatus ?? {}
   if (inner?.unlocked === true) return statusResp
-  if (inner?.initialized === false || inner?.exists === false || inner?.state === 'uninitialized') {
-    await client.send({
-      CreateCredentialVault: {
-        origin: { kind: 'passphrase', passphrase },
-      },
-    }).catch(() => {})
-  } else {
-    // Attempt create in case status does not expose `initialized`
-    await client.send({
-      CreateCredentialVault: {
-        origin: { kind: 'passphrase', passphrase },
-      },
-    }).catch(() => {})
+  if (inner?.initialized !== true && inner?.exists !== true) {
+    try {
+      await client.send({
+        CreateCredentialVault: {
+          origin: { kind: 'passphrase', passphrase },
+        },
+      })
+    } catch (error) {
+      if (!/already exists|already initialized/i.test(String(error?.message ?? error))) {
+        throw error
+      }
+    }
   }
   await client.send({
     UnlockCredentialVault: {
@@ -562,7 +563,7 @@ export async function submitPromptAndWait(client, sessionId, attachmentId, agent
     onPoll,
   })
   const history = await readHistoryEntries(client, sessionId, agentId)
-  const text = assistantTextFromBlobs(history.blobs, promptId) || assistantTextFromBlobs(history.blobs)
+  const text = assistantTextFromBlobs(history.blobs, promptId)
   const streamedText = waitResult.streamedChunks
     .filter((r) => String(r?.kind ?? '').includes('output') || typeof r?.text === 'string')
     .map((r) => r.text ?? '')
