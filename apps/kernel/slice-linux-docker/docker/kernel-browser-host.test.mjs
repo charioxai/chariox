@@ -5031,3 +5031,243 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     forward: ["https://example.test/next"],
   });
 }));
+
+async function setupQuarantinedHistoryTab(ctx, root, tabId = "host-tab-quarantine-hist") {
+  const { host, chromium, handlers, connection, pages } = ctx;
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 4,
+    active_tab_id: tabId,
+    last_crash_at_ms: Date.now() - 5000,
+    rapid_crashes: 1,
+    tabs: [{
+      tab_id: tabId,
+      url: "https://example.test/crashed",
+      history_back: ["https://example.test/prev"],
+      history_forward: ["https://example.test/next"],
+    }],
+  }));
+  await host.request({ op: "start" });
+  chromium.child.signalCode = "SIGSEGV";
+  for (const handler of [...handlers]) handler({ method: "Chariox.browserDisconnected", params: { code: "browser_cdp_disconnected" } });
+  await new Promise(resolve => setTimeout(resolve, 350));
+  await host.request({ op: "state" });
+  assert.equal(host.quarantinedRestoreUrls.get(tabId), "https://example.test/crashed");
+
+  // Track realistic Chromium navigation history entries per target after the crash restart.
+  const targetId = host.tabs.get(tabId).target_id;
+  let nextEntryId = 2;
+  const navEntries = [{ id: 1, url: "about:blank" }];
+  let navIndex = 0;
+  const resetCalls = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Page.getNavigationHistory") {
+      return { currentIndex: navIndex, entries: navEntries.map(e => ({ ...e })) };
+    }
+    if (method === "Page.resetNavigationHistory") {
+      resetCalls.push(session);
+      const cur = navEntries[navIndex];
+      navEntries.length = 0;
+      navEntries.push(cur);
+      navIndex = 0;
+      return {};
+    }
+    if (method === "Page.navigate") {
+      const res = await origSend(method, params, session);
+      navEntries.splice(navIndex + 1);
+      navEntries.push({ id: nextEntryId++, url: params.url });
+      navIndex = navEntries.length - 1;
+      pages.get(targetId).url = params.url;
+      pages.get(targetId).document_id = `doc-nav-${nextEntryId}`;
+      return res;
+    }
+    if (method === "Page.navigateToHistoryEntry") {
+      const idx = navEntries.findIndex(e => e.id === params.entryId);
+      assert.ok(idx >= 0, `unexpected entryId ${params.entryId}`);
+      navIndex = idx;
+      pages.get(targetId).url = navEntries[navIndex].url;
+      pages.get(targetId).document_id = `doc-hist-${params.entryId}`;
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  const origBrowserNavigate = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (opts, extra) => {
+    const res = await origBrowserNavigate(opts, extra);
+    if (opts?.target_id === targetId && !res?.download_started) {
+      navEntries.splice(navIndex + 1);
+      navEntries.push({ id: nextEntryId++, url: opts.url });
+      navIndex = navEntries.length - 1;
+    }
+    return res;
+  };
+  return { tabId, targetId, navEntries, resetCalls };
+}
+
+test("row 663: crash-quarantined tab resumed via Ctrl+R trims synthetic about:blank and steps Back into restored history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-ctrlr");
+  const before = await host.request({ op: "state" });
+  const tab = before.tabs.find(t => t.tab_id === tabId);
+  assert.equal(tab.url, "about:blank");
+
+  const resumed = await host.request({
+    op: "input",
+    tab_id: tabId,
+    generation: before.generation,
+    document_id: tab.document_id,
+    input: { kind: "key", key: "r", modifiers: 2 },
+  });
+  assert.equal(resumed.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "resuming a quarantined tab must trim the synthetic about:blank entry");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: resumed.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after Ctrl+R resume must land on restored history_back, not about:blank");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd1 = await host.request({ op: "state" });
+  assert.equal(afterFwd1.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: afterFwd1.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd2 = await host.request({ op: "state" });
+  assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next");
+}));
+
+test("row 663: crash-quarantined tab resumed via toolbar Reload (navigate about:blank) trims about:blank and preserves forward history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-reload");
+  const before = await host.request({ op: "state" });
+
+  const resumed = await host.request({
+    op: "navigate",
+    tab_id: tabId,
+    generation: before.generation,
+    url: "about:blank",
+  });
+  assert.equal(resumed.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "toolbar Reload on a quarantined tab must trim the synthetic about:blank entry");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: resumed.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after toolbar Reload must skip about:blank");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd1 = await host.request({ op: "state" });
+  assert.equal(afterFwd1.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: afterFwd1.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd2 = await host.request({ op: "state" });
+  assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next", "toolbar Reload on a quarantined tab must preserve restored forward history");
+}));
+
+test("row 663: pressing Back while a tab is still crash-quarantined preserves the held-back URL in forward history and tabs.json", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-back-first");
+  const before = await host.request({ op: "state" });
+  assert.equal(before.tabs.find(t => t.tab_id === tabId)?.url, "about:blank");
+
+  // User presses Back without reloading first.
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-back",
+    tab_id: tabId,
+    generation: before.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false, "leaving about:blank clears quarantine");
+
+  await host.header.history(tabId);
+  await host.save();
+  const saved = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  const savedTab = saved.tabs.find(t => t.tab_id === tabId);
+  assert.equal(savedTab.url, "https://example.test/prev");
+  assert.deepEqual(savedTab.history_forward, ["https://example.test/crashed", "https://example.test/next"], "held-back quarantined URL must move onto forward history instead of being lost");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-back",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterForward = await host.request({ op: "state" });
+  assert.equal(afterForward.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed", "Forward must return to the held-back quarantined URL");
+}));
+
+test("row 663: direct address-bar navigate on a crash-quarantined tab trims about:blank and clears forward history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-direct");
+  const before = await host.request({ op: "state" });
+
+  const navigated = await host.request({
+    op: "navigate",
+    tab_id: tabId,
+    generation: before.generation,
+    url: "https://example.test/fresh",
+  });
+  assert.equal(navigated.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/fresh");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "direct navigate from a quarantined tab must trim about:blank");
+
+  const afterNav = await host.request({ op: "state" });
+  const tab = afterNav.tabs.find(t => t.tab_id === tabId);
+  assert.equal(tab.can_go_back, true);
+  assert.equal(tab.can_go_forward, false, "direct address-bar navigate clears restored forward history");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-direct",
+    tab_id: tabId,
+    generation: afterNav.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after direct navigate from quarantine skips about:blank");
+}));

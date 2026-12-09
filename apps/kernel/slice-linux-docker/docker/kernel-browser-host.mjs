@@ -468,6 +468,7 @@ export class KernelBrowserHost {
         await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
+          ...(quarantined ? { quarantinedRestoreUrl: url } : {}),
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
         });
       }
@@ -1115,7 +1116,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
-  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1123,11 +1124,12 @@ export class KernelBrowserHost {
     const browser = this.browser;
     assertNotCancelled(signal);
     const deferredRestore = typeof deferredWebBotAuthRestoreUrl === "string" ? navigationUrl(deferredWebBotAuthRestoreUrl) : null;
+    const quarantinedRestore = typeof quarantinedRestoreUrl === "string" ? navigationUrl(quarantinedRestoreUrl) : null;
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
-    this.tabHistory.noteTabCreated(tabId, targetUrl);
+    this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
     this.observed = ++this.observations;
@@ -1238,6 +1240,7 @@ export class KernelBrowserHost {
     }
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
+    this.tabHistory.noteTabCreated(tabId, url);
     await connection.send("Page.navigate", { url }, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
@@ -1771,8 +1774,12 @@ export class KernelBrowserHost {
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
-      this.quarantinedRestoreUrls.delete(tab.tab_id);
-      this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred, targetUrl });
+      const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
+      if (wasQuarantined && requestedUrl === "about:blank") {
+        this.tabHistory.noteTabCreated(tab.tab_id, targetUrl);
+      } else {
+        this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred || wasQuarantined, targetUrl });
+      }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);

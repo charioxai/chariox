@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -193,6 +193,103 @@ test('row 664: Tab back/forward history survives restart without synthetic about
     await waitForTab(host, secretHistTab, t => t.url === `${origin}/hist-end` && t.can_go_back === true, 'secretHistTab restored on hist-end');
     await pressHistoryKey(host, secretHistTab, 'BrowserBack');
     await waitForTab(host, secretHistTab, t => t.url === `${origin}/hist-start` && t.can_go_back === false, 'Back skips redacted secret entry and lands on hist-start');
+  } finally {
+    await host.stop();
+    if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('row 663: real Chromium crash-quarantined tabs trim about:blank on resume and preserve held URL on Back', { timeout: 120_000 }, async () => {
+  assert(process.env.CHARIOX_KERNEL_BROWSER_EXECUTABLE, 'explicit installed Chromium required');
+  const root = await mkdtemp(path.join(tmpdir(), 'kb-hist-663-'));
+  const server = createServer((request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><title>Page ${request.url}</title><h1>${request.url}</h1>`);
+  });
+  await listen(server);
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browserRoot = path.join(root, 'browser');
+  await mkdir(browserRoot, { recursive: true });
+
+  const tabCtrlR = 'host-tab-663-ctrlr';
+  const tabReload = 'host-tab-663-reload';
+  const tabBackFirst = 'host-tab-663-back';
+  await writeFile(path.join(browserRoot, 'tabs.json'), JSON.stringify({
+    generation: 4,
+    active_tab_id: tabCtrlR,
+    last_crash_at_ms: Date.now() - 3000,
+    rapid_crashes: 2,
+    tabs: [tabCtrlR, tabReload, tabBackFirst].map(tab_id => ({
+      tab_id,
+      url: `${origin}/page-c`,
+      history_back: [`${origin}/page-a`, `${origin}/page-b`],
+      history_forward: [`${origin}/page-d`],
+    })),
+  }));
+
+  const host = new KernelBrowserHost(browserRoot, process.geteuid?.() === 0
+    ? { chromium: createTestChromium(browserRoot) }
+    : {});
+  try {
+    await host.request({ op: 'start' });
+    await waitForTab(host, tabCtrlR, t => t.url === `${origin}/page-c`, 'initial tab loaded');
+
+    // One real SIGKILL raises rapid_crashes from 2 -> 3, quarantining all three tabs on about:blank.
+    host.chromium.child.kill('SIGKILL');
+    await new Promise(resolve => host.chromium.child.once('exit', resolve));
+    const recoverDeadline = Date.now() + 10_000;
+    while (Date.now() < recoverDeadline) {
+      try {
+        const s = await host.request({ op: 'state' });
+        if (s.tabs?.length === 3) break;
+      } catch (error) {
+        if (error?.code !== 'browser_unavailable') throw error;
+      }
+      await delay(150);
+    }
+    await waitForTab(host, tabCtrlR, t => t.url === 'about:blank' && host.quarantinedRestoreUrls.get(tabCtrlR) === `${origin}/page-c`, 'tabCtrlR quarantined');
+    await waitForTab(host, tabReload, t => t.url === 'about:blank' && host.quarantinedRestoreUrls.get(tabReload) === `${origin}/page-c`, 'tabReload quarantined');
+    await waitForTab(host, tabBackFirst, t => t.url === 'about:blank' && host.quarantinedRestoreUrls.get(tabBackFirst) === `${origin}/page-c`, 'tabBackFirst quarantined');
+
+    // 1. Ctrl+R resume trims synthetic about:blank in real Chromium and steps Back directly to page-b.
+    const state1 = await host.request({ op: 'state' });
+    const ctrlRTab = state1.tabs.find(t => t.tab_id === tabCtrlR);
+    await host.request({
+      op: 'input',
+      tab_id: tabCtrlR,
+      generation: state1.generation,
+      document_id: ctrlRTab.document_id,
+      input: { kind: 'key', key: 'r', modifiers: 2 },
+    });
+    await waitForTab(host, tabCtrlR, t => t.url === `${origin}/page-c` && t.can_go_back === true && t.can_go_forward === true, 'Ctrl+R resumed tabCtrlR');
+    const ctrlRRaw = await rawChromeHistory(host, tabCtrlR);
+    assert.deepEqual(ctrlRRaw.entries.map(e => e.url), [`${origin}/page-c`], 'real Chromium history must not retain about:blank after Ctrl+R resume');
+    await pressHistoryKey(host, tabCtrlR, 'BrowserBack', { _display_input: true });
+    await waitForTab(host, tabCtrlR, t => t.url === `${origin}/page-b`, 'Back after Ctrl+R lands on page-b, not about:blank');
+
+    // 2. Toolbar Reload (navigate about:blank) trims about:blank and keeps page-d on Forward.
+    await host.request({ op: 'navigate', tab_id: tabReload, generation: host.generation, url: 'about:blank' });
+    await waitForTab(host, tabReload, t => t.url === `${origin}/page-c` && t.can_go_back === true && t.can_go_forward === true, 'toolbar Reload resumed tabReload');
+    const reloadRaw = await rawChromeHistory(host, tabReload);
+    assert.deepEqual(reloadRaw.entries.map(e => e.url), [`${origin}/page-c`], 'real Chromium history must not retain about:blank after toolbar Reload');
+    await pressHistoryKey(host, tabReload, 'BrowserBack', { _display_input: true });
+    await waitForTab(host, tabReload, t => t.url === `${origin}/page-b`, 'Back after toolbar Reload lands on page-b');
+    await pressHistoryKey(host, tabReload, 'BrowserForward', { _display_input: true });
+    await waitForTab(host, tabReload, t => t.url === `${origin}/page-c`, 'Forward returns to page-c');
+    await pressHistoryKey(host, tabReload, 'BrowserForward', { _display_input: true });
+    await waitForTab(host, tabReload, t => t.url === `${origin}/page-d`, 'second Forward reaches preserved page-d');
+
+    // 3. Pressing Back while still quarantined preserves page-c on Forward and in tabs.json.
+    await pressHistoryKey(host, tabBackFirst, 'BrowserBack', { _display_input: true });
+    await waitForTab(host, tabBackFirst, t => t.url === `${origin}/page-b` && t.can_go_forward === true, 'Back while quarantined lands on page-b');
+    await host.save();
+    const saved = JSON.parse(await readFile(path.join(browserRoot, 'tabs.json'), 'utf8'));
+    const savedBackTab = saved.tabs.find(t => t.tab_id === tabBackFirst);
+    assert.deepEqual(savedBackTab.history_forward, [`${origin}/page-c`, `${origin}/page-d`], 'tabs.json keeps held-back page-c on forward stack');
+    await pressHistoryKey(host, tabBackFirst, 'BrowserForward', { _display_input: true });
+    await waitForTab(host, tabBackFirst, t => t.url === `${origin}/page-c`, 'Forward from page-b restores held-back page-c');
   } finally {
     await host.stop();
     if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
