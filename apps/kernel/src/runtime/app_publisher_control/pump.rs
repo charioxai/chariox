@@ -316,6 +316,7 @@ mod tests {
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
         assert_eq!(publisher_decision(&timed_out), None);
 
@@ -323,6 +324,7 @@ mod tests {
             status: "timed_out",
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
+            withdrawn: false,
         };
         assert_eq!(publisher_decision(&timed_out_default), None);
 
@@ -330,6 +332,7 @@ mod tests {
             status: "answered",
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
+            withdrawn: false,
         };
         assert_eq!(publisher_decision(&declined), Some(false));
 
@@ -337,6 +340,7 @@ mod tests {
             status: "answered",
             choice_id: Some("approve".into()),
             reply: Some("approve".into()),
+            withdrawn: false,
         };
         assert_eq!(publisher_decision(&approved), Some(true));
     }

@@ -158,6 +158,7 @@ impl KernelRuntimeOwnedState {
                 status: "answered",
                 choice_id: Some(choice_id),
                 reply: Some(reply),
+                withdrawn: false,
             },
         );
         Ok(())

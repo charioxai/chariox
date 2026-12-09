@@ -35,6 +35,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             status: "answered".to_string(),
             choice_id: Some("allow_once".to_string()),
             reply: Some("allow".to_string()),
+            withdrawn: false,
         })
     }
 }
@@ -94,6 +95,7 @@ impl StartupTrustBridge {
                 status: "answered".to_string(),
                 choice_id: Some(choice_id.to_string()),
                 reply: Some(reply.to_string()),
+                withdrawn: false,
             });
         wake.notify_all();
     }
@@ -107,6 +109,7 @@ impl StartupTrustBridge {
                 status: "timed_out".to_string(),
                 choice_id: Some("deny".to_string()),
                 reply: Some("deny".to_string()),
+                withdrawn: false,
             });
         wake.notify_all();
     }
@@ -120,6 +123,7 @@ impl StartupTrustBridge {
                 status: "timed_out".to_string(),
                 choice_id: None,
                 reply: None,
+                withdrawn: true,
             });
         wake.notify_all();
     }
@@ -4087,11 +4091,11 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
         _session_id: &str,
         _interaction: RuntimeInteraction,
     ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
-        // An early `timed_out` with no choice signals a withdrawn card (stop/shutdown);
-        // a refused interaction returns `Err` from the bridge.
-        Err(DaemonError::LocalTransport {
-            operation: "provider_native_interaction_bridge",
-            message: "interaction refused".into(),
+        Ok(crate::provider::ProviderNativeInteractionResolution {
+            status: "timed_out".into(),
+            choice_id: None,
+            reply: None,
+            withdrawn: false,
         })
     }
 }

@@ -188,6 +188,7 @@ impl KernelRuntimeState {
                             status,
                             choice_id: resolution.choice_id,
                             reply: resolution.reply,
+                            withdrawn: resolution.withdrawn,
                         });
                     }
                 });

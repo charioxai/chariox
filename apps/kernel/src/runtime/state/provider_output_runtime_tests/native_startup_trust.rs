@@ -705,6 +705,7 @@ fn a_post_deadline_workspace_trust_timeout_denies_unless_shutdown_is_in_progress
         status: "timed_out".to_string(),
         choice_id: None,
         reply: None,
+        withdrawn: false,
     };
 
     // Case 1: Post-deadline `timed_out` while shutdown is in progress is a withdrawal:
@@ -894,4 +895,97 @@ fn a_shutdown_refused_workspace_trust_interaction_does_not_cancel_an_agent_messa
         .pty_mut()
         .remove_process_retrying(&f.run_id);
     let _ = fs::remove_dir_all(f.root);
+}
+
+/// An admission-refused `ProviderStartup` workspace-trust interaction (ended session or non-live
+/// agent/run) resolves through `RuntimeStateNativeInteractionBridge` with `status == "timed_out"`
+/// and `withdrawn == false`, so `finish_claude_workspace_trust_resolution` must still write `0x03`
+/// (Deny) instead of mistaking the early resolution for a withdrawn shutdown card.
+#[test]
+fn an_admission_refused_workspace_trust_interaction_writes_deny_through_real_bridge() {
+    let worktree = crate::test_support::TestWorktree::new("claude-trust-admission-refusal");
+    let tmp = crate::test_support::TestTempDir::new("claude-trust-admission-refusal");
+    let context_file = tmp.join("hidden-context.txt");
+    fs::write(&context_file, "").expect("context file should be created");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon should bootstrap");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+
+    let app = Arc::new(Mutex::new(app));
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let runtime = executor.block_on(owned_runtime_state(&app));
+    let bridge = executor
+        .block_on(async {
+            crate::runtime::native_interaction_bridge::install_provider_native_interaction_bridge(
+                runtime.clone(),
+                &runtime.owned.provider_store,
+            )
+        })
+        .expect("real RuntimeStateNativeInteractionBridge should install");
+
+    let interaction_id = "claude-workspace-review-refused-admission";
+    let run_id = "provider-run-refused-admission";
+    let interaction = crate::session::RuntimeInteraction::new(
+        interaction_id,
+        agent_id,
+        crate::session::RuntimeInteractionKind::Permission,
+        crate::session::RuntimeInteractionLevel::Warning,
+        Some("Trust this Claude Code workspace?".to_string()),
+        "Quick safety check",
+        vec![
+            crate::session::RuntimeInteractionChoice::new(
+                "allow_once",
+                "Trust workspace",
+                "allow",
+                Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
+            ),
+            crate::session::RuntimeInteractionChoice::new(
+                "deny",
+                "Deny",
+                "deny",
+                Some(crate::session::RuntimeInteractionChoiceStyle::Danger),
+            ),
+        ],
+        None,
+        Some(300),
+        Some("deny".to_string()),
+    )
+    .with_native_origin(Some(
+        crate::session::NativeInteractionOrigin::ProviderStartup {
+            provider_run_id: run_id.into(),
+        },
+    ));
+
+    let resolution = bridge
+        .request_blocking(&session_id, interaction)
+        .expect("admission refusal resolves with timed_out rather than transport error");
+    assert_eq!(resolution.status, "timed_out");
+    assert_eq!(resolution.choice_id, None);
+    assert_eq!(resolution.reply, None);
+    assert!(
+        !resolution.withdrawn,
+        "admission refusal must not be flagged as withdrawn"
+    );
+
+    let output_ready = runtime.owned.provider_store.output_ready_signal();
+    crate::app::finish_claude_workspace_trust_resolution(
+        &session_id,
+        run_id,
+        &context_file.to_string_lossy(),
+        interaction_id,
+        &output_ready,
+        Ok(resolution),
+        std::time::Instant::now() + std::time::Duration::from_secs(300),
+    );
+    let written = fs::read(
+        tmp.path()
+            .join("permission-inputs")
+            .join(format!("{interaction_id}.input")),
+    )
+    .expect("admission refusal must write Deny into the Claude permission mailbox");
+    assert_eq!(written, vec![0x03]);
 }

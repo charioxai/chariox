@@ -342,6 +342,7 @@ for line in sys.stdin:
                     status: "answered".to_string(),
                     choice_id: Some(self.reply_choice.to_string()),
                     reply: None,
+                    withdrawn: false,
                 })
             }
         }

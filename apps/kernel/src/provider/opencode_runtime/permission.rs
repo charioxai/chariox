@@ -424,6 +424,7 @@ mod tests {
             status: "timed_out".into(),
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
         assert_eq!(
             super::map_permission_resolution_to_opencode_response(&resolution),
@@ -454,6 +455,7 @@ mod tests {
                 status: "answered".into(),
                 choice_id: Some("allow_once".into()),
                 reply: Some("allow".into()),
+                withdrawn: false,
             })
         }
     }

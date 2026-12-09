@@ -618,6 +618,7 @@ impl KernelRuntimeState {
                         super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
                             .into(),
                     ),
+                    withdrawn: false,
                 }
             }
             Err(error) => {

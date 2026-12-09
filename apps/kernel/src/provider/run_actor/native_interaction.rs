@@ -70,6 +70,10 @@ pub(crate) struct ProviderNativeInteractionResolution {
     pub(crate) status: String,
     pub(crate) choice_id: Option<String>,
     pub(crate) reply: Option<String>,
+    /// Internal kernel flag: true only when an admitted card was withdrawn (stop/end/shutdown),
+    /// never serialized on the relay peer wire.
+    #[serde(skip)]
+    pub(crate) withdrawn: bool,
 }
 
 impl ProviderNativeInteractionResolution {

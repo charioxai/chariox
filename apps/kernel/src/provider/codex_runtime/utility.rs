@@ -365,12 +365,14 @@ mod tests {
                     status: "timed_out".into(),
                     choice_id: None,
                     reply: None,
+                    withdrawn: false,
                 });
             }
             Ok(crate::provider::ProviderNativeInteractionResolution {
                 status: "answered".into(),
                 choice_id: Some("allow_once".into()),
                 reply: Some("allow".into()),
+                withdrawn: false,
             })
         }
     }

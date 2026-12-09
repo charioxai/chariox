@@ -553,12 +553,14 @@ impl KernelRuntimeOwnedState {
                     status: super::RESTART_INTERRUPTED_STATUS,
                     choice_id: None,
                     reply: Some(super::RESTART_INTERRUPTED_MESSAGE.into()),
+                    withdrawn: false,
                 }
             } else {
                 super::super::PendingInteractionResolution {
                     status: "timed_out",
                     choice_id: None,
                     reply: None,
+                    withdrawn: true,
                 }
             };
             let _ = sender.send(resolution);

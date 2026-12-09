@@ -607,6 +607,7 @@ fn typed(
         status: "answered",
         choice_id: Some("secret".into()),
         reply: Some(value.into()),
+        withdrawn: false,
     })
     .unwrap();
     receive

@@ -2982,7 +2982,7 @@ pub(crate) fn finish_claude_workspace_trust_resolution(
     interaction_id: &str,
     output_ready: &crate::provider::output_ready::ProviderOutputReadySignal,
     resolution: Result<crate::provider::ProviderNativeInteractionResolution, DaemonError>,
-    closes_at: std::time::Instant,
+    _closes_at: std::time::Instant,
 ) {
     let input = match resolution {
         Ok(resolution)
@@ -2997,12 +2997,12 @@ pub(crate) fn finish_claude_workspace_trust_resolution(
                 })
                 .unwrap_or_default()
         }
-        // A withdrawn card (e.g. an already-stopped turn before the deadline, or kernel
-        // shutdown even after a provider-terminal hold past 300 s) is not a user denial:
-        // leave the turn alone so shutdown/restart recovery owns it. A genuine post-deadline
-        // timeout without shutdown must still send Ctrl+C so dispatch does not hang forever.
+        // A withdrawn card (turn stop, agent/session end, or kernel shutdown) is not a user
+        // denial: leave the turn alone so shutdown/restart recovery owns it. An admission refusal
+        // or genuine timeout (`withdrawn == false` outside shutdown) must still send Ctrl+C so
+        // Claude never hangs on an unanswered dialog.
         Ok(resolution)
-            if claude_card_withdrawn(&resolution, closes_at)
+            if resolution.withdrawn
                 || (crate::shutdown::in_progress()
                     && resolution.status == "timed_out"
                     && resolution.choice_id.is_none()

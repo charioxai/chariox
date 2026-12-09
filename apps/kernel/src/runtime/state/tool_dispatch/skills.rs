@@ -293,6 +293,7 @@ mod tests {
             status: "timed_out",
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
+            withdrawn: false,
         };
         assert_eq!(
             classify_skill_mutation_approval(&timed_out),
@@ -303,6 +304,7 @@ mod tests {
             status: "answered",
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
+            withdrawn: false,
         };
         assert_eq!(
             classify_skill_mutation_approval(&denied),
@@ -313,6 +315,7 @@ mod tests {
             status: "answered",
             choice_id: Some("allow".into()),
             reply: Some("allow".into()),
+            withdrawn: false,
         };
         assert_eq!(
             classify_skill_mutation_approval(&approved),

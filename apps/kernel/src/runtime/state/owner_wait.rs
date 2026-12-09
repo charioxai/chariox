@@ -288,6 +288,7 @@ mod tests {
             status: "timed_out",
             choice_id: None,
             reply: None,
+            withdrawn: false,
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, .. } => assert!(expired),
@@ -301,6 +302,7 @@ mod tests {
             status: "unavailable",
             choice_id: None,
             reply: Some("card replaced".into()),
+            withdrawn: false,
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, why } => {
@@ -317,6 +319,7 @@ mod tests {
             status: "timed_out",
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
+            withdrawn: false,
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, why } => {
