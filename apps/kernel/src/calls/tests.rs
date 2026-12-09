@@ -163,6 +163,7 @@ fn call_policy_validation_and_persistence_roundtrip() {
             start_minute: 22 * 60,
             end_minute: 7 * 60,
         }),
+        default_country_code: None,
     };
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
@@ -215,18 +216,18 @@ fn mmcli_json_parsers_handle_realistic_oneplus6_sdm845_outputs() {
     assert_eq!(modem.own_numbers, vec!["+447700900123".to_string()]);
     assert!(modem.voice_capable);
 
+    // Real `mmcli -J -m 0 --voice-list-calls` emits a flat dotted `"modem.voice.call"` key.
     let call_list_json = r#"{
-        "modem": {
-            "voice": {
-                "call": [
-                    "/org/freedesktop/ModemManager1/Call/3",
-                    "/org/freedesktop/ModemManager1/Call/4"
-                ]
-            }
-        }
+        "modem.voice.call": [
+            "/org/freedesktop/ModemManager1/Call/3",
+            "/org/freedesktop/ModemManager1/Call/4"
+        ]
     }"#;
     let call_ids = parse_call_list_json(call_list_json).expect("call list");
     assert_eq!(call_ids, vec!["3".to_string(), "4".to_string()]);
+    assert!(parse_call_list_json(r#"{"modem.voice.call":[]}"#)
+        .expect("empty call list")
+        .is_empty());
 
     let call_detail_json = r#"{
         "call": {
@@ -688,4 +689,102 @@ fn is_call_already_gone_error_matches_mmcli_missing_call_stderr() {
         "temporary modem timeout",
         true,
     )));
+}
+
+#[test]
+fn normalize_caller_id_maps_international_without_plus_and_national_forms_to_e164() {
+    assert_eq!(
+        normalize_caller_id("+44 7700 900456", None).unwrap(),
+        "+447700900456"
+    );
+    assert_eq!(
+        normalize_caller_id("447700900456", None).unwrap(),
+        "+447700900456"
+    );
+    assert_eq!(
+        normalize_caller_id("0044 7700 900456", None).unwrap(),
+        "+447700900456"
+    );
+    assert_eq!(
+        normalize_caller_id("07700 900456", Some("+44")).unwrap(),
+        "+447700900456"
+    );
+    assert_eq!(
+        normalize_caller_id("07700900456", Some("44")).unwrap(),
+        "+447700900456"
+    );
+    // National leading-0 without default_country_code cannot be safely guessed.
+    assert!(normalize_caller_id("07700900456", None).is_err());
+    for invalid in [
+        "",
+        "Private",
+        "anonymous",
+        "0001234567",
+        "--help",
+        "447700\n",
+    ] {
+        assert!(
+            normalize_caller_id(invalid, Some("+44")).is_err(),
+            "expected `{invalid}` to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn incoming_call_without_leading_plus_or_in_national_form_matches_allowlist_and_blocklist() {
+    let dir = TestTempDir::new("calls-row997-caller-id");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::AutoAnswerAllowed,
+            allowed_numbers: vec!["+447700900456".to_string()],
+            blocked_numbers: vec!["+447700900999".to_string()],
+            default_country_code: Some("44".to_string()),
+            ..CallPolicy::default()
+        })
+        .expect("policy with default_country_code validates");
+    assert_eq!(
+        service.policy().default_country_code.as_deref(),
+        Some("+44")
+    );
+
+    // 1. Modem reports caller ID without leading '+': auto-answered instead of hung up.
+    let no_plus = backend
+        .simulate_incoming_call("0", "447700900456")
+        .expect("simulate incoming without +");
+    let outcome = service
+        .handle_incoming_call("0", &no_plus.id, 12 * 60)
+        .await
+        .expect("handle incoming");
+    assert!(matches!(outcome, IncomingCallOutcome::Answered { .. }));
+    service.hangup_call("0", &no_plus.id).await.unwrap();
+
+    // 2. Modem reports national trunk-0 caller ID with configured default_country_code: auto-answered.
+    let national = backend
+        .simulate_incoming_call("0", "07700900456")
+        .expect("simulate national incoming");
+    let outcome = service
+        .handle_incoming_call("0", &national.id, 12 * 60)
+        .await
+        .expect("handle national incoming");
+    assert!(matches!(outcome, IncomingCallOutcome::Answered { .. }));
+    service.hangup_call("0", &national.id).await.unwrap();
+
+    // 3. Blocklisted caller reported without '+' is still declined and hung up.
+    let blocked = backend
+        .simulate_incoming_call("0", "447700900999")
+        .expect("simulate blocked incoming without +");
+    let outcome = service
+        .handle_incoming_call("0", &blocked.id, 12 * 60)
+        .await
+        .expect("handle blocked incoming");
+    assert!(matches!(outcome, IncomingCallOutcome::Declined { .. }));
+    assert_eq!(
+        backend.get_call("0", &blocked.id).unwrap().state,
+        CallState::Terminated
+    );
 }
