@@ -1,9 +1,12 @@
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::session::{
     bounded_display_text, unix_epoch_ms, NativeInteractionOrigin, RuntimeInteraction,
-    RuntimeInteractionChoice, RuntimeInteractionKind, RuntimeInteractionLevel, RuntimeSession,
+    RuntimeInteractionChoice, RuntimeInteractionCustomChoice, RuntimeInteractionKind,
+    RuntimeInteractionLevel, RuntimeSession,
 };
 
 mod live_room_interaction;
@@ -13,6 +16,9 @@ mod sudo_task_approval;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
 const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;
+const ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID: &str = "other";
+const ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS: usize = 4000;
+static ANTIGRAVITY_QUESTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Registered native permission card definition for Antigravity ACP requests.
 pub(crate) fn antigravity_native_permission_card(
@@ -69,15 +75,22 @@ pub(crate) fn antigravity_native_question_card(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "Choose an option to continue.".to_string());
+    let seq = ANTIGRAVITY_QUESTION_SEQ.fetch_add(1, Ordering::Relaxed);
     RuntimeInteraction::new(
-        format!("antigravity-question-{}", unix_epoch_ms()),
+        format!("antigravity-question-{}-{seq}", unix_epoch_ms()),
         agent_id,
         RuntimeInteractionKind::Choice,
         RuntimeInteractionLevel::Info,
         Some(title),
         message,
         choices,
-        None,
+        Some(RuntimeInteractionCustomChoice::new(
+            ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID,
+            "Other",
+            None,
+            Some(1),
+            Some(ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS),
+        )),
         None,
         None,
     )
@@ -258,4 +271,24 @@ fn documented_types_match_the_authoritative_list() {
     for entry in entries {
         assert!(documentation.contains(entry["type"].as_str().unwrap()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_native_question_card_passes_card_registry_admission() {
+    let card = antigravity_native_question_card(
+        "agent-1",
+        Some("Which branch?"),
+        vec![RuntimeInteractionChoice::new("main", "main", "main", None)],
+        None,
+    );
+    assert_eq!(card.card_type(), "Question");
+    assert_eq!(card.kind(), RuntimeInteractionKind::Choice);
+    let custom = card
+        .custom_choice()
+        .expect("Question cards must provide a free-text custom choice");
+    assert_eq!(custom.id(), "other");
+    let surface = InteractionSurface::native(&card)
+        .expect("antigravity_native_question_card must be admitted by card_registry");
+    assert_eq!(surface.name(), "Question");
 }
