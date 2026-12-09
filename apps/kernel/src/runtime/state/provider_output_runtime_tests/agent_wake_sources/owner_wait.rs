@@ -296,3 +296,147 @@ async fn a_restart_while_the_card_is_open_never_reads_as_cancelled_denied_or_tim
     // The card whose buttons would answer nothing is gone.
     assert!(cards(&f).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn retrying_same_request_id_after_timeout_raises_a_fresh_card_and_acquires_when_approved() {
+    let f = fixture("owner-wait-retry-after-timeout", true).await;
+    f.begin(&f.prompt_id);
+    let first_card = waiting(&f).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let first_answers = answers(&f).await;
+    assert!(
+        serde_json::Value::from(first_answers)
+            .to_string()
+            .contains("\"timed_out\""),
+        "first card must time out"
+    );
+    assert!(cards(&f).is_empty());
+    assert_eq!(
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .machine_approval_receipts()
+            .len(),
+        1
+    );
+
+    // Retry with the exact same request_id must raise a fresh card with a new id and clear the stale Expired receipt.
+    let second_card = waiting(&f).await;
+    assert_ne!(
+        second_card, first_card,
+        "retry after timeout must raise a fresh card instead of reusing the timed-out card id"
+    );
+    assert!(
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .machine_approval_receipts()
+            .is_empty(),
+        "retrying after timeout must clear the stale Expired receipt"
+    );
+
+    // Approving the fresh card records the approval so the next retry with the same request_id proceeds.
+    f.runtime
+        .resolve_terminal_runtime_interaction(
+            &f.room,
+            &second_card,
+            "approve",
+            None,
+            Some(&owner(&f)),
+        )
+        .await
+        .unwrap();
+    let second_wake = f
+        .store()
+        .agent_wakes(Some(&f.room), Some(&f.agent))
+        .unwrap()
+        .into_iter()
+        .find(|wake| wake.kind == "owner_wait" && wake.detail["interaction_id"] == second_card)
+        .expect("second card must arm its own owner_wait wake");
+    let mut approved = false;
+    for _ in 0..200 {
+        if f.store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .any(|event| {
+                event.source_id == second_wake.id
+                    && event.payload["public_answer"]["status"] == "approved"
+                    && event.payload["public_answer"]["interaction_id"] == second_card
+            })
+        {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(approved, "approval of the fresh card must reach the agent");
+    ask(&f, "agent-tool").await.unwrap();
+    assert!(cards(&f).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_same_request_id_after_deadline_elapsed_before_sweep_raises_fresh_card() {
+    let f = fixture("owner-wait-retry-pre-sweep-expired", true).await;
+    f.begin(&f.prompt_id);
+    let first_card = waiting(&f).await;
+    // Simulate the card's kernel_operation_deadline elapsing before the background sweep removes it.
+    {
+        let mut pending = f.runtime.owned.pending_interactions.write();
+        let entry = pending
+            .get_mut(&first_card)
+            .expect("first card must be pending");
+        entry.kernel_operation_deadline = Some(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("past instant"),
+        );
+    }
+
+    // Retrying with the same request_id must NOT bind to the expired card; it must reclaim it and raise a fresh card.
+    let second_card = waiting(&f).await;
+    assert_ne!(
+        second_card, first_card,
+        "retry after deadline elapsed before sweep must raise a fresh card"
+    );
+    f.runtime
+        .resolve_terminal_runtime_interaction(
+            &f.room,
+            &second_card,
+            "approve",
+            None,
+            Some(&owner(&f)),
+        )
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Wait for background settle to record approval, then retry succeeds.
+    let mut succeeded = false;
+    for _ in 0..50 {
+        if ask(&f, "agent-tool").await.is_ok() {
+            succeeded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        succeeded,
+        "retry with the same request_id must succeed once the fresh card is approved"
+    );
+}

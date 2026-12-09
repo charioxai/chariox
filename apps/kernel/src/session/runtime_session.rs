@@ -961,6 +961,15 @@ impl RuntimeSession {
         self.machine_approval_receipts.len() != before
     }
 
+    /// A retry after timeout raises a fresh card: clear the prior expired receipt for this request.
+    pub(crate) fn withdraw_expired_machine_approval(&mut self, id: &str) -> bool {
+        let before = self.machine_approval_receipts.len();
+        self.machine_approval_receipts.retain(|receipt| {
+            !(receipt.id == id && receipt.state == MachineApprovalReceiptState::Expired)
+        });
+        self.machine_approval_receipts.len() != before
+    }
+
     pub fn metaagent_tasks(&self) -> &[MetaagentTask] {
         &self.metaagent_tasks
     }
