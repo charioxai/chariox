@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin};
-use std::sync::mpsc::Receiver;
+use std::process::ChildStdin;
 
 use serde_json::Value;
 
@@ -9,7 +8,7 @@ use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySi
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 use crate::session::NativeInteractionOrigin;
 
-use super::process::{stop_child, AntigravityRuntimeMessage};
+use super::process::{stop_child, AntigravityChild, AntigravityOutput};
 use super::steer_hooks::AntigravitySteerChannel;
 use super::watchdog::AntigravityTurnWatchdog;
 
@@ -37,9 +36,9 @@ pub struct AntigravityRuntimeState {
     pub(super) env: BTreeMap<String, String>,
     pub(super) env_remove: Vec<String>,
     pub(super) working_directory: Option<PathBuf>,
-    pub(super) child: Child,
+    pub(super) child: AntigravityChild,
     pub(super) stdin: ChildStdin,
-    pub(super) receiver: Receiver<AntigravityRuntimeMessage>,
+    pub(super) output: AntigravityOutput,
     pub(super) output_notifier: ProviderEventNotifier,
     pub(super) buffered_messages: VecDeque<Value>,
     pub(super) next_request_id: u64,
@@ -62,6 +61,7 @@ pub struct AntigravityRuntimeState {
     pub(super) exit_reported: bool,
     pub(super) steer_channel: Option<AntigravitySteerChannel>,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,
+    pub(super) adopted_turn: bool,
 }
 
 impl std::fmt::Debug for AntigravityRuntimeState {

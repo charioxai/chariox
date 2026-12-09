@@ -79,9 +79,23 @@ impl AntigravitySteerChannel {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    #[cfg(unix)]
+    pub(super) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    #[cfg(unix)]
+    pub(super) fn adopt(root: PathBuf, next_sequence: u64) -> Self {
+        let owned = is_managed_steer_hook_dir(&root);
+        Self {
+            root,
+            owned,
+            next_sequence,
+        }
     }
 
     pub(super) fn begin_turn(&mut self) {

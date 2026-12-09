@@ -30,7 +30,7 @@ const POLL_MS: libc::c_int = 5_000;
 
 /// A pipe read line by line on its own thread. A hot reload stops it between
 /// two reads; bytes read but not yet passed on stay in `unread`.
-pub(super) struct LineReader {
+pub(in crate::provider) struct LineReader {
     gate: Arc<ReaderGate>,
     fd: RawFd,
     unread: Arc<Mutex<Vec<u8>>>,
@@ -42,12 +42,25 @@ pub(super) struct LineReader {
 
 impl LineReader {
     /// A `held` reader reads nothing until it is released.
-    pub(super) fn start(
+    pub(in crate::provider) fn start(
+        fd: OwnedFd,
+        unread: Vec<u8>,
+        held: bool,
+        wake: WakePair,
+        on_line: impl FnMut(String) + Send + 'static,
+    ) -> Self {
+        Self::start_with_eof(fd, unread, held, wake, on_line, || {})
+    }
+
+    /// A `held` reader reads nothing until it is released, and invokes `on_eof`
+    /// once the pipe reaches EOF (not when held for handover).
+    pub(in crate::provider) fn start_with_eof(
         fd: OwnedFd,
         unread: Vec<u8>,
         held: bool,
         wake: WakePair,
         mut on_line: impl FnMut(String) + Send + 'static,
+        on_eof: impl FnOnce() + Send + 'static,
     ) -> Self {
         let reader = Self {
             gate: Arc::default(),
@@ -83,6 +96,7 @@ impl LineReader {
             for line in String::from_utf8_lossy(&rest).lines() {
                 on_line(line.to_string());
             }
+            on_eof();
             ended.store(true, Ordering::SeqCst);
             gate.finish();
         });
@@ -90,7 +104,7 @@ impl LineReader {
     }
 
     /// Stops the reader between two reads; `None` when it ended or did not stop.
-    fn hold(&self) -> Option<(RawFd, Vec<u8>)> {
+    pub(in crate::provider) fn hold(&self) -> Option<(RawFd, Vec<u8>)> {
         self.hold_with_wake(|| self.wake_reader())
     }
 
@@ -122,7 +136,7 @@ impl LineReader {
         Some((self.fd, lock(&self.unread).clone()))
     }
 
-    pub(super) fn release(&self) {
+    pub(in crate::provider) fn release(&self) {
         self.gate.release();
     }
 }
@@ -141,9 +155,9 @@ fn next_line(unread: &Mutex<Vec<u8>>) -> Option<String> {
 }
 
 /// Both ends are nonblocking and close on exec on every supported Unix.
-pub(super) type WakePair = (UnixStream, UnixStream);
+pub(in crate::provider) type WakePair = (UnixStream, UnixStream);
 
-pub(super) fn wake_pair() -> std::io::Result<WakePair> {
+pub(in crate::provider) fn wake_pair() -> std::io::Result<WakePair> {
     #[cfg(test)]
     if WAKE_PAIRS_BEFORE_FAILURE.with(|count| {
         let remaining = count.get();

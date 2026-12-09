@@ -418,6 +418,21 @@ pub(super) fn execute_terminate_command(
         return Ok(());
     }
     #[cfg(unix)]
+    if run.adapter_key() == "antigravity" && ending == super::RunEnding::HandedOverToReload {
+        let (slot, state) = runtime_registry.take_antigravity_runtime(&run_id)?;
+        match crate::provider::hand_over_antigravity_runtime(state) {
+            Ok(handover) => {
+                crate::hot_reload::hand_over_antigravity(&run, handover);
+                return Ok(());
+            }
+            Err(state) => {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*state);
+            }
+        }
+    }
+    #[cfg(unix)]
     if run.adapter_key() == "claude" && ending == super::RunEnding::HandedOverToReload {
         let (slot, state) = runtime_registry.take_claude_runtime(&run_id)?;
         match crate::provider::hand_over_claude_runtime(state) {
@@ -456,6 +471,23 @@ pub(super) fn execute_terminate_command(
     if crate::provider::provider_run_uses_opencode_io(&run) {
         if runtime_registry.runtime_slot_missing_or_empty_opencode(&run_id) {
             return Ok(());
+        }
+        #[cfg(unix)]
+        if ending == super::RunEnding::HandedOverToReload
+            && crate::hot_reload::provider_pty_offered(&run_id)
+        {
+            let (slot, state) = runtime_registry.take_opencode_runtime(&run_id)?;
+            match crate::provider::hand_over_opencode_turn(state) {
+                Ok(turn) => {
+                    crate::hot_reload::hand_over_opencode(&run, turn);
+                    return Ok(());
+                }
+                Err(state) => {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*state);
+                }
+            }
         }
         let (_, state) = runtime_registry.take_opencode_runtime(&run_id)?;
         // A retired run will never accept a follow-up prompt. The worker
@@ -525,6 +557,10 @@ pub(super) fn execute_output_poll_command(
         return Ok(None);
     }
     if run.adapter_key() == "antigravity" {
+        #[cfg(unix)]
+        if crate::hot_reload::handing_over() {
+            return Ok(None);
+        }
         let (slot, mut state) = match runtime_registry.take_antigravity_runtime(run_id) {
             Ok((slot, state)) => (slot, state),
             Err(_) => return Ok(None),
@@ -693,6 +729,10 @@ pub(super) fn execute_output_poll_command(
         return drain.map(Some);
     }
     if !crate::provider::provider_run_uses_opencode_io(run) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    if crate::hot_reload::handing_over() {
         return Ok(None);
     }
     // MP-08 / MP-10: separate actor/HTTP time from pump and app-lock time.

@@ -55,6 +55,27 @@ fn initialize_antigravity_runtime_inner(
     run: &RuntimeProviderRun,
     attach_steer_channel: bool,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
+    let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
+    let requested_model = normalize_antigravity_model(run.model());
+    let requested_variant = normalize_antigravity_variant(run.variant());
+
+    #[cfg(unix)]
+    if attach_steer_channel {
+        if let Some(handover) = crate::hot_reload::take_antigravity(run.id()) {
+            let state = unsafe { super::handover::adopt(run, handover, output_notifier) }.map_err(
+                |error| DaemonError::LocalTransport {
+                    operation: "adopt_antigravity_runtime",
+                    message: error.to_string(),
+                },
+            )?;
+            let selection = AntigravityRunSelection {
+                model: state.active_model.clone().or(requested_model),
+                variant: state.active_variant.clone().or(requested_variant),
+            };
+            return Ok(AntigravityRuntimeBinding { selection, state });
+        }
+    }
+
     let program = run
         .pty_program()
         .ok_or_else(|| DaemonError::ProviderProtocol {
@@ -74,9 +95,8 @@ fn initialize_antigravity_runtime_inner(
     };
     let env_remove = run.pty_env_remove().to_vec();
     let working_directory = run.working_directory().cloned();
-    let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
 
-    let (child, stdin, receiver) = spawn_antigravity_child(
+    let (child, stdin, output) = spawn_antigravity_child(
         run.id(),
         &program,
         &args,
@@ -87,9 +107,6 @@ fn initialize_antigravity_runtime_inner(
         "initialize_antigravity_runtime",
     )?;
 
-    let requested_model = normalize_antigravity_model(run.model());
-    let requested_variant = normalize_antigravity_variant(run.variant());
-
     let mut state = AntigravityRuntimeState {
         program,
         args,
@@ -98,7 +115,7 @@ fn initialize_antigravity_runtime_inner(
         working_directory,
         child,
         stdin,
-        receiver,
+        output,
         output_notifier,
         buffered_messages: VecDeque::new(),
         next_request_id: 1,
@@ -124,6 +141,7 @@ fn initialize_antigravity_runtime_inner(
         exit_reported: false,
         steer_channel,
         native_approval_origin: None,
+        adopted_turn: false,
     };
 
     perform_initialize_handshake(run, &mut state)?;
@@ -144,6 +162,15 @@ pub(crate) fn submit_antigravity_prompt(
 ) -> Result<(), DaemonError> {
     if envelope.steering {
         return submit_antigravity_steer(run, state, envelope);
+    }
+    if state.adopted_turn {
+        state.adopted_turn = false;
+        #[cfg(unix)]
+        state.output.release();
+        state.turn_watchdog.begin(Instant::now());
+        state.active_execution_mode = run.execution_mode();
+        state.active_permission_level = run.permission_level();
+        return Ok(());
     }
     if state.active_prompt_request_id.is_some() {
         return Err(DaemonError::ProviderProtocol {
@@ -256,7 +283,7 @@ pub(crate) fn abort_antigravity_turn(
             retire_antigravity_child(state);
             return Ok(());
         };
-        match state.receiver.recv_timeout(remaining) {
+        match state.output.receiver.recv_timeout(remaining) {
             Ok(AntigravityRuntimeMessage::Stdout(value)) => {
                 if value.get("id").and_then(Value::as_u64) == Some(active_req_id)
                     && value.get("method").is_none()
@@ -294,7 +321,7 @@ pub(crate) fn drain_antigravity_events(
             apply_antigravity_message(run, state, buffered, native_interaction_bridge, &mut batch)?;
             continue;
         }
-        match state.receiver.try_recv() {
+        match state.output.receiver.try_recv() {
             Ok(AntigravityRuntimeMessage::Stdout(value)) => {
                 processed += 1;
                 apply_antigravity_message(
@@ -887,7 +914,7 @@ fn wait_for_response(
                 ),
             });
         };
-        match state.receiver.recv_timeout(remaining) {
+        match state.output.receiver.recv_timeout(remaining) {
             Ok(AntigravityRuntimeMessage::Stdout(value)) => {
                 if value.get("id").and_then(Value::as_u64) == Some(expected_id)
                     && value.get("method").is_none()
@@ -1080,7 +1107,7 @@ fn submit_antigravity_steer(
     state: &mut AntigravityRuntimeState,
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
-    while let Ok(message) = state.receiver.try_recv() {
+    while let Ok(message) = state.output.receiver.try_recv() {
         match message {
             AntigravityRuntimeMessage::Stdout(value) => {
                 state.buffered_messages.push_back(value);
@@ -1148,7 +1175,7 @@ fn restart_antigravity_child(
     state.active_mode = None;
     state.session_system_prompt_hash = None;
     stop_child(&mut state.child);
-    let (child, stdin, receiver) = spawn_antigravity_child(
+    let (child, stdin, output) = spawn_antigravity_child(
         run.id(),
         &state.program,
         &state.args,
@@ -1160,7 +1187,8 @@ fn restart_antigravity_child(
     )?;
     state.child = child;
     state.stdin = stdin;
-    state.receiver = receiver;
+    state.output = output;
+    state.adopted_turn = false;
     state.buffered_messages.clear();
     state.active_prompt_request_id = None;
     state.active_prompt_retry = None;
