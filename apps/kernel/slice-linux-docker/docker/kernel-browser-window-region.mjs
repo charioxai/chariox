@@ -179,6 +179,10 @@ export class NativeWindowRegionCapture extends LinuxCapture {
   this.retireFrames();
   const reply=await this.nativeWorker.request('crop',{left,top});
   if(reply?.ok!==true||this.closed||!this.valid())return false;
+  // Review P1: advance regionRevision again right before swapping `this.regions` (matching
+  // `attestOverlay`) so any in-flight `publish()` started during the async `crop` RPC drops its
+  // frame instead of masking the post-crop frame at the old crop offset.
+  this.retireFrames();
   this.region=next;
   this.regions=regionProtection(this,next.pageLeft,next.pageTop);
   await this.regions.refresh();
