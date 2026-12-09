@@ -243,3 +243,47 @@ async fn many_pending_decisions_do_not_block_an_acquisition() {
         .unwrap();
     drop(pending);
 }
+
+#[tokio::test]
+async fn sub_agent_retry_with_same_request_id_after_timeout_notifies_holder_with_fresh_card() {
+    let t = tree(
+        "acquisition-retry-holder",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let (first_gate, first_id) = acquire(&t, &t.c).await;
+    assert_eq!(t.decision_events(&t.p).len(), 1);
+    t.runtime
+        .timeout_runtime_interaction(&t.room, &first_id)
+        .await
+        .unwrap();
+    let first_err = tokio::time::timeout(Duration::from_secs(5), first_gate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(first_err.contains("nobody answered"), "{first_err}");
+
+    // Retry with the exact same request_id must raise a fresh card and deliver a new child_decision event to the parent holder.
+    let (second_gate, second_id) = acquire(&t, &t.c).await;
+    assert_ne!(
+        second_id, first_id,
+        "retry after timeout must raise a fresh card id so holder inbox does not deduplicate it"
+    );
+    assert_eq!(
+        t.decision_events(&t.p).len(),
+        2,
+        "holder must receive a fresh child_decision event for the retried request"
+    );
+    t.runtime
+        .answer_child_decision(&t.room, &t.p, &second_id, "approve")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), second_gate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

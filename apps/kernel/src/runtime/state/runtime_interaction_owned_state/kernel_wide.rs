@@ -44,6 +44,27 @@ impl KernelRuntimeOwnedState {
             })
     }
 
+    /// The live card id currently open for `operation_id` in `room` (or `""` for unattached cards), if any.
+    pub(in crate::runtime::state) fn open_kernel_operation_card_id(
+        &self,
+        room: &str,
+        operation_id: &str,
+    ) -> Option<String> {
+        let now = std::time::Instant::now();
+        for (id, entry) in self.pending_kernel_decisions() {
+            if entry.session_id != room || !entry.decision_still_waits(now) {
+                continue;
+            }
+            let card = self.kernel_operation_card(&id, &entry, &|session_id| {
+                self.session_store.get_session(session_id).ok()
+            });
+            if card.as_ref().and_then(|card| card.kernel_operation_id()) == Some(operation_id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// The counted subset of the pending store, shared by admission and owner views.
     pub(in crate::runtime::state) fn open_kernel_decision(
         &self,

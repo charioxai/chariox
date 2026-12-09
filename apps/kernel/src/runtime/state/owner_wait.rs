@@ -71,11 +71,13 @@ impl KernelRuntimeState {
         };
         let in_call = wait.in_call.unwrap_or(wait.lifetime).min(wait.lifetime);
         if let Ok(resolution) = tokio::time::timeout(in_call, &mut receiver).await {
+            drop(card);
             return Ok(Waited::Ended(settle(self, answer(resolution, asked))));
         }
         if in_call >= wait.lifetime {
             self.timeout_runtime_interaction(&wait.room, &wait.card_id)
                 .await?;
+            drop(card);
             return Ok(Waited::Ended(settle(self, expired(asked))));
         }
         let registration = match &wait.agent {
@@ -86,7 +88,6 @@ impl KernelRuntimeState {
         let state = self.clone();
         let (room, card_id) = (wait.room.clone(), wait.card_id.clone());
         tokio::spawn(async move {
-            let _card = card;
             let answer = match tokio::time::timeout_at(deadline, receiver).await {
                 Ok(resolution) => answer(resolution, asked),
                 Err(_) => {
@@ -94,6 +95,7 @@ impl KernelRuntimeState {
                     expired(asked)
                 }
             };
+            drop(card);
             // A card that ended while the kernel was stopping was not decided: it is the stop.
             let answer = match answer {
                 OwnerAnswer::Unanswered { .. }
@@ -119,16 +121,13 @@ impl KernelRuntimeState {
         Ok(Waited::Waiting(message))
     }
 
-    /// The waiting message for a card already open with `card_id`, so asking again raises no second one.
-    pub(super) fn open_owner_wait(&self, room: &str, card_id: &str) -> Option<String> {
-        if !self
+    /// The waiting message for a live card already open for `operation_id`, so asking again raises
+    /// no second one. Expired cards are reclaimed first so a retry after timeout raises a fresh card.
+    pub(super) fn open_owner_wait(&self, room: &str, operation_id: &str) -> Option<String> {
+        self.owned.reclaim_expired_kernel_decisions();
+        let card_id = self
             .owned
-            .pending_interactions
-            .write()
-            .contains_key(card_id)
-        {
-            return None;
-        }
+            .open_kernel_operation_card_id(room, operation_id)?;
         let registration = self
             .owned
             .durable_state_store

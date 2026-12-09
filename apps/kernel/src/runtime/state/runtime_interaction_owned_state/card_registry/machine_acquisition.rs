@@ -6,6 +6,7 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeIntera
 impl InteractionRequest {
     pub(in crate::runtime::state) fn machine_acquisition(
         id: &str,
+        operation_id: &str,
         title: &str,
         mut description: String,
         account_machines: Option<AccountMachines>,
@@ -42,7 +43,7 @@ impl InteractionRequest {
             InteractionSurface::named("machine_acquisition"),
             RuntimeInteraction::for_kernel_operation(
                 id,
-                id,
+                operation_id,
                 title,
                 description,
                 vec![
@@ -76,6 +77,7 @@ mod tests {
             currency: "EUR".into(),
         };
         let InteractionRequest(kind, interaction) = InteractionRequest::machine_acquisition(
+            "acquire-attempt-1",
             "acquire",
             "Agent asks",
             "Acquire small?".into(),
@@ -113,6 +115,7 @@ mod tests {
     #[test]
     fn absent_usage_adds_no_words_and_singular_count_keeps_its_meaning() {
         let InteractionRequest(_, interaction) = InteractionRequest::machine_acquisition(
+            "id-attempt-1",
             "id",
             "Title",
             "Acquire?".into(),
@@ -122,6 +125,7 @@ mod tests {
         );
         assert_eq!(interaction.message(), "Acquire?");
         let InteractionRequest(_, interaction) = InteractionRequest::machine_acquisition(
+            "id-attempt-1",
             "id",
             "Title",
             "Acquire?".into(),
