@@ -322,7 +322,7 @@ mod tests {
             "/tmp/ag-profile".to_string(),
         )]));
 
-        let launch = plan_antigravity_launch(Some(&request)).expect("launch should plan");
+        let mut launch = plan_antigravity_launch(Some(&request)).expect("launch should plan");
 
         std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
         let _ = fs::remove_file(&path);
@@ -343,6 +343,15 @@ mod tests {
                 "--dangerously-skip-permissions",
             ]
         );
+        let steer_hooks =
+            crate::provider::antigravity_runtime::attach_antigravity_steer_hooks(&mut launch)
+                .expect("steer hooks attach")
+                .expect("external Antigravity launch with executable must attach steer hooks");
+        assert!(launch
+            .pty_env
+            .contains_key(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV));
+        assert!(launch.pty_args.iter().any(|arg| arg == "--add-dir"));
+        drop(steer_hooks);
         assert_eq!(
             launch.pty_env.get("GEMINI_HOME").map(String::as_str),
             Some("/tmp/ag-profile")
