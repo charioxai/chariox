@@ -124,6 +124,7 @@ struct PendingPeerGrant {
 struct ActivePeerLease {
     peer_daemon_id: String,
     peer_public_key: String,
+    caller_identity: Option<RelayCallerIdentity>,
     next_sequence: u64,
     expires_at_ms: u64,
 }
@@ -1022,6 +1023,7 @@ impl PeerDirectManager {
         requester_public_key: &str,
         grant_id: &str,
         sequence: u64,
+        caller_identity: Option<RelayCallerIdentity>,
     ) -> Result<RelayPeerResponse, RelayError> {
         let now_ms = crate::session::unix_epoch_ms();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1043,6 +1045,10 @@ impl PeerDirectManager {
                 false,
             ));
         }
+        // PeerDirectRenew runs over the relay and carries the peer's freshly
+        // reauthenticated caller identity; update the direct lease so requests
+        // over a long-lived k2k channel do not fail when the initial token expires.
+        lease.caller_identity = caller_identity;
         lease.next_sequence = sequence.saturating_add(1);
         lease.expires_at_ms = now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS);
         Ok(RelayPeerResponse::PeerDirectLeaseRenewed {
@@ -1079,6 +1085,14 @@ impl PeerDirectManager {
             .leases
             .get(grant_id)
             .is_none_or(|lease| lease.expires_at_ms <= now_ms)
+    }
+
+    pub(crate) fn lease_caller_identity(&self, grant_id: &str) -> Option<RelayCallerIdentity> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .leases
+            .get(grant_id)
+            .and_then(|lease| lease.caller_identity.clone())
     }
 }
 
@@ -1213,6 +1227,7 @@ async fn run_peer_direct_responder(
                         ActivePeerLease {
                             peer_daemon_id: g.peer_daemon_id.clone(),
                             peer_public_key: g.peer_public_key.clone(),
+                            caller_identity: g.caller_identity.clone(),
                             next_sequence: 1,
                             expires_at_ms: g.expires_at_ms,
                         },
@@ -1292,7 +1307,8 @@ async fn run_peer_direct_responder(
                     };
                     let state = Arc::clone(&state_session);
                     let from_id = grant_for_session.peer_daemon_id.clone();
-                    let identity = grant_for_session.caller_identity.clone();
+                    let identity =
+                        manager_session.lease_caller_identity(&grant_for_session.grant_id);
                     let reply_tx = send_tx_session.clone();
                     tokio::spawn(async move {
                         let outcome =
@@ -1321,7 +1337,8 @@ async fn run_peer_direct_responder(
                     };
                     let state = Arc::clone(&state_session);
                     let from_id = grant_for_session.peer_daemon_id.clone();
-                    let identity = grant_for_session.caller_identity.clone();
+                    let identity =
+                        manager_session.lease_caller_identity(&grant_for_session.grant_id);
                     tokio::spawn(async move {
                         let _ = super::peer_events::handle_daemon_peer_event(
                             &router,
@@ -2018,6 +2035,86 @@ mod tests {
         assert_eq!(
             cached_res.error.as_ref().map(|e| e.code.as_str()),
             Some("unauthorized")
+        );
+    }
+
+    #[test]
+    fn renew_peer_direct_lease_refreshes_cached_caller_identity() {
+        let manager = PeerDirectManager::default();
+        let now_ms = crate::session::unix_epoch_ms();
+        let sender_pk = "pk-home-sender";
+        let thumbprint = crate::runtime::terminal_pairings::public_key_thumbprint(sender_pk);
+        let expired_identity = RelayCallerIdentity {
+            realm_id: "realm-1".to_string(),
+            subject: "machine-home".to_string(),
+            subject_kind: chariox_relay::RelaySubjectKind::Machine,
+            user_id: Some("user-1".to_string()),
+            token_id: Some("tok-old".to_string()),
+            public_key_thumbprint: Some(thumbprint.clone()),
+            expires_at_ms: 1,
+        };
+        let renewed_identity = RelayCallerIdentity {
+            token_id: Some("tok-fresh".to_string()),
+            expires_at_ms: u64::MAX,
+            ..expired_identity.clone()
+        };
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.leases.insert(
+                "grant-1".to_string(),
+                ActivePeerLease {
+                    peer_daemon_id: "kernel-home".to_string(),
+                    peer_public_key: sender_pk.to_string(),
+                    caller_identity: Some(expired_identity),
+                    next_sequence: 1,
+                    expires_at_ms: now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS),
+                },
+            );
+        }
+        let dummy_payload = EncryptedRelayPayload {
+            sender_public_key: sender_pk.to_string(),
+            nonce: "nonce".to_string(),
+            ciphertext: "ciphertext".to_string(),
+        };
+        let before = manager.lease_caller_identity("grant-1");
+        assert!(
+            super::super::sender_identity::require_bound_daemon_sender(
+                before.as_ref(),
+                &dummy_payload
+            )
+            .is_err(),
+            "stale initial identity should be rejected once expired"
+        );
+
+        let renewed = manager
+            .renew_peer_direct_lease(
+                "kernel-home",
+                sender_pk,
+                "grant-1",
+                1,
+                Some(renewed_identity.clone()),
+            )
+            .expect("lease renewal should succeed");
+        assert!(matches!(
+            renewed,
+            RelayPeerResponse::PeerDirectLeaseRenewed {
+                next_sequence: 2,
+                ..
+            }
+        ));
+
+        let after = manager.lease_caller_identity("grant-1");
+        assert_eq!(
+            after.as_ref().and_then(|id| id.token_id.as_deref()),
+            Some("tok-fresh")
+        );
+        assert!(
+            super::super::sender_identity::require_bound_daemon_sender(
+                after.as_ref(),
+                &dummy_payload
+            )
+            .is_ok(),
+            "renewed relay identity must be used for subsequent direct peer requests"
         );
     }
 }

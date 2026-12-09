@@ -191,6 +191,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
             &requester_public_key,
             &grant,
             sequence,
+            caller_identity,
         ) {
             Ok(response) => {
                 encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
