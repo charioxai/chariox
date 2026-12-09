@@ -122,8 +122,15 @@ impl ProviderRegistry {
     }
 
     pub fn advertised_provider_ids(&self) -> Vec<String> {
+        self.advertised_provider_ids_from(&super::PROVIDERS)
+    }
+
+    pub(crate) fn advertised_provider_ids_from(
+        &self,
+        providers: &[super::ProviderDescriptor],
+    ) -> Vec<String> {
         let mut ids = vec![DevStubAdapter::KEY.to_string()];
-        for descriptor in &super::PROVIDERS {
+        for descriptor in providers {
             ids.push(descriptor.id.to_string());
             ids.extend(
                 descriptor

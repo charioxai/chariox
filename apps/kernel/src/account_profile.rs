@@ -4676,8 +4676,15 @@ pub(crate) fn native_sign_in_advice(profile: &ProviderAccountProfile) -> String 
     )
 }
 
-fn normalize_provider(provider: &str) -> Result<&'static str, DaemonError> {
-    crate::provider::canonical_provider_family(provider)
+pub(crate) fn normalize_provider(provider: &str) -> Result<&'static str, DaemonError> {
+    normalize_provider_in(&crate::provider::PROVIDERS, provider)
+}
+
+pub(crate) fn normalize_provider_in(
+    providers: &[crate::provider::ProviderDescriptor],
+    provider: &str,
+) -> Result<&'static str, DaemonError> {
+    crate::provider::canonical_provider_family_in(providers, provider)
         .ok_or_else(|| unsupported_provider(provider))
 }
 
