@@ -1,4 +1,8 @@
 {
+  "antigravity_tools_listed": 4,
+  "antigravity_tools_list_json_bytes": 3618,
+  "antigravity_worker_tools_listed": 4,
+  "antigravity_worker_tools_list_json_bytes": 2849,
   "claude_tools_listed": 154,
   "claude_tools_list_json_bytes": 130608,
   "claude_core_tools": 4,

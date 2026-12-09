@@ -16,8 +16,10 @@ use super::watchdog::AntigravityTurnWatchdog;
 #[derive(Debug, Clone)]
 pub(super) struct ActiveAntigravityPromptRetry {
     pub(super) prompt_blocks: Vec<Value>,
-    pub(super) hidden_system_context: String,
-    pub(super) hidden_system_context_hash: Option<String>,
+    pub(super) session_append_context: String,
+    pub(super) session_append_hash: Option<String>,
+    pub(super) hidden_base: Option<String>,
+    pub(super) pending_hidden_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub struct AntigravityRuntimeState {
     pub(super) session_id: Option<String>,
     pub(super) pending_resume_session_id: Option<String>,
     pub(super) session_system_prompt_hash: Option<String>,
+    pub(super) delivered_hidden_base: Option<String>,
+    pub(super) pending_hidden_base: Option<String>,
     pub(super) active_model: Option<String>,
     pub(super) active_variant: Option<String>,
     pub(super) active_mode: Option<String>,

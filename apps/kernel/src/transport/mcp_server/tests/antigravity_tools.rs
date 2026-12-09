@@ -149,8 +149,8 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
 
     assert_eq!(
         agy_tools.len(),
-        codex_tools.len(),
-        "antigravity should receive the same full Chariox runtime catalog as Codex"
+        4,
+        "antigravity should start with its 4 lean upfront tools"
     );
 
     let mut seen = BTreeSet::new();
@@ -167,6 +167,89 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
     }
 
     for required in [
+        "chariox_agents_run",
+        "chariox_events_ack",
+        "chariox_events_inbox",
+        "chariox_tools_find",
+    ] {
+        assert!(
+            seen.contains(required),
+            "antigravity upfront listing missing `{required}`"
+        );
+    }
+
+    // Calling `chariox_tools_find` with empty args reports every remaining tool in the catalog.
+    let available_reply = rpc(
+        &agy_router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {}
+        }),
+    )
+    .await;
+    let available: BTreeSet<String> = available_reply["result"]["structuredContent"]["available"]
+        .as_array()
+        .expect("available array")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        (agy_tools.len() - 1) + available.len(),
+        codex_tools.len(),
+        "antigravity upfront + discoverable tools should cover the full Chariox runtime catalog"
+    );
+
+    // Loading additional tools on demand exposes their agy-valid wire names in `tools/list`.
+    for batch in [
+        vec![
+            "chariox_request_popup",
+            "chariox_vault_use_env",
+            "chariox_vault_capture_command",
+            "chariox_events_yield",
+            "chariox_jobs_run",
+            "chariox_list_skills",
+            "chariox_load_skill",
+            "chariox_send_agent_message",
+        ],
+        vec![
+            "chariox_list_session_agents",
+            "chariox_kernel_request",
+            "patch_artifact",
+        ],
+    ] {
+        let reply = super::tool_loading::call_text(
+            &agy_router,
+            AGY_TOKEN,
+            "chariox_tools_find",
+            serde_json::json!({"names": batch}),
+        )
+        .await;
+        assert!(
+            reply.contains("notifications/tools/list_changed"),
+            "loading tools on demand should emit notifications/tools/list_changed, got: {reply}"
+        );
+    }
+
+    let expanded = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]
+        ["tools"]
+        .as_array()
+        .expect("expanded antigravity tools should be an array")
+        .clone();
+    let mut expanded_seen = BTreeSet::new();
+    for tool in &expanded {
+        let name = tool["name"].as_str().expect("tool name should be a string");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "loaded wire name `{name}` would be rejected by agy"
+        );
+        assert!(
+            expanded_seen.insert(name.to_string()),
+            "duplicate loaded wire name `{name}`"
+        );
+    }
+    for required in [
         "chariox_request_popup",
         "chariox_vault_use_env",
         "chariox_vault_capture_command",
@@ -182,8 +265,8 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         "patch_artifact",
     ] {
         assert!(
-            seen.contains(required),
-            "antigravity listing missing `{required}`"
+            expanded_seen.contains(required),
+            "antigravity expanded listing missing `{required}`"
         );
     }
 
@@ -526,12 +609,14 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
         }
     };
 
-    // 1. Over real HTTP /mcp: verify tools/list emits 100% agy-valid names.
+    // 1. Over real HTTP /mcp: verify tools/list starts lean with 4 agy-valid names
+    // and loads popup + vault tools on demand via `chariox_tools_find`.
     let listed = post_mcp("tools/list", serde_json::json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert!(
-        tools.len() >= 100,
-        "expected full catalog, got {}",
+    assert_eq!(
+        tools.len(),
+        4,
+        "expected 4 lean upfront tools, got {}",
         tools.len()
     );
     for tool in tools {
@@ -539,6 +624,33 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
         assert!(
             is_valid_agy_mcp_tool_name(name),
             "HTTP /mcp returned invalid agy wire name `{name}`"
+        );
+    }
+    let found = post_mcp(
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {
+                "names": [
+                    "chariox_request_popup",
+                    "chariox_vault_capture_command",
+                    "chariox_vault_use_env"
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(found["result"]["isError"], false, "{found:#}");
+    let listed_after = post_mcp("tools/list", serde_json::json!({})).await;
+    let tools_after = listed_after["result"]["tools"]
+        .as_array()
+        .expect("tools array after find");
+    assert_eq!(tools_after.len(), 7, "expected 4 upfront + 3 loaded tools");
+    for tool in tools_after {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "HTTP /mcp returned invalid loaded agy wire name `{name}`"
         );
     }
 

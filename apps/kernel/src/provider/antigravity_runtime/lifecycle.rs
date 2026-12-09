@@ -109,6 +109,8 @@ fn initialize_antigravity_runtime_inner(
             .antigravity_session_id()
             .map(str::to_string),
         session_system_prompt_hash: None,
+        delivered_hidden_base: None,
+        pending_hidden_base: None,
         active_model: None,
         active_variant: None,
         active_mode: None,
@@ -156,15 +158,40 @@ pub(crate) fn submit_antigravity_prompt(
         restart_antigravity_child(run, state)?;
     }
 
+    let hidden_base = envelope.hidden_base.trim();
     let hidden_context = envelope.hidden_system_context.trim();
-    let hidden_hash = (!hidden_context.is_empty()).then(|| sha256_hex(hidden_context));
+    // Seed session/new and session/resume with only the conversation-stable
+    // `hidden_base` (not per-turn changing work-context/origin tags) so Turn 1+
+    // share the same system prompt prefix and Turn 2+ never re-send the runtime
+    // block inline. Callers that only set `hidden_system_context` fall back to
+    // hashing it directly.
+    let session_append_context = if !hidden_base.is_empty() {
+        hidden_base
+    } else {
+        hidden_context
+    };
+    let session_append_hash =
+        (!session_append_context.is_empty()).then(|| sha256_hex(session_append_context));
 
-    ensure_antigravity_session_ready(run, state, hidden_context, hidden_hash.as_deref())?;
+    ensure_antigravity_session_ready(
+        run,
+        state,
+        session_append_context,
+        session_append_hash.as_deref(),
+        (!hidden_base.is_empty()).then_some(hidden_base),
+    )?;
     sync_antigravity_session_config(run, state)?;
 
-    let inline_hidden_context = if hidden_context.is_empty()
-        || (state.supports_system_prompt_append
-            && state.session_system_prompt_hash.as_deref() == hidden_hash.as_deref())
+    let base_already_delivered =
+        !hidden_base.is_empty() && state.delivered_hidden_base.as_deref() == Some(hidden_base);
+    let inline_hidden_context: Option<&str> = if hidden_context.is_empty() {
+        None
+    } else if base_already_delivered {
+        let turn_context = envelope.hidden_turn_context();
+        (!turn_context.is_empty()).then_some(turn_context)
+    } else if hidden_base.is_empty()
+        && state.supports_system_prompt_append
+        && state.session_system_prompt_hash.as_deref() == session_append_hash.as_deref()
     {
         None
     } else {
@@ -196,11 +223,16 @@ pub(crate) fn submit_antigravity_prompt(
             "prompt": prompt_blocks.clone(),
         }),
     )?;
+    let pending_hidden_base =
+        (!hidden_base.is_empty() && !base_already_delivered).then(|| hidden_base.to_string());
+    state.pending_hidden_base = pending_hidden_base.clone();
     state.active_prompt_request_id = Some(request_id);
     state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
         prompt_blocks,
-        hidden_system_context: hidden_context.to_string(),
-        hidden_system_context_hash: hidden_hash,
+        session_append_context: session_append_context.to_string(),
+        session_append_hash,
+        hidden_base: (!hidden_base.is_empty()).then(|| hidden_base.to_string()),
+        pending_hidden_base,
     });
     state.active_tool_ids.clear();
     state.turn_watchdog.begin(Instant::now());
@@ -516,6 +548,7 @@ fn ensure_antigravity_session_ready(
     state: &mut AntigravityRuntimeState,
     hidden_context: &str,
     hidden_hash: Option<&str>,
+    session_append_base: Option<&str>,
 ) -> Result<(), DaemonError> {
     if let Some(session_id) = state.session_id.as_deref() {
         if let Some(required) = run.resume_state().required_native_session() {
@@ -597,6 +630,7 @@ fn ensure_antigravity_session_ready(
             state,
             response.get("result").unwrap_or(&Value::Null),
             hidden_hash,
+            session_append_base,
         );
         let Some(resumed_session_id) = state.session_id.as_deref() else {
             return Err(map_antigravity_resume_error(
@@ -613,6 +647,9 @@ fn ensure_antigravity_session_ready(
         if let Some(required) = run.resume_state().required_native_session() {
             if let Err(failure) = required.confirm_session(resumed_session_id) {
                 state.session_id = None;
+                state.session_system_prompt_hash = None;
+                state.delivered_hidden_base = None;
+                state.pending_hidden_base = None;
                 return Err(failure.into_daemon_error());
             }
         }
@@ -650,6 +687,7 @@ fn ensure_antigravity_session_ready(
         state,
         response.get("result").unwrap_or(&Value::Null),
         hidden_hash,
+        session_append_base,
     );
     Ok(())
 }
@@ -681,6 +719,7 @@ fn apply_session_setup_result(
     state: &mut AntigravityRuntimeState,
     result: &Value,
     hidden_hash: Option<&str>,
+    session_append_base: Option<&str>,
 ) {
     state.session_id = result
         .get("sessionId")
@@ -688,9 +727,14 @@ fn apply_session_setup_result(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    if state.supports_system_prompt_append {
+    if state.session_id.is_some() && state.supports_system_prompt_append {
         state.session_system_prompt_hash = hidden_hash.map(str::to_string);
+        state.delivered_hidden_base = session_append_base.map(str::to_string);
+    } else {
+        state.session_system_prompt_hash = None;
+        state.delivered_hidden_base = None;
     }
+    state.pending_hidden_base = None;
     let config_options = result
         .get("configOptions")
         .and_then(Value::as_array)
@@ -988,8 +1032,9 @@ fn retry_stalled_antigravity_turn(
     ensure_antigravity_session_ready(
         run,
         state,
-        &retry.hidden_system_context,
-        retry.hidden_system_context_hash.as_deref(),
+        &retry.session_append_context,
+        retry.session_append_hash.as_deref(),
+        retry.hidden_base.as_deref(),
     )?;
     sync_antigravity_session_config(run, state)?;
     let session_id = state
@@ -1008,6 +1053,9 @@ fn retry_stalled_antigravity_turn(
             "prompt": retry.prompt_blocks.clone(),
         }),
     )?;
+    if state.delivered_hidden_base.as_deref() != retry.hidden_base.as_deref() {
+        state.pending_hidden_base = retry.pending_hidden_base.clone();
+    }
     state.active_prompt_request_id = Some(request_id);
     state.active_prompt_retry = Some(retry);
     state.active_tool_ids.clear();
@@ -1056,6 +1104,7 @@ fn preserve_antigravity_resume_state(
 fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_request_id = None;
     state.active_prompt_retry = None;
+    state.pending_hidden_base = None;
     state.active_tool_ids.clear();
     state.cancel_requested_at = None;
     state.turn_watchdog.settle();
@@ -1147,6 +1196,8 @@ fn restart_antigravity_child(
     state.active_variant = None;
     state.active_mode = None;
     state.session_system_prompt_hash = None;
+    state.delivered_hidden_base = None;
+    state.pending_hidden_base = None;
     stop_child(&mut state.child);
     let (child, stdin, receiver) = spawn_antigravity_child(
         run.id(),

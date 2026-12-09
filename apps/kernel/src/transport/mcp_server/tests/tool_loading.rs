@@ -177,8 +177,14 @@ async fn claude_runtime_catalog_matches_the_committed_context_budget() {
     let (_, codex_tools) = provider_catalog("codex", "gpt-6.2-sol", false).await;
     let (_, opencode_tools) = provider_catalog("opencode", OPENCODE, false).await;
     let (_, opencode_worker_tools) = provider_catalog("opencode", OPENCODE, true).await;
+    let (_, antigravity_tools) = provider_catalog("antigravity", ANTIGRAVITY, false).await;
+    let (_, antigravity_worker_tools) = provider_catalog("antigravity", ANTIGRAVITY, true).await;
     let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
     let measured = serde_json::json!({
+        "antigravity_tools_listed": antigravity_tools.len(),
+        "antigravity_tools_list_json_bytes": bytes(&antigravity_tools),
+        "antigravity_worker_tools_listed": antigravity_worker_tools.len(),
+        "antigravity_worker_tools_list_json_bytes": bytes(&antigravity_worker_tools),
         "codex_tools_listed": codex_tools.len(),
         "codex_tools_list_json_bytes": bytes(&codex_tools),
         "opencode_tools_listed": opencode_tools.len(),
@@ -210,7 +216,7 @@ async fn claude_runtime_catalog_matches_the_committed_context_budget() {
         .expect("budget file should be an object")
         .iter()
         .filter(|(key, _)| {
-            ["claude_", "codex_", "opencode_"]
+            ["antigravity_", "claude_", "codex_", "opencode_"]
                 .iter()
                 .any(|prefix| key.starts_with(prefix))
         })
@@ -313,6 +319,7 @@ pub(super) async fn call_text(
 }
 
 const OPENCODE: &str = "opencode-go/deepseek-v4.1-flash";
+const ANTIGRAVITY: &str = "gemini-4-carbon";
 
 fn listed_names(tools: &[Value]) -> Vec<String> {
     let mut names: Vec<String> = tools
@@ -393,6 +400,77 @@ async fn an_opencode_worker_starts_with_its_inbox_tools_and_find() {
     let router = provider_router("opencode", OPENCODE, true, token);
     let (_, start) = listing(&router, token).await;
     let mut core = super::super::tool_loading::upfront_names("opencode", "sub_agent").to_vec();
+    core.sort_unstable();
+    assert_eq!(listed_names(&start), core);
+}
+
+#[tokio::test]
+async fn antigravity_starts_lean_and_a_found_tool_is_listed_in_the_same_session() {
+    let token = "antigravity-lean-token";
+    let router = provider_router("antigravity", ANTIGRAVITY, false, token);
+    let (_, start) = listing(&router, token).await;
+    let mut core: Vec<String> = super::super::tool_loading::upfront_names("antigravity", "agent")
+        .iter()
+        .map(|name| name.replace('.', "_"))
+        .collect();
+    core.sort_unstable();
+    assert_eq!(listed_names(&start), core);
+    let (_, full) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
+    assert!(
+        bytes(&start) * 10 < bytes(&full),
+        "{} of {}",
+        bytes(&start),
+        bytes(&full)
+    );
+
+    // Calling `chariox_tools_find` by Antigravity wire name works with underscore
+    // and `mcp_chariox_`-prefixed names, and newly loaded tools are wire-encoded too.
+    let found = call_text(
+        &router,
+        token,
+        "chariox_tools_find",
+        serde_json::json!({
+            "names": ["chariox_vault_use_env", "mcp_chariox_chariox_request_popup"]
+        }),
+    )
+    .await;
+    assert!(
+        found
+            .find("notifications/tools/list_changed")
+            .expect("list_changed")
+            < found.find("loaded").expect("result"),
+        "{found}"
+    );
+    assert!(found.contains("chariox.vault.use_env"), "{found}");
+    assert!(found.contains("chariox.request_popup"), "{found}");
+    let (_, after) = listing(&router, token).await;
+    let mut expected = core.clone();
+    expected.push("chariox_vault_use_env".into());
+    expected.push("chariox_request_popup".into());
+    expected.sort_unstable();
+    assert_eq!(listed_names(&after), expected);
+
+    let other = "antigravity-lean-token-two";
+    let second = provider_router("antigravity", ANTIGRAVITY, false, other);
+    let (_, again) = listing(&second, other).await;
+    assert_eq!(
+        listed_names(&again),
+        core,
+        "a second Antigravity session starts lean again"
+    );
+}
+
+#[tokio::test]
+async fn an_antigravity_worker_starts_with_its_inbox_tools_and_find() {
+    let token = "antigravity-lean-worker-token";
+    let router = provider_router("antigravity", ANTIGRAVITY, true, token);
+    let (_, start) = listing(&router, token).await;
+    let mut core: Vec<String> =
+        super::super::tool_loading::upfront_names("antigravity", "sub_agent")
+            .iter()
+            .map(|name| name.replace('.', "_"))
+            .collect();
     core.sort_unstable();
     assert_eq!(listed_names(&start), core);
 }
