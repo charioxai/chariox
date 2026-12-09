@@ -357,10 +357,12 @@ impl KernelRuntimeState {
                 move |state, answer| {
                     settle_acquisition(
                         state,
-                        &room,
-                        &id,
-                        &card_id,
-                        &owner,
+                        AcquisitionCard {
+                            room: &room,
+                            approval_id: &id,
+                            card_id: &card_id,
+                            owner: &owner,
+                        },
                         agent,
                         receipt_message,
                         answer,
@@ -713,19 +715,29 @@ impl Drop for AcquirePurpose {
     }
 }
 
+struct AcquisitionCard<'a> {
+    room: &'a str,
+    approval_id: &'a str,
+    card_id: &'a str,
+    owner: &'a str,
+}
+
 /// Only an explicit Approve allows the acquisition, only an explicit Deny denies it, and a card
 /// that closed any other way is `timed_out`: nothing was decided. The approval is recorded here,
 /// so a retry with the same request_id finds it whether the agent waited in the call or not.
 fn settle_acquisition(
     state: &KernelRuntimeState,
-    room: &str,
-    approval_id: &str,
-    card_id: &str,
-    owner: &str,
+    card: AcquisitionCard<'_>,
     agent: Option<String>,
     receipt_message: String,
     answer: super::owner_wait::OwnerAnswer,
 ) -> super::owner_wait::OwnerOutcome {
+    let AcquisitionCard {
+        room,
+        approval_id,
+        card_id,
+        owner,
+    } = card;
     use super::owner_wait::{OwnerAnswer, OwnerOutcome};
     match answer {
         OwnerAnswer::Chose(choice) if choice == "approve" => {
