@@ -531,6 +531,7 @@ async fn invoke_tool(peer: &WorkerPeer, name: &str, input: Value, timeout: Durat
 async fn end_to_end_node_worker_full_broker_surface_concurrency_cancel_and_restart() {
     let guest = r#"
 import fs from 'node:fs';
+import path from 'node:path';
 import state from 'chariox:app/state@1.0.0';
 import schedule from 'chariox:app/schedule@1.0.0';
 import events from 'chariox:app/events@1.0.0';
@@ -598,8 +599,12 @@ export default {
 
       // Row 960: SQLite (the Mail App's store) writes a temp file for a temp table or a
       // statement journal; it must land in the App's private tmp, the only writable place.
+      // Pass the canonical dataDir path (as apps/mail does) because macOS Seatbelt denies
+      // `getcwd()` (`open(".")`) on the parent installation root when SQLite resolves relative paths.
       const { DatabaseSync } = await import('node:sqlite');
-      const sqlite = new DatabaseSync('data/temp-check.db');
+      const sqlite = new DatabaseSync(
+        path.join(globalThis[Symbol.for('chariox.app.broker.v1')].paths.dataDir, 'temp-check.db')
+      );
       let sqliteTemp = 'ok';
       try {
         sqlite.exec("PRAGMA temp_store = FILE; CREATE TEMP TABLE scratch(b); PRAGMA temp.cache_size = 1; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO scratch SELECT randomblob(1024) FROM n;");

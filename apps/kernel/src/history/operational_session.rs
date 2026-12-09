@@ -195,7 +195,7 @@ impl OperationalHistoryStore {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
-        self.delay_read_if_configured();
+        // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -233,7 +233,7 @@ impl OperationalHistoryStore {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
-        self.delay_read_if_configured();
+        // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(

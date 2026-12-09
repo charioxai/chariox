@@ -18,10 +18,19 @@ const FAKE_OPENCODE: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 1.19.0; exit 0; fi
 if [ "$1" = auth ] && [ "$2" = list ]; then exit 0; fi
 [ "$1" = auth ] && [ "$2" = login ] || exit 90
+provider=opencode-go
+if [ "$3" = --provider ] && [ -n "$4" ]; then provider=$4; fi
 printf 'Enter your API key\n'
 IFS= read -r key
 mkdir -p "$XDG_DATA_HOME/opencode"
-printf '{"opencode-go":{"type":"api","key":"%s"}}' "$key" > "$XDG_DATA_HOME/opencode/auth.json"
+auth="$XDG_DATA_HOME/opencode/auth.json"
+entry="\"$provider\":{\"type\":\"api\",\"key\":\"$key\"}"
+if [ -s "$auth" ] && grep -q '"type":"api"' "$auth" && ! grep -q "\"$provider\":" "$auth"; then
+  prev=$(sed 's/^{//; s/}$//' "$auth")
+  printf '{%s,%s}' "$prev" "$entry" > "$auth"
+else
+  printf '{%s}' "$entry" > "$auth"
+fi
 printf '%s' "$key" > "$(dirname "$0")/received"
 printf 'Login successful\n'
 "#;

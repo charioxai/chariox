@@ -4087,10 +4087,11 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
         _session_id: &str,
         _interaction: RuntimeInteraction,
     ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
-        Ok(crate::provider::ProviderNativeInteractionResolution {
-            status: "timed_out".into(),
-            choice_id: None,
-            reply: None,
+        // An early `timed_out` with no choice signals a withdrawn card (stop/shutdown);
+        // a refused interaction returns `Err` from the bridge.
+        Err(DaemonError::LocalTransport {
+            operation: "provider_native_interaction_bridge",
+            message: "interaction refused".into(),
         })
     }
 }

@@ -38,7 +38,9 @@ use projection::{
 
 const DEFAULT_LATEST_PROMPT_COUNT: usize = 4;
 const MAX_LATEST_PROMPT_COUNT: usize = 20;
-const MAX_OUTLINE_TURNLESS_NOTICES: usize = 64;
+// Keep initial attach views within `kernel.attach_view_bytes` even when an idle
+// agent accumulates many queued-message notices before its first turn.
+const MAX_OUTLINE_TURNLESS_NOTICES: usize = 16;
 const EXTERNAL_OPEN_OBSERVATION_GRACE_MS: u64 = 5 * 60 * 1_000;
 const MAX_BLOB_CONTENTS_PER_REQUEST: usize = 64;
 
