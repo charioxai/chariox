@@ -2194,7 +2194,6 @@ for line in sys.stdin:
         assert!(!hook_root.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_closed_spawn_gate_refuses_the_antigravity_restart() {
         let script = write_mock_acp_script("gate-restart");
@@ -2248,6 +2247,7 @@ for line in sys.stdin:
         let _ = fs::remove_file(script);
     }
 
+    #[cfg(unix)]
     #[test]
     fn runtime_spawns_inside_process_domain_scrubs_ambient_secrets_and_reaps_subtree_on_drop() {
         let _guard = crate::env_lock::lock();
