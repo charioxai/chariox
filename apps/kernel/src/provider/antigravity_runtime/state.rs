@@ -6,8 +6,9 @@ use std::sync::mpsc::Receiver;
 use serde_json::Value;
 
 use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySignal};
-use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+use crate::provider::{AgentExecutionMode, AgentPermissionLevel, ModelTokenCounts};
 use crate::session::NativeInteractionOrigin;
+use crate::usage_accounting::Usage as AccountingUsage;
 
 use super::process::{stop_child, AntigravityRuntimeMessage};
 use super::steer_hooks::AntigravitySteerChannel;
@@ -50,6 +51,9 @@ pub struct AntigravityRuntimeState {
     pub(super) active_model: Option<String>,
     pub(super) active_variant: Option<String>,
     pub(super) active_mode: Option<String>,
+    pub(super) last_context_window: Option<u64>,
+    pub(super) active_prompt_accounting: Option<AccountingUsage>,
+    pub(super) active_prompt_model_usage: BTreeMap<String, ModelTokenCounts>,
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,

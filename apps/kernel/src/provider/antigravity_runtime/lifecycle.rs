@@ -112,6 +112,9 @@ fn initialize_antigravity_runtime_inner(
         active_model: None,
         active_variant: None,
         active_mode: None,
+        last_context_window: None,
+        active_prompt_accounting: None,
+        active_prompt_model_usage: std::collections::BTreeMap::new(),
         active_execution_mode: run.execution_mode(),
         active_permission_level: run.permission_level(),
         active_prompt_request_id: None,
@@ -203,6 +206,8 @@ pub(crate) fn submit_antigravity_prompt(
         hidden_system_context_hash: hidden_hash,
     });
     state.active_tool_ids.clear();
+    state.active_prompt_accounting = None;
+    state.active_prompt_model_usage.clear();
     state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
@@ -1057,6 +1062,8 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_request_id = None;
     state.active_prompt_retry = None;
     state.active_tool_ids.clear();
+    state.active_prompt_accounting = None;
+    state.active_prompt_model_usage.clear();
     state.cancel_requested_at = None;
     state.turn_watchdog.settle();
 }

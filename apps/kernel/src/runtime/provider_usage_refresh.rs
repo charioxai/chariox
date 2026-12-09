@@ -130,7 +130,7 @@ impl ProviderUsageRefresher {
             .filter(|profile| {
                 owner_user_id.is_none_or(|owner| profile.owner_user_id == owner)
                     && match profile.provider.as_str() {
-                        "codex" => true,
+                        "codex" | "antigravity" => true,
                         // Every Claude read costs a model turn.
                         "claude" => prompting_accounts
                             .contains(&(profile.provider.clone(), profile.profile_id.clone())),

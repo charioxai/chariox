@@ -90,12 +90,12 @@ pub(crate) use account_credential::{
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
-    ANTIGRAVITY_GEMINI_DIR_ENV,
+    ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
-    logout_antigravity, plan_antigravity_launch, resolve_antigravity_executable,
-    shutdown_antigravity_account_catalogs,
+    logout_antigravity, plan_antigravity_launch, read_antigravity_account_usage,
+    resolve_antigravity_executable, shutdown_antigravity_account_catalogs,
 };
 pub(crate) use antigravity_runtime::AntigravityRuntimeState;
 #[cfg(test)]

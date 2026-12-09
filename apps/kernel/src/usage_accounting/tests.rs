@@ -82,3 +82,48 @@ fn missing_cumulative_baseline_never_invents_a_zero_counter() {
         Usage::zero()
     );
 }
+
+#[test]
+fn antigravity_usage_includes_cache_in_input_and_does_not_double_count_thought_tokens() {
+    let turn2 = antigravity_usage(&json!({
+        "inputTokens": 2169,
+        "outputTokens": 16,
+        "cachedReadTokens": 7260,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 12,
+        "totalTokens": 9445
+    }))
+    .unwrap();
+    assert_eq!(turn2.input, Some(9429));
+    assert_eq!(turn2.cached_input, Some(7260));
+    assert_eq!(turn2.cache_write, Some(0));
+    assert_eq!(turn2.output, Some(16));
+    assert_eq!(turn2.reasoning, Some(12));
+
+    // Reject impossible reasoning > output and overflow.
+    assert!(antigravity_usage(&json!({
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "thoughtTokens": 11
+    }))
+    .is_none());
+    assert!(antigravity_usage(&json!({
+        "inputTokens": u64::MAX,
+        "outputTokens": 1,
+        "cachedReadTokens": 1,
+        "cachedWriteTokens": 0
+    }))
+    .is_none());
+
+    // Unreported optional fields stay None rather than fabricating zero.
+    let minimal = antigravity_usage(&json!({
+        "inputTokens": 120,
+        "outputTokens": 30,
+        "totalTokens": 150
+    }))
+    .unwrap();
+    assert_eq!(minimal.input, Some(120));
+    assert_eq!(minimal.cached_input, None);
+    assert_eq!(minimal.cache_write, None);
+    assert_eq!(minimal.reasoning, None);
+}
