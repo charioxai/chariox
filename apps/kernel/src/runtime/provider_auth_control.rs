@@ -838,9 +838,7 @@ fn provider_login_profile_authenticated(
     operation: crate::runtime::state::ProviderAuthProcessOperation,
     provider: &str,
     login_method: Option<&str>,
-    opencode_console_before: Option<
-        crate::runtime::state::provider_login_state::OpenCodeConsoleKeyFingerprints,
-    >,
+    opencode_console_before: Option<crate::runtime::state::OpenCodeConsoleKeyFingerprints>,
     environment: Option<&std::collections::BTreeMap<String, String>>,
     profile: &crate::account_profile::ProviderAccountProfile,
 ) -> bool {
