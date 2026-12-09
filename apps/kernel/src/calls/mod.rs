@@ -32,9 +32,10 @@ pub use modem::{
     MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
 };
 pub use policy::{
-    load_policy, normalize_phone_number, policy_path, save_policy, CallPolicy, InboundCallMode,
-    InboundDecision, OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS,
-    MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
+    load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
+    save_policy, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
+    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
+    POLICY_FILE_NAME,
 };
 
 use crate::error::DaemonError;

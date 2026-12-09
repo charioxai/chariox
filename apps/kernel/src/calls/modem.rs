@@ -498,8 +498,10 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
 /// Parses `mmcli -J -m <id> --voice-list-calls` output into validated numeric call IDs.
 pub fn parse_call_list_json(json: &str) -> Result<Vec<String>, DaemonError> {
     let value = parse_json(json)?;
+    // Real `mmcli -J -m <id> --voice-list-calls` emits the flat dotted key `"modem.voice.call"`.
     let list = value
-        .pointer("/modem/voice/call")
+        .get("modem.voice.call")
+        .or_else(|| value.pointer("/modem/voice/call"))
         .or_else(|| value.get("call-list"))
         .and_then(Value::as_array)
         .ok_or_else(|| {
