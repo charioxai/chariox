@@ -176,7 +176,7 @@ async fn second_antigravity_account_login_succeeds_with_isolated_file_storage() 
     // `clear_provider_account_sign_in_notice` removes it on terminal login success.
     router
         .runtime_state
-        .notify_provider_account_sign_in(&first, false)
+        .notify_provider_account_sign_in(&first)
         .await
         .unwrap();
     assert!(
@@ -684,6 +684,9 @@ exit 1
                 state: crate::local::ProviderLoginProcessState::Running,
                 backend: crate::runtime::state::ProviderLoginProcessBackend::Terminal,
                 operation: op,
+                login_method: None,
+                opencode_console_before: None,
+                opencode_companion_synced: false,
                 setup_token: None,
                 vault_origin: None,
                 typed_secret: None,
