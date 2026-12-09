@@ -6,10 +6,12 @@ mod state;
 mod steer_hooks;
 mod watchdog;
 
+#[cfg(test)]
+pub(crate) use lifecycle::initialize_antigravity_runtime;
 pub(crate) use lifecycle::{
-    abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
-    initialize_antigravity_utility_runtime, run_antigravity_utility_prompt,
-    submit_antigravity_prompt,
+    abort_antigravity_turn, drain_antigravity_events,
+    initialize_antigravity_runtime_with_credentials, initialize_antigravity_utility_runtime,
+    run_antigravity_utility_prompt, submit_antigravity_prompt,
 };
 pub(crate) use state::{
     AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState,
@@ -2186,5 +2188,141 @@ for line in sys.stdin:
         drop(binding);
         let _ = fs::remove_file(&script);
         assert!(!hook_root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_spawns_inside_process_domain_scrubs_ambient_secrets_and_reaps_subtree_on_drop() {
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("agy-r982-containment");
+        let report_path = temp.path().join("report.json");
+        let script = temp.path().join("mock-agy.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+sleeper = subprocess.Popen(["sleep", "60"])
+with open({report:?}, "w") as f:
+    json.dump({{
+        "pid": os.getpid(),
+        "grandchild_pid": sleeper.pid,
+        "openai": os.environ.get("OPENAI_API_KEY"),
+        "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
+        "gemini": os.environ.get("GEMINI_API_KEY"),
+        "run_id": os.environ.get("CHARIOX_PROVIDER_RUN_ID"),
+    }}, f)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": msg.get("id"),
+            "result": {{"protocolVersion": 1}}
+        }}) + "\n")
+        sys.stdout.flush()
+"#,
+                report = report_path.display().to_string()
+            ),
+        )
+        .expect("write mock script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        let prev_anthropic = std::env::var_os("ANTHROPIC_API_KEY");
+        let prev_gemini = std::env::var_os("GEMINI_API_KEY");
+        std::env::set_var("OPENAI_API_KEY", "sk-ambient-openai");
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ambient-anthropic");
+        std::env::set_var("GEMINI_API_KEY", "sk-ambient-gemini");
+
+        let mut request = LaunchProviderRequest::new(
+            "session-r982",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_agent_id("agent-r982")
+        .with_working_directory(temp.path().to_path_buf());
+        request.provider_env_remove = Vec::new();
+        let run = RuntimeProviderRun::new(
+            "provider-run-r982",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script.display().to_string()),
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: Some(temp.path().to_path_buf()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        );
+
+        let binding = initialize_antigravity_runtime(&run);
+
+        match prev_openai {
+            Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        match prev_anthropic {
+            Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
+            None => std::env::remove_var("ANTHROPIC_API_KEY"),
+        }
+        match prev_gemini {
+            Some(v) => std::env::set_var("GEMINI_API_KEY", v),
+            None => std::env::remove_var("GEMINI_API_KEY"),
+        }
+
+        let binding = binding.expect("antigravity runtime should initialize inside ProcessDomain");
+        assert!(
+            binding.state.has_process_domain(),
+            "Antigravity runtime must hold a kernel-managed ProcessDomain"
+        );
+        let child_pid = binding.state.child_pid();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).expect("read report"))
+                .expect("parse report");
+        assert_eq!(report["pid"].as_u64(), Some(u64::from(child_pid)));
+        assert_eq!(report["openai"], serde_json::Value::Null);
+        assert_eq!(report["anthropic"], serde_json::Value::Null);
+        assert_eq!(report["gemini"], serde_json::Value::Null);
+        assert_eq!(report["run_id"], "provider-run-r982");
+
+        let grandchild_pid = report["grandchild_pid"].as_u64().expect("grandchild pid") as i32;
+        assert_eq!(
+            unsafe { libc::kill(grandchild_pid, 0) },
+            0,
+            "grandchild must be alive before stop"
+        );
+
+        drop(binding);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let child_gone = unsafe { libc::kill(child_pid as i32, 0) } != 0;
+            let grand_gone = unsafe { libc::kill(grandchild_pid, 0) } != 0;
+            if child_gone && grand_gone {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(child_pid as i32, 0) },
+            0,
+            "Antigravity child PID must be reaped on drop"
+        );
+        assert_ne!(
+            unsafe { libc::kill(grandchild_pid, 0) },
+            0,
+            "Antigravity grandchild PID must be terminated on drop"
+        );
     }
 }

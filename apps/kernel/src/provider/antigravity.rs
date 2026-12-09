@@ -119,7 +119,7 @@ fn plan_antigravity_launch_unlocked(
 
     let working_directory = request.and_then(|request| request.working_directory.clone());
     Ok(ProviderLaunchResult {
-        endpoint_mode: AgentEndpointMode::Managed,
+        endpoint_mode: AgentEndpointMode::External,
         process_label: "antigravity:acp".to_string(),
         pty_target: None,
         pty_program: Some(executable.display().to_string()),
@@ -327,7 +327,7 @@ mod tests {
         std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
         let _ = fs::remove_file(&path);
 
-        assert_eq!(launch.endpoint_mode, AgentEndpointMode::Managed);
+        assert_eq!(launch.endpoint_mode, AgentEndpointMode::External);
         assert_eq!(
             launch.structured_endpoint.as_deref(),
             Some(ANTIGRAVITY_STRUCTURED_ENDPOINT)
