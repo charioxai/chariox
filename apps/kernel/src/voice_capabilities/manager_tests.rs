@@ -203,11 +203,13 @@ Ready to deploy.
     assert!(!spoken.contains("Traceback"));
     assert!(!spoken.contains("raw log line"));
 
-    let recorded = seen.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].room_session_id, "room-1");
-    assert_eq!(recorded[0].agent_id, "agent-1");
-    assert_eq!(recorded[0].prompt, "Did tests pass?");
+    {
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].room_session_id, "room-1");
+        assert_eq!(recorded[0].agent_id, "agent-1");
+        assert_eq!(recorded[0].prompt, "Did tests pass?");
+    }
 
     // Code-only output falls back to concise spoken cue.
     let code_only_bridge = bridge_returning("```rust\nfn main() {}\n```");
@@ -524,6 +526,7 @@ async fn manager_loopback_websocket_e2e_tool_bridge_spoken_stripping_barge_in_an
         let auth_clone = Arc::clone(&captured_auth);
         let beta_clone = Arc::clone(&captured_beta);
 
+        #[allow(clippy::result_large_err)]
         let mut ws =
             tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
                 *auth_clone.lock().unwrap() = req

@@ -545,10 +545,7 @@ impl BargeInDetector {
         if saw_onset {
             self.pending_speech_ended = !self.speaking;
             BargeInEvent::SpeechOnset
-        } else if saw_ended {
-            self.pending_speech_ended = false;
-            BargeInEvent::SpeechEnded
-        } else if self.pending_speech_ended {
+        } else if saw_ended || self.pending_speech_ended {
             self.pending_speech_ended = false;
             BargeInEvent::SpeechEnded
         } else if self.speaking {

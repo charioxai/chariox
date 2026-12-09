@@ -229,6 +229,8 @@ fn setup_token_retry_prompt(text: &str) -> bool {
     text.contains("OAutherror:Requestfailedwithstatuscode400") && text.contains("PressEntertoretry")
 }
 
+pub(crate) type OpenCodeConsoleKeyFingerprints = (Option<[u8; 32]>, Option<[u8; 32]>);
+
 #[derive(Clone)]
 pub(in crate::runtime) struct ProviderLoginProcessRecord {
     pub owner_user_id: String,
@@ -242,7 +244,7 @@ pub(in crate::runtime) struct ProviderLoginProcessRecord {
     pub backend: ProviderLoginProcessBackend,
     pub operation: ProviderAuthProcessOperation,
     pub login_method: Option<String>,
-    pub opencode_console_before: Option<(Option<[u8; 32]>, Option<[u8; 32]>)>,
+    pub opencode_console_before: Option<OpenCodeConsoleKeyFingerprints>,
     pub opencode_companion_synced: bool,
     pub setup_token: Option<ClaudeSetupTokenLogin>,
     /// The origin a Vault entry must be bound to for this login to take its

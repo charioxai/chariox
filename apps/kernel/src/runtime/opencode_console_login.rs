@@ -97,7 +97,7 @@ pub(super) async fn sync_companion_service(
 fn select_companion_target(
     environment: &BTreeMap<String, String>,
     login_method: Option<&str>,
-    before: Option<(Option<[u8; 32]>, Option<[u8; 32]>)>,
+    before: Option<crate::runtime::state::provider_login_state::OpenCodeConsoleKeyFingerprints>,
 ) -> Option<CompanionTarget> {
     let go_key = opencode_provider_api_key(environment, "opencode-go");
     let zen_key = opencode_provider_api_key(environment, "opencode");

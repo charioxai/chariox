@@ -230,7 +230,7 @@ async fn antigravity_tools_call_dispatches_popup_vault_env_and_room_tools_by_wir
                 .runtime_state()
                 .session_snapshot_projection(&session_id, 0)
                 .expect("session projection");
-            if let Some(interaction) = projection.session.active_interactions().into_iter().next() {
+            if let Some(interaction) = projection.session.active_interactions().iter().next() {
                 break interaction.id().to_string();
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -518,7 +518,7 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
             let data = text
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
-                .last()
+                .next_back()
                 .expect("SSE message");
             serde_json::from_str::<Value>(data).expect("SSE JSON")
         } else {
@@ -570,7 +570,7 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
                 if let Some(card) = projection
                     .session
                     .active_interactions()
-                    .into_iter()
+                    .iter()
                     .find(|card| card.title() == Some("Row 911 Push Dry Run"))
                 {
                     break card.id().to_string();
