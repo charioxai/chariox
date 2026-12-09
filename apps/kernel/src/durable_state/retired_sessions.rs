@@ -136,6 +136,21 @@ impl DurableKernelStateStore {
             .map_err(read_error)?;
         rows.map(|row| decode(row.map_err(read_error)?)).collect()
     }
+
+    pub(crate) fn retired_sessions(&self, owner: &str) -> Result<Vec<RuntimeSession>, DaemonError> {
+        let connection = self.lock_connection("durable_state.read_retired_sessions")?;
+        let read_error = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.read_retired_sessions",
+            message: error.to_string(),
+        };
+        let mut query = connection
+            .prepare("SELECT payload FROM retired_sessions WHERE owner_id=?1 ORDER BY session_id")
+            .map_err(read_error)?;
+        let rows = query
+            .query_map(params![owner], |row| row.get::<_, String>(0))
+            .map_err(read_error)?;
+        rows.map(|row| decode(row.map_err(read_error)?)).collect()
+    }
 }
 
 impl DurableKernelStateStore {
