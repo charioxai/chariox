@@ -5,7 +5,6 @@
 //! raw control-plane request), `authorize_account_change` decides before the connected service is
 //! asked, and only it attaches the approval the service checks.
 use super::*;
-use crate::local::MachineAllocationCapability;
 use crate::local::{
     AccountLimitValues, AccountLimitsReading, LimitApproval, LimitApprovalKind, LimitScope,
     MachineLimitsReading, NoAskLimitsReading,

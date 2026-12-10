@@ -1020,16 +1020,6 @@ async fn a_full_account_refuses_an_acquire_before_the_person_is_asked_and_a_retr
     assert!(again.is_ok(), "{again:?}");
 }
 
-/// A change of a setting reloads the kernel's config from its app, which this fixture gave no Cloud sign-in: put it back.
-fn keep_the_account(
-    state: &KernelRuntimeState,
-    account: &Option<crate::config::PersistedCloudRelayProfile>,
-) {
-    let mut config = state.owned.config_projection.snapshot();
-    config.cloud_relay = account.clone();
-    state.owned.config_projection.update(config);
-}
-
 fn no_ask_budget(state: &KernelRuntimeState) -> Option<u64> {
     state
         .owned
