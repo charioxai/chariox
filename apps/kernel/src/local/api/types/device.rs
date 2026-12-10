@@ -43,6 +43,8 @@ pub enum DeviceCommand {
     Areas,
     /// Wi-Fi through NetworkManager.
     Wifi(WifiCommand),
+    /// Bluetooth through BlueZ.
+    Bluetooth(BluetoothCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,26 @@ pub enum WifiCommand {
     },
     /// Forgets a saved network, so the phone no longer joins it by itself.
     Forget { ssid: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BluetoothCommand {
+    /// The Bluetooth switch, whether it scans, and the devices it knows or sees.
+    Status,
+    /// Turns Bluetooth on or off.
+    SetEnabled { enabled: bool },
+    /// Starts or stops looking for devices; the phone shell scans while its Bluetooth panel is
+    /// open, and devices found appear in a later status within seconds.
+    SetDiscovering { on: bool },
+    /// Pairs with a device and trusts it, so it connects again by itself.
+    Pair { address: String },
+    /// Connects a known device.
+    Connect { address: String },
+    /// Disconnects a connected device; it stays paired.
+    Disconnect { address: String },
+    /// Forgets a device: unpairs it and removes it from the known devices.
+    Forget { address: String },
 }
 
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
@@ -120,6 +142,8 @@ pub enum DeviceResult {
     Areas { areas: Vec<DeviceAreaStatus> },
     /// The Wi-Fi state after the command.
     Wifi { wifi: WifiState },
+    /// The Bluetooth state after the command.
+    Bluetooth { bluetooth: BluetoothState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,4 +177,43 @@ pub enum WifiSecurity {
     Password,
     /// 802.1X: a user name and certificate; joined from the phone's own settings for now.
     Enterprise,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothState {
+    /// The person's Bluetooth switch.
+    pub enabled: bool,
+    /// The adapter is looking for devices, for this kernel or another client such as the shell.
+    pub discovering: bool,
+    /// Connected devices first, then paired ones, then by name; never reordered by signal.
+    pub devices: Vec<BluetoothDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothDevice {
+    /// The device's address (`AA:BB:CC:DD:EE:FF`); commands name a device by it.
+    pub address: String,
+    /// The name the person sees: the device's alias, or its address when it has none.
+    pub name: String,
+    pub kind: BluetoothDeviceKind,
+    pub paired: bool,
+    pub connected: bool,
+    /// Battery charge in percent, for devices that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothDeviceKind {
+    /// Headsets, headphones and speakers.
+    Audio,
+    Keyboard,
+    /// Mice and tablets.
+    Pointer,
+    Phone,
+    Computer,
+    Other,
 }

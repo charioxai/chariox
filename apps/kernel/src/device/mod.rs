@@ -7,6 +7,9 @@ use crate::local::{DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceComma
 use std::path::PathBuf;
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
+mod bluetooth;
+#[cfg(test)]
+mod bluetooth_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
@@ -53,6 +56,7 @@ enum Bus {
 
 pub struct DeviceServices {
     environment: DeviceEnvironment,
+    bluetooth_scan: bluetooth::Scan,
 }
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -68,7 +72,10 @@ const ADDRESS_BOOK: (&str, &str) = (
 
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
-        Self { environment }
+        Self {
+            environment,
+            bluetooth_scan: bluetooth::Scan::default(),
+        }
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
@@ -80,6 +87,13 @@ impl DeviceServices {
                 let system = self.system().await?;
                 let wifi = network::Wifi::new(&system).run(command).await?;
                 Ok(DeviceResult::Wifi { wifi })
+            }
+            DeviceCommand::Bluetooth(command) => {
+                let system = self.system().await?;
+                let bluetooth = bluetooth::Bluetooth::new(&system, &self.bluetooth_scan)
+                    .run(command)
+                    .await?;
+                Ok(DeviceResult::Bluetooth { bluetooth })
             }
         }
     }
