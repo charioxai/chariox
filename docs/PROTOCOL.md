@@ -5870,9 +5870,19 @@ NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowe
 `unlock_sim { pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
 data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
 `pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
+`sound` (PipeWire, through its own tools `pw-dump` and `wpctl`): `status`,
+`set_volume { target, percent }` (0 to 100), `set_muted { target, muted }` and
+`set_default { target, id }`, with `target` `output` or `input`, answer `{ outputs, inputs }`, each
+device with `id`, `name`, `default`, `volume_percent` and `muted`, the default one first; volume
+and mute go to the default device of the `target`. `display` (the kernel backlight, read from its
+files and set through logind on the foreground session of the kernel's user): `status` and
+`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower,
+read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
+on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
+or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`.
 The Wi-Fi `password` and the SIM `pin` exist only in the request: the kernel hands them to
 NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
-fingerprints. The four reads (`areas` and each `status`) run again on a retry and are neither cached
+fingerprints. The reads (`areas` and each `status`) run again on a retry and are neither cached
 nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
@@ -5884,7 +5894,10 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `bluetooth_pairing_failed`, `bluetooth_pairing_timeout`, `bluetooth_refused`,
 `bluetooth_unavailable`; `mobile_absent`, `mobile_data_unavailable`, `mobile_refused`,
 `mobile_unavailable`, `sim_missing`, `sim_pin_required`, `sim_pin_invalid`, `sim_pin_wrong`,
-`sim_puk_required` and `sim_carrier_locked`. `device-1034.json` pins the shape (Rust hash test
+`sim_puk_required`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
+`sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
+`display_no_session`, `display_brightness_invalid`, `display_refused`, `display_unavailable`;
+`power_no_battery` and `power_unavailable`. `device-1034.json` pins the shape (Rust hash test
 `device_1034_snapshot`). Older kernels refuse the request; clients feature-detect 1034. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
 

@@ -196,8 +196,8 @@ response_policies! {
         VisibleRegionCaptured,
     ],
     Public => [
-        // The machine's Wi-Fi, Bluetooth and mobile state: names, switches and signal. The Wi-Fi
-        // password and SIM PIN travel only in the request and are in no reply.
+        // The machine's Wi-Fi, Bluetooth, mobile, sound, screen and battery state: names, switches
+        // and levels. The Wi-Fi password and SIM PIN travel only in the request and are in no reply.
         Device,
         ControlPlane,
         MachineAcquisition,
