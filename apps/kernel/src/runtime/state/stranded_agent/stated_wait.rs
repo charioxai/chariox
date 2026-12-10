@@ -201,6 +201,16 @@ const GERUND_PREDICATE_VERBS: &[&str] = &[
     "ran",
 ];
 
+/// Predicate verbs that are just as often plural nouns ("CI runs", "test blocks"). They count as
+/// the predicate of a gerund subject only when an object or complement follows them.
+const NOUN_AMBIGUOUS_PREDICATE_VERBS: &[&str] = &[
+    "arms", "triggers", "blocks", "leaks", "burns", "wakes", "means", "breaks", "returns",
+    "leaves", "keeps", "makes", "runs", "takes",
+];
+
+/// Words after a noun-ambiguous plural that show it is a noun, not the predicate.
+const NOUN_FOLLOWERS: &[&str] = &["to", "and", "or", "of", "on", "in", "for", "from", "at"];
+
 const PROGRESSIVE_PHRASES: &[&str] = &["waiting for", "waiting on", "awaiting"];
 
 const CONTRACTED_FUTURE_PHRASES: &[&str] = &[
@@ -1054,11 +1064,21 @@ fn is_gerund_subject_predicate(suffix: &str) -> bool {
         .split([',', ';', ':', '—', '–'])
         .next()
         .unwrap_or(suffix);
-    for word in tokenize_words(head) {
+    let words = tokenize_words(head);
+    for (index, word) in words.iter().enumerate() {
         if SUBORDINATORS_AND_PRONOUNS.contains(&word.as_str()) {
             return false;
         }
-        if GERUND_PREDICATE_VERBS.contains(&word.as_str()) {
+        if !GERUND_PREDICATE_VERBS.contains(&word.as_str()) {
+            continue;
+        }
+        if !NOUN_AMBIGUOUS_PREDICATE_VERBS.contains(&word.as_str()) {
+            return true;
+        }
+        if words
+            .get(index + 1)
+            .is_some_and(|next| !NOUN_FOLLOWERS.contains(&next.as_str()))
+        {
             return true;
         }
     }

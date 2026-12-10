@@ -424,6 +424,8 @@ mod tests {
             "Before this fix, the helper was waiting on an orphaned timer.",
             "Waiting for a lock caused a deadlock in the relay.",
             "Waiting on review should not arm a backstop timer.",
+            "Waiting on a stale lock blocks the relay.",
+            "Waiting for the reply runs the backstop twice.",
             "PR #1851 is open and waiting on review.",
             "PR #1851: waiting on review.",
             "PR #1851 — waiting on review.",
@@ -549,6 +551,22 @@ mod tests {
             (
                 "## Summary\nPushed the branch and started the job.\n\nI am waiting for the build to finish.",
                 "I am waiting for the build to finish",
+            ),
+            (
+                "Waiting for CI runs to finish.",
+                "Waiting for CI runs to finish",
+            ),
+            (
+                "Still waiting on the farm runs.",
+                "Still waiting on the farm runs",
+            ),
+            (
+                "Waiting for the provider runs to finish.",
+                "Waiting for the provider runs to finish",
+            ),
+            (
+                "Waiting for the nightly builds and test runs.",
+                "Waiting for the nightly builds and test runs",
             ),
         ];
         for (answer, expected) in cases {
