@@ -415,7 +415,8 @@ async fn assert_meta_tool_append_failure_is_retryable(
 }
 
 #[tokio::test]
-async fn meta_update_task_append_failure_is_retryable() {
+async fn meta_tool_append_failure_is_retryable_cases() {
+    eprintln!("case: meta_update_task_append_failure_is_retryable");
     assert_meta_tool_append_failure_is_retryable(
         META_UPDATE_TASK_TOOL,
         serde_json::json!({"markdown": "Changed task"}),
@@ -423,10 +424,7 @@ async fn meta_update_task_append_failure_is_retryable() {
         false,
     )
     .await;
-}
-
-#[tokio::test]
-async fn meta_update_plan_append_failure_is_retryable() {
+    eprintln!("case: meta_update_plan_append_failure_is_retryable");
     assert_meta_tool_append_failure_is_retryable(
         META_UPDATE_PLAN_TOOL,
         serde_json::json!({"markdown": "Changed plan"}),
@@ -434,10 +432,7 @@ async fn meta_update_plan_append_failure_is_retryable() {
         false,
     )
     .await;
-}
-
-#[tokio::test]
-async fn meta_complete_task_append_failure_is_retryable() {
+    eprintln!("case: meta_complete_task_append_failure_is_retryable");
     assert_meta_tool_append_failure_is_retryable(
         META_COMPLETE_TASK_TOOL,
         serde_json::json!({"summary": "Finished"}),
@@ -445,10 +440,7 @@ async fn meta_complete_task_append_failure_is_retryable() {
         true,
     )
     .await;
-}
-
-#[tokio::test]
-async fn meta_block_task_append_failure_is_retryable() {
+    eprintln!("case: meta_block_task_append_failure_is_retryable");
     assert_meta_tool_append_failure_is_retryable(
         META_MARK_BLOCKED_TOOL,
         serde_json::json!({"reason": "External blocker"}),

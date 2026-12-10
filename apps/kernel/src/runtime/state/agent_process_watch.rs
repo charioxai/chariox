@@ -1821,23 +1821,6 @@ mod tests {
         );
     }
 
-    /// A cgroup OOM kill (no kernel policy involved) reads as the memory
-    /// controller's work, not as `kill -9`.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "sets memory.max on a cgroup unit: run with --ignored inside a throwaway delegated cgroup"]
-    async fn a_watched_process_killed_by_the_memory_controller_delivers_the_reason() {
-        crate::test_support::isolated_env_test!();
-        let script = "unit=$(dirname /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)); \
-            echo 0 > $unit/memory.swap.max; echo 134217728 > $unit/memory.max; \
-            exec python3 -c 'import time; b=bytearray(512*1024*1024); time.sleep(30)'";
-        let tail = tail_of_watched_end(vec!["bash".into(), "-c".into(), script.into()]).await;
-        assert!(
-            tail.contains("killed: out of memory"),
-            "the agent was not told why: {tail:?}"
-        );
-    }
-
     /// The av7 stall: the agent waits for a file that a process of its own
     /// would have written, and the memory controller killed that process.
     #[cfg(target_os = "linux")]

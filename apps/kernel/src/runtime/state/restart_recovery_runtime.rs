@@ -8105,7 +8105,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resumed_claude_turn_is_resumed_again_on_every_restart_while_dispatching() {
+    async fn a_resumed_turn_is_resumed_again_on_every_restart_cases() {
+        eprintln!(
+            "case: a_resumed_claude_turn_is_resumed_again_on_every_restart_while_dispatching"
+        );
         a_resumed_turn_is_resumed_again_on_every_restart(
             "claude",
             crate::provider::ProviderResumeState::from_claude_session_id("claude-session-1"),
@@ -8113,10 +8116,7 @@ mod tests {
             false,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_resumed_claude_turn_is_resumed_again_on_every_restart_while_delivered() {
+        eprintln!("case: a_resumed_claude_turn_is_resumed_again_on_every_restart_while_delivered");
         a_resumed_turn_is_resumed_again_on_every_restart(
             "claude",
             crate::provider::ProviderResumeState::from_claude_session_id("claude-session-1"),
@@ -8124,10 +8124,7 @@ mod tests {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_resumed_codex_turn_is_resumed_again_on_every_restart_while_dispatching() {
+        eprintln!("case: a_resumed_codex_turn_is_resumed_again_on_every_restart_while_dispatching");
         a_resumed_turn_is_resumed_again_on_every_restart(
             "codex",
             crate::provider::ProviderResumeState::from_codex_thread_id("codex-thread-1"),
@@ -8135,10 +8132,7 @@ mod tests {
             false,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_resumed_codex_turn_is_resumed_again_on_every_restart_while_delivered() {
+        eprintln!("case: a_resumed_codex_turn_is_resumed_again_on_every_restart_while_delivered");
         a_resumed_turn_is_resumed_again_on_every_restart(
             "codex",
             crate::provider::ProviderResumeState::from_codex_thread_id("codex-thread-1"),

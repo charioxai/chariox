@@ -1819,7 +1819,10 @@ mod receipt_reconciliation {
     }
 
     #[tokio::test]
-    async fn rejected_original_worker_receipt_settles_once_and_preserves_queued_successor() {
+    async fn rejected_original_worker_receipt_settles_once_cases() {
+        eprintln!(
+            "case: rejected_original_worker_receipt_settles_once_and_preserves_queued_successor"
+        );
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
@@ -1828,11 +1831,8 @@ mod receipt_reconciliation {
             false,
         )
         .await;
-    }
-
-    // Row 787: a submit lost on the relay ends once with its reason, never left Running.
-    #[tokio::test]
-    async fn a_prompt_the_worker_never_received_settles_once_with_its_reason() {
+        // Row 787: a submit lost on the relay ends once with its reason, never left Running.
+        eprintln!("case: a_prompt_the_worker_never_received_settles_once_with_its_reason");
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
@@ -1841,13 +1841,10 @@ mod receipt_reconciliation {
             false,
         )
         .await;
-    }
-
-    // Row 787 (live cell F after C): the worker restarted and lost the leased agent. A relay
-    // error reporting that is not authenticated by the worker, so the prompt stays in
-    // reconciliation; it settles once only on the worker's own encrypted answer.
-    #[tokio::test]
-    async fn a_lost_leased_agent_settles_only_on_the_workers_authenticated_answer() {
+        // Row 787 (live cell F after C): the worker restarted and lost the leased agent. A relay
+        // error reporting that is not authenticated by the worker, so the prompt stays in
+        // reconciliation; it settles once only on the worker's own encrypted answer.
+        eprintln!("case: a_lost_leased_agent_settles_only_on_the_workers_authenticated_answer");
         rejected_original_worker_receipt_settles_once(
             Some("leased_agent_not_found"),
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
@@ -1858,11 +1855,12 @@ mod receipt_reconciliation {
         .await;
     }
 
-    // The worker restarted after its durable Dispatching receipt, once the provider run was
-    // bound: the turn may have started. Like a lost accepted turn it ends once, failed and
-    // never replayed, says so, and the queue moves on to its successor without an owner card.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_interrupted_worker_admission_settles_once_with_its_reason() {
+    async fn rejected_original_worker_receipt_settles_once_more_cases() {
+        // The worker restarted after its durable Dispatching receipt, once the provider run was
+        // bound: the turn may have started. Like a lost accepted turn it ends once, failed and
+        // never replayed, says so, and the queue moves on to its successor without an owner card.
+        eprintln!("case: an_interrupted_worker_admission_settles_once_with_its_reason");
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
@@ -1871,14 +1869,10 @@ mod receipt_reconciliation {
             false,
         )
         .await;
-    }
-
-    // Review P1 (#1850): home fails once to commit the interrupted turn's ending. The exact
-    // prompt stays held and in reconciliation, so the retry ends it once, its task and the
-    // queued successor finish, and durable state no longer holds the original prompt.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_interrupted_admission_whose_home_commit_fails_once_still_ends_once_and_runs_its_successor(
-    ) {
+        // Review P1 (#1850): home fails once to commit the interrupted turn's ending. The exact
+        // prompt stays held and in reconciliation, so the retry ends it once, its task and the
+        // queued successor finish, and durable state no longer holds the original prompt.
+        eprintln!("case: an_interrupted_admission_whose_home_commit_fails_once_still_ends_once_and_runs_its_successor");
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
@@ -7579,7 +7573,8 @@ mod dispatch_settlement {
     }
 
     #[tokio::test]
-    async fn late_remote_dispatch_error_preserves_successor() {
+    async fn late_remote_dispatch_preserves_successor_more_cases() {
+        eprintln!("case: late_remote_dispatch_error_preserves_successor");
         assert_late_remote_dispatch_preserves_successor(
             Err(DaemonError::LocalTransport {
                 operation: "submit remote prompt",
@@ -7588,10 +7583,7 @@ mod dispatch_settlement {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn late_remote_dispatch_error_on_same_binding_preserves_successor() {
+        eprintln!("case: late_remote_dispatch_error_on_same_binding_preserves_successor");
         assert_late_remote_dispatch_preserves_successor(
             Err(DaemonError::LocalTransport {
                 operation: "submit remote prompt",

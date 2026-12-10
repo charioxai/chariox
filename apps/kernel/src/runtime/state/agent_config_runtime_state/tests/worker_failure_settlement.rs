@@ -3,7 +3,8 @@ use crate::app::RemoteLeaseRuntime;
 use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_failure_settles_and_retains_completion_while_home_is_offline() {
+async fn offline_worker_failure_settlement_cases() {
+    eprintln!("case: leased_worker_failure_settles_and_retains_completion_while_home_is_offline");
     assert_offline_worker_failure_settlement(
         false,
         "You've hit your session limit",
@@ -11,10 +12,7 @@ async fn leased_worker_failure_settles_and_retains_completion_while_home_is_offl
         true,
     )
     .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_launch_failure_settles_without_contacting_home() {
+    eprintln!("case: leased_worker_launch_failure_settles_without_contacting_home");
     assert_offline_worker_failure_settlement(
         true,
         "You've hit your session limit",
@@ -22,10 +20,7 @@ async fn leased_worker_launch_failure_settles_without_contacting_home() {
         true,
     )
     .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_signal_termination_survives_failed_turn_reconnect() {
+    eprintln!("case: leased_worker_signal_termination_survives_failed_turn_reconnect");
     assert_offline_worker_failure_settlement(
         false,
         "provider process was interrupted",
@@ -33,11 +28,8 @@ async fn leased_worker_signal_termination_survives_failed_turn_reconnect() {
         true,
     )
     .await;
-}
-
-// MP-08 / MP-10 / MP-11: ordinary home and worker prompt IDs are different too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_ordinary_worker_signal_termination_survives_projection_and_replay() {
+    // MP-08 / MP-10 / MP-11: ordinary home and worker prompt IDs are different too.
+    eprintln!("case: leased_ordinary_worker_signal_termination_survives_projection_and_replay");
     assert_offline_worker_failure_settlement(
         false,
         "provider process was interrupted",
