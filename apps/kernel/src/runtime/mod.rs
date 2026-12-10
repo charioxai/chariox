@@ -179,6 +179,7 @@ pub(crate) mod session_collaboration_executor;
 pub(crate) mod session_membership;
 pub(crate) mod session_projection_refresh;
 pub(crate) mod session_read_control;
+mod shell_notifications;
 pub(crate) mod slice_command_executor;
 pub(crate) mod stall_watchdog;
 pub(crate) mod start_gate;

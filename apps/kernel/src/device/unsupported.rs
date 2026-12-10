@@ -54,6 +54,39 @@ impl DeviceServices {
     }
 }
 
+/// A shell's notification service is reached over D-Bus, which only Linux device services use:
+/// off Linux there is never one, so no value of this type exists.
+pub(crate) enum Shell {}
+
+impl DeviceServices {
+    pub(crate) async fn shell(&self) -> Option<Shell> {
+        None
+    }
+}
+
+impl Shell {
+    pub(crate) fn present(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) async fn presence_changed(&mut self) -> Option<bool> {
+        match *self {}
+    }
+
+    pub(crate) async fn show(
+        &mut self,
+        _replaces: Option<u32>,
+        _summary: &str,
+        _body: &str,
+    ) -> Option<u32> {
+        match *self {}
+    }
+
+    pub(crate) async fn close(&self, _id: u32) {
+        match *self {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
