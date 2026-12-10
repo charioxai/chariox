@@ -305,6 +305,10 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | RoomTerminalOperation::Wait { .. }
         );
     }
+    // Listing the device areas and reading the Wi-Fi, Bluetooth or mobile state changes nothing.
+    if let crate::local::LocalDaemonRequest::Device(request) = request {
+        return request.command.is_read();
+    }
     if let crate::local::LocalDaemonRequest::RunCommand(request) = request {
         use crate::local::RunCommandOperation as Op;
         return matches!(
@@ -376,6 +380,11 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         // add a buffer above REQUEST_DEADLINE so a stalled login returns its structured timeout.
         LocalDaemonRequest::SendProviderLoginVaultEntry(_) => {
             super::REQUEST_DEADLINE + std::time::Duration::from_secs(10)
+        }
+        // A Wi-Fi join and a Bluetooth pairing or connection answer when the network or the
+        // device has answered.
+        LocalDaemonRequest::Device(request) => {
+            super::REQUEST_DEADLINE + request.command.outside_wait()
         }
         _ => super::REQUEST_DEADLINE + wait,
     }
@@ -1011,6 +1020,67 @@ mod tests {
         assert!(deadline_for(&sudo) >= Duration::from_secs(10 * 60));
         assert!(is_long_wait(&sudo));
         assert!(!is_repeatable(&sudo));
+    }
+
+    #[test]
+    fn device_reads_skip_the_ledger_and_device_changes_do_not() {
+        let device = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+        };
+        for read in [
+            serde_json::json!({"op": "areas"}),
+            serde_json::json!({"op": "wifi", "action": "status"}),
+            serde_json::json!({"op": "bluetooth", "action": "status"}),
+            serde_json::json!({"op": "mobile", "action": "status"}),
+        ] {
+            let read = device(read);
+            assert!(is_repeatable(&read), "{read:?}");
+            assert!(!is_audited(&read), "{read:?}");
+            assert!(!is_long_wait(&read), "{read:?}");
+        }
+        for change in [
+            serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}),
+            serde_json::json!({"op": "wifi", "action": "scan"}),
+            serde_json::json!({"op": "wifi", "action": "connect", "ssid": "Home"}),
+            serde_json::json!({"op": "wifi", "action": "forget", "ssid": "Home"}),
+            serde_json::json!({"op": "bluetooth", "action": "set_enabled", "enabled": false}),
+            serde_json::json!({"op": "bluetooth", "action": "set_discovering", "on": true}),
+            serde_json::json!({"op": "bluetooth", "action": "pair", "address": "AA:00:00:00:00:03"}),
+            serde_json::json!({"op": "bluetooth", "action": "connect", "address": "AA:00:00:00:00:03"}),
+            serde_json::json!({"op": "bluetooth", "action": "disconnect", "address": "AA:00:00:00:00:03"}),
+            serde_json::json!({"op": "bluetooth", "action": "forget", "address": "AA:00:00:00:00:03"}),
+            serde_json::json!({"op": "mobile", "action": "set_data_enabled", "on": true}),
+            serde_json::json!({"op": "mobile", "action": "set_data_roaming", "allowed": false}),
+            serde_json::json!({"op": "mobile", "action": "unlock_sim", "pin": "0000"}),
+        ] {
+            let change = device(change);
+            assert!(!is_repeatable(&change), "{change:?}");
+            assert!(is_audited(&change), "{change:?}");
+        }
+    }
+
+    // A join or a pairing answers when the network or the device has, which the usual 30 s
+    // does not cover.
+    #[test]
+    fn device_commands_that_wait_for_another_device_get_that_wait() {
+        let device = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+        };
+        let join = device(serde_json::json!({"op": "wifi", "action": "connect", "ssid": "Home"}));
+        let pair = device(
+            serde_json::json!({"op": "bluetooth", "action": "pair", "address": "AA:00:00:00:00:03"}),
+        );
+        let switch =
+            device(serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}));
+        assert_eq!(
+            deadline_for(&join),
+            super::super::REQUEST_DEADLINE + crate::local::WIFI_JOIN_WAIT
+        );
+        assert_eq!(
+            deadline_for(&pair),
+            super::super::REQUEST_DEADLINE + crate::local::BLUETOOTH_LINK_WAIT
+        );
+        assert_eq!(deadline_for(&switch), super::super::REQUEST_DEADLINE);
     }
 
     #[test]

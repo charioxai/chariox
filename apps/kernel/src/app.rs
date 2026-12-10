@@ -470,7 +470,13 @@ impl DaemonApp {
                 config.private_runtime_state_root().join("dictation"),
             ),
             device: Arc::new(crate::device::DeviceServices::new(
+                #[cfg(not(test))]
                 crate::device::DeviceEnvironment::of_this_machine(),
+                // A kernel under test never reaches the test machine's own system services.
+                #[cfg(test)]
+                crate::device::DeviceEnvironment::without_buses(
+                    &config.private_runtime_state_root(),
+                ),
             )),
             voice: crate::voice::VoiceService::new(
                 config.private_runtime_state_root().join("voice"),

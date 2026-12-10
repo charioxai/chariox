@@ -707,6 +707,64 @@ async fn persistent_command_cache_ignores_malformed_lines() {
 }
 
 #[test]
+fn a_typed_wifi_password_or_sim_pin_never_enters_the_persisted_fingerprint() {
+    let hash = |command: serde_json::Value| {
+        let request: LocalDaemonRequest =
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap();
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        assert!(should_persist_completed_result(&fingerprint));
+        CommandResultCache::request_hash_for_test(&fingerprint)
+    };
+    let join = |ssid: &str, password: &str| {
+        hash(
+            serde_json::json!({"op": "wifi", "action": "connect", "ssid": ssid, "password": password}),
+        )
+    };
+    let unlock =
+        |pin: &str| hash(serde_json::json!({"op": "mobile", "action": "unlock_sim", "pin": pin}));
+
+    assert_eq!(
+        join("Home", "fake-password-1"),
+        join("Home", "fake-password-2")
+    );
+    assert_eq!(unlock("0000"), unlock("9999"));
+    // What is not secret still tells two requests apart.
+    assert_ne!(
+        join("Home", "fake-password-1"),
+        join("Cafe", "fake-password-1")
+    );
+    assert_ne!(join("Home", "fake-password-1"), unlock("0000"));
+    // The at-most-once receipt of a gateway request binds the request the same way.
+    let receipt = |pin: &str| {
+        let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "Device": {"command": {"op": "mobile", "action": "unlock_sim", "pin": pin}}
+        }))
+        .unwrap();
+        let command = KernelCommand::from_local_request("unlock-1", None, None, &request);
+        CommandFingerprint::for_app_control(&command, &request)
+    };
+    assert_eq!(receipt("0000"), receipt("9999"));
+}
+
+#[test]
+fn device_reads_are_answered_again_and_device_changes_keep_a_receipt() {
+    let device = |command: serde_json::Value| -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+    };
+    for read in ["wifi", "bluetooth", "mobile"] {
+        assert!(!request_is_cacheable(&device(
+            serde_json::json!({"op": read, "action": "status"})
+        )));
+    }
+    assert!(!request_is_cacheable(&device(
+        serde_json::json!({"op": "areas"})
+    )));
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "wifi", "action": "forget", "ssid": "Home"})
+    )));
+}
+
+#[test]
 fn command_fingerprint_hash_is_stable() {
     let first = CommandResultCache::fingerprint_from_bytes_for_test(b"same request");
     let second = CommandResultCache::fingerprint_from_bytes_for_test(b"same request");

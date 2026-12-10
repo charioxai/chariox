@@ -35,7 +35,7 @@ impl CommandFingerprint {
         fingerprint.source = serde_json::json!({
             "source": command.source,
             "caller": command.caller,
-            "request": format!("{:x}", Sha256::digest(receipt_request_bytes(request))),
+            "request": format!("{:x}", Sha256::digest(receipt_request_bytes(command, request))),
         })
         .to_string();
         fingerprint
