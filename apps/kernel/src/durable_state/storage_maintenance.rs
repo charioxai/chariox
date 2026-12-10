@@ -1,9 +1,7 @@
 //! Bounded retention, compaction, and size/row-count gauges for durable agent
 //! task history on the sole SQLite writer.
 use super::{
-    agent_lifecycle::{
-        AgentObligation, AgentTaskExecution, HANDING_OVER_REASON, OWNER_CANCELLED_REASON,
-    },
+    agent_lifecycle::{AgentObligation, AgentTaskExecution, HANDING_OVER_REASON},
     reclaim_unused_pages_on_connection, storage_full, DurableKernelStateStore,
     DurableWriterRequest, FINISHED_RETENTION_MS,
 };
@@ -220,7 +218,7 @@ fn prune_settled_tasks(
     let batch_limit = policy.batch_limit as u64;
     while counts.pruned_tasks < batch_limit {
         let remaining = batch_limit.saturating_sub(counts.pruned_tasks);
-        let candidates: Vec<(i64, String, String, String, i64)> = {
+        let candidates: Vec<(i64, String, String, String)> = {
             let mut statement = tx
                 .prepare(
                     "WITH eligible AS (
@@ -241,7 +239,7 @@ fn prune_settled_tasks(
                           AND t.owes_resolution = 0
                           AND t.pending_prompt_id IS NULL
                           AND json_valid(t.payload)
-                          AND COALESCE(json_extract(t.payload, '$.reason'), '') != ?6
+                          AND COALESCE(json_extract(t.payload, '$.reason'), '') != ?5
                           AND NOT EXISTS (
                               SELECT 1 FROM agent_registrations r
                               WHERE r.task_id = t.task_id
@@ -271,25 +269,13 @@ fn prune_settled_tasks(
                                 )
                           )
                     )
-                    SELECT rowid, task_id, room_id, payload, latest_rowid
+                    SELECT rowid, task_id, room_id, payload
                     FROM eligible
                     WHERE rowid > ?1
                       AND (progress_ms <= ?2 OR agent_rank > ?3)
-                      AND NOT (
-                          rowid = latest_rowid
-                          AND (
-                              COALESCE(reason, '') IN (?5, ?6)
-                              OR EXISTS (
-                                  SELECT 1 FROM agent_tasks earlier
-                                  WHERE earlier.room_id = eligible.room_id
-                                    AND earlier.agent_id = eligible.agent_id
-                                    AND earlier.rowid < eligible.rowid
-                                    AND earlier.state IN ('done', 'cancelled')
-                                    AND json_valid(earlier.payload)
-                                    AND json_extract(earlier.payload, '$.reason') IN (?5, ?6)
-                              )
-                          )
-                      )
+                      -- An agent's newest task is never pruned: whether it has a task at all,
+                      -- and what its newest task is (ended, stopped by the owner), stay true.
+                      AND rowid <> latest_rowid
                     ORDER BY rowid ASC
                     LIMIT ?4",
                 )
@@ -301,18 +287,9 @@ fn prune_settled_tasks(
                         sql_i64(cutoff_ms),
                         sql_i64(policy.max_retained_settled_tasks_per_agent as u64),
                         sql_i64(remaining),
-                        OWNER_CANCELLED_REASON,
                         HANDING_OVER_REASON,
                     ],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .map_err(|error| sql_error("durable_state.maintenance.query_tasks", error))?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -321,7 +298,7 @@ fn prune_settled_tasks(
         if candidates.is_empty() {
             break;
         }
-        for (rowid, task_id, room_id, payload, latest_rowid) in candidates {
+        for (rowid, task_id, room_id, payload) in candidates {
             after_rowid = rowid;
             let Ok(task) = serde_json::from_str::<AgentTaskExecution>(&payload) else {
                 continue;
@@ -333,8 +310,8 @@ fn prune_settled_tasks(
             {
                 continue;
             }
-            // Keep the latest owner-stopped task so owner Stop / handover state is never lost.
-            if task.handing_over() || (task.stopped_by_owner() && rowid == latest_rowid) {
+            // The newest task per agent is excluded in SQL; a handover is never pruned.
+            if task.handing_over() {
                 continue;
             }
             let regs = tx
@@ -759,13 +736,21 @@ mod tests {
                 serde_json::json!([]),
             );
         }
+        // The agent's newest task is never pruned; keep a running one above the backlog.
+        seed_task(
+            &db,
+            "newest-running",
+            "working",
+            old_ms + 100,
+            serde_json::json!([]),
+        );
         drop(db);
 
         let first = store
             .maintain_storage(now_ms, StorageRetentionPolicy::default())
             .unwrap();
         assert_eq!(first.pruned_tasks, 10);
-        assert_eq!(first.gauges.agent_tasks_total, 0);
+        assert_eq!(first.gauges.agent_tasks_total, 1);
 
         let second = store
             .maintain_storage(now_ms, StorageRetentionPolicy::default())
@@ -853,6 +838,16 @@ mod tests {
             [],
         )
         .unwrap();
+        // The agent's newest task is never pruned; keep a running one above both.
+        seed_task_for(
+            &db,
+            "agent-1",
+            "newest-running",
+            "working",
+            "working",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
         drop(db);
 
         let cursor_before = store.agent_source_cursor().unwrap();
@@ -963,6 +958,16 @@ mod tests {
             [],
         )
         .unwrap();
+        // The agent's newest task is never pruned; keep a running one above the reply turns.
+        seed_task_for(
+            &db,
+            "agent-1",
+            "newest-running",
+            "working",
+            "working",
+            old_ms + 3,
+            serde_json::json!([]),
+        );
         drop(db);
 
         let outcome = store
@@ -977,7 +982,7 @@ mod tests {
         let ids: Vec<&str> = remaining.iter().map(|t| t.task_id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["task-unsettled-seen"],
+            vec!["task-unsettled-seen", "newest-running"],
             "unsettled reply turn with seen=1 must stay until settled in agent_source_occurrences"
         );
         let db = Connection::open(store.path()).unwrap();
@@ -1062,6 +1067,68 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_never_prunes_an_agents_newest_settled_task() {
+        let temp = TestTempDir::new("storage-maintenance-keep-newest");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+
+        // A sender whose only task is an old Done turn: delivery-failure notices look for a task
+        // of the sender in the room to know it is an agent of this kernel.
+        seed_task_for(
+            &db,
+            "sender",
+            "sender-only",
+            "done",
+            "done",
+            old_ms,
+            serde_json::json!([]),
+        );
+        // An ancestor whose newest task was cancelled (not by the owner): decision holders treat
+        // it as ended only while that cancelled task is its newest task.
+        seed_task_for(
+            &db,
+            "ancestor",
+            "ancestor-older-done",
+            "done",
+            "done",
+            old_ms + 1,
+            serde_json::json!([]),
+        );
+        seed_task_for(
+            &db,
+            "ancestor",
+            "ancestor-newest-cancelled",
+            "cancelled",
+            "deadline reached",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
+        drop(db);
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .unwrap();
+        assert_eq!(
+            outcome.pruned_tasks, 1,
+            "only the ancestor's older Done task may be pruned"
+        );
+        let sender = store.agent_tasks(Some("room-1"), Some("sender")).unwrap();
+        assert_eq!(
+            sender.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["sender-only"],
+            "an agent's newest settled task must stay so it is still known as an agent of this kernel"
+        );
+        let ancestor = store.agent_tasks(Some("room-1"), Some("ancestor")).unwrap();
+        assert_eq!(
+            ancestor.last().map(|t| t.task_id.as_str()),
+            Some("ancestor-newest-cancelled"),
+            "the newest task must stay tasks.last() so an ended agent stays ended"
+        );
+    }
+
+    #[test]
     fn maintenance_does_not_starve_behind_unprunable_or_already_compacted_rows() {
         let temp = TestTempDir::new("storage-maintenance-no-starvation");
         let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
@@ -1081,8 +1148,8 @@ mod tests {
                 serde_json::json!([]),
             );
         }
-        // 3 prunable old tasks at higher rowids.
-        for i in 0..3 {
+        // 3 prunable old tasks at higher rowids, below the agent's newest (never pruned) task.
+        for i in 0..4 {
             seed_task_for(
                 &db,
                 "agent-prunable",
@@ -1206,6 +1273,15 @@ mod tests {
             "task-good-old",
             "done",
             "done",
+            old_ms + 2,
+            serde_json::json!([]),
+        );
+        seed_task_for(
+            &db,
+            "agent-3",
+            "task-good-newest",
+            "working",
+            "working",
             old_ms + 2,
             serde_json::json!([]),
         );
