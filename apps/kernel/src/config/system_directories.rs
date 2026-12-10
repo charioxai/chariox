@@ -106,6 +106,26 @@ pub(crate) fn refuse_system_directory(what: &str, path: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// Refuses a start with no home. Without `CHARIOX_HOME`, `HOME` or the XDG directory for it, the
+/// kernel's state or config would land in the temporary directory, which every user of the
+/// machine shares and a restart clears; such a kernel also stopped later, on its Vault path,
+/// after it had created its folders there.
+fn refuse_missing_home(homes: &[(&str, Option<PathBuf>)]) -> Result<(), String> {
+    let set = |name: &str| {
+        homes
+            .iter()
+            .any(|(candidate, home)| *candidate == name && home.is_some())
+    };
+    let own_home = set("CHARIOX_HOME") || set("HOME");
+    if own_home || (set("XDG_STATE_HOME") && set("XDG_CONFIG_HOME")) {
+        return Ok(());
+    }
+    Err(format!(
+        "Neither CHARIOX_HOME nor HOME is set, so the kernel has no directory of its own and would keep its state in the temporary directory `{}`. Set CHARIOX_HOME to a directory that is the kernel's alone, then start it again.",
+        std::env::temp_dir().display()
+    ))
+}
+
 /// The check `refuse_system_directories` makes, on the values it is given.
 fn refuse_system_directories_in(homes: &[(&str, Option<PathBuf>)]) -> Result<(), String> {
     for (name, home) in homes {
@@ -113,11 +133,12 @@ fn refuse_system_directories_in(homes: &[(&str, Option<PathBuf>)]) -> Result<(),
             refuse_system_directory(name, home)?;
         }
     }
-    Ok(())
+    refuse_missing_home(homes)
 }
 
 /// The first thing a starting kernel does: it refuses a home or log directory that is `/` or a
-/// system directory, before any directory is created or tightened.
+/// system directory, and a start with no home at all, before any directory is created or
+/// tightened.
 pub fn refuse_system_directories() -> Result<(), String> {
     let homes = HOME_VARIABLES
         .iter()
@@ -180,6 +201,37 @@ mod tests {
                 .unwrap_err();
         assert!(created.contains("directly under `/`"), "{created}");
         assert!(!Path::new(&top_level).exists());
+    }
+
+    /// `HOME` unset or empty, and no `CHARIOX_HOME`: the kernel once created `chariox/` in the
+    /// temporary directory and then stopped on its Vault path.
+    #[test]
+    fn a_start_with_no_home_is_refused_instead_of_using_the_temporary_directory() {
+        let no_home = |homes: &[(&str, Option<PathBuf>)]| {
+            let refusal = refuse_system_directories_in(homes).unwrap_err();
+            assert!(
+                refusal.contains("Neither CHARIOX_HOME nor HOME is set")
+                    && refusal.contains("Set CHARIOX_HOME"),
+                "{refusal}"
+            );
+        };
+        let own = std::env::temp_dir().join(format!("chx-row1028-{:x}", rand::random::<u64>()));
+        no_home(&[]);
+        no_home(&[("CHARIOX_HOME", None), ("HOME", None)]);
+        // State alone has a place; config would still land in the temporary directory.
+        no_home(&[("HOME", None), ("XDG_STATE_HOME", Some(own.join("state")))]);
+
+        for homes in [
+            vec![("CHARIOX_HOME", Some(own.join("chariox"))), ("HOME", None)],
+            vec![("CHARIOX_HOME", None), ("HOME", Some(own.join("home")))],
+            vec![
+                ("XDG_STATE_HOME", Some(own.join("state"))),
+                ("XDG_CONFIG_HOME", Some(own.join("config"))),
+            ],
+        ] {
+            refuse_system_directories_in(&homes).unwrap();
+        }
+        assert!(!own.exists(), "the check creates nothing");
     }
 
     #[test]
