@@ -545,33 +545,6 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
     );
 }
 
-/// One shell command of an agent starts an idle holder and a grower and
-/// waits for them: they are two commands, so the grower (the newest) is paused
-/// where the pool is full, and the holder and the shell go on. Were the shell
-/// one command it would be the oldest, never paused, and ended with both.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_jobs_of_one_shell_command_are_paused_one_by_one() {
-    let pool = pool(1536);
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
-    let mut workload = Workload::run(domain(&pool, "agent", false), &[("jobs", jobs.into())]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !workload.dir.join("grow.pid").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the jobs did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(11);
-    assert!(
-        workload.alive("big") && workload.alive("grow") && workload.alive("jobs"),
-        "a job or its shell was ended where the growing job could wait"
-    );
-    assert!(workload.waiting("grow"), "the growing job was not paused");
-    assert!(!workload.waiting("big"), "the idle holder was paused");
-}
-
 /// A command paused on a pool that is full by accounting but never stalls
 /// (an idle holder keeps its memory) is not left waiting for ever: after the
 /// bounded wait it ends with the memory-stop reason, and the holder goes on.
@@ -707,7 +680,14 @@ fn a_paused_job_resumes_when_its_sibling_job_ends() {
         std::thread::sleep(Duration::from_millis(20));
     }
     settle(11);
+    // The shell's two jobs are two commands: the grower (the newest) is paused
+    // where the pool is full, and the holder and the shell go on.
+    assert!(
+        workload.alive("big") && workload.alive("grow") && workload.alive("jobs"),
+        "a job or its shell was ended where the growing job could wait"
+    );
     assert!(workload.waiting("grow"), "the growing job was not paused");
+    assert!(!workload.waiting("big"), "the idle holder was paused");
     unsafe { libc::kill(workload.pid("big"), libc::SIGKILL) };
     settle(4);
     assert!(
