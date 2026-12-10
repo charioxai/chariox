@@ -11,6 +11,7 @@ pub(super) fn followed_step(operation: &Operation) -> Option<&'static str> {
         Operation::EndFailedTurn { .. } => "end failed turn",
         Operation::Block { .. } => "block",
         Operation::BlockForQuestion { .. } => "block for question",
+        Operation::AskOwner { .. } => "ask owner",
         Operation::Sweep { .. } => "sweep",
         Operation::RetireRestartFailure { .. } => "retire restart failure",
         _ => return None,

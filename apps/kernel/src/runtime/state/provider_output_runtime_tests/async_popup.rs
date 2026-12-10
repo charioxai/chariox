@@ -4,6 +4,8 @@ use super::*;
 #[cfg(unix)]
 #[path = "async_popup/local_card_factory.rs"]
 mod local_card_factory;
+#[path = "async_popup/working_question.rs"]
+mod working_question;
 
 fn browser_region() -> crate::session::RuntimeInteractionBrowserRegion {
     crate::session::RuntimeInteractionBrowserRegion {
