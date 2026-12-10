@@ -14,7 +14,6 @@ import {
   randomToken,
   readHistoryEntries,
   requests,
-  safeKillPid,
   sleep,
   startDrillKernel,
   submitPromptAndWait,
@@ -506,19 +505,23 @@ export const EXTENDED_CELLS = {
         ListExternalProviderSessions: { provider: fam, limit: 10 },
       })
       const listed = listResp?.ExternalProviderSessionsListed ?? listResp?.ExternalProviderSessions ?? null
-      const sessions = listed?.sessions ?? []
+      const sessions = listed?.page?.sessions ?? []
       const rpcSucceeded = Boolean(listed)
 
-      // If at least one external session is discovered, verify safe metadata shape
       const sample = sessions[0] ?? null
-      const issues = []
-      if (!rpcSucceeded) issues.push(`ListExternalProviderSessions failed for ${fam}: ${truncateJson(listResp)}`)
+      if (!rpcSucceeded) {
+        return {
+          status: 'FAIL',
+          reason: `ListExternalProviderSessions failed for ${fam}: ${truncateJson(listResp)}`,
+          turnsUsed: 0,
+          resolvedModel: ctx.model,
+          evidence: { provider: fam, discoveredCount: 0 },
+        }
+      }
 
       return {
-        status: issues.length === 0 ? 'PASS' : 'FAIL',
-        reason: issues.length === 0
-          ? `External session discovery succeeded for ${fam} (${sessions.length} session(s) discovered)`
-          : issues.join('; '),
+        status: 'N/A',
+        reason: `ListExternalProviderSessions succeeded for ${fam} (${sessions.length} session(s) discovered), but live ImportExternalProviderSession transcript parity and external-turn prompt deduplication require an external session fixture`,
         turnsUsed: 0,
         resolvedModel: ctx.model,
         evidence: {
@@ -526,6 +529,7 @@ export const EXTENDED_CELLS = {
           discoveredCount: sessions.length,
           sampleId: sample?.external_session_id ?? sample?.id ?? null,
           sampleTitle: sample?.title ? String(sample.title).slice(0, 80) : null,
+          importParityVerified: false,
         },
       }
     } catch (error) {
@@ -1171,24 +1175,24 @@ export const EXTENDED_CELLS = {
       }
     }
 
-    // For providers with a native TUI launcher (claude, codex, opencode), verify kernel NativeTui interface acceptance
-    const ws = await createTempWorkspace(ctx.tempRoot, 'pc30')
-    try {
-      const issues = []
-      if (cliSubcommandRecognized === false) {
-        issues.push(`chariox ${fam} --help failed: ${cliProbeSnippet}`)
-      }
+    if (cliSubcommandRecognized === false) {
       return {
-        status: issues.length === 0 ? 'PASS' : 'FAIL',
-        reason: issues.length === 0
-          ? `Native TUI launcher exists (${path.basename(launcherPath)}) and \`chariox ${fam} --help\` is active`
-          : issues.join('; '),
+        status: 'FAIL',
+        reason: `chariox ${fam} --help failed: ${cliProbeSnippet}`,
         turnsUsed: 0,
         resolvedModel: ctx.model,
         evidence: { hasLauncherSource, cliSubcommandRecognized, cliProbeSnippet },
       }
-    } finally {
-      await rm(ws, { recursive: true, force: true }).catch(() => {})
+    }
+
+    return {
+      status: 'N/A',
+      reason: cliSubcommandRecognized === true
+        ? `Native TUI launcher exists (${path.basename(launcherPath)}) and \`chariox ${fam} --help\` responded, but automated conformance drill does not run an interactive PTY or attach a second client`
+        : `Native TUI launcher exists (${path.basename(launcherPath)}), but --cli-binary was omitted and automated conformance drill does not run an interactive PTY or attach a second client`,
+      turnsUsed: 0,
+      resolvedModel: ctx.model,
+      evidence: { hasLauncherSource, cliSubcommandRecognized, cliProbeSnippet, livePtyVerified: false },
     }
   },
 
@@ -1260,16 +1264,15 @@ export const EXTENDED_CELLS = {
         }
       }
 
-      // Without an explicit disposable remote worker target, report catalog remote_machine_aliases observation
-      const hasRemoteWorkerSupport = remoteAliases.length > 0
+      // Without an explicit disposable remote worker target, never report PASS without a live leased turn
       return {
-        status: hasRemoteWorkerSupport ? 'PASS' : 'N/A',
-        reason: hasRemoteWorkerSupport
-          ? `Provider advertised on ${remoteAliases.length} enrolled remote worker machine(s): ${remoteAliases.join(', ')} (pass --remote-machine to run live leased turn)`
+        status: 'N/A',
+        reason: remoteAliases.length > 0
+          ? `Provider advertised on ${remoteAliases.length} enrolled remote worker machine(s): ${remoteAliases.join(', ')}, but --remote-machine was omitted so no live leased turn was executed`
           : `No remote worker machine advertised ${fam} on this kernel (pass --remote-machine with a disposable worker to execute live leased turn)`,
         turnsUsed: 0,
         resolvedModel: ctx.model,
-        evidence: { provider: ctx.provider, remoteAliases },
+        evidence: { provider: ctx.provider, remoteAliases, liveLeasedTurnExecuted: false },
       }
     } catch (error) {
       return {
@@ -1304,14 +1307,21 @@ export const EXTENDED_CELLS = {
     const client = kernel.client
     let room = null
     try {
-      // Live Workspace Live Sync (tracked mode) check plus live slice auth RPC probe on drill kernel.
-      const sliceProbe = await client.send({
-        ImportSliceProviderAuth: {
-          slice_ref: 'pc32-nonexistent-slice',
-          provider: fam,
-        },
-      }).catch((err) => ({ Error: String(err?.message ?? err) }))
-      const unsupportedSliceProvider = /unsupported slice provider/i.test(JSON.stringify(sliceProbe))
+      // Probe slice provider auth only against a provisioned slice so the request reaches provider validation.
+      const slicesResp = await client.send(requests.listSlicesRequest()).catch(() => null)
+      const slices = slicesResp?.SlicesListed?.slices ?? slicesResp?.Slices?.slices ?? []
+      const existingSlice = slices[0] ?? null
+      let sliceProbe = null
+      let unsupportedSliceProvider = false
+      let sliceProbeReachedProviderValidation = false
+      if (existingSlice?.id) {
+        sliceProbe = await client.send(
+          requests.importSliceProviderAuthRequest(existingSlice.id, fam, kernel.accountProfile),
+        ).catch((err) => ({ Error: String(err?.message ?? err) }))
+        const probeText = JSON.stringify(sliceProbe)
+        unsupportedSliceProvider = /unsupported slice provider/i.test(probeText)
+        sliceProbeReachedProviderValidation = !/missing field|unknown variant|deserialize/i.test(probeText)
+      }
 
       const targetFile = path.join(ws, 'pc32-sync.txt')
       const syncToken = randomToken('PC32SYNC')
@@ -1359,13 +1369,17 @@ export const EXTENDED_CELLS = {
 
       return {
         status: 'N/A',
-        reason: `Slice auth RPC accepted ${fam} and tracked Workspace Live Sync write succeeded, but full Docker container turn + managed write refusal requires a provisioned local Docker slice`,
+        reason: sliceProbeReachedProviderValidation
+          ? `Slice auth RPC accepted ${fam} on provisioned slice and tracked Workspace Live Sync write succeeded, but full Docker container turn + managed write refusal was not executed`
+          : `Tracked Workspace Live Sync write succeeded, but no provisioned local Docker slice existed on this kernel to probe slice provider auth or execute a slice turn for ${fam}`,
         turnsUsed: 1,
         resolvedModel: ctx.model,
         evidence: {
           unsupportedSliceProvider,
           trackedWriteOk,
-          sliceProbe: truncateJson(sliceProbe, 180),
+          existingSliceId: existingSlice?.id ?? null,
+          sliceProbeReachedProviderValidation,
+          sliceProbe: sliceProbe ? truncateJson(sliceProbe, 180) : null,
           syncStatusSnippet: truncateJson(syncStatus, 180),
         },
       }

@@ -1395,11 +1395,26 @@ export const CORE_CELLS = {
         issues.push('stored user prompts leaked hidden runtime instructions')
       }
 
+      if (issues.length > 0) {
+        return {
+          status: 'FAIL',
+          reason: issues.join('; '),
+          turnsUsed: 2,
+          resolvedModel: ctx.model,
+          evidence: {
+            providerFamily: fam,
+            registeredInUpfront,
+            t1PromptId: t1.promptId,
+            t2PromptId: t2.promptId,
+            t2SawOwnOrigin,
+            leakedHiddenInHistory,
+          },
+        }
+      }
+
       return {
-        status: issues.length === 0 ? 'PASS' : 'FAIL',
-        reason: issues.length === 0
-          ? `${fam} registered in agent_upfront_tools.json; 2-turn hidden origin_prompt_id delta verified with clean history`
-          : issues.join('; '),
+        status: 'N/A',
+        reason: `${fam} is registered in agent_upfront_tools.json and 2-turn origin_prompt_id delta + clean history passed, but public IPC does not expose MCP tools/list counts or turn-2 hidden_base wire payloads to prove static-block deduplication`,
         turnsUsed: 2,
         resolvedModel: ctx.model,
         evidence: {
@@ -1409,6 +1424,7 @@ export const CORE_CELLS = {
           t2PromptId: t2.promptId,
           t2SawOwnOrigin,
           leakedHiddenInHistory,
+          wireDeduplicationVerified: false,
         },
       }
     } finally {

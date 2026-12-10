@@ -254,23 +254,21 @@ export async function linkProfilesOnKernel(client, linkProfiles = {}, claudeToke
   }
   // Optional Claude setup-token enrollment from file (never printed/logged).
   if (claudeTokenFile && !linked.claude) {
-    try {
-      const tokenValue = (await readFile(claudeTokenFile, 'utf8')).trim()
-      if (tokenValue.length > 20) {
-        await ensureDisposableVaultUnlocked(client, 'drill-vault-passphrase-12345')
-        const created = await client.send(requests.createProviderAccountProfileRequest('claude', 'drill-claude-token'))
-        const profileId = created?.ProviderAccountProfile?.profile?.profile_id
-          ?? created?.ProviderAccountProfileCreated?.profile?.profile_id
-        if (profileId) {
-          await client.send(requests.setProviderAccountCredentialRequest('claude', profileId, tokenValue, true))
-          await client.send(requests.refreshProviderAccountProfileRequest('claude', profileId)).catch(() => {})
-          await client.send(requests.setDefaultProviderAccountProfileRequest('claude', profileId)).catch(() => {})
-          linked.claude = profileId
-        }
-      }
-    } catch (err) {
-      console.error(`[provider-conformance] claude-token enrollment note: ${err?.message ?? String(err)}`)
+    const tokenValue = (await readFile(claudeTokenFile, 'utf8')).trim()
+    if (tokenValue.length <= 20) {
+      throw new Error(`--claude-token-file ${claudeTokenFile} is empty or too short`)
     }
+    await ensureDisposableVaultUnlocked(client, 'drill-vault-passphrase-12345')
+    const created = await client.send(requests.createProviderAccountProfileRequest('claude', 'drill-claude-token'))
+    const profileId = created?.ProviderAccountProfile?.profile?.profile_id
+      ?? created?.ProviderAccountProfileCreated?.profile?.profile_id
+    if (!profileId) {
+      throw new Error(`failed to create Claude profile from --claude-token-file: ${truncateJson(created)}`)
+    }
+    unwrap(await client.send(requests.setProviderAccountCredentialRequest('claude', profileId, tokenValue, true)))
+    unwrap(await client.send(requests.refreshProviderAccountProfileRequest('claude', profileId)))
+    unwrap(await client.send(requests.setDefaultProviderAccountProfileRequest('claude', profileId)))
+    linked.claude = profileId
   }
   return linked
 }
@@ -592,10 +590,9 @@ export function randomToken(prefix) {
   return `${prefix}_${randomBytes(4).toString('hex').toUpperCase()}`
 }
 
-/** Start a minimal local HTTP server serving a replaceable form page for PC-13. */
+/** Start a minimal local HTTP server serving a form page for PC-13. */
 export async function startBrowserFixtureServer(expectedValue) {
   let submittedValue = null
-  let replaced = false
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (req.method === 'POST' && url.pathname === '/submit') {
@@ -624,7 +621,6 @@ export async function startBrowserFixtureServer(expectedValue) {
   return {
     url: `http://127.0.0.1:${port}/`,
     getSubmittedValue: () => submittedValue,
-    isReplaced: () => replaced,
     async close() {
       await new Promise((resolve) => server.close(resolve))
     },
