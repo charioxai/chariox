@@ -2045,7 +2045,11 @@ fn row537_provider_alias_and_app_turn_evaluation_fire_registered_inbox_notices()
     let now = crate::session::unix_epoch_ms();
     let profile = harness.with_app_mut(|app| {
         app.provider_account_profile_registry()
-            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Work Claude")
+            .create_managed(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                "Work Claude",
+            )
             .unwrap()
     });
     let mut req = worktree.session_request();

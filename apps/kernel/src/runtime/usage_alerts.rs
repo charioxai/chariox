@@ -282,7 +282,8 @@ pub(crate) fn evaluate_turn_usage_alerts_from_app(
         session_id: session.id().to_owned(),
         agent_id: agent.id().to_owned(),
     };
-    if let Ok(Some(rule)) = durable.usage_alert_rule_for_target(session.owner_user_id(), &agent_target)
+    if let Ok(Some(rule)) =
+        durable.usage_alert_rule_for_target(session.owner_user_id(), &agent_target)
     {
         if let Ok(agent_turns) = history.agent_usage_turn_records(session.id(), agent.id()) {
             let recorded_profile = agent_turns
@@ -327,9 +328,9 @@ pub(crate) fn evaluate_turn_usage_alerts_from_app(
     let lookup_profile = account_profile
         .or_else(|| agent.account_profile())
         .unwrap_or("default");
-    if let Ok(profile) = app
-        .provider_account_profiles()
-        .get(&account_owner, canonical_provider, lookup_profile)
+    if let Ok(profile) =
+        app.provider_account_profiles()
+            .get(&account_owner, canonical_provider, lookup_profile)
     {
         if let Ok(Some(rule)) = durable.usage_alert_rule_for_target(
             &account_owner,
@@ -643,11 +644,9 @@ pub(crate) fn evaluate_account_rule_with_profile(
                     &window,
                 )
             }
-            UsageAlertUnit::SpendUsd => account_spend_card_copy(
-                label,
-                &format_usd(rule.threshold),
-                &format_usd(observed),
-            ),
+            UsageAlertUnit::SpendUsd => {
+                account_spend_card_copy(label, &format_usd(rule.threshold), &format_usd(observed))
+            }
             _ => return Ok(()),
         }) else {
             return Ok(());
