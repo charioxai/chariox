@@ -264,6 +264,17 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
                 }
             })
         }
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
+                    ssid,
+                    password: Some(_),
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "wifi", "action": "connect", "ssid": ssid, "password": "[redacted]" }
+            }
+        }),
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
 }
@@ -615,6 +626,27 @@ mod tests {
         assert!(!serde_json::to_string(&command.payload)
             .unwrap()
             .contains("super-secret-setup-token"));
+    }
+
+    #[test]
+    fn redacts_typed_wifi_passwords() {
+        let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
+                ssid: "Neighbour".to_string(),
+                password: Some(crate::local::WifiPassword::new("correct horse battery")),
+            }),
+        });
+        let command = KernelCommand::from_local_request("wifi-1", None, None, &request);
+
+        assert_eq!(command.command_type, "device");
+        assert_eq!(
+            command.payload["Device"]["command"]["password"],
+            "[redacted]"
+        );
+        assert_eq!(command.payload["Device"]["command"]["ssid"], "Neighbour");
+        assert!(!serde_json::to_string(&command.payload)
+            .unwrap()
+            .contains("correct horse"));
     }
 
     #[test]

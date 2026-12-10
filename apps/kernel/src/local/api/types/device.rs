@@ -1,5 +1,7 @@
 //! Phone and machine device services: the Linux services a phone's system controls run on.
 use super::*;
+use std::fmt;
+use zeroize::Zeroize as _;
 
 /// One system-control area. Each is backed by the standard Linux service named in
 /// [`DeviceAvailability::Available`], the same one the desktop shell uses.
@@ -39,6 +41,54 @@ impl DeviceArea {
 pub enum DeviceCommand {
     /// Which areas this machine has; never changes any setting.
     Areas,
+    /// Wi-Fi through NetworkManager.
+    Wifi(WifiCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WifiCommand {
+    /// The Wi-Fi radio and the networks in range.
+    Status,
+    /// Turns the Wi-Fi radio on or off.
+    SetEnabled { enabled: bool },
+    /// Asks the radio to look for networks; new ones appear in a later status within seconds.
+    Scan,
+    /// Joins a network: a saved one with its saved settings, a new secured one with `password`.
+    Connect {
+        ssid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<WifiPassword>,
+    },
+    /// Forgets a saved network, so the phone no longer joins it by itself.
+    Forget { ssid: String },
+}
+
+/// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WifiPassword(String);
+
+impl WifiPassword {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WifiPassword {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WifiPassword([REDACTED])")
+    }
+}
+
+impl Drop for WifiPassword {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,4 +118,39 @@ pub struct DeviceAreaStatus {
 pub enum DeviceResult {
     /// Every area in [`DeviceArea::ALL`] order.
     Areas { areas: Vec<DeviceAreaStatus> },
+    /// The Wi-Fi state after the command.
+    Wifi { wifi: WifiState },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WifiState {
+    /// The person's Wi-Fi switch.
+    pub enabled: bool,
+    /// False while a hardware switch or airplane mode keeps the radio off.
+    pub radio_available: bool,
+    /// The joined network first, then by signal strength; one entry per network name.
+    pub networks: Vec<WifiNetwork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// Signal strength in percent.
+    pub strength: u8,
+    pub security: WifiSecurity,
+    pub connected: bool,
+    /// The phone has settings for it and joins it by itself.
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSecurity {
+    Open,
+    /// WPA/WPA2/WPA3 personal: one password.
+    Password,
+    /// 802.1X: a user name and certificate; joined from the phone's own settings for now.
+    Enterprise,
 }

@@ -2,10 +2,16 @@
 //! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
 //! request (`LocalDaemonRequest::Device`).
+use crate::error::DaemonError;
 use crate::local::{DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceResult};
 use std::path::PathBuf;
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
+mod network;
+#[cfg(test)]
+mod network_tests;
+#[cfg(test)]
+mod test_bus;
 #[cfg(test)]
 mod tests;
 
@@ -65,12 +71,26 @@ impl DeviceServices {
         Self { environment }
     }
 
-    pub async fn handle(&self, command: DeviceCommand) -> DeviceResult {
+    pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         match command {
-            DeviceCommand::Areas => DeviceResult::Areas {
+            DeviceCommand::Areas => Ok(DeviceResult::Areas {
                 areas: self.areas().await,
-            },
+            }),
+            DeviceCommand::Wifi(command) => {
+                let system = self.system().await?;
+                let wifi = network::Wifi::new(&system).run(command).await?;
+                Ok(DeviceResult::Wifi { wifi })
+            }
         }
+    }
+
+    async fn system(&self) -> Result<Connection, DaemonError> {
+        self.connect(Bus::System)
+            .await
+            .map_err(|message| DaemonError::MachineRequest {
+                code: "device_bus_unavailable".into(),
+                message,
+            })
     }
 
     async fn areas(&self) -> Vec<DeviceAreaStatus> {
@@ -122,6 +142,17 @@ impl DeviceServices {
     }
 
     async fn bus(&self, bus: Bus) -> Result<DBusProxy<'static>, String> {
+        let label = match bus {
+            Bus::System => "system",
+            Bus::Session => "session",
+        };
+        let connection = self.connect(bus).await?;
+        DBusProxy::new(&connection)
+            .await
+            .map_err(|error| format!("The D-Bus {label} bus does not answer ({error})."))
+    }
+
+    async fn connect(&self, bus: Bus) -> Result<Connection, String> {
         let (address, label) = match bus {
             Bus::System => (&self.environment.system_bus, "system"),
             Bus::Session => (&self.environment.session_bus, "session"),
@@ -137,9 +168,7 @@ impl DeviceServices {
             }
         }
         .map_err(|error| format!("This machine has no D-Bus {label} bus ({error})."))?;
-        DBusProxy::new(&connection)
-            .await
-            .map_err(|error| format!("The D-Bus {label} bus does not answer ({error})."))
+        Ok(connection)
     }
 }
 
