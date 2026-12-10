@@ -473,12 +473,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp11_pending_io_observes_extended_lease() {
+    async fn mp11_pending_io_observes_a_changed_lease() {
+        // mp11 pending io observes extended lease
         changing_deadline(false).await;
-    }
-
-    #[tokio::test]
-    async fn mp11_pending_io_observes_shortened_lease() {
+        // mp11 pending io observes shortened lease
         changing_deadline(true).await;
     }
 }

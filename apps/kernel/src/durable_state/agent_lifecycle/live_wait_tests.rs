@@ -253,17 +253,19 @@ fn orphaned_registration_wait(deadline: Option<u64>) -> Fixture {
 }
 
 #[test]
-fn orphaned_wait_settlement_after_parent_turn() {
-    let f = orphaned_registration_wait(None);
-    sweep(&f, 60_001);
-    assert_eq!(f.task().state, ExecutionState::Done);
-}
-
-#[test]
-fn orphaned_wait_settlement_after_deadline() {
-    let f = orphaned_registration_wait(Some(60_000));
-    sweep(&f, 60_001);
-    assert_eq!(f.task().state, ExecutionState::Done);
+fn orphaned_wait_settles_after_parent_turn_or_deadline() {
+    // orphaned wait settlement after parent turn
+    {
+        let f = orphaned_registration_wait(None);
+        sweep(&f, 60_001);
+        assert_eq!(f.task().state, ExecutionState::Done);
+    }
+    // orphaned wait settlement after deadline
+    {
+        let f = orphaned_registration_wait(Some(60_000));
+        sweep(&f, 60_001);
+        assert_eq!(f.task().state, ExecutionState::Done);
+    }
 }
 
 #[test]

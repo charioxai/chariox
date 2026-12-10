@@ -813,12 +813,10 @@ async fn rollback_crash_boundary(phase: &'static str) {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_rollback_home_restart() {
+async fn mk03_rollback_survives_home_and_source_release_restarts() {
+    // mk03 rollback home restart
     rollback_crash_boundary("rolled_back").await;
-}
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_rollback_source_release_restart() {
+    // mk03 rollback source release restart
     rollback_crash_boundary("source:released").await;
 }
 
@@ -908,11 +906,10 @@ async fn captured_peer_failure_keeps_operation(phase: &'static str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_captured_peer_disconnect_keeps_the_same_move() {
+async fn mk03_peer_disconnect_keeps_the_same_move() {
+    // mk03 captured peer disconnect keeps the same move
     captured_peer_failure_keeps_operation("captured").await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_materialized_peer_disconnect_keeps_the_same_move() {
+    // mk03 materialized peer disconnect keeps the same move
     captured_peer_failure_keeps_operation("materialized").await;
 }
 
@@ -1565,11 +1562,10 @@ async fn slice_membership_survives_completion_crash(forward: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_slice_attach_survives_completion_crash() {
+async fn mk03_slice_membership_survives_completion_crash() {
+    // mk03 slice attach survives completion crash
     slice_membership_survives_completion_crash(true).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_slice_detach_survives_completion_crash() {
+    // mk03 slice detach survives completion crash
     slice_membership_survives_completion_crash(false).await;
 }
 
@@ -2344,12 +2340,10 @@ async fn committed_grant_recovery(already_activated: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk04_committed_move_recovers_after_grant_revocation() {
+async fn mk04_move_recovers_after_grant_revocation() {
+    // mk04 committed move recovers after grant revocation
     committed_grant_recovery(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mk04_lost_activation_reply_recovers_after_grant_revocation() {
+    // mk04 lost activation reply recovers after grant revocation
     committed_grant_recovery(true).await;
 }
 

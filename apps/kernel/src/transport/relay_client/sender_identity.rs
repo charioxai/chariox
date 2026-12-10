@@ -286,33 +286,35 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_service_sender_key_is_rejected_before_dispatch() {
-        let identity = caller_identity(
-            RelaySubjectKind::Service,
-            Some(public_key_thumbprint("different-public-key")),
-        );
-        let error = validate_bound_service_sender(
-            Some(&identity),
-            &encrypted_request("ephemeral-service-public-key"),
-        )
-        .expect_err("a stolen service token must not act as an unbound bearer token");
+    fn mismatched_or_expired_service_identity_is_rejected_before_dispatch() {
+        // mismatched service sender key is rejected before dispatch
+        {
+            let identity = caller_identity(
+                RelaySubjectKind::Service,
+                Some(public_key_thumbprint("different-public-key")),
+            );
+            let error = validate_bound_service_sender(
+                Some(&identity),
+                &encrypted_request("ephemeral-service-public-key"),
+            )
+            .expect_err("a stolen service token must not act as an unbound bearer token");
 
-        assert_eq!(error.code, "unauthorized");
-        assert!(!error.retryable);
-    }
+            assert_eq!(error.code, "unauthorized");
+            assert!(!error.retryable);
+        }
+        // expired service identity is rejected before dispatch
+        {
+            let mut identity = caller_identity(RelaySubjectKind::Service, None);
+            identity.expires_at_ms = 1;
+            let error = validate_bound_service_sender(
+                Some(&identity),
+                &encrypted_request("ephemeral-service-public-key"),
+            )
+            .expect_err("an authenticated socket must not outlive its service token");
 
-    #[test]
-    fn expired_service_identity_is_rejected_before_dispatch() {
-        let mut identity = caller_identity(RelaySubjectKind::Service, None);
-        identity.expires_at_ms = 1;
-        let error = validate_bound_service_sender(
-            Some(&identity),
-            &encrypted_request("ephemeral-service-public-key"),
-        )
-        .expect_err("an authenticated socket must not outlive its service token");
-
-        assert_eq!(error.code, "unauthorized");
-        assert!(!error.retryable);
+            assert_eq!(error.code, "unauthorized");
+            assert!(!error.retryable);
+        }
     }
 
     #[test]

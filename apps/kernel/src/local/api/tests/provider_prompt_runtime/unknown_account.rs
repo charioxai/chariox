@@ -4,22 +4,15 @@ use crate::account_profile::ProviderAccountAuthState;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn unknown_account_first_prompt_checks_once_and_continues() {
+fn unknown_account_first_prompt_checks_once_and_refuses_native_logout() {
     crate::test_support::isolated_env_test!();
+    // unknown account first prompt checks once and continues
     first_prompt_account_check(ProviderAccountAuthState::Unknown, true, UsageProbe::Windows);
-}
-
-#[test]
-fn unknown_account_first_prompt_ignores_failing_optional_usage() {
-    crate::test_support::isolated_env_test!();
+    // unknown account first prompt ignores failing optional usage
     for usage in [UsageProbe::ExitFailure, UsageProbe::MissingWindows] {
         first_prompt_account_check(ProviderAccountAuthState::Unknown, true, usage);
     }
-}
-
-#[test]
-fn unknown_account_first_prompt_refuses_native_logout() {
-    crate::test_support::isolated_env_test!();
+    // unknown account first prompt refuses native logout
     first_prompt_account_check(
         ProviderAccountAuthState::Unknown,
         false,

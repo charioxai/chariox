@@ -4159,12 +4159,10 @@ mod explicit_completion_tests {
     }
 
     #[test]
-    fn detached_ordinary_queue_head_does_not_strand_following_workflow_prompt() {
+    fn detached_ordinary_queue_advances_without_stranding_workflow_prompts() {
+        // detached ordinary queue head does not strand following workflow prompt
         assert_detached_ordinary_queue_advances(false);
-    }
-
-    #[test]
-    fn mp08_mp10_cancelled_turn_advances_detached_queue_without_stranding_workflow() {
+        // mp08 mp10 cancelled turn advances detached queue without stranding workflow
         assert_detached_ordinary_queue_advances(true);
     }
 

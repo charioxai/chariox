@@ -4,12 +4,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_temporary_peer_uses_metadata_only_cloud_authority() {
+async fn mp08_mp10_temporary_and_cache_miss_peers_use_metadata_only_cloud_authority() {
+    // mp08 mp10 temporary peer uses metadata only cloud authority
     metadata_authority(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_connected_peer_cache_miss_uses_metadata_only_cloud_authority() {
+    // mp08 mp10 connected peer cache miss uses metadata only cloud authority
     metadata_authority(true).await;
 }
 

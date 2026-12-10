@@ -136,49 +136,53 @@ async fn token_rollover_during_registration_authenticates_snapshot_without_disco
 }
 
 #[tokio::test]
-async fn cloud_token_refresh_gate_skips_running_task() {
-    let (_tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let _ = rx.await;
-    });
+async fn refresh_and_pump_gates_skip_a_running_task() {
+    // cloud token refresh gate skips running task
+    {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
 
-    assert!(!should_start_cloud_token_refresh(Some(&task)));
+        assert!(!should_start_cloud_token_refresh(Some(&task)));
 
-    task.abort();
-}
-
-#[tokio::test]
-async fn cloud_token_refresh_gate_allows_finished_or_missing_task() {
-    let task = tokio::spawn(async {});
-    while !task.is_finished() {
-        tokio::task::yield_now().await;
+        task.abort();
     }
+    // leased projection pump gate skips running task
+    {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
 
-    assert!(should_start_cloud_token_refresh(None));
-    assert!(should_start_cloud_token_refresh(Some(&task)));
-}
+        assert!(!should_start_leased_projection_pump(Some(&task)));
 
-#[tokio::test]
-async fn leased_projection_pump_gate_skips_running_task() {
-    let (_tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let _ = rx.await;
-    });
-
-    assert!(!should_start_leased_projection_pump(Some(&task)));
-
-    task.abort();
-}
-
-#[tokio::test]
-async fn leased_projection_pump_gate_allows_finished_or_missing_task() {
-    let task = tokio::spawn(async {});
-    while !task.is_finished() {
-        tokio::task::yield_now().await;
+        task.abort();
     }
+}
 
-    assert!(should_start_leased_projection_pump(None));
-    assert!(should_start_leased_projection_pump(Some(&task)));
+#[tokio::test]
+async fn refresh_and_pump_gates_allow_a_finished_or_missing_task() {
+    // cloud token refresh gate allows finished or missing task
+    {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(should_start_cloud_token_refresh(None));
+        assert!(should_start_cloud_token_refresh(Some(&task)));
+    }
+    // leased projection pump gate allows finished or missing task
+    {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(should_start_leased_projection_pump(None));
+        assert!(should_start_leased_projection_pump(Some(&task)));
+    }
 }
 
 #[tokio::test]
@@ -348,39 +352,39 @@ async fn bounded_cloud_relay_refresh_times_out() {
 }
 
 #[tokio::test]
-async fn post_connect_hook_confirms_through_owner_handler_and_clears_worker_pending() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, false, false).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
-}
-
-#[tokio::test]
-async fn post_connect_hook_clears_worker_pending_after_terminal_owner_rejection() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(false, false, false).await;
-    assert!(!owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
-}
-
-#[tokio::test]
-async fn post_connect_hook_retries_retryable_rejection_on_same_connection() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, true, false).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 2);
-}
-
-#[tokio::test]
-async fn mp08_mp10_mp11_retained_socket_confirms_install_after_registration_heartbeat() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, false, true).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
+async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
+    // post connect hook confirms through owner handler and clears worker pending
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, false, false).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
+    // post connect hook clears worker pending after terminal owner rejection
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(false, false, false).await;
+        assert!(!owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
+    // post connect hook retries retryable rejection on same connection
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, true, false).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 2);
+    }
+    // mp08 mp10 mp11 retained socket confirms install after registration heartbeat
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, false, true).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
 }
 
 async fn exercise_post_connect_confirmation(

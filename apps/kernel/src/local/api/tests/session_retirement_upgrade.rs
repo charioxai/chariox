@@ -1,22 +1,14 @@
 use super::*;
 
 #[test]
-fn retirement_upgrade_from_old_checkpoint_preserves_history_and_event_order() {
+fn retirement_upgrade_and_rollback_from_old_databases_keep_history_and_receipts() {
+    // retirement upgrade from old checkpoint preserves history and event order
     check_old_retirement_database(true, false);
-}
-
-#[test]
-fn retirement_upgrade_from_old_event_log_preserves_history_and_event_order() {
+    // retirement upgrade from old event log preserves history and event order
     check_old_retirement_database(false, false);
-}
-
-#[test]
-fn retirement_rollback_with_checkpoint_revalidates_existing_receipt() {
+    // retirement rollback with checkpoint revalidates existing receipt
     check_old_retirement_database(true, true);
-}
-
-#[test]
-fn retirement_rollback_with_event_log_revalidates_existing_receipt() {
+    // retirement rollback with event log revalidates existing receipt
     check_old_retirement_database(false, true);
 }
 

@@ -2,17 +2,12 @@
 use super::*;
 
 #[test]
-fn expired_native_context_request_never_starts_a_prompt() {
+fn context_request_failures_settle_only_their_bound_prompt() {
+    // expired native context request never starts a prompt
     context_failure_case(ContextFailureScenario::ExpiredNative);
-}
-
-#[test]
-fn failed_native_context_delivery_settles_only_its_bound_prompt() {
+    // failed native context delivery settles only its bound prompt
     context_failure_case(ContextFailureScenario::FailedNative);
-}
-
-#[test]
-fn expired_managed_context_request_keeps_a_matching_failure_binding() {
+    // expired managed context request keeps a matching failure binding
     context_failure_case(ContextFailureScenario::ExpiredManaged);
 }
 

@@ -474,47 +474,86 @@ mod mirror_reply_tests {
     }
 
     #[test]
-    fn a_screenshot_reply_carries_its_picture_as_raw_bytes() {
-        let engine = base64::engine::general_purpose::STANDARD;
-        let original = serde_json::json!({"KernelBrowser":{"result":{
-            "tab_id":"t","generation":2,"mime_type":"image/png","width":800,"height":600,
-            "data_base64":engine.encode(vec![0x89u8; 6000])}}});
-        let mut response = original.clone();
-        let wire = encode_reply(&mut response).unwrap();
-        assert!(
-            wire.len() < 6000 + 512,
-            "the picture still travels as base64: {}",
-            wire.len()
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
-            original
-        );
+    fn screenshot_and_inline_subscribe_replies_carry_raw_bytes() {
+        // a screenshot reply carries its picture as raw bytes
+        {
+            let engine = base64::engine::general_purpose::STANDARD;
+            let original = serde_json::json!({"KernelBrowser":{"result":{
+                "tab_id":"t","generation":2,"mime_type":"image/png","width":800,"height":600,
+                "data_base64":engine.encode(vec![0x89u8; 6000])}}});
+            let mut response = original.clone();
+            let wire = encode_reply(&mut response).unwrap();
+            assert!(
+                wire.len() < 6000 + 512,
+                "the picture still travels as base64: {}",
+                wire.len()
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
+                original
+            );
+        }
+        // an inline initial packet subscribe reply carries its bytes raw
+        {
+            let engine = base64::engine::general_purpose::STANDARD;
+            let original = serde_json::json!({"KernelBrowser":{"result":{
+            "subscription_id":"s1","generation":1,"tab_id":"t1","device_scale_factor":1,"wire":2,
+            "initial_packet":{
+                "wire":2,"sequence":1,"reset":true,"encoding":"deflate","packet_bytes":9,
+                "packet_base64":engine.encode(vec![0xa5u8; 4096]),
+                "resources":[
+                    {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":engine.encode(vec![7u8; 300])}
+                ]}}}});
+            let mut response = original.clone();
+            let wire = encode_reply(&mut response).unwrap();
+            assert!(wire.starts_with(b"CXT1"));
+            assert!(
+                wire.len() < 4096 + 300 + 640,
+                "inline initial_packet still travels as base64: {}",
+                wire.len()
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]
-    fn a_slice_that_is_not_canonical_base64_stays_text() {
-        let mut response = serde_json::json!({"KernelBrowser":{"result":{
-            "wire":2,"resources":[{"data_base64":"QUJD","offset":1,"total":9},{"data_base64":"QUJDRA"}]}}});
-        let original = response.clone();
-        let wire = encode_reply(&mut response).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
-            original
-        );
-    }
-
-    #[test]
-    fn a_small_reply_that_only_retains_a_font_keeps_the_empty_field_a_string() {
-        let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"resources":[
-            {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":""}]}}});
-        let original = response.clone();
-        let wire = encode_reply(&mut response).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
-            original,
-            "the client reads a string where a retained font has no bytes"
-        );
+    fn reply_bytes_that_cannot_be_lifted_stay_json() {
+        // a slice that is not canonical base64 stays text
+        {
+            let mut response = serde_json::json!({"KernelBrowser":{"result":{
+                "wire":2,"resources":[{"data_base64":"QUJD","offset":1,"total":9},{"data_base64":"QUJDRA"}]}}});
+            let original = response.clone();
+            let wire = encode_reply(&mut response).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
+                original
+            );
+        }
+        // a small reply that only retains a font keeps the empty field a string
+        {
+            let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"resources":[
+                {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":""}]}}});
+            let original = response.clone();
+            let wire = encode_reply(&mut response).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
+                original,
+                "the client reads a string where a retained font has no bytes"
+            );
+        }
+        // A packet whose only byte field is a retained font (its digest, no bytes) has nothing to move: it stays plain JSON
+        // with the empty text, never a range into a payload that is not sent.
+        // a mirror reply whose only resource is retained is unchanged json
+        {
+            let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"sequence":15,"ops":[],
+                "resources":[{"key":"r1","resource_id":"r","mime_type":"font/woff2","data_base64":"","retained":true}]}}});
+            let original = response.clone();
+            let wire = encode_reply(&mut response).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), original);
+        }
     }
 
     #[test]
@@ -523,42 +562,6 @@ mod mirror_reply_tests {
             serde_json::json!({"KernelBrowser":{"result":{"wire":2,"sequence":2,"ops":[]}}});
         let wire = encode_reply(&mut response).unwrap();
         assert!(!wire.starts_with(b"CXT1"));
-    }
-
-    // A packet whose only byte field is a retained font (its digest, no bytes) has nothing to move: it stays plain JSON
-    // with the empty text, never a range into a payload that is not sent.
-    #[test]
-    fn a_mirror_reply_whose_only_resource_is_retained_is_unchanged_json() {
-        let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"sequence":15,"ops":[],
-            "resources":[{"key":"r1","resource_id":"r","mime_type":"font/woff2","data_base64":"","retained":true}]}}});
-        let original = response.clone();
-        let wire = encode_reply(&mut response).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), original);
-    }
-
-    #[test]
-    fn an_inline_initial_packet_subscribe_reply_carries_its_bytes_raw() {
-        let engine = base64::engine::general_purpose::STANDARD;
-        let original = serde_json::json!({"KernelBrowser":{"result":{
-        "subscription_id":"s1","generation":1,"tab_id":"t1","device_scale_factor":1,"wire":2,
-        "initial_packet":{
-            "wire":2,"sequence":1,"reset":true,"encoding":"deflate","packet_bytes":9,
-            "packet_base64":engine.encode(vec![0xa5u8; 4096]),
-            "resources":[
-                {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":engine.encode(vec![7u8; 300])}
-            ]}}}});
-        let mut response = original.clone();
-        let wire = encode_reply(&mut response).unwrap();
-        assert!(wire.starts_with(b"CXT1"));
-        assert!(
-            wire.len() < 4096 + 300 + 640,
-            "inline initial_packet still travels as base64: {}",
-            wire.len()
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
-            original
-        );
     }
 
     #[test]

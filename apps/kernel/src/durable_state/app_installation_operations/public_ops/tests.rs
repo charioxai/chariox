@@ -805,70 +805,71 @@ mod deployment_consent {
     }
 
     #[test]
-    fn a_declined_consent_asks_the_owner() {
-        let f = Fixture::new();
-        approve_interactively(&f);
-        consent(&f, "consent", "app_deploy_1");
-        f.store
-            .decide_deployment_consent("alice", "app_deploy_1", false, budget())
-            .unwrap();
-        assert_eq!(
+    fn consent_answers_ask_the_owner_or_approve_within_their_window() {
+        // a declined consent asks the owner
+        {
+            let f = Fixture::new();
+            approve_interactively(&f);
+            consent(&f, "consent", "app_deploy_1");
             f.store
-                .deployment_consent("alice", "consent")
-                .unwrap()
-                .unwrap()
-                .status,
-            ConsentStatus::Declined
-        );
-        // The answer is final.
-        assert!(f
-            .store
-            .decide_deployment_consent("alice", "app_deploy_1", true, budget())
-            .is_err());
-        assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
-    }
-
-    #[test]
-    fn an_expired_consent_takes_no_answer_and_asks_the_owner() {
-        let f = Fixture::new();
-        approve_interactively(&f);
-        consent(&f, "consent", "app_deploy_1");
-        f.store
-            .fixture_expire_deployment_consent("alice", "consent");
-        assert_eq!(
+                .decide_deployment_consent("alice", "app_deploy_1", false, budget())
+                .unwrap();
+            assert_eq!(
+                f.store
+                    .deployment_consent("alice", "consent")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                ConsentStatus::Declined
+            );
+            // The answer is final.
+            assert!(f
+                .store
+                .decide_deployment_consent("alice", "app_deploy_1", true, budget())
+                .is_err());
+            assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
+        }
+        // an expired consent takes no answer and asks the owner
+        {
+            let f = Fixture::new();
+            approve_interactively(&f);
+            consent(&f, "consent", "app_deploy_1");
             f.store
-                .deployment_consent("alice", "consent")
-                .unwrap()
-                .unwrap()
-                .status,
-            ConsentStatus::Expired
-        );
-        assert!(f
-            .store
-            .decide_deployment_consent("alice", "app_deploy_1", true, budget())
-            .is_err());
-        assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
-    }
-
-    #[test]
-    fn an_approval_approves_installs_only_within_its_window() {
-        let f = Fixture::new();
-        approve_interactively(&f);
-        consent(&f, "consent", "app_deploy_1");
-        f.store
-            .decide_deployment_consent("alice", "app_deploy_1", true, budget())
-            .unwrap();
-        f.store
-            .fixture_expire_deployment_consent("alice", "consent");
-        assert_eq!(
+                .fixture_expire_deployment_consent("alice", "consent");
+            assert_eq!(
+                f.store
+                    .deployment_consent("alice", "consent")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                ConsentStatus::Expired
+            );
+            assert!(f
+                .store
+                .decide_deployment_consent("alice", "app_deploy_1", true, budget())
+                .is_err());
+            assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
+        }
+        // an approval approves installs only within its window
+        {
+            let f = Fixture::new();
+            approve_interactively(&f);
+            consent(&f, "consent", "app_deploy_1");
             f.store
-                .deployment_consent("alice", "consent")
-                .unwrap()
-                .unwrap()
-                .status,
-            ConsentStatus::Expired
-        );
-        assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
+                .decide_deployment_consent("alice", "app_deploy_1", true, budget())
+                .unwrap();
+            f.store
+                .fixture_expire_deployment_consent("alice", "consent");
+            assert_eq!(
+                f.store
+                    .deployment_consent("alice", "consent")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                ConsentStatus::Expired
+            );
+            assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
+        }
     }
 
     #[test]

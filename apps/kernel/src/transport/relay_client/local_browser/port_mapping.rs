@@ -802,99 +802,101 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn pcp_maps_renews_and_releases_kernel_udp_port_only() {
-        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let router_addr = router.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<(u8, u16, u32)>::new()));
-        let seen_srv = Arc::clone(&seen);
-        let srv = tokio::spawn(async move {
-            let mut buf = [0_u8; 128];
-            for _ in 0..3 {
-                let Ok((len, peer)) = router.recv_from(&mut buf).await else {
-                    break;
-                };
-                assert!(len >= 60);
-                assert_eq!(buf[0], 2);
-                assert_eq!(buf[1], 1);
-                let proto = buf[36];
-                let int_port = u16::from_be_bytes([buf[40], buf[41]]);
-                let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                seen_srv.lock().unwrap().push((proto, int_port, lifetime));
-                let mut resp = [0_u8; 60];
-                resp[0] = 2;
-                resp[1] = 0x81;
-                resp[3] = 0; // SUCCESS
-                resp[4..8].copy_from_slice(&lifetime.to_be_bytes());
-                resp[24..36].copy_from_slice(&buf[24..36]); // echo nonce
-                resp[36] = proto;
-                resp[40..42].copy_from_slice(&int_port.to_be_bytes());
-                let ext_port = if lifetime == 0 { 0 } else { int_port };
-                resp[42..44].copy_from_slice(&ext_port.to_be_bytes());
-                resp[44..60].copy_from_slice(&ipv4_mapped_v6(Ipv4Addr::new(198, 51, 100, 7)));
-                let _ = router.send_to(&resp, peer).await;
-            }
-        });
-
-        let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 45123);
-        let mapped = map_pcp(local, router_addr, 120, None).await.unwrap();
-        assert_eq!(mapped.protocol, MappingProtocol::Pcp);
-        assert_eq!(mapped.external, "198.51.100.7:45123".parse().unwrap());
-        let renewed = renew_mapping(&mapped).await.unwrap();
-        assert_eq!(renewed.external, mapped.external);
-        assert!(release_mapping(&renewed).await);
-        srv.await.unwrap();
-        let ops = seen.lock().unwrap();
-        assert_eq!(
-            ops.as_slice(),
-            &[(17, 45123, 120), (17, 45123, 120), (17, 45123, 0)]
-        );
-    }
-
-    #[tokio::test]
-    async fn natpmp_maps_renews_and_releases_udp_only() {
-        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let router_addr = router.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<(u8, u16, u32)>::new()));
-        let seen_srv = Arc::clone(&seen);
-        let srv = tokio::spawn(async move {
-            let mut buf = [0_u8; 64];
-            for _ in 0..5 {
-                let Ok((len, peer)) = router.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len == 2 && buf[0] == 0 && buf[1] == 0 {
-                    let mut resp = [0_u8; 12];
-                    resp[1] = 128;
-                    resp[8..12].copy_from_slice(&[203, 0, 113, 9]);
-                    let _ = router.send_to(&resp, peer).await;
-                } else if len == 12 && buf[0] == 0 && buf[1] == 1 {
-                    let int_port = u16::from_be_bytes([buf[4], buf[5]]);
-                    let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                    seen_srv.lock().unwrap().push((1, int_port, lifetime));
-                    let mut resp = [0_u8; 16];
-                    resp[1] = 129;
-                    resp[8..10].copy_from_slice(&int_port.to_be_bytes());
+    async fn pcp_and_natpmp_map_renew_and_release_udp_only() {
+        // pcp maps renews and releases kernel udp port only
+        {
+            let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let router_addr = router.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::<(u8, u16, u32)>::new()));
+            let seen_srv = Arc::clone(&seen);
+            let srv = tokio::spawn(async move {
+                let mut buf = [0_u8; 128];
+                for _ in 0..3 {
+                    let Ok((len, peer)) = router.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    assert!(len >= 60);
+                    assert_eq!(buf[0], 2);
+                    assert_eq!(buf[1], 1);
+                    let proto = buf[36];
+                    let int_port = u16::from_be_bytes([buf[40], buf[41]]);
+                    let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    seen_srv.lock().unwrap().push((proto, int_port, lifetime));
+                    let mut resp = [0_u8; 60];
+                    resp[0] = 2;
+                    resp[1] = 0x81;
+                    resp[3] = 0; // SUCCESS
+                    resp[4..8].copy_from_slice(&lifetime.to_be_bytes());
+                    resp[24..36].copy_from_slice(&buf[24..36]); // echo nonce
+                    resp[36] = proto;
+                    resp[40..42].copy_from_slice(&int_port.to_be_bytes());
                     let ext_port = if lifetime == 0 { 0 } else { int_port };
-                    resp[10..12].copy_from_slice(&ext_port.to_be_bytes());
-                    resp[12..16].copy_from_slice(&lifetime.to_be_bytes());
+                    resp[42..44].copy_from_slice(&ext_port.to_be_bytes());
+                    resp[44..60].copy_from_slice(&ipv4_mapped_v6(Ipv4Addr::new(198, 51, 100, 7)));
                     let _ = router.send_to(&resp, peer).await;
                 }
-            }
-        });
+            });
 
-        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 45124);
-        let mapped = map_natpmp(local, router_addr, 90).await.unwrap();
-        assert_eq!(mapped.protocol, MappingProtocol::NatPmp);
-        assert_eq!(mapped.external, "203.0.113.9:45124".parse().unwrap());
-        let renewed = renew_mapping(&mapped).await.unwrap();
-        assert_eq!(renewed.external, mapped.external);
-        assert!(release_mapping(&renewed).await);
-        srv.await.unwrap();
-        let ops = seen.lock().unwrap();
-        assert_eq!(
-            ops.as_slice(),
-            &[(1, 45124, 90), (1, 45124, 90), (1, 45124, 0)]
-        );
+            let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 45123);
+            let mapped = map_pcp(local, router_addr, 120, None).await.unwrap();
+            assert_eq!(mapped.protocol, MappingProtocol::Pcp);
+            assert_eq!(mapped.external, "198.51.100.7:45123".parse().unwrap());
+            let renewed = renew_mapping(&mapped).await.unwrap();
+            assert_eq!(renewed.external, mapped.external);
+            assert!(release_mapping(&renewed).await);
+            srv.await.unwrap();
+            let ops = seen.lock().unwrap();
+            assert_eq!(
+                ops.as_slice(),
+                &[(17, 45123, 120), (17, 45123, 120), (17, 45123, 0)]
+            );
+        }
+        // natpmp maps renews and releases udp only
+        {
+            let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let router_addr = router.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::<(u8, u16, u32)>::new()));
+            let seen_srv = Arc::clone(&seen);
+            let srv = tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                for _ in 0..5 {
+                    let Ok((len, peer)) = router.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    if len == 2 && buf[0] == 0 && buf[1] == 0 {
+                        let mut resp = [0_u8; 12];
+                        resp[1] = 128;
+                        resp[8..12].copy_from_slice(&[203, 0, 113, 9]);
+                        let _ = router.send_to(&resp, peer).await;
+                    } else if len == 12 && buf[0] == 0 && buf[1] == 1 {
+                        let int_port = u16::from_be_bytes([buf[4], buf[5]]);
+                        let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                        seen_srv.lock().unwrap().push((1, int_port, lifetime));
+                        let mut resp = [0_u8; 16];
+                        resp[1] = 129;
+                        resp[8..10].copy_from_slice(&int_port.to_be_bytes());
+                        let ext_port = if lifetime == 0 { 0 } else { int_port };
+                        resp[10..12].copy_from_slice(&ext_port.to_be_bytes());
+                        resp[12..16].copy_from_slice(&lifetime.to_be_bytes());
+                        let _ = router.send_to(&resp, peer).await;
+                    }
+                }
+            });
+
+            let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 45124);
+            let mapped = map_natpmp(local, router_addr, 90).await.unwrap();
+            assert_eq!(mapped.protocol, MappingProtocol::NatPmp);
+            assert_eq!(mapped.external, "203.0.113.9:45124".parse().unwrap());
+            let renewed = renew_mapping(&mapped).await.unwrap();
+            assert_eq!(renewed.external, mapped.external);
+            assert!(release_mapping(&renewed).await);
+            srv.await.unwrap();
+            let ops = seen.lock().unwrap();
+            assert_eq!(
+                ops.as_slice(),
+                &[(1, 45124, 90), (1, 45124, 90), (1, 45124, 0)]
+            );
+        }
     }
 
     #[tokio::test]

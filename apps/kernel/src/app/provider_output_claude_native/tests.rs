@@ -1677,12 +1677,10 @@ fn submit_wait_state_defers_enter_until_delay_elapses() {
 }
 
 #[test]
-fn claude_headless_dispatch_waits_for_user_prompt_submit_acknowledgement() {
+fn claude_dispatch_waits_for_user_prompt_submit_acknowledgement() {
+    // claude headless dispatch waits for user prompt submit acknowledgement
     assert_claude_dispatch_waits_for_user_prompt_submit("claude-headless");
-}
-
-#[test]
-fn claude_native_dispatch_waits_for_user_prompt_submit_acknowledgement() {
+    // claude native dispatch waits for user prompt submit acknowledgement
     assert_claude_dispatch_waits_for_user_prompt_submit("claude");
 }
 
@@ -2094,48 +2092,29 @@ fn claude_headless_user_prompt_submit_acknowledges_matching_managed_dispatches()
 }
 
 #[test]
-fn claude_workspace_trust_waits_for_approval_before_exactly_once_dispatch() {
+fn claude_workspace_trust_dispatches_once_for_every_choice_layout() {
+    // claude workspace trust waits for approval before exactly once dispatch
     workspace_trust_approval_fixture("1. No, exit\n2. Yes, I trust this folder", "\x1b[B\n");
-}
-
-#[test]
-fn claude_workspace_trust_accepts_yes_first_without_selecting_no() {
+    // claude workspace trust accepts yes first without selecting no
     workspace_trust_approval_fixture("❯ 1. Yes, I trust this folder\n2. No, exit", "\n");
-}
-
-#[test]
-fn claude_workspace_trust_keeps_highlighted_yes_second() {
+    // claude workspace trust keeps highlighted yes second
     workspace_trust_approval_fixture("1. No, exit\n❯ 2. Yes, I trust this folder", "\n");
-}
-
-// MP-08/MP-10/MP-11: captured official Claude 2.1.292 uses unnumbered choices.
-#[test]
-fn claude_workspace_trust_accepts_unnumbered_no_first() {
+    // MP-08/MP-10/MP-11: captured official Claude 2.1.292 uses unnumbered choices.
+    // claude workspace trust accepts unnumbered no first
     workspace_trust_approval_fixture("❯ No, exit\nYes, I trust this folder", "\x1b[B\n");
-}
-
-#[test]
-fn claude_workspace_trust_accepts_unnumbered_yes_first() {
+    // claude workspace trust accepts unnumbered yes first
     workspace_trust_approval_fixture("❯ Yes, I trust this folder\nNo, exit", "\n");
-}
-
-#[test]
-fn claude_workspace_trust_keeps_unnumbered_highlighted_yes() {
+    // claude workspace trust keeps unnumbered highlighted yes
     workspace_trust_approval_fixture("No, exit\n❯ Yes, I trust this folder", "\n");
-}
-
-#[test]
-fn claude_workspace_trust_selects_yes_above_highlighted_no() {
+    // claude workspace trust selects yes above highlighted no
     workspace_trust_approval_fixture("1. Yes, I trust this folder\n❯ 2. No, exit", "\x1b[A\n");
 }
 
 #[test]
-fn claude_workspace_trust_approval_reads_the_completed_frame() {
+fn claude_workspace_trust_approval_frame_is_read_complete_and_unparseable_is_not_denial() {
+    // claude workspace trust approval reads the completed frame
     workspace_trust_approval_frame("Yes, I trust this folder\nNo, exit", "\x1b[A\n", 1);
-}
-
-#[test]
-fn claude_workspace_trust_unparseable_approval_is_not_denial() {
+    // claude workspace trust unparseable approval is not denial
     workspace_trust_approval_frame("Yes, I trust this folder\nNo, exit", "", 2);
 }
 
@@ -3852,17 +3831,12 @@ fn claude_headless_bypass_selection_marker_is_distinct_from_prompt_state() {
 }
 
 #[test]
-fn queued_claude_failed_request_note_reaches_hook_context_and_waits_for_acceptance() {
+fn queued_claude_failed_request_note_and_managed_receipts_fence_acknowledgement() {
+    // queued claude failed request note reaches hook context and waits for acceptance
     queued_claude_failed_request_note_impl(false, false);
-}
-
-#[test]
-fn managed_hook_delivery_receipt_fences_headless_acknowledgement() {
+    // managed hook delivery receipt fences headless acknowledgement
     queued_claude_failed_request_note_impl(true, false);
-}
-
-#[test]
-fn managed_steering_delivery_receipt_follows_target_active_prompt() {
+    // managed steering delivery receipt follows target active prompt
     queued_claude_failed_request_note_impl(true, true);
 }
 

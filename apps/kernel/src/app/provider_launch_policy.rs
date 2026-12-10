@@ -485,42 +485,43 @@ mod tests {
     }
 
     #[test]
-    fn opencode_network_error_retires_only_the_failed_resume_session() {
-        let run = opencode_run_with_resume_state();
+    fn opencode_poisoning_failures_retire_only_the_failed_resume_session() {
+        // opencode network error retires only the failed resume session
+        {
+            let run = opencode_run_with_resume_state();
 
-        let replacement = failed_provider_resume_state_replacement_from_message(
-            &run,
-            "Provider prompt dispatch failed: Provider finish_reason: network_error (retries exhausted)",
-        )
-        .expect("retry-exhausted OpenCode stream failures should retire the session");
+            let replacement = failed_provider_resume_state_replacement_from_message(
+                &run,
+                "Provider prompt dispatch failed: Provider finish_reason: network_error (retries exhausted)",
+            )
+            .expect("retry-exhausted OpenCode stream failures should retire the session");
 
-        assert_eq!(replacement.opencode_session_id(), None);
-    }
+            assert_eq!(replacement.opencode_session_id(), None);
+        }
+        // opencode empty idle assistant retires only the failed resume session
+        {
+            let run = opencode_run_with_resume_state();
 
-    #[test]
-    fn opencode_empty_idle_assistant_retires_only_the_failed_resume_session() {
-        let run = opencode_run_with_resume_state();
+            let replacement = failed_provider_resume_state_replacement_from_message(
+                &run,
+                "OpenCode became idle without producing assistant output. Chariox closed this turn so the agent can be retried with a fresh provider session.",
+            )
+            .expect("an empty idle assistant poisons the resumed OpenCode session");
 
-        let replacement = failed_provider_resume_state_replacement_from_message(
-            &run,
-            "OpenCode became idle without producing assistant output. Chariox closed this turn so the agent can be retried with a fresh provider session.",
-        )
-        .expect("an empty idle assistant poisons the resumed OpenCode session");
+            assert_eq!(replacement.opencode_session_id(), None);
+        }
+        // opencode unavailable upstream retires only the failed resume session
+        {
+            let run = opencode_run_with_resume_state();
 
-        assert_eq!(replacement.opencode_session_id(), None);
-    }
+            let replacement = failed_provider_resume_state_replacement_from_message(
+                &run,
+                "Provider prompt dispatch failed: Error from provider (Console): Upstream request failed: Endpoint is unavailable.",
+            )
+            .expect("an unavailable OpenCode upstream poisons the resumed provider session");
 
-    #[test]
-    fn opencode_unavailable_upstream_retires_only_the_failed_resume_session() {
-        let run = opencode_run_with_resume_state();
-
-        let replacement = failed_provider_resume_state_replacement_from_message(
-            &run,
-            "Provider prompt dispatch failed: Error from provider (Console): Upstream request failed: Endpoint is unavailable.",
-        )
-        .expect("an unavailable OpenCode upstream poisons the resumed provider session");
-
-        assert_eq!(replacement.opencode_session_id(), None);
+            assert_eq!(replacement.opencode_session_id(), None);
+        }
     }
 
     #[test]

@@ -10,22 +10,12 @@ const SYNTHETIC_API_KEY: &str = "sk-app-liveness-secret";
 const SYNTHETIC_TOKEN: &str = "app-liveness-token";
 
 #[test]
-fn app_resize_liveness_reconciliation_preserves_pty_terminal_diagnostic() {
+fn pty_terminal_diagnostic_survives_resize_drain_and_native_exit() {
+    // app resize liveness reconciliation preserves pty terminal diagnostic
     app_liveness_diagnostic_fixture(false, false);
-}
-
-#[test]
-fn mp08_mp10_exit_keeps_diagnostic_after_output_was_drained() {
+    // mp08 mp10 exit keeps diagnostic after output was drained
     app_liveness_diagnostic_fixture(true, false);
-}
-
-#[test]
-fn process_tool_settlement_survives_pty_output_drain() {
-    app_liveness_diagnostic_fixture(true, false);
-}
-
-#[test]
-fn mp08_mp11_native_exit_before_delivery_keeps_cause_without_prompt_or_secret() {
+    // mp08 mp11 native exit before delivery keeps cause without prompt or secret
     app_liveness_diagnostic_fixture(true, true);
 }
 

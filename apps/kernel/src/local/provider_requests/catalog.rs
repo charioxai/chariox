@@ -3044,60 +3044,91 @@ exit 2
     }
 
     #[test]
-    fn reads_only_valid_opencode_provider_keys() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-go-key-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
-        fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"go-selected-profile-key"},"opencode":{"type":"api","key":"zen-selected-profile-key"},"openai":{"type":"oauth","access":"ignored"}}"#,
-        )
-        .expect("auth file should write");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+    fn opencode_credentials_accept_only_valid_observed_provider_keys() {
+        // reads only valid opencode provider keys
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-go-key-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"go-selected-profile-key"},"opencode":{"type":"api","key":"zen-selected-profile-key"},"openai":{"type":"oauth","access":"ignored"}}"#,
+            )
+            .expect("auth file should write");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-        assert_eq!(
-            opencode_provider_api_key(&environment, "opencode-go")
-                .as_deref()
-                .map(String::as_str),
-            Some("go-selected-profile-key")
-        );
-        assert_eq!(
-            opencode_provider_api_key(&environment, "opencode")
-                .as_deref()
-                .map(String::as_str),
-            Some("zen-selected-profile-key")
-        );
-        let _ = fs::remove_dir_all(root);
-    }
+            assert_eq!(
+                opencode_provider_api_key(&environment, "opencode-go")
+                    .as_deref()
+                    .map(String::as_str),
+                Some("go-selected-profile-key")
+            );
+            assert_eq!(
+                opencode_provider_api_key(&environment, "opencode")
+                    .as_deref()
+                    .map(String::as_str),
+                Some("zen-selected-profile-key")
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        // rejects menu output as an opencode api key
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-invalid-key-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"└ enter"}}"#,
+            )
+            .expect("auth file should write");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-    #[test]
-    fn rejects_menu_output_as_an_opencode_api_key() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-invalid-key-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
-        fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"└ enter"}}"#,
-        )
-        .expect("auth file should write");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+            assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::Malformed
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        // rejects unobserved and control character opencode credentials
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-unobserved-credentials-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-        assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
-        assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::Malformed
-        );
-        let _ = fs::remove_dir_all(root);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::NotObserved
+            );
+
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"opaque\u0000key"}}"#,
+            )
+            .expect("auth file should write");
+            assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::Malformed
+            );
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -3174,36 +3205,6 @@ exit 2
         assert_eq!(
             inspect_opencode_credentials(&environment),
             OpenCodeCredentialInspection::Valid
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rejects_unobserved_and_control_character_opencode_credentials() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-unobserved-credentials-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
-
-        assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::NotObserved
-        );
-
-        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
-        fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"opaque\u0000key"}}"#,
-        )
-        .expect("auth file should write");
-        assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
-        assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::Malformed
         );
         let _ = fs::remove_dir_all(root);
     }

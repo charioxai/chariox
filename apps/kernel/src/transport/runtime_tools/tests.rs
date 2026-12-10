@@ -717,32 +717,34 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn managed_write_args_accept_text_content_shape() {
-        let args =
-            serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
-                "path": "src/lib.rs",
-                "content_text": "hello"
-            }))
-            .expect("workspace live sync write args should parse");
+    fn managed_write_args_accept_text_and_opaque_content_shapes() {
+        // managed write args accept text content shape
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "content_text": "hello"
+                }))
+                .expect("workspace live sync write args should parse");
 
-        assert_eq!(args.path, "src/lib.rs");
-        assert_eq!(args.content_text.as_deref(), Some("hello"));
-        assert_eq!(args.content_base64, None);
-    }
+            assert_eq!(args.path, "src/lib.rs");
+            assert_eq!(args.content_text.as_deref(), Some("hello"));
+            assert_eq!(args.content_base64, None);
+        }
+        // managed write args accept opaque content shape
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
+                    "path": "assets/blob.bin",
+                    "content_base64": "AAEC",
+                    "domain": "opaque"
+                }))
+                .expect("managed opaque write args should parse");
 
-    #[test]
-    fn managed_write_args_accept_opaque_content_shape() {
-        let args =
-            serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
-                "path": "assets/blob.bin",
-                "content_base64": "AAEC",
-                "domain": "opaque"
-            }))
-            .expect("managed opaque write args should parse");
-
-        assert_eq!(args.path, "assets/blob.bin");
-        assert_eq!(args.content_text, None);
-        assert_eq!(args.content_base64.as_deref(), Some("AAEC"));
+            assert_eq!(args.path, "assets/blob.bin");
+            assert_eq!(args.content_text, None);
+            assert_eq!(args.content_base64.as_deref(), Some("AAEC"));
+        }
     }
 
     #[test]
@@ -785,31 +787,35 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn managed_move_args_treat_empty_transform_fields_as_absent_for_non_text() {
-        let args = serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
-            "from_path": "from.bin",
-            "to_path": "to.bin",
-            "old_text": "",
-            "new_text": "",
-            "domain": "opaque"
-        }))
-        .expect("managed move args should parse");
+    fn managed_move_args_treat_empty_transform_fields_as_absent() {
+        // managed move args treat empty transform fields as absent for non text
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
+                    "from_path": "from.bin",
+                    "to_path": "to.bin",
+                    "old_text": "",
+                    "new_text": "",
+                    "domain": "opaque"
+                }))
+                .expect("managed move args should parse");
 
-        assert!(!args.has_non_text_transform_fields());
-    }
+            assert!(!args.has_non_text_transform_fields());
+        }
+        // managed move args treat empty transform pair as absent for text
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
+                    "from_path": "from.txt",
+                    "to_path": "to.txt",
+                    "old_text": "",
+                    "new_text": "",
+                    "domain": "text"
+                }))
+                .expect("managed move args should parse");
 
-    #[test]
-    fn managed_move_args_treat_empty_transform_pair_as_absent_for_text() {
-        let args = serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
-            "from_path": "from.txt",
-            "to_path": "to.txt",
-            "old_text": "",
-            "new_text": "",
-            "domain": "text"
-        }))
-        .expect("managed move args should parse");
-
-        assert_eq!(args.normalized_text_transform_fields(), (None, None));
+            assert_eq!(args.normalized_text_transform_fields(), (None, None));
+        }
     }
 
     #[test]

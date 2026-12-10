@@ -1197,66 +1197,71 @@ mod tests {
         assert_eq!(pump.acknowledge(8, 1, false, None, false), None);
         assert_eq!(pump.acknowledge(7, 1, false, None, false), Some("running"));
     }
-    // MP-08/MP-10/MP-11: receiver-side decode/queue hold is not wire RTT.
     #[test]
-    fn mp10_timed_ack_excludes_receiver_hold() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.sent.push_back((1, start));
-        state.acknowledge(1, false, start + Duration::from_millis(120), Some(30));
-        assert_eq!(state.rtt_floor(), Duration::from_millis(90));
+    fn mp10_mp11_timed_ack_rtt_excludes_receiver_hold_and_never_fabricates_zero() {
+        // MP-08/MP-10/MP-11: receiver-side decode/queue hold is not wire RTT.
+        // mp10 timed ack excludes receiver hold
+        {
+            let start = Instant::now();
+            let mut state = PumpState::default();
+            state.sent.push_back((1, start));
+            state.acknowledge(1, false, start + Duration::from_millis(120), Some(30));
+            assert_eq!(state.rtt_floor(), Duration::from_millis(90));
+        }
+        // mp11 invalid receiver hold does not fabricate zero rtt
+        {
+            let start = Instant::now();
+            let mut state = PumpState::default();
+            state.sent.push_back((1, start));
+            state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
+            state
+                .sent
+                .push_back((2, start + Duration::from_millis(100)));
+            state.acknowledge(2, false, start + Duration::from_millis(110), Some(100));
+            assert_eq!(state.rtt_floor(), Duration::from_millis(90));
+            assert!(
+                state.sent.is_empty(),
+                "invalid telemetry must not strand an admitted ACK"
+            );
+        }
     }
 
     #[test]
-    fn mp10_timed_ack_gate_uses_frame_interval_instead_of_fixed_100ms() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.sent.push_back((1, start));
-        state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-        state
-            .sent
-            .push_back((2, start + Duration::from_millis(100)));
-        assert_eq!(
-            state.admit(start + Duration::from_millis(240)),
-            Gate::Closed
-        );
-    }
-
-    #[test]
-    fn mp11_invalid_receiver_hold_does_not_fabricate_zero_rtt() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.sent.push_back((1, start));
-        state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-        state
-            .sent
-            .push_back((2, start + Duration::from_millis(100)));
-        state.acknowledge(2, false, start + Duration::from_millis(110), Some(100));
-        assert_eq!(state.rtt_floor(), Duration::from_millis(90));
-        assert!(
-            state.sent.is_empty(),
-            "invalid telemetry must not strand an admitted ACK"
-        );
-    }
-    #[test]
-    fn mp10_timed_gate_allows_observed_wire_jitter() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.sent_frame(1, start);
-        state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-        state.sent_frame(2, start + Duration::from_millis(100));
-        state.acknowledge(2, false, start + Duration::from_millis(220), Some(0));
-        state.frame_interval = Some(Duration::from_millis(33));
-        state
-            .sent
-            .push_back((3, start + Duration::from_millis(300)));
-        assert!(
-            matches!(
-                state.admit(start + Duration::from_millis(440)),
-                Gate::Open(_)
-            ),
-            "a 30ms wire RTT excursion must not close a healthy 30fps lane"
-        );
+    fn mp10_timed_ack_gate_follows_frame_interval_and_wire_jitter() {
+        // mp10 timed ack gate uses frame interval instead of fixed 100ms
+        {
+            let start = Instant::now();
+            let mut state = PumpState::default();
+            state.sent.push_back((1, start));
+            state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
+            state
+                .sent
+                .push_back((2, start + Duration::from_millis(100)));
+            assert_eq!(
+                state.admit(start + Duration::from_millis(240)),
+                Gate::Closed
+            );
+        }
+        // mp10 timed gate allows observed wire jitter
+        {
+            let start = Instant::now();
+            let mut state = PumpState::default();
+            state.sent_frame(1, start);
+            state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
+            state.sent_frame(2, start + Duration::from_millis(100));
+            state.acknowledge(2, false, start + Duration::from_millis(220), Some(0));
+            state.frame_interval = Some(Duration::from_millis(33));
+            state
+                .sent
+                .push_back((3, start + Duration::from_millis(300)));
+            assert!(
+                matches!(
+                    state.admit(start + Duration::from_millis(440)),
+                    Gate::Open(_)
+                ),
+                "a 30ms wire RTT excursion must not close a healthy 30fps lane"
+            );
+        }
     }
 
     #[test]
@@ -1270,111 +1275,115 @@ mod tests {
     }
 
     #[test]
-    fn mp10_30fps_90ms_wire_rtt_with_receiver_hold_never_closes_the_gate() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.acknowledge(0, false, start, None);
-        let mut arrivals = VecDeque::new();
-        let mut closures = 0;
-        let mut sequence = 0;
-        for ms in 0..2000u64 {
-            let now = start + Duration::from_millis(ms);
-            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
-                let (_, sequence) = arrivals.pop_front().unwrap();
-                state.acknowledge(sequence, false, now, Some(5));
+    fn mp10_paced_receiver_hold_never_closes_the_gate() {
+        // mp10 30fps 90ms wire rtt with receiver hold never closes the gate
+        {
+            let start = Instant::now();
+            let mut state = PumpState::default();
+            state.acknowledge(0, false, start, None);
+            let mut arrivals = VecDeque::new();
+            let mut closures = 0;
+            let mut sequence = 0;
+            for ms in 0..2000u64 {
+                let now = start + Duration::from_millis(ms);
+                while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                    let (_, sequence) = arrivals.pop_front().unwrap();
+                    state.acknowledge(sequence, false, now, Some(5));
+                }
+                if matches!(state.admit(now), Gate::Closed) {
+                    closures += 1;
+                } else if ms % 33 == 0 {
+                    sequence += 1;
+                    state.sent_frame(sequence, now);
+                    arrivals.push_back((ms + 95, sequence));
+                }
             }
-            if matches!(state.admit(now), Gate::Closed) {
-                closures += 1;
-            } else if ms % 33 == 0 {
-                sequence += 1;
-                state.sent_frame(sequence, now);
-                arrivals.push_back((ms + 95, sequence));
-            }
+            assert_eq!(closures, 0);
+            assert_eq!(state.rtt_floor(), Duration::from_millis(90));
         }
-        assert_eq!(closures, 0);
-        assert_eq!(state.rtt_floor(), Duration::from_millis(90));
-    }
-
-    #[test]
-    fn mp10_60fps_sustained_paced_receiver_hold_never_closes_the_gate() {
-        let start = Instant::now();
-        let mut state = PumpState {
-            paced: true,
-            ..Default::default()
-        };
-        state.acknowledge(0, false, start, None);
-        let mut arrivals = VecDeque::new();
-        let mut closures = 0;
-        let mut sequence = 0;
-        for ms in 0..2000u64 {
-            let now = start + Duration::from_millis(ms);
-            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
-                let (_, sequence) = arrivals.pop_front().unwrap();
-                let hold = if sequence > 8 { 50 } else { 8 };
-                state.acknowledge(sequence, false, now, Some(hold));
+        // mp10 60fps sustained paced receiver hold never closes the gate
+        {
+            let start = Instant::now();
+            let mut state = PumpState {
+                paced: true,
+                ..Default::default()
+            };
+            state.acknowledge(0, false, start, None);
+            let mut arrivals = VecDeque::new();
+            let mut closures = 0;
+            let mut sequence = 0;
+            for ms in 0..2000u64 {
+                let now = start + Duration::from_millis(ms);
+                while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                    let (_, sequence) = arrivals.pop_front().unwrap();
+                    let hold = if sequence > 8 { 50 } else { 8 };
+                    state.acknowledge(sequence, false, now, Some(hold));
+                }
+                if matches!(state.admit(now), Gate::Closed) {
+                    closures += 1;
+                } else if ms % 17 == 0 {
+                    sequence += 1;
+                    state.sent_frame(sequence, now);
+                    let hold = if sequence > 8 { 50 } else { 8 };
+                    arrivals.push_back((ms + 62 + hold, sequence));
+                }
             }
-            if matches!(state.admit(now), Gate::Closed) {
-                closures += 1;
-            } else if ms % 17 == 0 {
-                sequence += 1;
-                state.sent_frame(sequence, now);
-                let hold = if sequence > 8 { 50 } else { 8 };
-                arrivals.push_back((ms + 62 + hold, sequence));
-            }
+            assert_eq!(closures, 0);
+            assert_eq!(state.rtt_floor(), Duration::from_millis(62));
         }
-        assert_eq!(closures, 0);
-        assert_eq!(state.rtt_floor(), Duration::from_millis(62));
     }
 
     #[test]
-    fn mp10_unpaced_60fps_lane_closes_gate_on_sustained_wire_delay() {
-        let start = Instant::now();
-        let mut state = PumpState {
-            paced: false,
-            ..Default::default()
-        };
-        state.sent_frame(1, start);
-        state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
-        state.frame_interval = Some(Duration::from_millis(17));
-        assert!(
-            state.gate_allowance() < Duration::from_millis(45),
-            "unpaced 60fps lane must stay on the tighter wire allowance"
-        );
-        // Sustained 50ms wire delay (112ms age vs 62ms floor + ~38ms allowance) closes the gate.
-        state.sent_frame(2, start + Duration::from_millis(100));
-        assert!(matches!(
-            state.admit(start + Duration::from_millis(212)),
-            Gate::Closed
-        ));
-        assert_eq!(state.closes.len(), 1);
-    }
-
-    #[test]
-    fn mp10_60fps_wire_congestion_closure_uses_wire_allowance_not_pacing_allowance() {
-        let start = Instant::now();
-        let mut state = PumpState {
-            paced: true,
-            ..Default::default()
-        };
-        state.sent_frame(1, start);
-        state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
-        state.frame_interval = Some(Duration::from_millis(17));
-        assert!(state.gate_allowance() > Duration::from_millis(60));
-        assert!(state.wire_allowance() < Duration::from_millis(45));
-        // Frame 2 closes the gate due to total age, then arrives with 50ms of wire bloat
-        // (112ms wire sample after subtracting 30ms receiver hold): > wire_allowance (~38ms),
-        // even though < gate_allowance (~65ms). The closure must remain counted as congestion.
-        state.sent_frame(2, start + Duration::from_millis(100));
-        assert!(matches!(
-            state.admit(start + Duration::from_millis(240)),
-            Gate::Closed
-        ));
-        assert_eq!(state.closes.len(), 1);
-        state.acknowledge(2, false, start + Duration::from_millis(242), Some(30));
-        assert_eq!(
-            state.closes.len(),
-            1,
-            "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
-        );
+    fn mp10_sustained_wire_delay_closes_the_gate_on_its_wire_allowance() {
+        // mp10 unpaced 60fps lane closes gate on sustained wire delay
+        {
+            let start = Instant::now();
+            let mut state = PumpState {
+                paced: false,
+                ..Default::default()
+            };
+            state.sent_frame(1, start);
+            state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
+            state.frame_interval = Some(Duration::from_millis(17));
+            assert!(
+                state.gate_allowance() < Duration::from_millis(45),
+                "unpaced 60fps lane must stay on the tighter wire allowance"
+            );
+            // Sustained 50ms wire delay (112ms age vs 62ms floor + ~38ms allowance) closes the gate.
+            state.sent_frame(2, start + Duration::from_millis(100));
+            assert!(matches!(
+                state.admit(start + Duration::from_millis(212)),
+                Gate::Closed
+            ));
+            assert_eq!(state.closes.len(), 1);
+        }
+        // mp10 60fps wire congestion closure uses wire allowance not pacing allowance
+        {
+            let start = Instant::now();
+            let mut state = PumpState {
+                paced: true,
+                ..Default::default()
+            };
+            state.sent_frame(1, start);
+            state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
+            state.frame_interval = Some(Duration::from_millis(17));
+            assert!(state.gate_allowance() > Duration::from_millis(60));
+            assert!(state.wire_allowance() < Duration::from_millis(45));
+            // Frame 2 closes the gate due to total age, then arrives with 50ms of wire bloat
+            // (112ms wire sample after subtracting 30ms receiver hold): > wire_allowance (~38ms),
+            // even though < gate_allowance (~65ms). The closure must remain counted as congestion.
+            state.sent_frame(2, start + Duration::from_millis(100));
+            assert!(matches!(
+                state.admit(start + Duration::from_millis(240)),
+                Gate::Closed
+            ));
+            assert_eq!(state.closes.len(), 1);
+            state.acknowledge(2, false, start + Duration::from_millis(242), Some(30));
+            assert_eq!(
+                state.closes.len(),
+                1,
+                "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
+            );
+        }
     }
 }

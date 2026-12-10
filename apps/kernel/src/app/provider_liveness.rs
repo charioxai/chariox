@@ -490,12 +490,10 @@ mod tests {
     use crate::provider::LaunchProviderRequest;
 
     #[test]
-    fn app_unexpected_provider_exit_marks_active_agent_error() {
+    fn app_provider_exit_marks_error_only_when_unexpected() {
+        // app unexpected provider exit marks active agent error
         assert_app_provider_exit_state(false);
-    }
-
-    #[test]
-    fn app_cancelled_provider_exit_does_not_mark_agent_error() {
+        // app cancelled provider exit does not mark agent error
         assert_app_provider_exit_state(true);
     }
 

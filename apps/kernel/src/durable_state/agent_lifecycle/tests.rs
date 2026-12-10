@@ -2031,15 +2031,15 @@ fn a02_review_delivery_receipt_classification() {
     assert_eq!(delivery_receipt_state(None, true), "rejected");
 }
 
-// MP-08/MP-10/MP-11: a refusal cannot shorten a later admitted attempt.
 #[test]
-fn a02_r4_submitting_after_refusal_gets_full_delivery_timeout() {
+fn a02_r4_inflight_after_refusal_gets_full_delivery_timeout() {
+    // MP-08/MP-10/MP-11: a refusal cannot shorten a later admitted attempt.
+    // a02 r4 submitting after refusal gets full delivery timeout
     a02_r4_admission_after_refusal_gets_full_delivery_timeout("submitting");
-}
-#[test]
-fn a02_r4_uncertain_after_refusal_gets_full_delivery_timeout() {
+    // a02 r4 uncertain after refusal gets full delivery timeout
     a02_r4_admission_after_refusal_gets_full_delivery_timeout("uncertain");
 }
+
 fn a02_r4_admission_after_refusal_gets_full_delivery_timeout(receipt: &str) {
     let f = Fixture::new();
     let Outcome::Event(e) = f.apply(Operation::Occur(occurrence(
@@ -2115,14 +2115,12 @@ fn a02_r4_admission_after_refusal_gets_full_delivery_timeout(receipt: &str) {
     assert!(f.store.agent_tasks(None, None).unwrap().is_empty());
 }
 
-// MP-08/MP-10: late busy refusals must leave an idle delivery opportunity.
 #[test]
-fn a02_r5_late_steer_rejection_before_timeout_retries_idle() {
+fn a02_r5_late_steer_rejection_retries_idle_before_or_after_timeout() {
+    // MP-08/MP-10: late busy refusals must leave an idle delivery opportunity.
+    // a02 r5 late steer rejection before timeout retries idle
     late_steer_rejection_retries_idle(false);
-}
-
-#[test]
-fn a02_r5_late_steer_rejection_after_timeout_retries_idle() {
+    // a02 r5 late steer rejection after timeout retries idle
     late_steer_rejection_retries_idle(true);
 }
 
@@ -2330,14 +2328,12 @@ fn a02_r5_idle_refusal_clock_starts_at_receipt() {
     );
 }
 
-// MP-08/MP-10: isolate damaged clocks while supervising other Rooms normally.
 #[test]
-fn a02_r5_text_refusal_clock_is_quarantined_without_aborting_sweep() {
+fn a02_r5_damaged_refusal_clock_is_quarantined_without_aborting_sweep() {
+    // MP-08/MP-10: isolate damaged clocks while supervising other Rooms normally.
+    // a02 r5 text refusal clock is quarantined without aborting sweep
     damaged_refusal_clock_is_quarantined(rusqlite::types::Value::Text("damaged".into()));
-}
-
-#[test]
-fn a02_r5_negative_refusal_clock_is_quarantined_without_aborting_sweep() {
+    // a02 r5 negative refusal clock is quarantined without aborting sweep
     damaged_refusal_clock_is_quarantined(rusqlite::types::Value::Integer(-1));
 }
 

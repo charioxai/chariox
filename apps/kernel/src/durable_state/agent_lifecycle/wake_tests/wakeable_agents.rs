@@ -39,78 +39,80 @@ fn subscribe(f: &Fixture) {
 }
 
 #[test]
-fn managed_working_agents_nothing_armed_is_not_awaiting() {
-    let f = Fixture::new();
-    assert!(awaiting(&f).is_empty());
+fn managed_working_agents_count_only_armed_timers() {
+    // managed working agents nothing armed is not awaiting
+    {
+        let f = Fixture::new();
+        assert!(awaiting(&f).is_empty());
+    }
+    // managed working agents armed timer counts until cancelled
+    {
+        let f = Fixture::new();
+        f.create("timer", "timer", Some(1_000_000), None);
+        assert_eq!(awaiting(&f), agent());
+        cancel(&f, "timer");
+        assert_eq!(f.wake("timer").state, "cancelled");
+        assert!(awaiting(&f).is_empty());
+    }
+    // managed working agents one shot timer stops counting once fired
+    {
+        let f = Fixture::new();
+        f.create("timer", "timer", Some(1_000), None);
+        assert_eq!(awaiting(&f), agent());
+        f.wakes(Operation::FireWakes { now: 1_500 });
+        assert_eq!(f.wake("timer").state, "fired");
+        assert!(awaiting(&f).is_empty());
+    }
+    // managed working agents repeating timer keeps counting after it fires
+    {
+        let f = Fixture::new();
+        f.create("interval", "timer", Some(1_000), Some(60_000));
+        f.wakes(Operation::FireWakes { now: 1_500 });
+        assert_eq!(f.wake("interval").state, "scheduled");
+        assert_eq!(awaiting(&f), agent());
+    }
 }
 
 #[test]
-fn managed_working_agents_armed_timer_counts_until_cancelled() {
-    let f = Fixture::new();
-    f.create("timer", "timer", Some(1_000_000), None);
-    assert_eq!(awaiting(&f), agent());
-    cancel(&f, "timer");
-    assert_eq!(f.wake("timer").state, "cancelled");
-    assert!(awaiting(&f).is_empty());
-}
-
-#[test]
-fn managed_working_agents_one_shot_timer_stops_counting_once_fired() {
-    let f = Fixture::new();
-    f.create("timer", "timer", Some(1_000), None);
-    assert_eq!(awaiting(&f), agent());
-    f.wakes(Operation::FireWakes { now: 1_500 });
-    assert_eq!(f.wake("timer").state, "fired");
-    assert!(awaiting(&f).is_empty());
-}
-
-#[test]
-fn managed_working_agents_repeating_timer_keeps_counting_after_it_fires() {
-    let f = Fixture::new();
-    f.create("interval", "timer", Some(1_000), Some(60_000));
-    f.wakes(Operation::FireWakes { now: 1_500 });
-    assert_eq!(f.wake("interval").state, "scheduled");
-    assert_eq!(awaiting(&f), agent());
-}
-
-#[test]
-fn managed_working_agents_watched_process_counts_until_it_exits() {
-    let f = Fixture::new();
-    f.create("process", "process", None, None);
-    f.apply(Operation::ProcessStarted {
-        id: "process".into(),
-        pid: 42,
-        now: 20,
-    });
-    assert_eq!(f.wake("process").state, "running");
-    assert_eq!(awaiting(&f), agent());
-    f.apply(Operation::ProcessExited {
-        id: "process".into(),
-        exit_code: Some(0),
-        tail: String::new(),
-        now: 30,
-    });
-    assert_eq!(f.wake("process").state, "exited");
-    assert!(awaiting(&f).is_empty());
-}
-
-#[test]
-fn managed_working_agents_lost_process_does_not_count() {
-    let f = Fixture::new();
-    f.create("process", "process", None, None);
-    f.apply(Operation::ProcessStarted {
-        id: "process".into(),
-        pid: 42,
-        now: 20,
-    });
-    f.apply(Operation::ProcessExited {
-        id: "process".into(),
-        exit_code: None,
-        tail: String::new(),
-        now: 30,
-    });
-    assert_eq!(f.wake("process").state, "lost");
-    assert!(awaiting(&f).is_empty());
+fn managed_working_agents_count_a_watched_process_until_it_exits_or_is_lost() {
+    // managed working agents watched process counts until it exits
+    {
+        let f = Fixture::new();
+        f.create("process", "process", None, None);
+        f.apply(Operation::ProcessStarted {
+            id: "process".into(),
+            pid: 42,
+            now: 20,
+        });
+        assert_eq!(f.wake("process").state, "running");
+        assert_eq!(awaiting(&f), agent());
+        f.apply(Operation::ProcessExited {
+            id: "process".into(),
+            exit_code: Some(0),
+            tail: String::new(),
+            now: 30,
+        });
+        assert_eq!(f.wake("process").state, "exited");
+        assert!(awaiting(&f).is_empty());
+    }
+    // managed working agents lost process does not count
+    {
+        let f = Fixture::new();
+        f.create("process", "process", None, None);
+        f.apply(Operation::ProcessStarted {
+            id: "process".into(),
+            pid: 42,
+            now: 20,
+        });
+        f.apply(Operation::ProcessExited {
+            id: "process".into(),
+            exit_code: None,
+            tail: String::new(),
+            now: 30,
+        });
+        assert_eq!(f.wake("process").state, "lost");
+        assert!(awaiting(&f).is_empty());
+    }
 }
 
 #[test]

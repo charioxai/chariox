@@ -862,12 +862,10 @@ fn outside_retention_keeps_health_after_the_listed_source_cursor_covered() {
 }
 
 #[test]
-fn outside_retention_covers_later_health_for_each_kernel() {
+fn outside_retention_tracks_health_per_kernel() {
+    // outside retention covers later health for each kernel
     check_other_kernel_health(true);
-}
-
-#[test]
-fn outside_retention_health_only_kernel_expires_past_other_gaps() {
+    // outside retention health only kernel expires past other gaps
     check_other_kernel_health(false);
 }
 
