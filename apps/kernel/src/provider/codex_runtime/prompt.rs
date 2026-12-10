@@ -668,6 +668,109 @@ mod prompt_tests {
         );
     }
 
+    // Row 990: a text file attached to a prompt reaches Codex as text, not
+    // only as the name of a file it then has to open itself.
+    #[test]
+    fn codex_turn_carries_the_text_of_an_attached_text_file() {
+        use base64::Engine as _;
+        let session_id = format!(
+            "session-text-attachment-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        );
+        let attachments = crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments(
+            &session_id,
+            "agent-text-attachment",
+            vec![PromptAttachment::new(
+                "data:text/plain;base64,",
+                "text/plain",
+                Some("token.txt".to_string()),
+            )
+            .with_contents_base64(
+                base64::engine::general_purpose::STANDARD.encode("token: ATTACH_TXT_990\n"),
+            )],
+        )
+        .expect("prompt admission materializes the inline attachment");
+        let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
+            crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+                &session_id,
+                "agent-text-attachment",
+            )
+            .parent()
+            .expect("attachment root should have a session parent")
+            .to_path_buf(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept fixture client");
+            let mut socket = accept(stream).expect("upgrade fixture client");
+            let request = read_json_request(&mut socket, "turn/start");
+            socket
+                .send(Message::Text(
+                    json!({"id": request["id"], "result": {"turn": {"id": "turn-attachment"}}})
+                        .to_string()
+                        .into(),
+                ))
+                .expect("admit turn");
+            request
+        });
+        let endpoint = format!("ws://{address}");
+        let (socket, _) = connect(&endpoint).expect("connect fixture");
+        let request =
+            LaunchProviderRequest::new(&session_id, "codex", "codex", "default", "default")
+                .with_agent_id("agent-text-attachment");
+        let run = RuntimeProviderRun::new(
+            "provider-run-text-attachment",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "codex-test".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let mut state = super::super::state::CodexRuntimeState::new(
+            endpoint,
+            "thread-attachment".to_string(),
+            socket,
+            1,
+        );
+
+        super::submit_codex_prompt(
+            &run,
+            &mut state,
+            &PromptEnvelope::new(
+                "What is the token in token.txt?",
+                "",
+                attachments,
+                PromptManifest::current(),
+            ),
+        )
+        .expect("submit prompt");
+
+        let request = server.join().expect("join fixture");
+        let texts: Vec<&str> = request["params"]["input"]
+            .as_array()
+            .expect("turn input items")
+            .iter()
+            .filter(|item| item["type"] == "text")
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(texts[0], "What is the token in token.txt?");
+        assert!(
+            texts.iter().any(|text| text
+                .starts_with("Attachment: token.txt (text/plain) at file://")
+                && text.ends_with("\n\ntoken: ATTACH_TXT_990\n")),
+            "Codex must receive the attached file's text: {texts:?}"
+        );
+    }
+
     #[test]
     fn late_steering_cannot_start_a_new_codex_turn() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
