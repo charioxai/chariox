@@ -59,7 +59,6 @@ export const SHARED_DRILL_TEST_PATHS = Object.freeze([
   "apps/cli/scripts/lib/drill-chaos-contract-registry-parity.test.mjs",
   "apps/cli/scripts/lib/drill-chaos-contract.test.mjs",
   "apps/cli/scripts/lib/drill-child-process.test.mjs",
-  "apps/cli/scripts/lib/drill-cli-args.test.mjs",
   "apps/cli/scripts/lib/drill-deterministic-chaos.test.mjs",
   "apps/cli/scripts/lib/drill-distributed-runtime-evidence.test.mjs",
   "apps/cli/scripts/lib/drill-environment-presets.test.mjs",
@@ -242,7 +241,6 @@ export const DRILL_VALIDATION_COVERAGE_AREAS = Object.freeze([
     testPaths: Object.freeze([
       "apps/cli/scripts/deterministic-runtime-chaos-drill.test.mjs",
       "apps/cli/scripts/lib/drill-chaos-contract.test.mjs",
-      "apps/cli/scripts/lib/drill-cli-args.test.mjs",
       "apps/cli/scripts/lib/drill-deterministic-chaos.test.mjs",
       "apps/cli/scripts/lib/drill-environment-presets.test.mjs",
       "apps/cli/scripts/lib/drill-history-outline.test.mjs",

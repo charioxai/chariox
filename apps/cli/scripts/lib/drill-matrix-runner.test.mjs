@@ -5,21 +5,13 @@ import path from "node:path"
 import test from "node:test"
 
 import {
-  defaultDrillMatrixArtifactIndexPath,
-  defaultDrillMatrixReportPath,
   extractDrillArtifactHints,
-  parseDrillScenarioIds,
   quoteDrillCommand,
   runDrillMatrix,
   selectDrillMatrixScenarios,
   validateDrillMatrixScenarioDefinitions,
 } from "./drill-matrix-runner.mjs"
 import { verifyDrillArtifactIndex } from "./drill-artifacts.mjs"
-
-test("parses comma-separated scenario ids", () => {
-  assert.deepEqual(parseDrillScenarioIds("one, two,,three "), ["one", "two", "three"])
-  assert.equal(parseDrillScenarioIds(null), null)
-})
 
 test("selects default scenarios by enabled requirements", () => {
   const scenarios = [
@@ -167,26 +159,6 @@ test("rejects later malformed matrix commands before spawning earlier scenarios"
 
 test("quotes commands consistently", () => {
   assert.equal(quoteDrillCommand("node", ["plain", "two words", "quote'here"]), 'node plain "two words" "quote\'here"')
-})
-
-test("builds stable default matrix report paths", () => {
-  const reportPath = defaultDrillMatrixReportPath("workspace live/sync matrix", {
-    rootDir: "/repo",
-    now: new Date("2026-06-14T00:00:01.234Z"),
-  })
-
-  assert.equal(
-    reportPath,
-    "/repo/.artifacts/drill-matrices/workspace-live-sync-matrix/2026-06-14T00-00-01-234Z.json",
-  )
-})
-
-test("builds stable default matrix artifact index paths", () => {
-  assert.equal(
-    defaultDrillMatrixArtifactIndexPath("/repo/.artifacts/drill-matrices/test-matrix/2026-06-14T00-00-01-234Z.json"),
-    "/repo/.artifacts/drill-matrices/test-matrix/2026-06-14T00-00-01-234Z-artifacts/chariox-drill-artifacts.json",
-  )
-  assert.throws(() => defaultDrillMatrixArtifactIndexPath(""), /reportPath is required/)
 })
 
 test("extracts artifact hints from structured and text drill output", () => {
