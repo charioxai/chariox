@@ -2013,6 +2013,80 @@ mod visible_tab_tests {
         assert_eq!(model.reusable_agent_tab("agent:b"), None);
     }
     #[test]
+    fn reusable_agent_tab_skips_tabs_a_peer_agent_is_using_or_a_browser_card_holds() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"tab-1","document_id":"d1"},{"tab_id":"tab-2","document_id":"d2"}]}))
+            .unwrap();
+        let agent_a = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+        let agent_b = EnvironmentActor::new("agent:b", EnvironmentActorKind::Agent, "Noor");
+        // Agent A opens tab-2, then tab-1 (its last tab), and its turn ends.
+        model.opened_tab(agent_a.clone(), "tab-2");
+        model.opened_tab(agent_a.clone(), "tab-1");
+        model.release_agent_tabs("agent:a");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-1".into(), 1))
+        );
+
+        // Row 952: agent B joins tab-1 and is acting in it. A plain open by A must not pick tab-1
+        // (its navigate would be refused agent_tab_busy): it falls back to A's other free tab.
+        let (b1, _) = model
+            .begin(
+                agent_b.clone(),
+                &json!({"op":"navigate","tab_id":"tab-1","generation":1}),
+            )
+            .unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // Between B's actions its turn lease still holds tab-1.
+        model.finish(&b1, EnvironmentActionTerminal::Completed);
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // Once B's lease ends, tab-1 is A's to reuse again.
+        model.elapse_agent_tab_leases();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-1".into(), 1))
+        );
+
+        // An open browser card on tab-1 (A's own `view.browser_region` card the person acts in)
+        // keeps the page under the person: A's plain open does not navigate it away.
+        model.set_card_holders(
+            [("tab-1".to_string(), agent_a.clone())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // With cards on both of A's tabs, and B in the other, nothing is reused: A opens a new tab.
+        model.set_card_holders(
+            [
+                ("tab-1".to_string(), agent_a.clone()),
+                ("tab-2".to_string(), agent_b.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+        model.set_card_holders(BTreeMap::new());
+        let (b2, _) = model
+            .begin(
+                agent_b,
+                &json!({"op":"input","tab_id":"tab-2","generation":1}),
+            )
+            .unwrap();
+        model.set_card_holders([("tab-1".to_string(), agent_a)].into_iter().collect());
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+        model.finish(&b2, EnvironmentActionTerminal::Completed);
+    }
+    #[test]
     fn row952_any_agent_joins_person_page_and_idle_agent_tabs_while_active_agent_conflicts_are_refused(
     ) {
         let mut model = KernelBrowserActors::default();

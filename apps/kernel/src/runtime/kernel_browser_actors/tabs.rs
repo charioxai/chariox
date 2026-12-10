@@ -320,14 +320,27 @@ impl BrowserTabActivity {
     }
     /// Row 755: a live tab opened by `actor_id` that satisfies `usable` and is not reserved by an
     /// owner hand-off: prefers the agent's most recently used owned tab, falling back to any other
-    /// owned tab (e.g. after closing the latest).
+    /// owned tab (e.g. after closing the latest). Row 952: a tab another agent is actively using
+    /// (in flight or within its turn lease) or an open browser card holds (a `view.browser_region`
+    /// or hand-off card, the agent's own included) is not reused: a plain open would be refused
+    /// `agent_tab_busy` there, or navigate the card's page away from the person.
     pub(super) fn reusable_tab(
         &self,
         actor_id: &str,
         usable: impl Fn(&str) -> bool,
     ) -> Option<String> {
+        let now = Instant::now();
+        let peer_active = |tab: &str| {
+            self.active_users.get(tab).is_some_and(|active| {
+                active.actor.actor_id != actor_id && (active.in_flight > 0 || active.until > now)
+            })
+        };
         let can_reuse = |tab: &str| {
-            !self.attention.contains(tab) && !self.handoff_reserved.blocks(tab) && usable(tab)
+            !self.attention.contains(tab)
+                && !self.handoff_reserved.blocks(tab)
+                && !self.card_holders.contains_key(tab)
+                && !peer_active(tab)
+                && usable(tab)
         };
         if let Some(tab) = self.last_tab.get(actor_id) {
             if self
