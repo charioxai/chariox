@@ -1035,6 +1035,9 @@ mod tests {
             serde_json::json!({"op": "sound", "action": "status"}),
             serde_json::json!({"op": "display", "action": "status"}),
             serde_json::json!({"op": "power", "action": "status"}),
+            serde_json::json!({"op": "contacts", "action": "list"}),
+            serde_json::json!({"op": "contacts", "action": "list", "query": "Ana", "limit": 5}),
+            serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
         ] {
             let read = device(read);
             assert!(is_repeatable(&read), "{read:?}");
@@ -1059,6 +1062,14 @@ mod tests {
             serde_json::json!({"op": "sound", "action": "set_muted", "target": "input", "muted": true}),
             serde_json::json!({"op": "sound", "action": "set_default", "target": "output", "id": 46}),
             serde_json::json!({"op": "display", "action": "set_brightness", "percent": 40}),
+            serde_json::json!({
+                "op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": []
+            }),
+            serde_json::json!({
+                "op": "contacts", "action": "update", "id": "pas-id-1", "name": "Ana",
+                "phones": [], "emails": []
+            }),
+            serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
         ] {
             let change = device(change);
             assert!(!is_repeatable(&change), "{change:?}");

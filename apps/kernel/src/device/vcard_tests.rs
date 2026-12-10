@@ -1,0 +1,119 @@
+//! Cards as other apps write them: what Chariox reads of them and what a change leaves alone.
+use super::vcard::{Card, Fields};
+use crate::local::{ContactPhone, ContactPhoneLabel};
+
+fn fields(name: &str, numbers: &[&str]) -> Fields {
+    Fields {
+        name: name.to_owned(),
+        phones: numbers
+            .iter()
+            .map(|number| ContactPhone {
+                number: (*number).to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            })
+            .collect(),
+        emails: Vec::new(),
+        note: None,
+        organization: None,
+    }
+}
+
+#[test]
+fn a_card_that_is_not_changed_is_written_as_it_came() {
+    let came = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "UID:pas-id-1",
+        "FN:Ana García",
+        "N:García;Ana;;;",
+        "TEL;TYPE=CELL:+34 612 345 678",
+        "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAMCAgMCAgMDAwMEAw",
+        " MEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/",
+        "\tAAR",
+        "KEY;TYPE=PGP:a line without what follows",
+        "not a content line",
+        "AGENT:BEGIN:VCARD\\nFN:Ben Okafor\\nEND:VCARD\\n",
+        "END:VCARD",
+    ]
+    .join("\r\n");
+
+    let mut card = Card::parse(&came);
+    card.set(&fields("Ana García", &["+34 612 345 678"]));
+
+    assert_eq!(card.to_text(), came);
+    assert_eq!(card.id().as_deref(), Some("pas-id-1"));
+}
+
+#[test]
+fn a_card_reads_the_same_with_bare_line_feeds_and_blank_lines() {
+    let card = Card::parse(
+        "BEGIN:VCARD\nVERSION:3.0\n\nUID:pas-id-1\nFN:Ana\n  García\n\nTEL;TYPE=cell:+34 612\n  345 678\nEND:VCARD\n",
+    );
+
+    assert_eq!(card.name(), "Ana García");
+    assert_eq!(card.phones(), fields("", &["+34 612 345 678"]).phones);
+}
+
+#[test]
+fn a_colon_or_semicolon_in_a_quoted_parameter_does_not_end_the_name() {
+    let card = Card::parse(
+        "BEGIN:VCARD\r\nTEL;X-LABEL=\"desk: main; 2nd floor\";TYPE=\"CELL\":+34 612 345 678\r\nEND:VCARD",
+    );
+
+    assert_eq!(card.phones(), fields("", &["+34 612 345 678"]).phones);
+}
+
+#[test]
+fn a_card_without_a_formatted_name_shows_its_structured_one() {
+    let structured =
+        Card::parse("BEGIN:VCARD\r\nFN:\r\nN:García\\; López;Ana;María;Dr.;PhD\r\nEND:VCARD");
+    let nameless = Card::parse("BEGIN:VCARD\r\nTEL:112\r\nEND:VCARD");
+
+    assert_eq!(structured.name(), "Dr. Ana María García; López PhD");
+    assert_eq!(nameless.name(), "");
+    assert_eq!(nameless.id(), None);
+}
+
+#[test]
+fn a_backslash_stands_for_itself_before_a_sign_that_needs_no_escape() {
+    let card =
+        Card::parse("BEGIN:VCARD\r\nNOTE:C\\:\\\\temp\\Nnext \\x and a last \\\r\nEND:VCARD");
+
+    assert_eq!(
+        card.note().as_deref(),
+        Some("C:\\temp\nnext x and a last \\")
+    );
+}
+
+#[test]
+fn a_changed_name_is_written_with_its_parts_and_an_emptied_one_is_taken_out() {
+    let came = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Old;Name;;;\r\nFN:Name Old\r\nTEL;TYPE=CELL:112\r\nEND:VCARD";
+
+    let mut renamed = Card::parse(came);
+    renamed.set(&fields("Cher", &["112"]));
+    let mut emptied = Card::parse(came);
+    emptied.set(&fields("", &["112"]));
+
+    assert_eq!(
+        renamed.to_text(),
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Cher;;;\r\nFN:Cher\r\nTEL;TYPE=CELL:112\r\nEND:VCARD"
+    );
+    assert_eq!(
+        emptied.to_text(),
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nTEL;TYPE=CELL:112\r\nEND:VCARD"
+    );
+}
+
+#[test]
+fn the_same_number_twice_keeps_both_of_its_lines() {
+    let came =
+        "BEGIN:VCARD\r\nTEL;X-SLOT=1;TYPE=CELL:112\r\nTEL;X-SLOT=2;TYPE=CELL:112\r\nEND:VCARD";
+
+    let mut card = Card::parse(came);
+    card.set(&fields("", &["112", "112", "113"]));
+
+    assert_eq!(
+        card.to_text(),
+        "BEGIN:VCARD\r\nTEL;X-SLOT=1;TYPE=CELL:112\r\nTEL;X-SLOT=2;TYPE=CELL:112\r\nTEL;TYPE=CELL:113\r\nEND:VCARD"
+    );
+}
