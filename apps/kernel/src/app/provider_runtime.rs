@@ -443,7 +443,7 @@ impl DaemonApp {
         {
             self.agents.sync_agent_profile_from_launched_run_durably(
                 &self.durable_state,
-                None,
+                Some(&self.providers),
                 agent_id,
                 &run,
             )?;
@@ -669,7 +669,7 @@ impl DaemonApp {
             {
                 self.agents.sync_agent_profile_from_launched_run_durably(
                     &self.durable_state,
-                    None,
+                    Some(&self.providers),
                     agent_id,
                     &run,
                 )?;
