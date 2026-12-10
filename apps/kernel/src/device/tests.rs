@@ -1,58 +1,11 @@
+use super::test_bus::PrivateBus;
 use super::*;
 use crate::test_support::TestTempDir;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// A private `dbus-daemon` on a socket in the test's own directory, stopped on drop.
-struct PrivateBus {
-    child: Child,
-    address: String,
-}
-
-impl PrivateBus {
-    fn start(dir: &std::path::Path, name: &str) -> Self {
-        let socket = dir.join(name);
-        let address = format!("unix:path={}", socket.display());
-        let child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile"])
-            .arg(format!("--address={address}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon did not open {socket:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self { child, address }
-    }
-
-    /// Owns `name` on this bus for as long as the returned connection lives, like the real service.
-    async fn serve(&self, name: &str) -> Connection {
-        zbus::connection::Builder::address(self.address.as_str())
-            .unwrap()
-            .name(name)
-            .unwrap()
-            .build()
-            .await
-            .unwrap()
-    }
-}
-
-impl Drop for PrivateBus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn availability(result: DeviceResult) -> Vec<(DeviceArea, DeviceAvailability)> {
-    let DeviceResult::Areas { areas } = result;
+    let DeviceResult::Areas { areas } = result else {
+        panic!("expected the areas");
+    };
     areas
         .into_iter()
         .map(|status| (status.area, status.availability))
@@ -92,7 +45,7 @@ async fn areas_report_the_services_this_phone_runs() {
     });
 
     assert_eq!(
-        availability(services.handle(DeviceCommand::Areas).await),
+        availability(services.handle(DeviceCommand::Areas).await.unwrap()),
         vec![
             (DeviceArea::Network, available("NetworkManager")),
             (DeviceArea::Bluetooth, available("BlueZ")),
@@ -121,7 +74,7 @@ async fn a_server_without_phone_services_says_what_is_missing() {
         runtime_dir: None,
     });
 
-    let areas = availability(services.handle(DeviceCommand::Areas).await);
+    let areas = availability(services.handle(DeviceCommand::Areas).await.unwrap());
 
     let reasons: Vec<_> = areas
         .iter()
@@ -170,7 +123,7 @@ async fn a_machine_without_a_bus_names_the_missing_bus() {
         runtime_dir: None,
     });
 
-    for (area, availability) in availability(services.handle(DeviceCommand::Areas).await) {
+    for (area, availability) in availability(services.handle(DeviceCommand::Areas).await.unwrap()) {
         let DeviceAvailability::Absent { reason } = availability else {
             panic!("{area:?} must be absent without a bus");
         };

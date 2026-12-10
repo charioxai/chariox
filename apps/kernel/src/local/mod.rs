@@ -367,6 +367,7 @@ pub use api::{
 };
 pub use api::{
     DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
+    WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState,
 };
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
