@@ -225,7 +225,11 @@ mod tests {
         );
         let _cleanup = session_cleanup(&root);
 
-        let input = codex_input("read token.txt", &[attachment.clone()], Some(&root));
+        let input = codex_input(
+            "read token.txt",
+            std::slice::from_ref(&attachment),
+            Some(&root),
+        );
 
         assert_eq!(
             input,
@@ -281,7 +285,7 @@ mod tests {
         );
 
         for attachment in [large, binary, other_agent, escaping] {
-            let input = codex_input("", &[attachment.clone()], Some(&root));
+            let input = codex_input("", std::slice::from_ref(&attachment), Some(&root));
             assert_eq!(
                 input,
                 vec![json!({
