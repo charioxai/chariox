@@ -1074,6 +1074,9 @@ async fn restart_with_pending_steer(
         pre_restart_trigger.last_outcome().is_none(),
         "aborted original firing must leave no settled outcome before restart"
     );
+    // The cut is asserted. The provider's held answer goes to the aborted firing, so the
+    // run's worker is free for any submit after the restart and the count below can see it.
+    submit_probe.release_reply();
     let private: crate::session::DurablePromptPrivateState = serde_json::from_value(
         serde_json::to_value(
             crate::session::DurablePromptPrivateState::from_prompt(session.id(), &in_flight)

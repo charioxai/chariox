@@ -107,6 +107,14 @@ impl ProviderSubmitProbe {
         self
     }
 
+    /// The provider answers the held prompt now: the run's worker finishes that submit and
+    /// takes the next one while the probe keeps counting.
+    pub(crate) fn release_reply(&self) {
+        if let Some(held) = self.probes.held_reply(&self.run_id) {
+            held.release();
+        }
+    }
+
     pub(crate) fn submitted_prompt_ids(&self) -> Vec<String> {
         self.probes
             .entries()
@@ -151,6 +159,30 @@ impl Drop for ProviderSubmitProbe {
 #[cfg(test)]
 mod tests {
     use super::SubmitProbes;
+
+    /// A released reply frees the worker at once, long before the hold's safety limit.
+    #[test]
+    fn a_released_reply_frees_the_waiting_worker_while_the_probe_lives() {
+        let probes = SubmitProbes::default();
+        let probe = probes.for_run("provider-run-1").hold_reply();
+        let held = probes
+            .held_reply("provider-run-1")
+            .expect("the reply is held");
+        let worker = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            held.wait_until_released();
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        probe.release_reply();
+        let waited = worker.join().unwrap();
+        assert!(
+            waited < std::time::Duration::from_secs(5),
+            "the worker stayed held for {waited:?} after release_reply"
+        );
+        probes.record("provider-run-1", "prompt-after-release");
+        assert_eq!(probe.submitted_prompt_ids(), ["prompt-after-release"]);
+    }
 
     /// Two kernels in one test process both name their first run `provider-run-1`.
     #[test]
