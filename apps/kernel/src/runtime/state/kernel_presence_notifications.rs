@@ -107,6 +107,7 @@ impl KernelRuntimeOwnedState {
         self.durable_state_store
             .notify(NotificationOperation::RecordKernelPresence {
                 kernel_id: self.config_projection.snapshot().daemon_id,
+                owner: self.config_projection.local_owner_user_id(),
                 seen: seen.clone(),
                 source_ids,
             })?;

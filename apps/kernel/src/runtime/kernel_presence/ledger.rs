@@ -22,6 +22,9 @@ struct ToldKernel {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KernelPresenceLedger {
+    /// The owner this kernel was enrolled for when it was told: the kernels of its lists are
+    /// that owner's, so another owner starts from nothing.
+    owner: String,
     /// Every kernel a list held. A kernel no list held before joins silently, so the first list
     /// this kernel ever compares tells nothing.
     kernels: BTreeMap<String, ToldKernel>,
@@ -33,17 +36,26 @@ pub(crate) struct KernelPresenceLedger {
 }
 
 impl KernelPresenceLedger {
-    /// The ledger as it was stored; none was stored before the source told anything. A stored
-    /// ledger this kernel cannot read is replaced: what it told is unknown, so the kernels of
-    /// the next list join silently.
-    pub(crate) fn from_stored(stored: Option<&str>) -> Self {
-        let Some(stored) = stored else {
-            return Self::default();
+    /// The ledger as it was stored for `owner`, the owner this kernel is enrolled for now. None
+    /// was stored before the source told anything; one stored for another owner tells nothing
+    /// about this one's kernels. A stored ledger this kernel cannot read is replaced: what it
+    /// told is unknown. In each case the kernels of the next list join silently.
+    pub(crate) fn from_stored(stored: Option<&str>, owner: &str) -> Self {
+        let fresh = || Self {
+            owner: owner.to_owned(),
+            ..Self::default()
         };
-        serde_json::from_str(stored).unwrap_or_else(|error| {
-            tracing::warn!(%error, "what kernel presence last told cannot be read; it starts again from the next list");
-            Self::default()
-        })
+        let Some(stored) = stored else {
+            return fresh();
+        };
+        match serde_json::from_str::<Self>(stored) {
+            Ok(ledger) if ledger.owner == owner => ledger,
+            Ok(_) => fresh(),
+            Err(error) => {
+                tracing::warn!(%error, "what kernel presence last told cannot be read; it starts again from the next list");
+                fresh()
+            }
+        }
     }
 
     pub(crate) fn stored(&self) -> String {
@@ -345,17 +357,20 @@ mod tests {
             },
         );
         assert_eq!(
-            KernelPresenceLedger::from_stored(Some(&ledger.stored())),
+            KernelPresenceLedger::from_stored(Some(&ledger.stored()), ""),
             ledger
         );
-        // Nothing stored, or something this kernel cannot read: nothing was told.
+        // Nothing stored, something this kernel cannot read, or what was told another owner:
+        // nothing was told this one.
+        let fresh = KernelPresenceLedger::from_stored(None, "owner-b");
+        assert_eq!(fresh.owner, "owner-b");
         assert_eq!(
-            KernelPresenceLedger::from_stored(None),
-            KernelPresenceLedger::default()
+            fresh,
+            KernelPresenceLedger::from_stored(Some("{"), "owner-b")
         );
         assert_eq!(
-            KernelPresenceLedger::from_stored(Some("{")),
-            KernelPresenceLedger::default()
+            fresh,
+            KernelPresenceLedger::from_stored(Some(&ledger.stored()), "owner-b")
         );
     }
 }

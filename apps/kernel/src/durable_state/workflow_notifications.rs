@@ -248,12 +248,14 @@ pub(crate) enum NotificationOperation {
         output: crate::session::WorkflowOutputPayload,
         at: u64,
     },
-    /// Compares what kernel `kernel_id` saw with what its presence sources last told, and
+    /// Compares what kernel `kernel_id`, enrolled for `owner`, saw with what its presence sources
+    /// last told that owner, and
     /// records each change on each of `source_ids` together with what is told from now on: in
     /// one transaction, so a change is recorded exactly when the state it leads to is, and two
     /// callers never compare with the same told state. A repeated occurrence adds nothing.
     RecordKernelPresence {
         kernel_id: String,
+        owner: String,
         seen: crate::runtime::kernel_presence::KernelPresenceSeen,
         source_ids: Vec<String>,
     },
@@ -714,6 +716,7 @@ fn apply(
         }
         NotificationOperation::RecordKernelPresence {
             kernel_id,
+            owner,
             seen,
             source_ids,
         } => {
@@ -726,7 +729,7 @@ fn apply(
                 )
                 .optional()
                 .map_err(sql)?;
-            let told = KernelPresenceLedger::from_stored(stored.as_deref());
+            let told = KernelPresenceLedger::from_stored(stored.as_deref(), &owner);
             let mut ledger = told.clone();
             let changes = ledger.apply(&kernel_id, &seen);
             if ledger == told {

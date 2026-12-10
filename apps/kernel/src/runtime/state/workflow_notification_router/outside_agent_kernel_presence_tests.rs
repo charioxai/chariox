@@ -732,3 +732,38 @@ async fn a_presence_source_nobody_follows_gets_no_record() {
     drop((router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn kernels_listed_for_one_enrolled_account_are_not_told_after_another_enrolls() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let before = writes(&kernel);
+    projection.update(
+        Default::default(),
+        vec![listed_kernel("kernel-b", "studio")],
+    );
+    until(|| writes(&kernel) > before).await;
+
+    // The kernel is enrolled with another account: its list holds that account's kernels.
+    let mut config = kernel.owned.config_projection.snapshot();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: "owner-b".into(),
+        ..Default::default()
+    });
+    kernel.owned.config_projection.update(config);
+    projection.update(
+        Default::default(),
+        vec![listed_kernel("kernel-c", "laptop")],
+    );
+    projection.update(Default::default(), Vec::new());
+    assert_eq!(
+        told(&delivered(&router, &grant, 1).await),
+        [("offline", "laptop")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}

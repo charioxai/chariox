@@ -8286,7 +8286,9 @@ records it leads to, so a change is never lost to a failed write or a stop betwe
 it, and the first list after this kernel starts again is compared with what was told before: a kernel told
 `offline` that is listed again is told `online`, a lost link that is back is told `relay_link_restored`, and
 a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
-silently.
+silently. What is told is kept for the account the kernel is enrolled with: enrolled with another one,
+it starts again from nothing, so the first account's kernels are never told to the second. A source
+nobody follows gets no record; what it tells is kept current all the same.
 
 The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
 Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,

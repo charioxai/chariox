@@ -169,6 +169,7 @@ fn only_a_kernel_presence_source_takes_a_presence_record_and_what_is_told_with_i
     let record = |source_id: &str, studio: bool, at_ms: u64| {
         f.store.notify(NotificationOperation::RecordKernelPresence {
             kernel_id: "kernel-a".into(),
+            owner: "local".into(),
             seen: list(studio, at_ms),
             source_ids: vec![source_id.into()],
         })
