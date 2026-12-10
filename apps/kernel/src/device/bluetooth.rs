@@ -1,9 +1,13 @@
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
+use super::{refusal_name, timed_out, uncached};
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 use zbus::Connection;
 
@@ -43,9 +47,70 @@ trait Device {
 }
 
 /// This kernel's scan. BlueZ runs one scan per bus client and ends it when that client leaves the
-/// bus, so the connection that started the scan is held here until the scan is stopped.
+/// bus, so the connection that started the scan is held here until the scan is stopped or its
+/// time is up. The lock guards only this state and is never held across a call to BlueZ.
+pub(super) struct Scan {
+    lasts: Duration,
+    state: Arc<Mutex<ScanState>>,
+}
+
 #[derive(Default)]
-pub(super) struct Scan(Mutex<Option<Connection>>);
+struct ScanState {
+    held: Option<HeldScan>,
+    /// Counts the holds, so a timer ends only the hold it was started for.
+    holds: u64,
+}
+
+struct HeldScan {
+    bus: Connection,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+impl Scan {
+    pub(super) fn lasting(lasts: Duration) -> Self {
+        Self {
+            lasts,
+            state: Arc::default(),
+        }
+    }
+
+    fn locked(state: &Mutex<ScanState>) -> MutexGuard<'_, ScanState> {
+        state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection the running scan is held on.
+    fn bus(&self) -> Option<Connection> {
+        let state = Self::locked(&self.state);
+        state.held.as_ref().map(|held| held.bus.clone())
+    }
+
+    /// Holds `bus`, on which BlueZ just started or confirmed the scan, for the scan's full time
+    /// from now. When the time is up the connection is dropped, which ends the scan in BlueZ.
+    fn hold(&self, bus: Connection) {
+        let mut state = Self::locked(&self.state);
+        state.holds += 1;
+        let hold = state.holds;
+        let shared = Arc::clone(&self.state);
+        let lasts = self.lasts;
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(lasts).await;
+            let mut state = Self::locked(&shared);
+            if state.holds == hold {
+                state.held = None;
+            }
+        });
+        if let Some(previous) = state.held.replace(HeldScan { bus, timer }) {
+            previous.timer.abort();
+        }
+    }
+
+    /// Stops holding the scan and hands back its connection, on which it can be stopped at once.
+    fn release(&self) -> Option<Connection> {
+        let held = Self::locked(&self.state).held.take()?;
+        held.timer.abort();
+        Some(held.bus)
+    }
+}
 
 /// One `GetManagedObjects` answer: the adapter and the devices it knows, with all their properties.
 struct Objects {
@@ -57,6 +122,8 @@ struct Objects {
 
 struct Known {
     path: OwnedObjectPath,
+    /// The device told its name. The many beacons and tags in range never do.
+    named: bool,
     device: BluetoothDevice,
 }
 
@@ -87,6 +154,7 @@ impl Objects {
                 let address = text(device, "Address")?.to_owned();
                 Some(Known {
                     path: path.clone(),
+                    named: text(device, "Name").is_some(),
                     device: BluetoothDevice {
                         name: text(device, "Alias").unwrap_or(&address).to_owned(),
                         address,
@@ -121,9 +189,14 @@ impl Objects {
             })
     }
 
+    /// The person's devices and the ones they can pick: a nameless device shows only once paired.
     fn state(self) -> BluetoothState {
-        let mut devices: Vec<BluetoothDevice> =
-            self.devices.into_iter().map(|known| known.device).collect();
+        let mut devices: Vec<BluetoothDevice> = self
+            .devices
+            .into_iter()
+            .filter(|known| known.named || known.device.paired)
+            .map(|known| known.device)
+            .collect();
         devices.sort_by(|a, b| {
             b.connected
                 .cmp(&a.connected)
@@ -165,11 +238,12 @@ fn flag(properties: &Properties, name: &str) -> bool {
 pub(super) struct Bluetooth<'a> {
     bus: &'a Connection,
     scan: &'a Scan,
+    rfkill: &'a Path,
 }
 
 impl<'a> Bluetooth<'a> {
-    pub(super) fn new(bus: &'a Connection, scan: &'a Scan) -> Self {
-        Self { bus, scan }
+    pub(super) fn new(bus: &'a Connection, scan: &'a Scan, rfkill: &'a Path) -> Self {
+        Self { bus, scan, rfkill }
     }
 
     pub(super) async fn run(
@@ -191,19 +265,64 @@ impl<'a> Bluetooth<'a> {
         Ok(self.objects().await?.state())
     }
 
+    /// The phone shell switches Bluetooth off with the radio switch (rfkill), and BlueZ cannot
+    /// power a blocked radio. Switching on lifts that block; switching off leaves the switch
+    /// alone, as BlueZ's own switch does.
     async fn set_enabled(&self, enabled: bool) -> Result<BluetoothState, DaemonError> {
         let objects = self.objects().await?;
-        adapter(self.bus, &objects.adapter)
-            .await?
-            .set_powered(enabled)
-            .await
-            .map_err(refused)?;
+        let adapter = adapter(self.bus, &objects.adapter).await?;
+        match adapter.set_powered(enabled).await {
+            Ok(()) => {}
+            Err(error) if enabled && blocked(&error) => {
+                self.unblock_radio()?;
+                adapter.set_powered(true).await.map_err(|error| {
+                    if blocked(&error) {
+                        failure(
+                            "bluetooth_blocked",
+                            "Bluetooth is blocked by airplane mode or a hardware switch. Turn that off, then turn Bluetooth on.".to_owned(),
+                        )
+                    } else {
+                        refused(error)
+                    }
+                })?;
+            }
+            Err(error) => return Err(refused(error)),
+        }
         self.status().await
+    }
+
+    /// Lifts the soft block from the Bluetooth radios, as the phone shell's switch does: one
+    /// `struct rfkill_event { u32 idx; u8 type; u8 op; u8 soft; u8 hard; }` written to the
+    /// rfkill device, changing every radio of the Bluetooth type to not blocked.
+    fn unblock_radio(&self) -> Result<(), DaemonError> {
+        const RFKILL_TYPE_BLUETOOTH: u8 = 2;
+        const RFKILL_OP_CHANGE_ALL: u8 = 3;
+        const NOT_BLOCKED: u8 = 0;
+        let event = [
+            0,
+            0,
+            0,
+            0,
+            RFKILL_TYPE_BLUETOOTH,
+            RFKILL_OP_CHANGE_ALL,
+            NOT_BLOCKED,
+            0,
+        ];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.rfkill)
+            .and_then(|mut rfkill| rfkill.write_all(&event))
+            .map_err(|error| {
+                tracing::warn!(%error, "could not lift the Bluetooth radio block");
+                failure(
+                    "bluetooth_blocked",
+                    "Bluetooth is switched off at the phone's radio switch, and this machine does not let Chariox switch it back. Turn Bluetooth on in the phone's own settings.".to_owned(),
+                )
+            })
     }
 
     async fn set_discovering(&self, on: bool) -> Result<BluetoothState, DaemonError> {
         let objects = self.objects().await?;
-        let mut held = self.scan.0.lock().await;
         if on {
             if !objects.enabled {
                 return Err(failure(
@@ -211,21 +330,21 @@ impl<'a> Bluetooth<'a> {
                     "Bluetooth is off. Turn it on, then scan.".to_owned(),
                 ));
             }
-            let bus = held.get_or_insert_with(|| self.bus.clone());
-            let started = adapter(bus, &objects.adapter)
+            // A running scan stays on the connection BlueZ knows it by; asking again gives it
+            // its full time again.
+            let bus = self.scan.bus().unwrap_or_else(|| self.bus.clone());
+            let started = adapter(&bus, &objects.adapter)
                 .await?
                 .start_discovery()
                 .await;
             match started {
                 Ok(()) => {}
                 // This kernel's scan already runs on the held connection.
-                Err(error) if bluez_error(&error) == Some("InProgress") => {}
-                Err(error) => {
-                    *held = None;
-                    return Err(refused(error));
-                }
+                Err(error) if bluez_error(&error).as_deref() == Some("InProgress") => {}
+                Err(error) => return Err(refused(error)),
             }
-        } else if let Some(bus) = held.take() {
+            self.scan.hold(bus);
+        } else if let Some(bus) = self.scan.release() {
             // Dropping the held connection ends this kernel's scan whatever BlueZ answers here
             // (an adapter turned off has already ended it); stopping first only makes the status
             // below show it at once.
@@ -234,7 +353,6 @@ impl<'a> Bluetooth<'a> {
                 .stop_discovery()
                 .await;
         }
-        drop(held);
         self.status().await
     }
 
@@ -256,11 +374,12 @@ impl<'a> Bluetooth<'a> {
 
     async fn connect(&self, address: &str) -> Result<BluetoothState, DaemonError> {
         let objects = self.objects().await?;
-        device(self.bus, &objects.device(address)?.path)
+        let known = objects.device(address)?;
+        device(self.bus, &known.path)
             .await?
             .connect()
             .await
-            .map_err(refused)?;
+            .map_err(|error| link_refused(error, &known.device.name))?;
         self.status().await
     }
 
@@ -299,24 +418,26 @@ async fn adapter<'c>(
     bus: &'c Connection,
     path: &OwnedObjectPath,
 ) -> Result<AdapterProxy<'c>, DaemonError> {
-    AdapterProxy::builder(bus)
-        .path(path.clone())
-        .map_err(refused)?
-        .build()
-        .await
-        .map_err(refused)
+    uncached(
+        AdapterProxy::builder(bus)
+            .path(path.clone())
+            .map_err(refused)?,
+    )
+    .await
+    .map_err(refused)
 }
 
 async fn device<'c>(
     bus: &'c Connection,
     path: &OwnedObjectPath,
 ) -> Result<DeviceProxy<'c>, DaemonError> {
-    DeviceProxy::builder(bus)
-        .path(path.clone())
-        .map_err(refused)?
-        .build()
-        .await
-        .map_err(refused)
+    uncached(
+        DeviceProxy::builder(bus)
+            .path(path.clone())
+            .map_err(refused)?,
+    )
+    .await
+    .map_err(refused)
 }
 
 fn failure(code: &str, message: String) -> DaemonError {
@@ -327,52 +448,91 @@ fn failure(code: &str, message: String) -> DaemonError {
 }
 
 /// The name of a BlueZ refusal without its `org.bluez.Error.` prefix.
-fn bluez_error(error: &zbus::Error) -> Option<&str> {
-    match error {
-        zbus::Error::MethodError(name, _, _) => name.as_str().strip_prefix(BLUEZ_ERROR),
-        _ => None,
-    }
+fn bluez_error(error: &zbus::Error) -> Option<String> {
+    Some(refusal_name(error)?.strip_prefix(BLUEZ_ERROR)?.to_owned())
 }
 
-/// A pairing the device refused or never answered means it was not ready to pair.
+/// BlueZ will not power a radio the radio switch (rfkill) blocks.
+fn blocked(error: &zbus::Error) -> bool {
+    bluez_error(error).as_deref() == Some("Blocked")
+}
+
+/// Why a pairing did not happen. The device and the phone settle a pairing between them, with
+/// the person confirming on the phone shell's prompt, so the advice follows who said no.
 fn pairing_refused(error: zbus::Error, name: &str) -> DaemonError {
-    match bluez_error(&error) {
-        Some(
-            "AuthenticationFailed"
-            | "AuthenticationRejected"
-            | "AuthenticationCanceled"
-            | "AuthenticationTimeout",
-        ) => failure(
+    let unconfirmed = || {
+        failure(
+            "bluetooth_pairing_timeout",
+            format!("Pairing with {name} was not confirmed in time. Put it in pairing mode, pair again, and confirm on the device and on the phone's screen."),
+        )
+    };
+    if timed_out(&error) {
+        return unconfirmed();
+    }
+    match bluez_error(&error).as_deref() {
+        Some("AuthenticationFailed" | "AuthenticationRejected") => failure(
             "bluetooth_pairing_failed",
-            format!("Pairing with {name} failed. Put it in pairing mode and try again."),
+            format!("{name} and the phone did not agree on the pairing. If either shows a code, check it is the same on both and confirm it, or type the device's code on the phone, then pair again."),
         ),
-        _ => refused(error),
+        Some("AuthenticationCanceled" | "AuthenticationTimeout") => unconfirmed(),
+        _ => link_refused(error, name),
     }
 }
 
-/// BlueZ's own refusal, named for the person; a bus policy refusal says how to grant access.
-fn refused(error: zbus::Error) -> DaemonError {
-    match &error {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied" =>
-        {
-            failure(
-                "device_permission_denied",
-                "This machine does not let Chariox use Bluetooth. Give the kernel's user Bluetooth access in the phone's BlueZ D-Bus policy (/usr/share/dbus-1/system.d/bluetooth.conf, usually the bluetooth group), then restart the kernel.".to_owned(),
-            )
+/// Why a pairing or a connection did not reach the device: it is off or out of range when
+/// BlueZ's attempt to reach it failed or ran out of time.
+fn link_refused(error: zbus::Error, name: &str) -> DaemonError {
+    let unreachable = match &error {
+        zbus::Error::MethodError(refusal, detail, _) => {
+            match refusal.as_str().strip_prefix(BLUEZ_ERROR) {
+                Some("ConnectionAttemptFailed") => true,
+                // BlueZ names a failed connection attempt only in the detail of its `Failed`.
+                Some("Failed") => detail.as_deref().is_some_and(|detail| {
+                    detail.contains("page-timeout") || detail.contains("Host is down")
+                }),
+                _ => false,
+            }
         }
-        zbus::Error::MethodError(name, detail, _) if name.as_str().starts_with(BLUEZ_ERROR) => {
+        error => timed_out(error),
+    };
+    if unreachable {
+        failure(
+            "bluetooth_device_unreachable",
+            format!("{name} does not answer. Turn the device on and bring it closer."),
+        )
+    } else {
+        refused(error)
+    }
+}
+
+/// BlueZ's refusal in plain words: a bus policy refusal says how to grant access, and what BlueZ
+/// itself said goes to the log.
+fn refused(error: zbus::Error) -> DaemonError {
+    if timed_out(&error) {
+        return failure(
+            "bluetooth_unavailable",
+            "BlueZ did not answer in time. Try again.".to_owned(),
+        );
+    }
+    match refusal_name(&error).as_deref() {
+        Some("org.freedesktop.DBus.Error.AccessDenied") => failure(
+            "device_permission_denied",
+            "This machine does not let Chariox use Bluetooth. Add the kernel's user to the group BlueZ lets on the system bus (usually bluetooth), then restart the kernel.".to_owned(),
+        ),
+        Some(name) if name.starts_with(BLUEZ_ERROR) => {
+            tracing::warn!(%error, "BlueZ refused a Bluetooth request");
             failure(
                 "bluetooth_refused",
-                format!(
-                    "Bluetooth refused: {}",
-                    detail.as_deref().unwrap_or(name.as_str())
-                ),
+                "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned(),
             )
         }
-        _ => failure(
-            "bluetooth_unavailable",
-            format!("BlueZ does not answer ({error})."),
-        ),
+        _ => {
+            tracing::warn!(%error, "BlueZ does not answer a Bluetooth request");
+            failure(
+                "bluetooth_unavailable",
+                "BlueZ does not answer. Check that it runs on this machine, then try again."
+                    .to_owned(),
+            )
+        }
     }
 }
