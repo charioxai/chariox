@@ -3123,8 +3123,9 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
-(`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
+`project_environment`, `person_inbox`, `person_doc` (section "The person document"), `pane_feed`
+(`{ session_id, agent_id }`, section 3.3.2.1), `device_areas` and `device_area` (`{ area }`,
+protocol 1034, below). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
 `room_list` scope and its `room_list_changed` /
@@ -5934,6 +5935,29 @@ starts is not an occurrence. An occurrence's `message` is one sentence and its `
 that waits for its PIN are also Inbox notices of origin `kernel` (card type
 `notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
 as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
+
+1034 also serves a machine's device settings as kernel resources (section 4.1.1), so no settings
+panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
+(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`) is
+the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
+the watching caller; a client paints the copy it holds and is answered `unchanged` or the
+snapshot, as for every resource. `contacts` is the exception: its data is `{ mark }` and holds no
+contact, and a client lists again with its own query when the revision moves. The mark is not
+kept across kernel starts and moves whenever nobody watched for a while, so a client that was
+away always lists again. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
+`device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
+tells when to watch again. Unlike the other resources, these are never read to find a change:
+the device services follow each watched area and the feed reads it when they say it changed,
+at most once per 500 ms per area, and sends a snapshot only if its revision moved. Followed
+while at least one client watches the area and not otherwise: NetworkManager, BlueZ,
+ModemManager and UPower by the D-Bus signals of the properties the panel shows (a Wi-Fi
+strength or a modem signal quality counts once it moved 5 points); sound by one
+`pw-dump --monitor` process; the screen by inotify on the backlight's files, which the Linux
+backlight class notifies on every change; the address book by an EDS book view
+(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). A change made through the `Device`
+request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
+answers every area absent and each `device_area` but `contacts` is refused with
+`device_unsupported`.
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the

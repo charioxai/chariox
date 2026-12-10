@@ -7,15 +7,18 @@
 //! which write what a service said, the log here tells the name of a refusal and never its
 //! text, which could quote a contact.
 use super::vcard::{Card, Fields};
-use super::{error_name, log_debug, log_warn, refusal_name, timed_out, uncached};
+use super::{error_name, log_debug, log_warn, refusal_name, timed_out, uncached, Tell};
 use crate::error::DaemonError;
 use crate::local::{
     Contact, ContactEmail, ContactPhone, ContactSummary, ContactsCommand, ContactsResult,
     CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
 };
+use futures_util::stream::{select, BoxStream};
+use futures_util::StreamExt as _;
 use std::collections::HashMap;
+use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::Connection;
+use zbus::{Connection, MatchRule, Message, MessageStream};
 
 const SOURCE: &str = "org.gnome.evolution.dataserver.Source";
 /// The address book EDS keeps on the machine itself for every user. The phone's contacts app
@@ -23,6 +26,9 @@ const SOURCE: &str = "org.gnome.evolution.dataserver.Source";
 const LOCAL_BOOK: &str = "system-address-book";
 /// Every contact, as EDS's own client library asks for them.
 const EVERY_CONTACT: &str = r#"(contains "x-evolution-any-field" "")"#;
+/// A view that tells what changes from now on, without first listing every contact.
+const VIEW_FLAGS_NONE: u32 = 0;
+const VIEW: &str = "org.gnome.evolution.dataserver.AddressBookView";
 /// No conflict handling: the local address book has no server copy to conflict with.
 const NO_FLAGS: u32 = 0;
 
@@ -72,6 +78,72 @@ trait Book {
     fn create_contacts(&self, vcards: &[&str], opflags: u32) -> zbus::Result<Vec<String>>;
     fn modify_contacts(&self, vcards: &[&str], opflags: u32) -> zbus::Result<()>;
     fn remove_contacts(&self, uids: &[&str], opflags: u32) -> zbus::Result<()>;
+    /// A view of the contacts a query finds: an object that says when one of them changes.
+    fn get_view(&self, query: &str) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[zbus::proxy(interface = "org.gnome.evolution.dataserver.AddressBookView")]
+trait View {
+    fn set_flags(&self, flags: u32) -> zbus::Result<()>;
+    fn start(&self) -> zbus::Result<()>;
+}
+
+/// Says each change of the address book until the caller stops waiting: a contact added,
+/// changed or removed by anyone, the phone's own apps included. EDS tells it through a view of
+/// every contact, kept for as long as this runs; what the view says of a contact is counted and
+/// never read. When EDS stops, the view is made again once EDS runs again, which the next
+/// request to it brings about. Nothing of this runs while nobody follows.
+pub(super) async fn follow(bus: &Connection, tell: &Tell) {
+    // Asked for before the first view, so no start of EDS is missed while one is made.
+    let Ok(mut starts) = owner_changes(bus, super::ADDRESS_BOOK.0).await else {
+        return;
+    };
+    loop {
+        if let Some(mut said) = Contacts::new(bus).view().await {
+            while let Some(Ok(message)) = said.next().await {
+                let header = message.header();
+                match header.member().map(|member| member.as_str()) {
+                    Some(
+                        "ObjectsAdded" | "ObjectsModified" | "ObjectsRemoved" | "ContentChanged",
+                    ) => {
+                        tell.changed();
+                    }
+                    // The address book left the bus.
+                    Some("NameOwnerChanged") if !started(&message) => break,
+                    _ => {}
+                }
+            }
+            // Without its view, anything may change unseen.
+            tell.changed();
+        }
+        loop {
+            match starts.next().await {
+                Some(Ok(message)) if started(&message) => break,
+                Some(_) => {}
+                None => return,
+            }
+        }
+    }
+}
+
+/// The changes of who owns `name` on `bus`.
+async fn owner_changes(bus: &Connection, name: &str) -> zbus::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, name)?
+        .build();
+    MessageStream::for_match_rule(rule, bus, None).await
+}
+
+/// Whether a change of owner gave the name an owner.
+fn started(owner_change: &Message) -> bool {
+    owner_change
+        .body()
+        .deserialize::<(&str, &str, &str)>()
+        .is_ok_and(|(_, _, new_owner)| !new_owner.is_empty())
 }
 
 pub(super) struct Contacts<'a> {
@@ -98,6 +170,40 @@ impl<'a> Contacts<'a> {
             );
         }
         result
+    }
+
+    /// A started view of every contact: its signals, and the address book's leaving the bus.
+    async fn view(&self) -> Option<BoxStream<'static, zbus::Result<Message>>> {
+        let book = self.open().await.ok()?;
+        let made = async {
+            let service = book.inner().destination().to_owned();
+            let path = book.get_view(EVERY_CONTACT).await?;
+            let signals = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(service.clone())?
+                .interface(VIEW)?
+                .path(path.as_str())?
+                .build();
+            let signals = MessageStream::for_match_rule(signals, self.bus, None).await?;
+            let leaving = owner_changes(self.bus, service.as_str()).await?;
+            let view = ViewProxy::builder(self.bus)
+                .destination(service)?
+                .path(path)?;
+            let view = uncached(view).await?;
+            view.set_flags(VIEW_FLAGS_NONE).await?;
+            view.start().await?;
+            zbus::Result::Ok(select(signals, leaving).boxed())
+        };
+        match made.await {
+            Ok(said) => Some(said),
+            Err(error) => {
+                log_debug(
+                    "the address book gave no view of its contacts",
+                    serde_json::json!({"error": error_name(&error)}),
+                );
+                None
+            }
+        }
     }
 
     /// The phone's own address book, loaded.

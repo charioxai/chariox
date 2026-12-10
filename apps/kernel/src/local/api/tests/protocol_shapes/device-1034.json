@@ -923,5 +923,146 @@
         }
       ]
     }
+  },
+  "device_resources_watch_request": {
+    "WatchKernelResources": {
+      "subscription_request_id": "sub-1",
+      "watches": [
+        {
+          "resource": "device_areas",
+          "params": {},
+          "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "network"
+          },
+          "known_revision": "r1"
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "contacts"
+          },
+          "known_revision": null
+        }
+      ]
+    }
+  },
+  "device_areas_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_areas",
+    "params": {},
+    "revision": "r1",
+    "body": {
+      "snapshot": {
+        "data": {
+          "result": {
+            "op": "areas",
+            "areas": [
+              {
+                "area": "network",
+                "availability": {
+                  "state": "available",
+                  "service": "NetworkManager"
+                }
+              },
+              {
+                "area": "bluetooth",
+                "availability": {
+                  "state": "available",
+                  "service": "BlueZ"
+                }
+              },
+              {
+                "area": "modem",
+                "availability": {
+                  "state": "available",
+                  "service": "ModemManager"
+                }
+              },
+              {
+                "area": "sound",
+                "availability": {
+                  "state": "absent",
+                  "reason": "PipeWire is not running for this kernel's user."
+                }
+              },
+              {
+                "area": "display",
+                "availability": {
+                  "state": "available",
+                  "service": "logind backlight ae94000.dsi.0"
+                }
+              },
+              {
+                "area": "power",
+                "availability": {
+                  "state": "available",
+                  "service": "UPower"
+                }
+              },
+              {
+                "area": "contacts",
+                "availability": {
+                  "state": "absent",
+                  "reason": "evolution-data-server is not installed for this kernel's user."
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "device_area_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "power"
+    },
+    "revision": "r2",
+    "body": {
+      "snapshot": {
+        "data": {
+          "result": {
+            "op": "power",
+            "power": {
+              "battery_percent": 98,
+              "state": "full",
+              "on_external_power": true,
+              "warning": "none"
+            }
+          }
+        }
+      }
+    }
+  },
+  "device_area_unchanged_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "network"
+    },
+    "revision": "r1",
+    "body": {
+      "unchanged": {}
+    }
+  },
+  "device_contacts_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "contacts"
+    },
+    "revision": "r3",
+    "body": {
+      "snapshot": {
+        "data": {
+          "mark": "1796926877495-3"
+        }
+      }
+    }
   }
 }

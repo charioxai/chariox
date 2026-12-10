@@ -1,6 +1,6 @@
 //! Protocol 1034: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
-//! battery controls and its address book, and the `device` notification source of the machine's
-//! own events.
+//! battery controls and its address book, the `device` notification source of the machine's
+//! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
 use super::*;
 
 #[test]
@@ -11,7 +11,7 @@ fn device_1034_snapshot() {
     let bytes = include_bytes!("device-1034.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "46e111c89fcc369cec1f4a910024dc5b8dfff072b78e04cb919bec62ab61ebd9"
+        "1f33c32c611705f555d9ddd121f3932fc050fb71502c196b1e1d43603ea0281c"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -47,6 +47,7 @@ fn device_1034_snapshot() {
         "contacts_create_number_only_request",
         "contacts_update_request",
         "contacts_delete_request",
+        "device_resources_watch_request",
     ] {
         let request: crate::local::LocalDaemonRequest =
             serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -89,6 +90,28 @@ fn device_1034_snapshot() {
             "{key}"
         );
     }
+    // What a watched device resource is answered and pushed with. A snapshot's data is the
+    // reply of the request it stands for; the address book's is a mark and no contact.
+    for (key, reply) in [
+        ("device_areas_changed_event", Some("areas")),
+        ("device_area_changed_event", Some("power_state")),
+        ("device_area_unchanged_event", None),
+        ("device_contacts_changed_event", None),
+    ] {
+        let event: crate::transport::kernel_protocol::KernelEvent =
+            serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), snapshot[key], "{key}");
+        if let Some(reply) = reply {
+            assert_eq!(
+                snapshot[key]["body"]["snapshot"]["data"], snapshot[reply]["Device"],
+                "{key}"
+            );
+        }
+    }
+    assert_eq!(
+        snapshot["device_contacts_changed_event"]["body"]["snapshot"]["data"],
+        serde_json::json!({"mark": "1796926877495-3"})
+    );
 }
 
 #[test]
