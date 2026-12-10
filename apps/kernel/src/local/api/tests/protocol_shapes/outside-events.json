@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1025,
+  "local_protocol": 1035,
   "peer_protocol": 461,
   "requests": [
     {
@@ -131,6 +131,18 @@
             "exit_ordinal": 0,
             "name": "pull_request_updated",
             "display_name": "Pull request updated",
+            "available": true
+          },
+          {
+            "kind": "kernel_presence",
+            "source_id": "kernel_presence_a",
+            "kernel_id": "kernel-a",
+            "session_id": "kernel_presence",
+            "workflow_id": "kernel_presence",
+            "exit_node_id": "event",
+            "exit_ordinal": 0,
+            "name": "kernel_presence",
+            "display_name": "Kernel presence",
             "available": true
           }
         ]
@@ -416,9 +428,29 @@
               },
               "deadline_ms": 604800003
             }
+          },
+          {
+            "kernel": "kernel-a",
+            "machine": "machine-a",
+            "session_id": "kernel_presence",
+            "at_ms": 4,
+            "refs": {},
+            "summary": "studio went offline",
+            "cursor": 15,
+            "type": "notification",
+            "value": {
+              "source_id": "kernel_presence_a",
+              "source_kind": "kernel_presence",
+              "display_name": "Kernel presence",
+              "occurrence_id": "kernel-b:offline:2",
+              "output": {
+                "message": "{\"title\":\"studio went offline\",\"event\":\"offline\",\"kernel_id\":\"kernel-b\",\"kernel_name\":\"studio\",\"at_ms\":4,\"since_ms\":2}"
+              },
+              "deadline_ms": 604800004
+            }
           }
         ],
-        "next_cursor": 14,
+        "next_cursor": 15,
         "oldest_cursor": 1,
         "timed_out": false
       }

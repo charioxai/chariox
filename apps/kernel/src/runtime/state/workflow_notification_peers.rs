@@ -425,7 +425,11 @@ impl KernelRuntimeState {
                             &sessions,
                             &sources
                                 .into_iter()
-                                .filter(|s| s.enabled && source_available(&sessions, s))
+                                .filter(|s| {
+                                    s.enabled
+                                        && source_available(&sessions, s)
+                                        && !super::kernel_presence_notifications::local_only(s)
+                                })
                                 .collect::<Vec<_>>(),
                         );
                         Ok(RelayPeerResponse::WorkflowNotificationSources {
@@ -449,6 +453,7 @@ impl KernelRuntimeState {
                                 s.source_id == source_id
                                     && s.enabled
                                     && source_available(&sessions, s)
+                                    && !super::kernel_presence_notifications::local_only(s)
                             })
                             .ok_or_else(|| store::error("source not available"))?;
                         if target_ref.owner_user_id != owner

@@ -69,12 +69,23 @@ pub(crate) fn encode_notification_envelope(
 const MAX_OCCURRENCES: i64 = 4096;
 const MAX_SUBSCRIPTIONS: usize = 32;
 pub(crate) const MAX_PENDING: i64 = 1024;
-/// Sources an owner may have apart from the kernel's own owner-action sources, one per Room.
+/// Sources an owner may have apart from the kernel's own: its owner-action sources, one per Room,
+/// and its kernel presence source.
 pub(crate) const MAX_USER_SOURCES: usize = 1024;
 
+/// The kernel registers these itself: they neither count toward nor hit the source limit, so a
+/// full owner still lists and follows them.
+fn kernel_registered(kind: crate::local::NotificationSourceKind) -> bool {
+    matches!(
+        kind,
+        crate::local::NotificationSourceKind::OwnerAction
+            | crate::local::NotificationSourceKind::KernelPresence
+    )
+}
+
 /// The one source-limit rule, applied where a kernel lists its sources and where another kernel
-/// accepts the list: every owner-action source stays, and the first `MAX_USER_SOURCES` others.
-/// True when any other source had to be dropped.
+/// accepts the list: every source the kernel registers itself stays, and the first
+/// `MAX_USER_SOURCES` others. True when any other source had to be dropped.
 pub(crate) fn cap_user_sources<T>(
     sources: &mut Vec<T>,
     kind: impl Fn(&T) -> crate::local::NotificationSourceKind,
@@ -82,7 +93,7 @@ pub(crate) fn cap_user_sources<T>(
     let mut user = 0;
     let before = sources.len();
     sources.retain(|source| {
-        if kind(source) == crate::local::NotificationSourceKind::OwnerAction {
+        if kernel_registered(kind(source)) {
             return true;
         }
         user += 1;
@@ -167,6 +178,9 @@ pub(super) fn exit_key(kind: crate::local::NotificationSourceKind, exit_node_id:
         crate::local::NotificationSourceKind::WorkflowRun => format!("{RESERVED}run"),
         crate::local::NotificationSourceKind::AppEvent => format!("{RESERVED}app{exit_node_id}"),
         crate::local::NotificationSourceKind::Watcher => format!("{RESERVED}watcher"),
+        crate::local::NotificationSourceKind::KernelPresence => {
+            format!("{RESERVED}kernel_presence")
+        }
         _ if exit_node_id.starts_with(RESERVED) => format!("{RESERVED}exit{exit_node_id}"),
         _ => exit_node_id.to_owned(),
     }
@@ -227,6 +241,13 @@ pub(crate) struct SourceAdmission {
 pub(crate) enum NotificationOperation {
     Register(SourceAdmission),
     EmitOwnerAction {
+        source_id: String,
+        occurrence_id: String,
+        output: crate::session::WorkflowOutputPayload,
+        at: u64,
+    },
+    /// One presence change on the kernel's own presence source; a repeated occurrence adds nothing.
+    EmitKernelPresence {
         source_id: String,
         occurrence_id: String,
         output: crate::session::WorkflowOutputPayload,
@@ -672,17 +693,19 @@ fn apply(
             if source.kind != crate::local::NotificationSourceKind::OwnerAction {
                 return Err(error("not an owner action source"));
             }
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
-                    params![source_id, occurrence_id],
-                )
-                .map_err(sql)?;
-            if inserted != 0 {
-                completion::publish_in(tx, &source, &occurrence_id, output, Vec::new(), at)?;
-                prune_occurrences(tx).map_err(sql)?;
+            emit_once(tx, source, &occurrence_id, output, at)
+        }
+        NotificationOperation::EmitKernelPresence {
+            source_id,
+            occurrence_id,
+            output,
+            at,
+        } => {
+            let source = load_source(tx, &source_id)?;
+            if source.kind != crate::local::NotificationSourceKind::KernelPresence {
+                return Err(error("not a kernel presence source"));
             }
-            Ok(NotificationOutcome::Source(source))
+            emit_once(tx, source, &occurrence_id, output, at)
         }
         NotificationOperation::Register(admission) => {
             let mut source = admission.source;
@@ -695,12 +718,10 @@ fn apply(
                     return Err(error("source not available"));
                 }
                 source.source_id = id;
-            } else if source.kind != crate::local::NotificationSourceKind::OwnerAction {
-                // The kernel registers owner-action sources itself, one per Room: they neither
-                // count toward nor hit the limit, so a full owner can still list its sources.
+            } else if !kernel_registered(source.kind) {
                 let count: i64 = tx
                     .query_row(
-                        "SELECT count(*) FROM workflow_notification_exit_sources WHERE owner_id=?1 AND json_extract(payload_json,'$.kind')<>'owner_action'",
+                        "SELECT count(*) FROM workflow_notification_exit_sources WHERE owner_id=?1 AND json_extract(payload_json,'$.kind') NOT IN ('owner_action','kernel_presence')",
                         [&source.owner_user_id],
                         |r| r.get(0),
                     )
@@ -1168,6 +1189,26 @@ fn load_source(
             .ok_or_else(|| error("source not available"))?,
     )
 }
+/// Publishes one occurrence of a source the kernel emits on itself, unless it already did.
+fn emit_once(
+    tx: &Transaction<'_>,
+    source: WorkflowNotificationSource,
+    occurrence_id: &str,
+    output: crate::session::WorkflowOutputPayload,
+    at: u64,
+) -> Result<NotificationOutcome, DaemonError> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
+            params![source.source_id, occurrence_id],
+        )
+        .map_err(sql)?;
+    if inserted != 0 {
+        completion::publish_in(tx, &source, occurrence_id, output, Vec::new(), at)?;
+        prune_occurrences(tx).map_err(sql)?;
+    }
+    Ok(NotificationOutcome::Source(source))
+}
 fn require_source_workflow(
     tx: &Transaction<'_>,
     source: &WorkflowNotificationSource,
@@ -1178,6 +1219,7 @@ fn require_source_workflow(
         crate::local::NotificationSourceKind::OwnerAction
             | crate::local::NotificationSourceKind::AppEvent
             | crate::local::NotificationSourceKind::Watcher
+            | crate::local::NotificationSourceKind::KernelPresence
     ) {
         return Ok(());
     }

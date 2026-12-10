@@ -663,6 +663,7 @@ mod attachment_owned_state;
 mod browser_controller_action_cancellation_runtime_state;
 mod browser_controller_action_execution_runtime_state;
 mod browser_controller_compatibility_runtime_state;
+mod kernel_presence_notifications;
 mod notification_pane_status;
 mod notification_subscriptions;
 mod owner_action_notifications;

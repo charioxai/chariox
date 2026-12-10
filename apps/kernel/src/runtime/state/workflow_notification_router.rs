@@ -38,9 +38,11 @@ pub(super) fn source_available(
     match source.kind {
         // An App's event source belongs to the owner's installation, not to a Room: listing
         // keeps it enabled exactly while the installation and the route exist. A watcher's
-        // source is enabled exactly while the watcher exists.
+        // source is enabled exactly while the watcher exists, and the kernel's presence source
+        // while the kernel does.
         crate::local::NotificationSourceKind::AppEvent
-        | crate::local::NotificationSourceKind::Watcher => true,
+        | crate::local::NotificationSourceKind::Watcher
+        | crate::local::NotificationSourceKind::KernelPresence => true,
         crate::local::NotificationSourceKind::OwnerAction => in_live_room(),
         crate::local::NotificationSourceKind::WorkflowRun => {
             in_live_room()
@@ -73,7 +75,9 @@ pub(super) fn summaries(
         .map(|source| {
             if matches!(
                 source.kind,
-                NotificationSourceKind::AppEvent | NotificationSourceKind::Watcher
+                NotificationSourceKind::AppEvent
+                    | NotificationSourceKind::Watcher
+                    | NotificationSourceKind::KernelPresence
             ) {
                 return WorkflowNotificationSourceSummary {
                     kind: source.kind,
@@ -694,6 +698,8 @@ mod outside_agent_admission_tests;
 mod outside_agent_app_event_tests;
 #[cfg(test)]
 mod outside_agent_follow_tests;
+#[cfg(test)]
+mod outside_agent_kernel_presence_tests;
 #[cfg(test)]
 mod outside_agent_listing_tests;
 #[cfg(test)]

@@ -8253,6 +8253,24 @@ entering a non-ok state wakes the creating agent once with a `watcher_health` in
 `chariox.watcher.create|dry_run|activate|status|remove`. Focused check:
 `cargo test -p chariox-kernel --lib watcher`.
 
+### The kernel's presence as a notification source — local 1035
+
+Row 682: `NotificationSourceKind` gains `kernel_presence`, in `ListNotificationSources` answers, in a
+followed source of `GetEventSubscription` and as the `source_kind` of a `notification` event. Each kernel
+has one such source for its owner ("Kernel presence": `name`, `session_id` and `workflow_id` are
+`kernel_presence`, `exit_node_id` is `event`, `exit_ordinal` is 0), registered at the owner's first
+listing and available while the kernel runs. It is the kernel's own view: it is not in the list another
+kernel is given, and a caller who is not this kernel's owner is neither offered it nor may follow it.
+It is followed with the same `SubscribeEvents{sources}` / `chariox.notification_subscribe`, receipt and
+acknowledgement as the other kinds; Cloud takes no part. An occurrence's `output.message` is JSON:
+`{title, event, kernel_id, kernel_name?, at_ms, since_ms}`. `event` is `offline | online | restarted`
+(about another kernel of the owner) or `relay_link_lost | relay_link_restored | degraded | recovered`
+(about the kernel that reports it); `at_ms` is when this kernel saw the change, `since_ms` since when the
+state holds as far as it can tell. The occurrence id is `<kernel_id>:<event>:<since_ms>`, so a state seen
+again is delivered once. An outside event's `summary` is the `title`. Snapshot:
+`protocol_shapes/outside-events.json`. Focused check:
+`cargo test -p chariox-kernel --lib -- kernel_presence outside_events_snapshot`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`

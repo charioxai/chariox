@@ -165,7 +165,8 @@ impl KernelRuntimeState {
 
     /// The sources a grant of `owner` can follow on this kernel: exactly those
     /// `follow_notification_sources` accepts. "Agent needs your action" is created with its Room's
-    /// first listing, so it is ensured here and can be followed before any task has blocked.
+    /// first listing, so it is ensured here and can be followed before any task has blocked; so
+    /// is the kernel owner's "Kernel presence".
     pub(crate) fn followable_notification_sources(
         &self,
         owner: &str,
@@ -192,6 +193,8 @@ impl KernelRuntimeState {
         }
         self.owned
             .sync_app_event_notification_sources(owner, &stored)?;
+        self.owned
+            .ensure_kernel_presence_notification_source(owner, &stored)?;
         let home = self.owned.config_projection.snapshot().daemon_id;
         let (mut sources, _, _) = self
             .owned

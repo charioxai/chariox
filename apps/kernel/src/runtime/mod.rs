@@ -116,6 +116,7 @@ pub(crate) mod kernel_browser_features;
 pub(crate) mod kernel_browser_host;
 pub(crate) mod kernel_files;
 pub(crate) mod kernel_lifecycle_executor;
+pub(crate) mod kernel_presence;
 pub(crate) mod kernel_process_identity;
 pub(crate) mod kernel_runtime_role_policy;
 pub(crate) mod kernel_trash;
