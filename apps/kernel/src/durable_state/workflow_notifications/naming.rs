@@ -74,6 +74,7 @@ pub(super) fn display_name_in(
         source.kind,
         crate::local::NotificationSourceKind::AppEvent
             | crate::local::NotificationSourceKind::Watcher
+            | crate::local::NotificationSourceKind::Device
     ) {
         return Ok(source.display_name.clone());
     }
