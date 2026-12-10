@@ -361,6 +361,9 @@ pub use api::{
     VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
 };
 pub use api::{
+    DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
+};
+pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, DICTATION_MAX_AUDIO_BYTES,
     DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,

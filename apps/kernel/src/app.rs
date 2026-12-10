@@ -204,6 +204,7 @@ pub struct DaemonApp {
     pub(crate) kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
     pub(crate) calls: Arc<crate::calls::CallService>,
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
+    pub(crate) device: Arc<crate::device::DeviceServices>,
     pub(crate) voice: Arc<crate::voice::VoiceService>,
     pub(crate) duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
     pub(crate) private_assessment_dispatch:
@@ -468,6 +469,9 @@ impl DaemonApp {
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
             ),
+            device: Arc::new(crate::device::DeviceServices::new(
+                crate::device::DeviceEnvironment::of_this_machine(),
+            )),
             voice: crate::voice::VoiceService::new(
                 config.private_runtime_state_root().join("voice"),
             ),
