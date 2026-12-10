@@ -360,6 +360,7 @@ async fn a_upower_that_never_answers_ends_the_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_without_upower_says_so() {
+    let log = crate::logging::capture::start();
     let server = machine_with(World::default(), false, |_| {}).await;
 
     let refused = server.status().await.unwrap_err();
@@ -370,5 +371,14 @@ async fn a_machine_without_upower_says_so() {
             "power_unavailable",
             "UPower does not answer. Check that it runs on this machine, then try again."
         )
+    );
+    assert!(
+        logged(
+            &log,
+            "UPower does not answer a battery request",
+            "org.freedesktop.UPower"
+        ),
+        "{:?}",
+        log.records()
     );
 }

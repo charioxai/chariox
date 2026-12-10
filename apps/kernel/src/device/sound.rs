@@ -1,6 +1,7 @@
 //! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
 //! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
 //! shell's volume slider and this one are the same slider.
+use super::log_warn;
 use crate::error::DaemonError;
 use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
 use futures_util::future::join_all;
@@ -153,7 +154,10 @@ impl Sound {
     async fn status(&self) -> Result<SoundState, DaemonError> {
         let dump = self.read(&self.pw_dump, &[]).await?;
         let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
-            tracing::warn!(%error, "pw-dump did not print its JSON list");
+            log_warn(
+                "pw-dump did not print its JSON list",
+                serde_json::json!({"error": error.to_string()}),
+            );
             unavailable()
         })?;
         let nodes = nodes(&dump);
@@ -193,7 +197,10 @@ impl Sound {
             .await?;
         let printed = String::from_utf8_lossy(&printed);
         volume(&printed).ok_or_else(|| {
-            tracing::warn!(%printed, "wpctl did not print a volume");
+            log_warn(
+                "wpctl did not print a volume",
+                serde_json::json!({"printed": printed}),
+            );
             unavailable()
         })
     }
@@ -259,10 +266,9 @@ impl Sound {
             return Ok(output.stdout);
         }
         let said = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!(
-            tool = %tool.display(),
-            said = %said.trim(),
-            "a PipeWire tool could not read the sound state"
+        log_warn(
+            "a PipeWire tool could not read the sound state",
+            serde_json::json!({"tool": tool.display().to_string(), "said": said.trim()}),
         );
         Err(unavailable())
     }
@@ -274,7 +280,10 @@ impl Sound {
             return Ok(());
         }
         let said = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!(said = %said.trim(), "wpctl refused a sound change");
+        log_warn(
+            "wpctl refused a sound change",
+            serde_json::json!({"said": said.trim()}),
+        );
         Err(failure(
             "sound_refused",
             "WirePlumber refused that; its reason is in the kernel's log. Try again.".to_owned(),
@@ -294,7 +303,10 @@ impl Sound {
         match tokio::time::timeout(self.call, command.output()).await {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(error)) => {
-                tracing::warn!(%error, tool = %tool.display(), "a PipeWire tool did not start");
+                log_warn(
+                    "a PipeWire tool did not start",
+                    serde_json::json!({"tool": tool.display().to_string(), "error": error.to_string()}),
+                );
                 Err(unavailable())
             }
             Err(_) => Err(failure(

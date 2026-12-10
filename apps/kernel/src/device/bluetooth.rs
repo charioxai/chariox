@@ -1,6 +1,6 @@
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
-use super::{refusal_name, timed_out, uncached, DeviceEnvironment};
+use super::{log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment};
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
 use std::collections::HashMap;
@@ -346,7 +346,10 @@ impl<'a> Bluetooth<'a> {
                     return Err(refused(error));
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "BlueZ does not power the unblocked radio yet");
+                    log_debug(
+                        "BlueZ does not power the unblocked radio yet",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
                     tokio::time::sleep(ASKS_EVERY).await;
                 }
             }
@@ -375,7 +378,10 @@ impl<'a> Bluetooth<'a> {
             .open(&self.environment.rfkill)
             .and_then(|mut rfkill| rfkill.write_all(&event))
             .map_err(|error| {
-                tracing::warn!(%error, "could not lift the Bluetooth radio block");
+                log_warn(
+                    "could not lift the Bluetooth radio block",
+                    serde_json::json!({"error": error.to_string()}),
+                );
                 failure(
                     "bluetooth_blocked",
                     "Bluetooth is switched off at the phone's radio switch, and this machine does not let Chariox switch it back. Turn Bluetooth on in the phone's own settings.".to_owned(),
@@ -577,14 +583,20 @@ fn refused(error: zbus::Error) -> DaemonError {
             "This machine does not let Chariox use Bluetooth. Add the kernel's user to the group BlueZ lets on the system bus (usually bluetooth), then restart the kernel.".to_owned(),
         ),
         Some(name) if name.starts_with(BLUEZ_ERROR) => {
-            tracing::warn!(%error, "BlueZ refused a Bluetooth request");
+            log_warn(
+                "BlueZ refused a Bluetooth request",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "bluetooth_refused",
                 "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned(),
             )
         }
         _ => {
-            tracing::warn!(%error, "BlueZ does not answer a Bluetooth request");
+            log_warn(
+                "BlueZ does not answer a Bluetooth request",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "bluetooth_unavailable",
                 "BlueZ does not answer. Check that it runs on this machine, then try again."

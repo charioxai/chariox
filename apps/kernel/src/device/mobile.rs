@@ -1,7 +1,7 @@
 //! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
 //! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
 //! data switch and this one are the same switch.
-use super::{refusal_name, timed_out};
+use super::{log_warn, refusal_name, timed_out};
 use crate::error::DaemonError;
 use crate::local::{
     MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
@@ -672,14 +672,20 @@ fn service_refused(error: zbus::Error, service: &str, own_errors: &str) -> Daemo
             permission_denied()
         }
         Some(name) if name.starts_with(own_errors) => {
-            tracing::warn!(%error, service, "the service refused a mobile request");
+            log_warn(
+                "the service refused a mobile request",
+                serde_json::json!({"service": service, "error": error.to_string()}),
+            );
             failure(
                 "mobile_refused",
                 format!("{service} refused that; its reason is in the kernel's log. Try again."),
             )
         }
         _ => {
-            tracing::warn!(%error, service, "the service does not answer a mobile request");
+            log_warn(
+                "the service does not answer a mobile request",
+                serde_json::json!({"service": service, "error": error.to_string()}),
+            );
             failure(
                 "mobile_unavailable",
                 format!(

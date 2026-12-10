@@ -506,6 +506,7 @@ async fn a_refused_permission_says_who_may_change_the_screen() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_keeps_what_logind_said_for_the_log() {
+    let log = crate::logging::capture::start();
     let phone = phone(Setup::default()).await;
     phone.world().refuses = Some(Refuses::OwnReason);
 
@@ -517,6 +518,15 @@ async fn a_refusal_keeps_what_logind_said_for_the_log() {
             "display_refused",
             "logind refused that; its reason is in the kernel's log. Try again."
         )
+    );
+    assert!(
+        logged(
+            &log,
+            "logind refused a brightness change",
+            "There's already a shutdown or sleep operation in progress"
+        ),
+        "{:?}",
+        log.records()
     );
     assert_eq!(phone.value(PANEL), "314\n");
 }

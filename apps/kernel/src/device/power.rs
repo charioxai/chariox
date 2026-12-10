@@ -1,7 +1,7 @@
 //! Battery and charging through UPower, the service the phone shell's battery indicator reads.
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Read only.
-use super::{properties, timed_out};
+use super::{log_warn, properties, timed_out};
 use crate::error::DaemonError;
 use crate::local::{BatteryState, BatteryWarning, PowerCommand, PowerState};
 use std::collections::HashMap;
@@ -115,7 +115,10 @@ impl<'a> Power<'a> {
                         "UPower did not answer in time. Try again.",
                     );
                 }
-                tracing::warn!(%error, "UPower does not answer a battery request");
+                log_warn(
+                    "UPower does not answer a battery request",
+                    serde_json::json!({"error": error.to_string()}),
+                );
                 failure(
                     "power_unavailable",
                     "UPower does not answer. Check that it runs on this machine, then try again.",

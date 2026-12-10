@@ -1113,6 +1113,7 @@ async fn a_refused_permission_says_how_to_grant_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_keeps_what_network_manager_said_for_the_log() {
+    let log = crate::logging::capture::start();
     let phone = phone(Setup {
         deny: Some(Deny::Internal),
         ..Setup::default()
@@ -1120,6 +1121,9 @@ async fn a_refusal_keeps_what_network_manager_said_for_the_log() {
     .await;
 
     let refusal = code(phone.join("Cafe", None).await.unwrap_err());
+    let with_password = phone
+        .join("Neighbour", Some("never-logged-wifi-password"))
+        .await;
 
     assert_eq!(
         refusal,
@@ -1128,6 +1132,20 @@ async fn a_refusal_keeps_what_network_manager_said_for_the_log() {
             "NetworkManager refused that; its reason is in the kernel's log. Try again.".to_owned()
         )
     );
+    assert!(
+        logged(
+            &log,
+            "NetworkManager refused a Wi-Fi request",
+            "supplicant interface wlan0 in state 7"
+        ),
+        "{:?}",
+        log.records()
+    );
+    assert!(with_password.is_err());
+    assert!(!log
+        .records()
+        .iter()
+        .any(|record| record.contains("never-logged-wifi-password")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

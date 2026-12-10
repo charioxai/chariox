@@ -274,7 +274,10 @@ impl DeviceServices {
         };
         let connection = self.connect(bus, self.environment.waits.call).await?;
         DBusProxy::new(&connection).await.map_err(|error| {
-            tracing::debug!(%error, bus = label, "the D-Bus bus does not answer");
+            log_debug(
+                "the D-Bus bus does not answer",
+                serde_json::json!({"bus": label, "error": error.to_string()}),
+            );
             format!("The D-Bus {label} bus does not answer. Try again.")
         })
     }
@@ -295,7 +298,10 @@ impl DeviceServices {
         match tokio::time::timeout(call, connecting).await {
             Ok(Ok(connection)) => Ok(connection),
             Ok(Err(error)) => {
-                tracing::debug!(%error, bus = label, "no D-Bus bus to connect to");
+                log_debug(
+                    "no D-Bus bus to connect to",
+                    serde_json::json!({"bus": label, "error": error.to_string()}),
+                );
                 Err(format!("This machine has no D-Bus {label} bus."))
             }
             Err(_) => Err(format!("The D-Bus {label} bus does not answer. Try again.")),
@@ -360,6 +366,29 @@ fn vanished(error: &zbus::Error) -> bool {
     )
 }
 
+/// The component of device services in the kernel's log. A refusal tells the person plain words
+/// and sends them here for the reason, so what a service itself said is written here: its error
+/// text, never a Wi-Fi password, a SIM PIN or a contact.
+const LOG_COMPONENT: &str = "daemon.device";
+
+fn log_warn(message: &str, fields: serde_json::Value) {
+    crate::logging::warn_with_fields(LOG_COMPONENT, message, fields);
+}
+
+fn log_debug(message: &str, fields: serde_json::Value) {
+    crate::logging::debug_with_fields(LOG_COMPONENT, message, fields);
+}
+
+/// Whether the kernel's log, as a test captured it, holds a device record with this message
+/// that carries these words of the service.
+#[cfg(test)]
+fn logged(log: &crate::logging::capture::LogCapture, message: &str, said: &str) -> bool {
+    let start = format!("{LOG_COMPONENT} {message} ");
+    log.records()
+        .iter()
+        .any(|record| record.starts_with(&start) && record.contains(said))
+}
+
 fn absent(reason: impl Into<String>) -> DeviceAvailability {
     DeviceAvailability::Absent {
         reason: reason.into(),
@@ -385,7 +414,10 @@ async fn running(
 }
 
 fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability {
-    tracing::debug!(%error, service, "D-Bus did not say whether the service is there");
+    log_debug(
+        "D-Bus did not say whether the service is there",
+        serde_json::json!({"service": service, "error": error.to_string()}),
+    );
     absent(format!(
         "D-Bus did not say whether {service} is there. Try again."
     ))
