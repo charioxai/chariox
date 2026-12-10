@@ -816,7 +816,6 @@ mod tests {
     #[test]
     fn a_requester_below_its_users_non_dumpable_process_is_confirmed() {
         use std::io::Read as _;
-        use std::os::unix::fs::MetadataExt as _;
         let (mut told, tell) = std::os::unix::net::UnixStream::pair().unwrap();
         told.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -863,13 +862,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        // The parent is the user's own, and the OS hides which program it runs.
-        assert_eq!(
-            std::fs::metadata(format!("/proc/{parent_pid}"))
-                .unwrap()
-                .uid(),
-            me.uid
-        );
+        // The parent is the user's own, and the OS hides which program it runs. Its real
+        // uid comes from `status`: a non-dumpable process's /proc directory belongs to root.
+        let status = std::fs::read_to_string(format!("/proc/{parent_pid}/status")).unwrap();
+        let real_uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|uids| uids.split_whitespace().next())
+            .unwrap();
+        assert_eq!(real_uid, me.uid.to_string());
         assert_eq!(
             inspect(parent_pid).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
