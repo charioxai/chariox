@@ -55,7 +55,9 @@ const STRIP_SCHEMA_KEYS: &[&str] = &[
     "deprecated",
 ];
 
-const DESCRIPTION_CAP_STEPS: &[usize] = &[160, 120, 96, 80, 64, 56, 48, 36, 24, 0];
+/// Shortest tool description kept before nested parameter objects are pruned:
+/// below it a description no longer says what the tool is for.
+const MIN_DESCRIPTION_CHARS: usize = 24;
 
 /// Normalizes every tool's `input_schema` for Antigravity and compacts wire
 /// descriptions if needed so the full catalog stays within
@@ -138,11 +140,14 @@ pub(super) fn normalize_schema_node(node: Value) -> Value {
         match key.as_str() {
             "const" => {
                 if !out.contains_key("type") {
-                    if let Some(inferred) = infer_json_type(&value) {
-                        out.insert("type".to_owned(), Value::String(inferred.to_owned()));
-                    }
+                    let inferred = infer_json_type(&value).unwrap_or("null");
+                    out.insert("type".to_owned(), Value::String(inferred.to_owned()));
                 }
-                out.insert("enum".to_owned(), Value::Array(vec![value]));
+                // Gemini enums hold only typed values; a `null` const marks a
+                // null branch, which unions drop.
+                if !value.is_null() {
+                    out.insert("enum".to_owned(), Value::Array(vec![value]));
+                }
             }
             "type" => match value {
                 Value::String(ty) => {
@@ -205,6 +210,9 @@ pub(super) fn normalize_schema_node(node: Value) -> Value {
             }
             "enum" => {
                 if let Value::Array(values) = value {
+                    // Nullable enums collapse to their non-null type above, so
+                    // `null` cannot stay among the values.
+                    let values: Vec<Value> = values.into_iter().filter(|v| !v.is_null()).collect();
                     if !values.is_empty() {
                         out.insert("enum".to_owned(), Value::Array(values));
                     }
@@ -246,7 +254,10 @@ fn apply_union(target: &mut Map<String, Value>, union_kind: &str, raw_branches: 
         return;
     }
 
-    let all_objects = branches.iter().all(is_object_schema);
+    let target_is_object = is_object_schema(target);
+    let all_objects = branches
+        .iter()
+        .all(|branch| is_object_schema(branch) || is_object_constraint(branch, target_is_object));
     if all_objects {
         target.insert("type".to_owned(), Value::String("object".to_owned()));
         let mut merged_props = match target.remove("properties") {
@@ -355,6 +366,20 @@ fn apply_union(target: &mut Map<String, Value>, union_kind: &str, raw_branches: 
         } else {
             target.remove("enum");
         }
+        if ty == "array" {
+            let items = target
+                .remove("items")
+                .into_iter()
+                .chain(
+                    branches
+                        .iter()
+                        .filter_map(|branch| branch.get("items").cloned()),
+                )
+                .reduce(merge_property_schemas);
+            if let Some(items) = items {
+                target.insert("items".to_owned(), items);
+            }
+        }
         return;
     }
 
@@ -368,83 +393,85 @@ fn apply_union(target: &mut Map<String, Value>, union_kind: &str, raw_branches: 
     target.remove("required");
 }
 
+/// Merges one property's schemas from two union branches into a schema that
+/// accepts either: properties and items merge recursively, enums unite, and a
+/// name stays required only when both branches require it.
 fn merge_property_schemas(a: Value, b: Value) -> Value {
-    let (Value::Object(mut left), Value::Object(right)) = (a, b) else {
+    let (Value::Object(mut left), Value::Object(mut right)) = (a, b) else {
         return Value::Object(Map::new());
     };
     let left_type = left.get("type").and_then(Value::as_str).map(str::to_owned);
     let right_type = right.get("type").and_then(Value::as_str).map(str::to_owned);
-    if let (Some(lt), Some(rt)) = (left_type.as_deref(), right_type.as_deref()) {
-        if lt != rt {
-            let desc = left
-                .remove("description")
-                .or_else(|| right.get("description").cloned());
+    match (left_type, right_type) {
+        (Some(lt), Some(rt)) if lt != rt => {
             let mut poly = Map::new();
-            if let Some(desc) = desc {
+            if let Some(desc) = left
+                .remove("description")
+                .or_else(|| right.remove("description"))
+            {
                 poly.insert("description".to_owned(), desc);
             }
             return Value::Object(poly);
         }
-    } else if left_type.is_none() {
-        if let Some(rt) = right_type {
+        (None, Some(rt)) => {
             left.insert("type".to_owned(), Value::String(rt));
         }
+        _ => {}
     }
 
-    match (left.remove("enum"), right.get("enum")) {
-        (Some(Value::Array(mut left_enum)), Some(Value::Array(right_enum))) => {
-            for val in right_enum {
-                if !left_enum.contains(val) {
-                    left_enum.push(val.clone());
-                }
-            }
-            left.insert("enum".to_owned(), Value::Array(left_enum));
-        }
-        _ => {
-            left.remove("enum");
-        }
-    }
-
-    if let (Some(Value::Object(mut left_props)), Some(Value::Object(right_props))) =
-        (left.remove("properties"), right.get("properties"))
+    // An enum survives only when both branches restrict the value.
+    if let (Some(Value::Array(mut left_enum)), Some(Value::Array(right_enum))) =
+        (left.remove("enum"), right.remove("enum"))
     {
-        for (prop_name, prop_schema) in right_props {
-            let merged = match left_props.remove(prop_name) {
-                Some(existing) => merge_property_schemas(existing, prop_schema.clone()),
-                None => prop_schema.clone(),
-            };
-            left_props.insert(prop_name.clone(), merged);
-        }
-        left.insert("properties".to_owned(), Value::Object(left_props));
-
-        match (left.remove("required"), right.get("required")) {
-            (Some(Value::Array(left_req)), Some(Value::Array(right_req))) => {
-                let intersection: Vec<Value> = left_req
-                    .into_iter()
-                    .filter(|item| right_req.contains(item))
-                    .collect();
-                if !intersection.is_empty() {
-                    left.insert("required".to_owned(), Value::Array(intersection));
-                }
-            }
-            _ => {
-                left.remove("required");
+        for val in right_enum {
+            if !left_enum.contains(&val) {
+                left_enum.push(val);
             }
         }
-    } else if !left.contains_key("properties") {
-        if let Some(right_props) = right.get("properties") {
-            left.insert("properties".to_owned(), right_props.clone());
-        }
+        left.insert("enum".to_owned(), Value::Array(left_enum));
     }
 
-    if !left.contains_key("items") {
-        if let Some(right_items) = right.get("items") {
-            left.insert("items".to_owned(), right_items.clone());
+    let merged_props = match (left.remove("properties"), right.remove("properties")) {
+        (Some(Value::Object(mut left_props)), Some(Value::Object(right_props))) => {
+            for (prop_name, prop_schema) in right_props {
+                let merged = match left_props.remove(&prop_name) {
+                    Some(existing) => merge_property_schemas(existing, prop_schema),
+                    None => prop_schema,
+                };
+                left_props.insert(prop_name, merged);
+            }
+            Some(left_props)
         }
+        (Some(Value::Object(props)), _) | (_, Some(Value::Object(props))) => Some(props),
+        _ => None,
+    };
+    if let Some(props) = merged_props {
+        left.insert("properties".to_owned(), Value::Object(props));
+    }
+
+    let required: Vec<Value> = match (left.remove("required"), right.remove("required")) {
+        (Some(Value::Array(left_req)), Some(Value::Array(right_req))) => left_req
+            .into_iter()
+            .filter(|item| right_req.contains(item))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !required.is_empty() {
+        left.insert("required".to_owned(), Value::Array(required));
+    }
+
+    let items = match (left.remove("items"), right.remove("items")) {
+        (Some(left_items), Some(right_items)) => {
+            Some(merge_property_schemas(left_items, right_items))
+        }
+        (left_items, right_items) => left_items.or(right_items),
+    };
+    if let Some(items) = items {
+        left.insert("items".to_owned(), items);
     }
     if !left.contains_key("description") {
-        if let Some(right_desc) = right.get("description") {
-            left.insert("description".to_owned(), right_desc.clone());
+        if let Some(right_desc) = right.remove("description") {
+            left.insert("description".to_owned(), right_desc);
         }
     }
 
@@ -453,6 +480,16 @@ fn merge_property_schemas(a: Value, b: Value) -> Value {
 
 fn is_object_schema(map: &Map<String, Value>) -> bool {
     map.get("type").and_then(Value::as_str) == Some("object") || map.contains_key("properties")
+}
+
+/// A union branch that only constrains an object, such as `{"required":
+/// ["files"]}` or one left empty after stripping `not`, names no other JSON
+/// type, so it keeps the object's parameters instead of making it untyped.
+fn is_object_constraint(branch: &Map<String, Value>, target_is_object: bool) -> bool {
+    let typeless = !["type", "items", "enum"]
+        .iter()
+        .any(|key| branch.contains_key(*key));
+    typeless && (target_is_object || branch.contains_key("required"))
 }
 
 fn infer_json_type(value: &Value) -> Option<&'static str> {
@@ -499,27 +536,44 @@ fn fit_wire_budget(tools: &mut [RuntimeToolSpec], budget_bytes: usize) {
         return;
     }
 
-    // Pass 2: cap deeply nested object schemas (without counting array->items
-    // wrappers as object depth so array-of-object parameters keep all fields).
-    for max_obj_depth in [4usize, 3usize] {
-        for tool in tools.iter_mut() {
-            prune_object_depth(&mut tool.input_schema, max_obj_depth, 0);
+    // Pass 2: shorten tool descriptions to the longest cap that fits while
+    // every nested parameter stays declared. Pruning deep object schemas
+    // (depth 4, then 3; array->items wrappers do not count as object depth) is
+    // only the overflow fallback when the shortest useful descriptions still
+    // do not fit.
+    let original_descs: Vec<String> = tools.iter().map(|tool| tool.description.clone()).collect();
+    let longest = original_descs
+        .iter()
+        .map(|desc| desc.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(MIN_DESCRIPTION_CHARS);
+    for prune_depth in [None, Some(4usize), Some(3usize)] {
+        if let Some(max_obj_depth) = prune_depth {
+            for tool in tools.iter_mut() {
+                prune_object_depth(&mut tool.input_schema, max_obj_depth, 0);
+            }
         }
-        if serialized_wire_bytes(tools) <= budget_bytes {
+        if fit_description_cap(
+            tools,
+            &original_descs,
+            MIN_DESCRIPTION_CHARS,
+            longest,
+            budget_bytes,
+        ) {
             return;
         }
     }
 
-    // Pass 3: uniformly trim verbose top-level tool descriptions on clean word
-    // boundaries until the full catalog fits.
-    let original_descs: Vec<String> = tools.iter().map(|tool| tool.description.clone()).collect();
-    for &max_chars in DESCRIPTION_CAP_STEPS {
-        for (tool, original) in tools.iter_mut().zip(original_descs.iter()) {
-            tool.description = truncate_description(original, max_chars);
-        }
-        if serialized_wire_bytes(tools) <= budget_bytes {
-            return;
-        }
+    // Pass 3: descriptions below the useful minimum on the pruned catalog.
+    if fit_description_cap(
+        tools,
+        &original_descs,
+        0,
+        MIN_DESCRIPTION_CHARS,
+        budget_bytes,
+    ) {
+        return;
     }
 
     // Pass 4 (safety net for very large catalogs with browser + computer + app
@@ -533,6 +587,39 @@ fn fit_wire_budget(tools: &mut [RuntimeToolSpec], budget_bytes: usize) {
             return;
         }
     }
+}
+
+/// Truncates every tool description to the longest cap in `shortest..=longest`
+/// under which the catalog fits `budget_bytes`, and returns false (leaving the
+/// `shortest` cap applied) when even `shortest` does not fit.
+fn fit_description_cap(
+    tools: &mut [RuntimeToolSpec],
+    original_descs: &[String],
+    shortest: usize,
+    longest: usize,
+    budget_bytes: usize,
+) -> bool {
+    let apply = |tools: &mut [RuntimeToolSpec], cap: usize| {
+        for (tool, original) in tools.iter_mut().zip(original_descs) {
+            tool.description = truncate_description(original, cap);
+        }
+    };
+    apply(tools, shortest);
+    if serialized_wire_bytes(tools) > budget_bytes {
+        return false;
+    }
+    let (mut fits, mut over) = (shortest, longest + 1);
+    while over - fits > 1 {
+        let cap = fits + (over - fits) / 2;
+        apply(tools, cap);
+        if serialized_wire_bytes(tools) <= budget_bytes {
+            fits = cap;
+        } else {
+            over = cap;
+        }
+    }
+    apply(tools, fits);
+    true
 }
 
 fn strip_schema_descriptions(node: &mut Value) {
@@ -711,6 +798,167 @@ mod tests {
         assert_eq!(target["properties"]["name"]["type"], "string");
         assert_eq!(target["properties"]["path"]["type"], "string");
         assert_eq!(target["required"], json!(["kind"]));
+    }
+
+    #[test]
+    fn constraint_only_union_branches_keep_object_parameters() {
+        let upload = crate::transport::runtime_tools::slice_runtime_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == crate::transport::runtime_tools::SLICE_BROWSER_UPLOAD_TOOL)
+            .expect("slice browser upload tool spec");
+        let normalized = normalize_root_input_schema(upload.input_schema);
+        assert_eq!(has_forbidden_keyword(&normalized), None);
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "required": ["field_id"],
+                "properties": {
+                    "field_id": { "type": "string" },
+                    "artifact_ids": { "type": "array", "items": { "type": "string" } },
+                    "files": { "type": "array", "items": { "type": "string" } }
+                }
+            })
+        );
+
+        // allOf requirements still apply; a branch emptied by stripping `not`
+        // is an object branch too, so the object keeps its parameters.
+        let normalized = normalize_root_input_schema(json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" }, "b": { "type": "integer" } },
+            "allOf": [{ "required": ["a"] }],
+            "anyOf": [{ "not": { "required": ["b"] } }, { "required": ["b"] }]
+        }));
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "required": ["a"],
+                "properties": { "a": { "type": "string" }, "b": { "type": "integer" } }
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_array_unions_keep_their_items() {
+        let mut response = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [{
+                "name": "search",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {
+                            "anyOf": [
+                                { "type": "array", "items": { "type": "string" } },
+                                { "type": "null" }
+                            ],
+                            "default": null
+                        },
+                        "filters": {
+                            "anyOf": [
+                                { "type": "array", "items": {
+                                    "type": "object",
+                                    "properties": { "field": { "type": "string" } },
+                                    "required": ["field"]
+                                } },
+                                { "type": "array", "items": {
+                                    "type": "object",
+                                    "properties": { "value": { "type": "integer" } }
+                                } },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                }
+            }] }
+        });
+        normalize_proxy_tools_list_response(&mut response);
+        let props = &response["result"]["tools"][0]["inputSchema"]["properties"];
+        assert_eq!(
+            props["tags"],
+            json!({ "type": "array", "items": { "type": "string" } })
+        );
+        assert_eq!(
+            props["filters"],
+            json!({ "type": "array", "items": {
+                "type": "object",
+                "properties": { "field": { "type": "string" }, "value": { "type": "integer" } }
+            } })
+        );
+    }
+
+    #[test]
+    fn merged_union_properties_keep_nested_properties_and_items() {
+        let branch_with_fields = json!({ "type": "object", "properties": {
+            "kind": { "const": "a" },
+            "options": {
+                "type": "object",
+                "properties": { "depth": { "type": "integer" } },
+                "required": ["depth"]
+            },
+            "rows": { "type": "array", "items": {
+                "type": "object", "properties": { "x": { "type": "string" } }
+            } }
+        } });
+        let bare_branch = json!({ "type": "object", "properties": {
+            "kind": { "const": "b" },
+            "options": { "type": "object" },
+            "rows": { "type": "array", "items": {
+                "type": "object", "properties": { "y": { "type": "string" } }
+            } }
+        } });
+        for branches in [
+            json!([branch_with_fields.clone(), bare_branch.clone()]),
+            json!([bare_branch, branch_with_fields]),
+        ] {
+            let normalized = normalize_root_input_schema(json!({
+                "type": "object",
+                "properties": { "target": { "oneOf": branches } }
+            }));
+            let target = &normalized["properties"]["target"];
+            assert_eq!(
+                target["properties"]["options"],
+                json!({ "type": "object", "properties": { "depth": { "type": "integer" } } })
+            );
+            assert_eq!(
+                target["properties"]["rows"],
+                json!({ "type": "array", "items": { "type": "object", "properties": {
+                    "x": { "type": "string" }, "y": { "type": "string" }
+                } } })
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_enums_drop_the_null_value() {
+        let normalized = normalize_root_input_schema(json!({
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": ["string", "null"],
+                    "enum": ["auto", "manual", "off", null],
+                    "description": "null resets to inherited state"
+                },
+                "mode": { "anyOf": [{ "type": "string", "enum": ["a", "b"] }, { "const": null }] },
+                "only_null": { "type": "string", "enum": [null] }
+            }
+        }));
+        let props = &normalized["properties"];
+        assert_eq!(
+            props["state"],
+            json!({
+                "type": "string",
+                "enum": ["auto", "manual", "off"],
+                "description": "null resets to inherited state"
+            })
+        );
+        assert_eq!(
+            props["mode"],
+            json!({ "type": "string", "enum": ["a", "b"] })
+        );
+        assert_eq!(props["only_null"], json!({ "type": "string" }));
     }
 
     #[test]
