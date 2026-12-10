@@ -53,7 +53,9 @@ export type KernelBrowserPlainCommand =
   | { op: "display_ack"; subscription_id: string; generation: number; sequence: number; lost: boolean; held_ms?: number; paused?: boolean }
   | { op: "display_input"; binding_id?: string; sequence?: number; tab_id: string; generation: number; document_id: string; input: KernelBrowserInput }
   // Row 548 (protocol 1015): `restart` stops the controller and starts a fresh one; the answer is the restored browser state.
-  | { op: "start" | "state" | "stop" | "restart" }
+  // Row 745 (protocol 1027): `signed_in_sites` lists cookie sites without launching Chrome; `sign_out_site` clears one site.
+  | { op: "start" | "state" | "stop" | "restart" | "signed_in_sites" }
+  | { op: "sign_out_site"; site: string }
   | { op: "open"; url: string; mirror_subscribe?: KernelBrowserOpenMirror }
   | { op: "close" | "snapshot" | "screenshot"; tab_id: string; generation: number }
   | { op: "resize"; tab_id: string; generation: number; width: number; height: number }
@@ -97,10 +99,12 @@ export type KernelBrowserRoomDownloads = {
   revision: string
 }
 export type KernelBrowserRevealResult = { native: boolean }
+export type KernelBrowserSignedInSite = { site: string; cookie_count: number }
 export type KernelBrowserResult = {
   downloads?: KernelBrowserDownload[];
   active_tab_id?: string | null;
   generation?: number; state?: "ready" | "stopped"; tabs?: KernelBrowserTab[]; agent_activity?: KernelBrowserAgentActivity | null;
+  sites?: KernelBrowserSignedInSite[]; site?: string; cleared_cookies?: number;
   tab_id?: string; subscription_id?: string; mirror_subscription?: Record<string, unknown>; frame?: KernelBrowserFrame | null;
   snapshot?: unknown; unsubscribed?: boolean;
   // Protocol 556: a `state_wait` reply's opaque revision, echoed back as the next `after`.

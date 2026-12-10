@@ -510,6 +510,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-region-protection.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-sample-lane.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-shared-raster.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-sites.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tab-groups.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tiles.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-timing.mjs \

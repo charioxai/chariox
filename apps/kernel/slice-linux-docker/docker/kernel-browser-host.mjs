@@ -36,6 +36,7 @@ import { BrowserRecovery } from "./kernel-browser-recovery.mjs";
 import { requireBrowserMemory } from './browser-memory.mjs';
 import { admitComputerMutation, blockedUrl, extensionManagementUrl, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
 import { ChromeTabGroups, writeTabGroupsExtension } from "./kernel-browser-tab-groups.mjs";
+import { listSignedInSites, normalizeSignOutSite, signOutSite } from "./kernel-browser-sites.mjs";
 import {nativeWindowInventory} from './kernel-browser-native-windows.mjs';
 import { ChromeWindows, InputArbiter } from "./kernel-browser-chrome-window.mjs";
 import { StateSignal, stateChangingEvent } from "./kernel-browser-state-signal.mjs";
@@ -77,7 +78,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
     (request.params?.op === 'state' || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
     // An agent's save waits on the page session's fetch: it resolves only its own Tab and checks its authority before writing.
     request.params?.op === 'state_signal' || request.params?.op === 'wait' || request.params?.op === 'save' || request.params?.op === 'state' && browser?.dialogDefaults?.pending().length > 0 ||
-    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region'].includes(request.params?.op) ||
+    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region', 'signed_in_sites'].includes(request.params?.op) ||
     // Releasing a display's compositor takes seconds; the person's input and resize must not queue behind it.
     request.method === 'host.browser' && request.params?.op === 'unsubscribe')
     ? {kind:'bridge'} : {kind:'barrier'};
@@ -103,8 +104,9 @@ const SHOWN_IDLE_CHECK_MS = 5_000;
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
 // How long a spinner stays after an agent's last action in a Tab, so a short action is still seen.
 const SPINNER_LINGER_MS = 1500;
-// Read-only host operations: they never dispatch input into a page.
-const OBSERVATION_OPS = new Set(['chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region']);
+// Host operations that never dispatch input into a page: cancelling one cannot leave a key or button held, so it
+// never resets the browser. Row 745: reading or clearing a site's sign-in is browser storage, not page input.
+const NON_INPUT_OPS = new Set(['signed_in_sites', 'sign_out_site', 'chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region']);
 // MP-08/MP-10: opt-in timing names Tab lifecycle ops (fixed labels, never page values).
 const SLOW_OP_MS = 1000;
 const POST_INPUT_OBSERVE_MS = 500;
@@ -1481,6 +1483,25 @@ export class KernelBrowserHost {
     if (command.op.startsWith("mirror_") && !featureOn("CHARIOX_KERNEL_BROWSER_MIRROR")) throw new Error("MP-08: DOM mirror disabled");
     if (command.op.startsWith("display_") && !featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY")) throw new Error("MD-DISPLAY: display disabled");
     if (command.op === "stop") return this.stop();
+    if (command.op === "signed_in_sites") {
+      if (!this.browser || !this.isBrowserLive(this.browser)) {
+        return { state: "stopped", sites: [] };
+      }
+      const connection = await this.browser.ensureConnection();
+      return listSignedInSites(connection);
+    }
+    if (command.op === "sign_out_site") {
+      const site = normalizeSignOutSite(command.site);
+      if (!this.browser || !this.isBrowserLive(this.browser)) {
+        return { state: "stopped", site, cleared_cookies: 0, sites: [] };
+      }
+      const connection = await this.browser.ensureConnection();
+      const keepaliveSession = this.keepaliveTarget
+        ? await this.browser.ensureTargetSession(connection, this.keepaliveTarget, { seedFrame: false }).catch(() => null)
+        : null;
+      const tabUrls = [...this.tabs.values()].map(tab => tab.url).filter(url => typeof url === "string");
+      return signOutSite(connection, site, { keepaliveSession, tabUrls });
+    }
     if (command.op === "configureWebBotAuth") {
       if (typeof command.tab_id !== "string" || !command.tab_id) throw new Error("invalid Web Bot Auth tab id");
       await this.start({ signal });
@@ -2247,9 +2268,9 @@ export class KernelBrowserHost {
       if (captureFailure) return { id: request.id, ok: false, error: captureFailure };
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
-      // cancelled read-only observation (a viewer's credit on a huge page) must not stop every Tab (MP-08/MP-10).
+      // cancelled non-input request (a viewer's credit on a huge page, a Settings site list) must not stop every Tab (MP-08/MP-10).
       if (error?.code === "browser_action_cancelled" && request.method !== "host.computer" && !request.params?.display_subscription_id
-        && this.browser === browserAtEntry && !(request.method === "host.browser" && OBSERVATION_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
+        && this.browser === browserAtEntry && !(request.method === "host.browser" && NON_INPUT_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
       if (["browser_unavailable"].includes(error?.code)) {
         return { id: request.id, ok: false, error: { code: error.code, message: error.message } };
       }

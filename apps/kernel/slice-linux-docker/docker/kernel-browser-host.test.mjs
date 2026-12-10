@@ -21,6 +21,7 @@ import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mj
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
 import { PointerOutsideViewport } from "./kernel-browser-refusal.mjs";
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
+import { assertNotCancelled } from "./browser-controller-actions.mjs";
 // These fixtures exercise the host with the mirror and display kill-switched; tests that need them on set "1" themselves.
 process.env.CHARIOX_KERNEL_BROWSER_MIRROR ??= '0'; process.env.CHARIOX_KERNEL_BROWSER_DISPLAY ??= '0';
 
@@ -1377,6 +1378,51 @@ test('MP-08/MP-10 a cancelled read-only observation does not stop the browser', 
   }
   assert.equal((await host.request({ op: 'state' })).tabs.length, 1);
   } finally { if (mirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR; else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = mirror; }
+}));
+
+// Row 745 review: Settings' site list and Sign out never dispatch page input. A cancelled one (the Settings connection
+// retired) must not reset the browser and close every Tab, whether it was cancelled while queued or while it ran.
+test('Row 745 a cancelled signed_in_sites or sign_out_site never stops the browser', () => using(async ({ host, chromium, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'https://a.example/' });
+  for (const params of [{ op: 'signed_in_sites' }, { op: 'sign_out_site', site: 'github.com' }]) {
+    const cancel = new AbortController();
+    connection.beforeSend = async method => {
+      if (method === 'Storage.getCookies') { cancel.abort(); assertNotCancelled(cancel.signal); }
+    };
+    const reply = await host.handle({ id: 9, method: 'host.browser', params }, { signal: cancel.signal });
+    connection.beforeSend = null;
+    assert.equal(reply.error?.code, 'browser_action_cancelled', params.op);
+    assert.ok(chromium.child && host.browser, `${params.op}: the browser keeps running`);
+    assert.equal(host.generation, opened.generation, `${params.op}: the browser was not reset`);
+  }
+
+  // Queued behind a person's input: Sign out is cancelled before it runs and never reaches the browser.
+  const input = new PassThrough(), output = new PassThrough();
+  const lines = readline.createInterface({ input: output }), waiters = new Map();
+  lines.on('line', line => { const reply = JSON.parse(line); waiters.get(reply.id)?.resolve(reply); });
+  const server = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest, handleRequest: (request, options) => host.handle(request, options) });
+  const running = server.run();
+  const rpc = (id, method, params) => {
+    const result = Promise.withResolvers(); waiters.set(id, result);
+    input.write(`${JSON.stringify({ id, method, params })}\n`);
+    return result.promise;
+  };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  connection.beforeSend = async method => { if (method === 'Page.getFrameTree') { entered.resolve(); await release.promise; } };
+  try {
+    const typing = rpc(1, 'host.browser', { op: 'input', tab_id: opened.tab_id, generation: opened.generation,
+      document_id: opened.tabs[0].document_id, input: { kind: 'text', text: 'synthetic' } });
+    await entered.promise;
+    const signOut = rpc(2, 'host.browser', { op: 'sign_out_site', site: 'github.com' });
+    assert.equal((await rpc(3, 'browser.cancel', { request_id: 2 })).result.accepted, true);
+    release.resolve();
+    await typing;
+    assert.equal((await signOut).error?.code, 'browser_action_cancelled');
+    assert.equal(sent.filter(call => call.method === 'Network.deleteCookies').length, 0);
+    assert.ok(chromium.child && host.browser, 'the browser keeps running');
+    assert.equal(host.generation, opened.generation);
+    assert.equal((await host.request({ op: 'state' })).tabs.length, 1);
+  } finally { release.resolve(); connection.beforeSend = null; input.end(); await running; lines.close(); output.end(); }
 }));
 
 // MP-08/MP-10 (live overflow drill): Chrome lists targets most-recently-active first, so the strip reordered
