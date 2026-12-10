@@ -8,6 +8,7 @@ use crate::local::{
     DeviceResult, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 use zbus::proxy::CacheProperties;
@@ -17,12 +18,21 @@ use zbus::{fdo::DBusProxy, names::BusName, Connection};
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
+mod display;
+#[cfg(test)]
+mod display_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
+mod power;
+#[cfg(test)]
+mod power_tests;
+mod sound;
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod test_bus;
 #[cfg(test)]
@@ -38,6 +48,8 @@ pub struct DeviceEnvironment {
     pub backlight_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
     pub runtime_dir: Option<PathBuf>,
+    /// The `PATH` the desktop's own tools are found on: PipeWire's `pw-dump` and `wpctl`.
+    pub tool_path: Option<OsString>,
     /// `/dev/rfkill` on Linux: the radio switches the phone shell flips.
     pub rfkill: PathBuf,
     /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
@@ -49,7 +61,8 @@ pub struct DeviceEnvironment {
 /// service or a device that never answers.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceWaits {
-    /// One D-Bus call to a system service: the 25 seconds D-Bus clients customarily give a call.
+    /// One D-Bus call to a system service, or one run of a desktop tool: the 25 seconds D-Bus
+    /// clients customarily give a call.
     pub call: Duration,
     /// A Wi-Fi join, from asking NetworkManager until the network has accepted or refused the phone.
     pub wifi_join: Duration,
@@ -90,6 +103,7 @@ impl DeviceEnvironment {
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             waits: DeviceWaits::default(),
@@ -107,6 +121,7 @@ impl DeviceEnvironment {
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
             runtime_dir: None,
+            tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             waits: DeviceWaits::default(),
@@ -176,6 +191,25 @@ impl DeviceServices {
                 let mobile = mobile::Mobile::new(&system).run(command).await?;
                 Ok(DeviceResult::Mobile { mobile })
             }
+            DeviceCommand::Sound(command) => {
+                let sound = self
+                    .sound()
+                    .map_err(sound::Missing::refusal)?
+                    .run(command)
+                    .await?;
+                Ok(DeviceResult::Sound { sound })
+            }
+            DeviceCommand::Display(command) => {
+                let display = display::Display::new(&self.environment.backlight_dir)
+                    .run(command, self.system(waits.call))
+                    .await?;
+                Ok(DeviceResult::Display { display })
+            }
+            DeviceCommand::Power(command) => {
+                let system = self.system(waits.call).await?;
+                let power = power::Power::new(&system).run(command).await?;
+                Ok(DeviceResult::Power { power })
+            }
         }
     }
 
@@ -200,7 +234,12 @@ impl DeviceServices {
                 DeviceArea::Modem => running(&system, MODEM).await,
                 DeviceArea::Power => running(&system, POWER).await,
                 DeviceArea::Display => self.display(&system).await,
-                DeviceArea::Sound => self.sound(),
+                DeviceArea::Sound => match self.sound() {
+                    Ok(_) => DeviceAvailability::Available {
+                        service: "PipeWire".into(),
+                    },
+                    Err(missing) => absent(missing.reason()),
+                },
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
             };
             areas.push(DeviceAreaStatus { area, availability });
@@ -209,32 +248,23 @@ impl DeviceServices {
     }
 
     async fn display(&self, system: &Result<DBusProxy<'static>, String>) -> DeviceAvailability {
-        let panel = std::fs::read_dir(&self.environment.backlight_dir)
-            .ok()
-            .and_then(|entries| entries.flatten().map(|entry| entry.file_name()).min());
-        let Some(panel) = panel else {
+        let Some(panel) = display::Panel::find(&self.environment.backlight_dir) else {
             return absent("This machine has no screen backlight.");
         };
         match running(system, (LOGIND, "logind")).await {
             DeviceAvailability::Available { .. } => DeviceAvailability::Available {
-                service: format!("logind backlight {}", panel.to_string_lossy()),
+                service: format!("logind backlight {}", panel.name),
             },
             missing => missing,
         }
     }
 
-    fn sound(&self) -> DeviceAvailability {
-        let socket = self
-            .environment
-            .runtime_dir
-            .as_ref()
-            .map(|dir| dir.join("pipewire-0"));
-        match socket {
-            Some(socket) if socket.exists() => DeviceAvailability::Available {
-                service: "PipeWire".into(),
-            },
-            _ => absent("PipeWire is not running for this kernel's user."),
-        }
+    fn sound(&self) -> Result<sound::Sound, sound::Missing> {
+        sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+        )
     }
 
     async fn bus(&self, bus: Bus) -> Result<DBusProxy<'static>, String> {
@@ -244,7 +274,10 @@ impl DeviceServices {
         };
         let connection = self.connect(bus, self.environment.waits.call).await?;
         DBusProxy::new(&connection).await.map_err(|error| {
-            tracing::debug!(%error, bus = label, "the D-Bus bus does not answer");
+            log_debug(
+                "the D-Bus bus does not answer",
+                serde_json::json!({"bus": label, "error": error.to_string()}),
+            );
             format!("The D-Bus {label} bus does not answer. Try again.")
         })
     }
@@ -265,7 +298,10 @@ impl DeviceServices {
         match tokio::time::timeout(call, connecting).await {
             Ok(Ok(connection)) => Ok(connection),
             Ok(Err(error)) => {
-                tracing::debug!(%error, bus = label, "no D-Bus bus to connect to");
+                log_debug(
+                    "no D-Bus bus to connect to",
+                    serde_json::json!({"bus": label, "error": error.to_string()}),
+                );
                 Err(format!("This machine has no D-Bus {label} bus."))
             }
             Err(_) => Err(format!("The D-Bus {label} bus does not answer. Try again.")),
@@ -330,6 +366,29 @@ fn vanished(error: &zbus::Error) -> bool {
     )
 }
 
+/// The component of device services in the kernel's log. A refusal tells the person plain words
+/// and sends them here for the reason, so what a service itself said is written here: its error
+/// text, never a Wi-Fi password, a SIM PIN or a contact.
+const LOG_COMPONENT: &str = "daemon.device";
+
+fn log_warn(message: &str, fields: serde_json::Value) {
+    crate::logging::warn_with_fields(LOG_COMPONENT, message, fields);
+}
+
+fn log_debug(message: &str, fields: serde_json::Value) {
+    crate::logging::debug_with_fields(LOG_COMPONENT, message, fields);
+}
+
+/// Whether the kernel's log, as a test captured it, holds a device record with this message
+/// that carries these words of the service.
+#[cfg(test)]
+fn logged(log: &crate::logging::capture::LogCapture, message: &str, said: &str) -> bool {
+    let start = format!("{LOG_COMPONENT} {message} ");
+    log.records()
+        .iter()
+        .any(|record| record.starts_with(&start) && record.contains(said))
+}
+
 fn absent(reason: impl Into<String>) -> DeviceAvailability {
     DeviceAvailability::Absent {
         reason: reason.into(),
@@ -355,7 +414,10 @@ async fn running(
 }
 
 fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability {
-    tracing::debug!(%error, service, "D-Bus did not say whether the service is there");
+    log_debug(
+        "D-Bus did not say whether the service is there",
+        serde_json::json!({"service": service, "error": error.to_string()}),
+    );
     absent(format!(
         "D-Bus did not say whether {service} is there. Try again."
     ))

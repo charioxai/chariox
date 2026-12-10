@@ -162,8 +162,8 @@ pub(crate) const METAAGENT_GUIDES: &[MetaagentGuide] = &[
     MetaagentGuide {
         id: "device/phone-settings",
         title: "Phone and machine settings",
-        summary: "Changes Wi-Fi, Bluetooth, mobile data and the SIM of the machine a kernel runs on, and says what to do with each refusal.",
-        tags: &["device", "phone", "wifi", "bluetooth", "mobile"],
+        summary: "Changes Wi-Fi, Bluetooth, mobile data, the SIM, the sound volume and the screen brightness of the machine a kernel runs on, reads its battery, and says what to do with each refusal.",
+        tags: &["device", "phone", "wifi", "bluetooth", "mobile", "sound", "brightness", "battery"],
         commands: &["chariox.kernel_request"],
         body: include_str!("metaagent_guides/device/phone-settings.md"),
     },
@@ -654,7 +654,16 @@ mod tests {
 
     #[test]
     fn the_phone_settings_guide_is_found_by_its_tags_and_names_every_refusal_code() {
-        for tag in ["device", "phone", "wifi", "bluetooth", "mobile"] {
+        for tag in [
+            "device",
+            "phone",
+            "wifi",
+            "bluetooth",
+            "mobile",
+            "sound",
+            "brightness",
+            "battery",
+        ] {
             let guides = search_guides(MetaagentGuideSearchArgs {
                 query: None,
                 tag: Some(tag.to_string()),
@@ -682,13 +691,25 @@ mod tests {
             include_str!("../device/network.rs"),
             include_str!("../device/bluetooth.rs"),
             include_str!("../device/mobile.rs"),
+            include_str!("../device/sound.rs"),
+            include_str!("../device/display.rs"),
+            include_str!("../device/power.rs"),
             include_str!("../device/unsupported.rs"),
         ] {
             // A code is a whole string literal, so it stands alone between two quotes.
             for literal in source.split('"') {
-                let is_code = ["device_", "wifi_", "bluetooth_", "mobile_", "sim_"]
-                    .iter()
-                    .any(|prefix| literal.starts_with(prefix))
+                let is_code = [
+                    "device_",
+                    "wifi_",
+                    "bluetooth_",
+                    "mobile_",
+                    "sim_",
+                    "sound_",
+                    "display_",
+                    "power_",
+                ]
+                .iter()
+                .any(|prefix| literal.starts_with(prefix))
                     && literal
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
@@ -697,7 +718,7 @@ mod tests {
                 }
             }
         }
-        assert!(codes.len() >= 30, "{codes:?}");
+        assert!(codes.len() >= 45, "{codes:?}");
         for code in codes {
             assert!(body.contains(&format!("`{code}`")), "{code}");
         }

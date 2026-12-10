@@ -1,4 +1,5 @@
-//! Protocol 1034: device services, a phone's Wi-Fi, Bluetooth and mobile controls.
+//! Protocol 1034: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
+//! battery controls.
 use super::*;
 
 #[test]
@@ -9,7 +10,7 @@ fn device_1034_snapshot() {
     let bytes = include_bytes!("device-1034.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b65c2bad592686abff0b643e3b64eec513711df3670975f3c63f546cb973417c"
+        "1cb796f36597faeaf5f8d6fa4ae22a32552339a70de90570959f79563ca567f8"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -31,6 +32,13 @@ fn device_1034_snapshot() {
         "mobile_set_data_enabled_request",
         "mobile_set_data_roaming_request",
         "mobile_unlock_sim_request",
+        "sound_status_request",
+        "sound_set_volume_request",
+        "sound_set_muted_request",
+        "sound_set_default_request",
+        "display_status_request",
+        "display_set_brightness_request",
+        "power_status_request",
     ] {
         let request: crate::local::LocalDaemonRequest =
             serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -50,6 +58,15 @@ fn device_1034_snapshot() {
         "mobile_state_puk_required",
         "mobile_state_carrier_locked",
         "mobile_state_no_sim",
+        "sound_state",
+        "sound_state_no_devices",
+        "display_state",
+        "power_state",
+        "power_state_discharging",
+        "power_state_charging",
+        "power_state_not_charging",
+        "power_state_critical",
+        "power_state_shutdown_imminent",
     ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
         assert_eq!(
@@ -63,7 +80,15 @@ fn device_1034_snapshot() {
 #[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
+        serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
+        serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
+        serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),
+        serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "output", "percent": 256}}}),
+        serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_default", "target": "output", "id": "46"}}}),
+        serde_json::json!({"Device": {"command": {"op": "display", "action": "set_brightness"}}}),
+        serde_json::json!({"Device": {"command": {"op": "display", "action": "set_brightness", "percent": -1}}}),
+        serde_json::json!({"Device": {"command": {"op": "power", "action": "set_charging", "on": false}}}),
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "hotspot"}}}),
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "connect"}}}),
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "set_enabled", "enabled": true, "extra": true}}}),
