@@ -1,5 +1,6 @@
 //! Wi-Fi through NetworkManager, the service the phone shell's own Wi-Fi panel uses: the same radio
 //! switch, the same networks in range and the same saved networks.
+use super::events::{Place, Watched};
 use super::{properties, refusal_name, timed_out, uncached, vanished};
 use crate::error::DaemonError;
 use crate::local::{WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState};
@@ -10,6 +11,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
 const SERVICE: &str = "org.freedesktop.NetworkManager";
+const MANAGER: &str = "/org/freedesktop/NetworkManager";
 const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const SCAN_NOT_ALLOWED: &str = "org.freedesktop.NetworkManager.Device.NotAllowed";
 const SECURITY: &str = "802-11-wireless-security";
@@ -29,7 +31,44 @@ const KEY_MGMT_802_1X: u32 = 0x200;
 const KEY_MGMT_SAE: u32 = 0x400;
 const KEY_MGMT_OWE: u32 = 0x800;
 
+// NMConnectivityState: what NetworkManager's own check of the internet found.
+const CONNECTIVITY_UNKNOWN: u32 = 0;
+const CONNECTIVITY_FULL: u32 = 4;
+// NMState.
+const STATE_CONNECTED_GLOBAL: u32 = 70;
+
 type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
+
+/// NetworkManager says each change of what it reaches on its own object.
+pub(super) const WATCHED: Watched = Watched {
+    service: super::NETWORK,
+    objects: Place::At(MANAGER),
+    properties: &[(SERVICE, &["Connectivity", "State"])],
+    object_manager: None,
+};
+
+/// Whether the machine reaches the internet, over any connection: what NetworkManager's check
+/// found, and where that check is switched off, whether a connection with a route to the
+/// internet is up. A sign-in page or a network without internet is not online. `None` while
+/// NetworkManager does not answer.
+pub(super) async fn online(bus: &Connection) -> Option<bool> {
+    let manager = OwnedObjectPath::from(ObjectPath::from_static_str_unchecked(MANAGER));
+    let manager = properties(bus, SERVICE, &manager, SERVICE)
+        .await
+        .map_err(|error| tracing::debug!(%error, "NetworkManager does not say what it reaches"))
+        .ok()?;
+    let number = |name: &str| {
+        manager
+            .get(name)
+            .and_then(|value| value.downcast_ref::<u32>().ok())
+            .unwrap_or(0)
+    };
+    Some(match number("Connectivity") {
+        CONNECTIVITY_FULL => true,
+        CONNECTIVITY_UNKNOWN => number("State") == STATE_CONNECTED_GLOBAL,
+        _ => false,
+    })
+}
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager",

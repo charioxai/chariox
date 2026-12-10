@@ -1,5 +1,5 @@
 //! Protocol 1034: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
-//! battery controls.
+//! battery controls, and the `device` notification source of the machine's own events.
 use super::*;
 
 #[test]
@@ -10,7 +10,7 @@ fn device_1034_snapshot() {
     let bytes = include_bytes!("device-1034.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1cb796f36597faeaf5f8d6fa4ae22a32552339a70de90570959f79563ca567f8"
+        "4c50bbf7fda2da9440ff8c6fbad55c4752dd690423086fd61f6343dd4c83c7d1"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -67,6 +67,7 @@ fn device_1034_snapshot() {
         "power_state_not_charging",
         "power_state_critical",
         "power_state_shutdown_imminent",
+        "device_notification_sources",
     ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
         assert_eq!(

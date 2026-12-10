@@ -134,6 +134,32 @@ The battery is read only. `not_charging` on external power is normal, for exampl
 limit. A machine with several batteries reports them as one. A desktop or a server answers
 `power_no_battery`: that is normal, so say so and do not retry.
 
+## Events (battery, SIM, network, Bluetooth)
+
+A machine with these services has one notification source, "Device events". Find it with
+`chariox.notification.sources` and follow it with `chariox.notification.subscribe`; never read a
+`status` again and again to wait for a change. Pick one event with the source's option `event`,
+or leave `options` out to hear all of them:
+
+```json
+{"source": {"workflow": {"source_id": "<from the list>"}},
+ "prompt": "Miguel asked: tell me when the phone needs its charger.",
+ "options": [{"name": "event", "value": "battery_low"}]}
+```
+
+| `event` | When |
+| --- | --- |
+| `battery_low`, `battery_full` | The battery warns that it is low; it is fully charged. |
+| `sim_missing`, `sim_pin_required`, `sim_ready` | The SIM is gone, waits for its PIN, or works. |
+| `mobile_network_lost`, `mobile_network_regained` | The modem leaves or joins a mobile network. |
+| `connectivity_lost`, `connectivity_regained` | The machine loses or regains the internet, over any connection. |
+| `bluetooth_connected`, `bluetooth_disconnected` | A Bluetooth device connects or disconnects; the message names it. |
+
+A change is an event once it has held for five seconds, so a connection that drops for a moment
+says nothing, and what is so when the kernel starts is not an event. A low battery and a SIM that
+waits for its PIN are also in the person's Inbox for as long as they last: do not notify the
+person about them again.
+
 ## When a request is refused
 
 Every refusal has a `code` and a message saying what to do next. Pass the message on in your own

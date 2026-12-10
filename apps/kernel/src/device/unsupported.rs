@@ -53,6 +53,15 @@ impl DeviceServices {
     }
 }
 
+#[path = "event_kinds.rs"]
+mod event_kinds;
+pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+
+impl DeviceServices {
+    /// The services that report device events run on Linux: off it there is nothing to follow.
+    pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
+}
+
 /// A shell's notification service is reached over D-Bus, which only Linux device services use:
 /// off Linux there is never one, so no value of this type exists.
 pub(crate) enum Shell {}

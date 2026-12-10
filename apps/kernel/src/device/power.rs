@@ -1,6 +1,7 @@
 //! Battery and charging through UPower, the service the phone shell's battery indicator reads.
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Read only.
+use super::events::{Place, Watched};
 use super::{properties, timed_out};
 use crate::error::DaemonError;
 use crate::local::{BatteryState, BatteryWarning, PowerCommand, PowerState};
@@ -36,6 +37,32 @@ fn warning(level: u32) -> BatteryWarning {
         5 => BatteryWarning::ShutdownImminent,
         _ => BatteryWarning::None,
     }
+}
+
+/// The display device says each change of the battery's state and warning level.
+pub(super) const WATCHED: Watched = Watched {
+    service: super::POWER,
+    objects: Place::At(DISPLAY_DEVICE),
+    properties: &[(DEVICE, &["IsPresent", "State", "WarningLevel"])],
+    object_manager: None,
+};
+
+/// The battery as the device's events see it.
+pub(super) struct Battery {
+    /// UPower warns that the charge is low, critical or about to run out.
+    pub(super) low: bool,
+    pub(super) full: bool,
+    pub(super) percent: u8,
+}
+
+/// The battery now; `None` on a machine without one and while UPower does not answer.
+pub(super) async fn battery(bus: &Connection) -> Option<Battery> {
+    let power = Power::new(bus).status().await.ok()?;
+    Some(Battery {
+        low: power.warning != BatteryWarning::None,
+        full: power.state == BatteryState::Full,
+        percent: power.battery_percent,
+    })
 }
 
 pub(super) struct Power<'a> {

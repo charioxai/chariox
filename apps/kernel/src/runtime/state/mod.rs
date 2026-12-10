@@ -858,6 +858,9 @@ mod kernel_browser_wait;
 mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
 mod declined_workspace_trust_runtime;
+mod device_events;
+#[cfg(test)]
+mod device_events_tests;
 mod device_runtime;
 mod dictation_runtime;
 #[cfg(test)]

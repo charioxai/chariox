@@ -21,6 +21,10 @@ mod bluetooth_tests;
 mod display;
 #[cfg(test)]
 mod display_tests;
+mod event_kinds;
+mod events;
+#[cfg(test)]
+mod events_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
@@ -43,6 +47,7 @@ pub(crate) mod test_shell;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use shell::Shell;
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
@@ -84,6 +89,9 @@ pub struct DeviceWaits {
     /// One call to the shell's notification service. Short: an Inbox card is already stored when
     /// the shell is asked to show it, and a stuck shell must not hold up the cards after it.
     pub shell_notify: Duration,
+    /// How long a change of the device (connectivity lost, a headset gone) must last before it
+    /// is an event: what flaps back within it says nothing.
+    pub event_hold: Duration,
 }
 
 impl Default for DeviceWaits {
@@ -95,6 +103,7 @@ impl Default for DeviceWaits {
             bluetooth_unblock: Duration::from_secs(5),
             bluetooth_scan: Duration::from_secs(120),
             shell_notify: Duration::from_secs(5),
+            event_hold: Duration::from_secs(5),
         }
     }
 }

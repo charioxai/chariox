@@ -232,6 +232,13 @@ pub(crate) enum NotificationOperation {
         output: crate::session::WorkflowOutputPayload,
         at: u64,
     },
+    /// One event of this machine's device services, for the followers of its `device` source.
+    EmitDeviceEvent {
+        source_id: String,
+        occurrence_id: String,
+        output: crate::session::WorkflowOutputPayload,
+        at: u64,
+    },
     Attach {
         subscription: WorkflowNotificationSubscription,
         target: WorkflowNotificationTarget,
@@ -672,17 +679,19 @@ fn apply(
             if source.kind != crate::local::NotificationSourceKind::OwnerAction {
                 return Err(error("not an owner action source"));
             }
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
-                    params![source_id, occurrence_id],
-                )
-                .map_err(sql)?;
-            if inserted != 0 {
-                completion::publish_in(tx, &source, &occurrence_id, output, Vec::new(), at)?;
-                prune_occurrences(tx).map_err(sql)?;
+            emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
+        }
+        NotificationOperation::EmitDeviceEvent {
+            source_id,
+            occurrence_id,
+            output,
+            at,
+        } => {
+            let source = load_source(tx, &source_id)?;
+            if source.kind != crate::local::NotificationSourceKind::Device {
+                return Err(error("not a device source"));
             }
-            Ok(NotificationOutcome::Source(source))
+            emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
         }
         NotificationOperation::Register(admission) => {
             let mut source = admission.source;
@@ -1134,6 +1143,27 @@ fn apply(
         }
     }
 }
+/// Publishes one occurrence of a source the kernel itself fires; a repeated id publishes nothing.
+fn emit_kernel_occurrence(
+    tx: &Transaction<'_>,
+    source: WorkflowNotificationSource,
+    occurrence_id: &str,
+    output: crate::session::WorkflowOutputPayload,
+    at: u64,
+) -> Result<NotificationOutcome, DaemonError> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
+            params![source.source_id, occurrence_id],
+        )
+        .map_err(sql)?;
+    if inserted != 0 {
+        completion::publish_in(tx, &source, occurrence_id, output, Vec::new(), at)?;
+        prune_occurrences(tx).map_err(sql)?;
+    }
+    Ok(NotificationOutcome::Source(source))
+}
+
 fn cached_peer_sources(
     tx: &Transaction<'_>,
     owner: &str,
@@ -1178,6 +1208,7 @@ fn require_source_workflow(
         crate::local::NotificationSourceKind::OwnerAction
             | crate::local::NotificationSourceKind::AppEvent
             | crate::local::NotificationSourceKind::Watcher
+            | crate::local::NotificationSourceKind::Device
     ) {
         return Ok(());
     }
