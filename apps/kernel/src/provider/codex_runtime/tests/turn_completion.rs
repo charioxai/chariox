@@ -1630,6 +1630,7 @@ fn long_healthy_turns_have_bounded_authoritative_reconciliation() {
     }
     {
         // Completed tool evidence has finite authoritative reconciliation during silent model work.
+        use std::time::{Duration, Instant};
         let mut tracker = CodexTurnTracker::default();
         tracker.note_tool_started("tool-1");
         tracker.note_tool_completed("tool-1");

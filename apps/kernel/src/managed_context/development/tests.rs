@@ -2672,6 +2672,8 @@ fn development_import_checks_checkout_room_before_and_after_cloning() {
     }
     {
         // Development import refuses a clone that does not fit before launching git.
+        use crate::managed_context::limits::{with_volume, DISK_RESERVE_BYTES};
+        const FILE_BYTES: usize = 2 << 20;
         let (root, request, destination) = noise_import_request("clone-without-room", FILE_BYTES);
         // Room for the archive snapshot and extracted artifacts, not for Git to duplicate the pack.
         let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 11 / 4;

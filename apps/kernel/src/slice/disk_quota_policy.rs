@@ -285,6 +285,7 @@ mod tests {
         }
         {
             // Non persistent home storage is rejected.
+            let limits = limits();
             let mut evidence = verified_evidence();
             evidence.persistent_home.is_persistent = false;
             let error = require_verified_quotas(Some(&limits), Some(&evidence))
@@ -293,6 +294,7 @@ mod tests {
         }
         {
             // Unreadable or changed quota readback is rejected.
+            let limits = limits();
             let mut evidence = verified_evidence();
             evidence.persistent_home.effective_limit_bytes = None;
             let error = require_verified_quotas(Some(&limits), Some(&evidence))
