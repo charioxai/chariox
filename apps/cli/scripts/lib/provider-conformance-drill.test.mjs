@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { EXTENDED_CELLS } from './provider-conformance-cells-extended.mjs'
-import { repoRoot } from './provider-conformance-harness.mjs'
+import { linkProfilesOnKernel, repoRoot } from './provider-conformance-harness.mjs'
 
 test('PC-22 unwraps listed.page.sessions and returns N/A without live import parity', async () => {
   const res = await EXTENDED_CELLS['PC-22']({
@@ -107,4 +108,54 @@ test('Appendix A summary counts in docs/PROVIDER_CONFORMANCE.md match the 34-row
     const expected = `**${c.PASS} PASS, ${c.FAIL} FAIL, ${c['N/A']} N/A**`
     assert.ok(doc.includes(expected), `summary missing ${col}: ${expected}`)
   }
+})
+
+test('linkProfilesOnKernel enrolls --claude-token-file cleanly and surfaces errors instead of swallowing them', async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'pc-claude-tok-'))
+  t.after(() => rm(tmpDir, { recursive: true, force: true }))
+  const tokenFile = path.join(tmpDir, 'token.txt')
+  await writeFile(tokenFile, 'sk-ant-oat01-test-token-value-1234567890\n')
+
+  const calls = []
+  const linked = await linkProfilesOnKernel(
+    {
+      async send(req) {
+        const key = Object.keys(req)[0]
+        calls.push(key)
+        if (key === 'GetCredentialVaultStatus') return { CredentialVaultStatus: { status: { unlocked: true } } }
+        if (key === 'CreateProviderAccountProfile') return { ProviderAccountProfile: { profile: { profile_id: 'claude-tok-1' } } }
+        if (key === 'SetProviderAccountCredential') return { ProviderAccountCredentialStored: { profile_id: 'claude-tok-1' } }
+        if (key === 'RefreshProviderAccountProfile') return { ProviderAccountProfile: { profile: { profile_id: 'claude-tok-1' } } }
+        if (key === 'SetDefaultProviderAccountProfile') return { ProviderAccountProfile: { profile: { profile_id: 'claude-tok-1' } } }
+        throw new Error(`unexpected ${key}`)
+      },
+    },
+    {},
+    tokenFile,
+  )
+  assert.equal(linked.claude, 'claude-tok-1')
+  assert.deepEqual(calls, [
+    'GetCredentialVaultStatus',
+    'CreateProviderAccountProfile',
+    'SetProviderAccountCredential',
+    'RefreshProviderAccountProfile',
+    'SetDefaultProviderAccountProfile',
+  ])
+
+  await assert.rejects(
+    () => linkProfilesOnKernel(
+      {
+        async send(req) {
+          const key = Object.keys(req)[0]
+          if (key === 'GetCredentialVaultStatus') return { CredentialVaultStatus: { status: { unlocked: true } } }
+          if (key === 'CreateProviderAccountProfile') return { ProviderAccountProfile: { profile: { profile_id: 'claude-tok-2' } } }
+          if (key === 'SetProviderAccountCredential') return { Error: { code: 'vault_locked', message: 'vault locked' } }
+          throw new Error(`unexpected ${key}`)
+        },
+      },
+      {},
+      tokenFile,
+    ),
+    /vault_locked|vault locked/,
+  )
 })

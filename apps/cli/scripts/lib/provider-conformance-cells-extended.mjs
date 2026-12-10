@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, readFile, rm } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -1307,20 +1307,28 @@ export const EXTENDED_CELLS = {
     const client = kernel.client
     let room = null
     try {
-      // Probe slice provider auth only against a provisioned slice so the request reaches provider validation.
-      const slicesResp = await client.send(requests.listSlicesRequest()).catch(() => null)
-      const slices = slicesResp?.SlicesListed?.slices ?? slicesResp?.Slices?.slices ?? []
+      // Probe slice provider auth only against a provisioned slice (check target client first, then disposable kernel)
+      // so the request reaches provider validation.
+      let sliceProbeClient = ctx.client ?? client
+      let slicesResp = await sliceProbeClient.send(requests.listSlicesRequest()).catch(() => null)
+      let slices = slicesResp?.SlicesListed?.slices ?? slicesResp?.Slices?.slices ?? []
+      if (slices.length === 0 && sliceProbeClient !== client) {
+        sliceProbeClient = client
+        slicesResp = await sliceProbeClient.send(requests.listSlicesRequest()).catch(() => null)
+        slices = slicesResp?.SlicesListed?.slices ?? slicesResp?.Slices?.slices ?? []
+      }
       const existingSlice = slices[0] ?? null
       let sliceProbe = null
       let unsupportedSliceProvider = false
-      let sliceProbeReachedProviderValidation = false
+      let sliceAuthImported = false
       if (existingSlice?.id) {
-        sliceProbe = await client.send(
-          requests.importSliceProviderAuthRequest(existingSlice.id, fam, kernel.accountProfile),
+        const probeAccount = sliceProbeClient === client ? kernel.accountProfile : ctx.accountProfile
+        sliceProbe = await sliceProbeClient.send(
+          requests.importSliceProviderAuthRequest(existingSlice.id, fam, probeAccount),
         ).catch((err) => ({ Error: String(err?.message ?? err) }))
         const probeText = JSON.stringify(sliceProbe)
         unsupportedSliceProvider = /unsupported slice provider/i.test(probeText)
-        sliceProbeReachedProviderValidation = !/missing field|unknown variant|deserialize/i.test(probeText)
+        sliceAuthImported = Boolean(sliceProbe?.SliceProviderAuthImported)
       }
 
       const targetFile = path.join(ws, 'pc32-sync.txt')
@@ -1369,16 +1377,18 @@ export const EXTENDED_CELLS = {
 
       return {
         status: 'N/A',
-        reason: sliceProbeReachedProviderValidation
-          ? `Slice auth RPC accepted ${fam} on provisioned slice and tracked Workspace Live Sync write succeeded, but full Docker container turn + managed write refusal was not executed`
-          : `Tracked Workspace Live Sync write succeeded, but no provisioned local Docker slice existed on this kernel to probe slice provider auth or execute a slice turn for ${fam}`,
+        reason: sliceAuthImported
+          ? `Slice auth import succeeded for ${fam} on provisioned slice ${existingSlice.id} and tracked Workspace Live Sync write succeeded, but full Docker container turn + managed write refusal was not executed`
+          : existingSlice?.id
+            ? `Tracked Workspace Live Sync write succeeded, but slice auth import on ${existingSlice.id} did not succeed (${truncateJson(sliceProbe, 120)}) and no full Docker container turn was executed`
+            : `Tracked Workspace Live Sync write succeeded, but no provisioned local Docker slice existed to probe slice provider auth or execute a slice turn for ${fam}`,
         turnsUsed: 1,
         resolvedModel: ctx.model,
         evidence: {
           unsupportedSliceProvider,
           trackedWriteOk,
           existingSliceId: existingSlice?.id ?? null,
-          sliceProbeReachedProviderValidation,
+          sliceAuthImported,
           sliceProbe: sliceProbe ? truncateJson(sliceProbe, 180) : null,
           syncStatusSnippet: truncateJson(syncStatus, 180),
         },

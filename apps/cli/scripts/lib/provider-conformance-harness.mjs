@@ -265,9 +265,18 @@ export async function linkProfilesOnKernel(client, linkProfiles = {}, claudeToke
     if (!profileId) {
       throw new Error(`failed to create Claude profile from --claude-token-file: ${truncateJson(created)}`)
     }
-    unwrap(await client.send(requests.setProviderAccountCredentialRequest('claude', profileId, tokenValue, true)))
-    unwrap(await client.send(requests.refreshProviderAccountProfileRequest('claude', profileId)))
-    unwrap(await client.send(requests.setDefaultProviderAccountProfileRequest('claude', profileId)))
+    unwrap(
+      await client.send(requests.setProviderAccountCredentialRequest('claude', profileId, tokenValue, true)),
+      'ProviderAccountCredentialStored',
+    )
+    unwrap(
+      await client.send(requests.refreshProviderAccountProfileRequest('claude', profileId)),
+      'ProviderAccountProfile',
+    )
+    unwrap(
+      await client.send(requests.setDefaultProviderAccountProfileRequest('claude', profileId)),
+      'ProviderAccountProfile',
+    )
     linked.claude = profileId
   }
   return linked
