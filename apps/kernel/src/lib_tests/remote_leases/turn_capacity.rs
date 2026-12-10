@@ -95,7 +95,11 @@ fn turn_at_capacity_waits_and_starts_when_the_running_turn_completes() {
     let second_run = submit(&mut app, &second.id);
     assert!(waiting(&mut app, &second.id));
     assert!(!turn_reached_provider(&app, &second_run));
-    assert!(app.relay_registration().accepting_remote_leases);
+    assert!(
+        app.relay_registration_source()
+            .registration()
+            .accepting_remote_leases
+    );
 
     let (_target, event) = RemoteLeaseRuntime::new(&mut app)
         .drain_leased_runtime_projection(&second.id, &second_run, true)

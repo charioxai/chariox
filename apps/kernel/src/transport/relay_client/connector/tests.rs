@@ -57,8 +57,8 @@ fn managed_slice_worker_does_not_request_remote_inventory_with_daemon_token() {
 fn a_refreshed_registration_is_sent_only_when_it_changed() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_token = Some("socket-token".to_string());
-    let mut app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
-    let sent = app.relay_registration();
+    let app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+    let sent = app.relay_registration_source().registration();
     let mut same = sent.clone();
     same.auth_token = "another-token".to_string();
     assert!(!registration_changed(&sent, &same));
@@ -76,8 +76,8 @@ async fn dynamic_relay_token_rotation_returns_one_registration_heartbeat() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(relay_url.to_string());
     config.relay_token = Some("new-token".to_string());
-    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should bootstrap");
-    let registration = app.relay_registration();
+    let app = DaemonApp::bootstrap(config.clone()).expect("daemon should bootstrap");
+    let registration = app.relay_registration_source().registration();
     let mut active_token = "old-token".to_string();
 
     let heartbeat_registration =
@@ -112,8 +112,8 @@ async fn token_rollover_during_registration_authenticates_snapshot_without_disco
     config.relay_token = Some("first-renewal".into());
     let mut next_config = config.clone();
     next_config.relay_token = Some("second-renewal".into());
-    let mut app = DaemonApp::bootstrap(next_config.clone()).unwrap();
-    let registration = app.relay_registration();
+    let app = DaemonApp::bootstrap(next_config.clone()).unwrap();
+    let registration = app.relay_registration_source().registration();
     let mut active = "old".to_string();
     let result = dynamic_relay_heartbeat_registration(url, &mut active, &config, || {
         std::future::ready(registration.clone())
@@ -460,7 +460,7 @@ async fn exercise_post_connect_confirmation(
             &worker_outgoing,
             RelayEnvelope::DaemonHeartbeat {
                 daemon_id: worker_kernel_id.clone(),
-                registration: Some(worker_router.relay_registration().await),
+                registration: Some(worker_router.relay_registration()),
             },
         )
         .expect("queue renewed registration before confirmation");

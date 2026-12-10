@@ -143,7 +143,7 @@ fn presence_refreshes_share_one_cloud_connection() {
             INTERACTIVE_COMMAND_QUEUE_LIMIT,
         ));
 
-        let registration = router.relay_registration().await;
+        let registration = router.relay_registration();
         for round in 0..3 {
             let outcome =
                 publish_cloud_presence(&router, true, "idle drill", Some(&registration)).await;

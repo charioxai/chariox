@@ -1,13 +1,33 @@
 use chariox_relay::protocol::{DaemonRegistration, RelayProviderAccountSummary};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
+use super::leased_agent_table::LeasedAgentCount;
+use crate::account_profile::ProviderAccountProfileRegistry;
 use crate::app::DaemonApp;
+use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
+use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE;
+use crate::session::SessionStateStore;
 
-impl DaemonApp {
-    pub fn relay_registration(&mut self) -> DaemonRegistration {
-        let available_providers = self.providers.registry().advertised_provider_ids();
+/// What a relay registration is built from. The runtime keeps a copy, so the relay connector
+/// builds its registration without the app lock: built under it, a registration that waited for
+/// one of these stores kept every app operation waiting with it (row 963).
+#[derive(Clone)]
+pub(crate) struct RelayRegistrationSource {
+    config_projection: DaemonConfigProjectionStore,
+    sessions: SessionStateStore,
+    provider_account_profiles: ProviderAccountProfileRegistry,
+    durable_state: DurableKernelStateStore,
+    leased_agents: LeasedAgentCount,
+    available_providers: Vec<String>,
+    kernel_started_at_ms: u64,
+}
+
+impl RelayRegistrationSource {
+    pub(crate) fn registration(&self) -> DaemonRegistration {
+        // A renewal installs its token in the projection before the durable write lands.
+        let config = self.config_projection.snapshot();
         let provider_accounts = self
             .provider_account_profiles
             .list(crate::session::DEFAULT_LOCAL_USER_ID, None)
@@ -52,20 +72,15 @@ impl DaemonApp {
             })
             .collect();
         DaemonRegistration {
-            // A renewal installs its token in the projection before the durable write lands.
-            auth_token: self
-                .config_projection
-                .snapshot()
-                .relay_token
-                .unwrap_or_default(),
-            daemon_id: self.config.daemon_id.clone(),
-            machine_id: self.config.host_machine_id.clone(),
-            machine_alias: self.config.machine_name(),
-            os_name: Some(self.config.os_name.clone()),
-            kernel_started_at_ms: self.started_at_ms,
+            machine_alias: config.machine_name(),
+            auth_token: config.relay_token.unwrap_or_default(),
+            daemon_id: config.daemon_id,
+            machine_id: config.host_machine_id,
+            os_name: Some(config.os_name),
+            kernel_started_at_ms: self.kernel_started_at_ms,
             daemon_alias: None,
             kernel_alias: None,
-            public_key: self.config.relay_public_key.clone(),
+            public_key: config.relay_public_key,
             capabilities: [
                 "kernel_websocket".to_string(),
                 "relay_request_proxy".to_string(),
@@ -74,15 +89,29 @@ impl DaemonApp {
             ]
             .into_iter()
             .chain(crate::runtime::state::control_capabilities(
-                &self.durable_state_store(),
+                &self.durable_state,
             ))
             .collect(),
-            available_providers,
+            available_providers: self.available_providers.clone(),
             provider_accounts,
-            accepting_remote_leases: self.config.accept_remote_leases,
-            leased_agent_count: self.leased_agents.len() as u32,
-            local_session_count: self.sessions().list_sessions().len() as u32,
+            accepting_remote_leases: config.accept_remote_leases,
+            leased_agent_count: self.leased_agents.get(),
+            local_session_count: self.sessions.list_sessions().len() as u32,
             local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+        }
+    }
+}
+
+impl DaemonApp {
+    pub(crate) fn relay_registration_source(&self) -> RelayRegistrationSource {
+        RelayRegistrationSource {
+            config_projection: self.config_projection.clone(),
+            sessions: self.sessions.clone(),
+            provider_account_profiles: self.provider_account_profiles.clone(),
+            durable_state: self.durable_state.clone(),
+            leased_agents: self.leased_agents.count(),
+            available_providers: self.providers.registry().advertised_provider_ids(),
+            kernel_started_at_ms: self.started_at_ms,
         }
     }
 

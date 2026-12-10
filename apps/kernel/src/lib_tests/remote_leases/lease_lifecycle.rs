@@ -56,7 +56,11 @@ fn execution_lease_capacity_does_not_count_idle_leased_agents() {
                     &lease.id, "dev-stub", "default", None, None, None, None, None, None, None,
                 )
                 .expect("leased agent should create");
-            assert!(app.relay_registration().accepting_remote_leases);
+            assert!(
+                app.relay_registration_source()
+                    .registration()
+                    .accepting_remote_leases
+            );
         }
         assert_eq!(RemoteLeaseRuntime::new(&mut app).execution_lease_count(), 3);
         assert_eq!(RemoteLeaseRuntime::new(&mut app).leased_agent_count(), 3);
@@ -67,7 +71,12 @@ fn execution_lease_capacity_does_not_count_idle_leased_agents() {
     disabled_config.remote_lease_capacity = Some(1);
     let mut disabled =
         DaemonApp::bootstrap(disabled_config).expect("daemon bootstrap should succeed");
-    assert!(!disabled.relay_registration().accepting_remote_leases);
+    assert!(
+        !disabled
+            .relay_registration_source()
+            .registration()
+            .accepting_remote_leases
+    );
     let error = RemoteLeaseRuntime::new(&mut disabled)
         .create_execution_lease("home-kernel", "session-1", "agent-1", false, "user-home")
         .expect_err("disabled remote leases must still refuse");
@@ -135,7 +144,7 @@ fn expired_worker_execution_lease_reconciliation_cleans_up_once_and_reopens_capa
         .sessions()
         .get_session(&leased_agent.backing_session_id)
         .is_err());
-    let registration = app.relay_registration();
+    let registration = app.relay_registration_source().registration();
     assert!(registration.accepting_remote_leases);
     assert_eq!(registration.leased_agent_count, 0);
 
@@ -143,7 +152,11 @@ fn expired_worker_execution_lease_reconciliation_cleans_up_once_and_reopens_capa
         .reconcile_expired_execution_leases(u64::MAX)
         .expect("repeated reconciliation should be idempotent")
         .is_empty());
-    assert!(app.relay_registration().accepting_remote_leases);
+    assert!(
+        app.relay_registration_source()
+            .registration()
+            .accepting_remote_leases
+    );
     std::fs::remove_dir_all(worktree).expect("leased worktree should clean up");
 }
 
@@ -345,7 +358,11 @@ fn leased_agent_cleanup_is_retryable_and_retains_authority_and_capacity() {
     RemoteLeaseRuntime::new(&mut app)
         .destroy_execution_lease_for_caller(&lease.id, &caller)
         .expect("lease cleanup should finish");
-    assert!(app.relay_registration().accepting_remote_leases);
+    assert!(
+        app.relay_registration_source()
+            .registration()
+            .accepting_remote_leases
+    );
     std::fs::remove_dir_all(worktree).expect("leased worktree should clean up");
 }
 
@@ -502,7 +519,9 @@ fn partial_provider_cleanup_retries_ended_runs_before_releasing_capacity() {
             "remaining leased agents: {remaining}"
         );
         assert_eq!(
-            app.relay_registration().leased_agent_count,
+            app.relay_registration_source()
+                .registration()
+                .leased_agent_count,
             remaining as u32
         );
 
@@ -531,7 +550,11 @@ fn partial_provider_cleanup_retries_ended_runs_before_releasing_capacity() {
         RemoteLeaseRuntime::new(&mut app)
             .destroy_execution_lease_for_caller(&lease.id, &caller)
             .expect("remaining agent and lease cleanup succeeds");
-        assert!(app.relay_registration().accepting_remote_leases);
+        assert!(
+            app.relay_registration_source()
+                .registration()
+                .accepting_remote_leases
+        );
         std::fs::remove_dir_all(worktree).expect("worktree removes");
     }
 }

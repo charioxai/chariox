@@ -474,6 +474,7 @@ struct KernelRuntimeOwnedState {
     transport_pump_iterations: Arc<std::sync::atomic::AtomicU64>,
     legacy_workflow_history: crate::app::LegacyWorkflowHistoryStore,
     provider_account_profiles: crate::account_profile::ProviderAccountProfileRegistry,
+    relay_registration: crate::app::RelayRegistrationSource,
     provider_usage_refresher: Arc<crate::runtime::provider_usage_refresh::ProviderUsageRefresher>,
     provider_login_processes: ProviderLoginProcessStore,
     provider_auth_recovery_runs: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -1091,6 +1092,7 @@ impl KernelRuntimeState {
             room_setup,
             provider_catalog_projection,
             ui_surfaces,
+            relay_registration,
         ) = {
             let started = Instant::now();
             loop {
@@ -1118,6 +1120,7 @@ impl KernelRuntimeState {
                         app.room_setup.clone(),
                         app.provider_catalog_projection_store(),
                         app.ui_surfaces(),
+                        app.relay_registration_source(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1482,6 +1485,7 @@ impl KernelRuntimeState {
                 transport_pump_iterations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 legacy_workflow_history,
                 provider_account_profiles,
+                relay_registration,
                 provider_login_processes: ProviderLoginProcessStore::default(),
                 provider_auth_recovery_runs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
                 claude_token_checks: Arc::default(),
