@@ -343,6 +343,7 @@ mod tests {
                     &context_id,
                     &ticket.context_plan.package_binding().plan_digest,
                     false,
+                    1,
                 )
                 .expect("ordinary completions and cancellations cannot consume lifetime capacity");
             write_owner_metadata(&store, &context_id);
@@ -362,7 +363,7 @@ mod tests {
         }
         let reopened = ManagedContextOutboundOperationStore::open(root.clone()).unwrap();
         assert!(reopened
-            .start("context-after-reopen", "sha256:next", false)
+            .start("context-after-reopen", "sha256:next", false, 1)
             .is_ok());
         assert!(
             reopened.get("context-retention-0000").is_none(),
@@ -403,6 +404,7 @@ mod tests {
                     id,
                     &ticket.context_plan.package_binding().plan_digest,
                     false,
+                    1,
                 )
                 .unwrap();
             write_owner_metadata_for_ticket(&store, ticket);
@@ -416,7 +418,7 @@ mod tests {
         // Before expiration this owner's metadata quota is actually full.
         crate::config::write_private_file(&root.join(".operations/unknown.json"), b"{}").unwrap();
         assert!(store
-            .start("context-before-expiration", "sha256:next", false)
+            .start("context-before-expiration", "sha256:next", false, 1)
             .is_err());
         // Only the oldest are past the recovery window; the last stays viable.
         let (viable, expired) = ids.split_last().unwrap();
@@ -443,7 +445,8 @@ mod tests {
             .start(
                 "context-after-reopen",
                 &next.context_plan.package_binding().plan_digest,
-                false
+                false,
+                1
             )
             .unwrap()
             .1
@@ -469,6 +472,7 @@ mod tests {
                     id,
                     &ticket.context_plan.package_binding().plan_digest,
                     false,
+                    1,
                 )
                 .unwrap();
             write_owner_metadata(&store, id);
@@ -558,6 +562,7 @@ mod tests {
                     id,
                     &ticket.context_plan.package_binding().plan_digest,
                     false,
+                    1,
                 )
                 .unwrap();
             write_owner_metadata(&store, id);
@@ -600,7 +605,8 @@ mod tests {
                     .context_plan
                     .package_binding()
                     .plan_digest,
-                false
+                false,
+                1
             )
             .unwrap()
             .1
@@ -618,7 +624,7 @@ mod tests {
         let id = "context-retiring";
         let ticket = super::super::tests::persisted_test_ticket(id);
         let digest = ticket.context_plan.package_binding().plan_digest;
-        let (_, permit) = store.start(id, &digest, false).unwrap();
+        let (_, permit) = store.start(id, &digest, false, 1).unwrap();
         write_owner_metadata(&store, id);
         assert!(store.update(id, |status| status.phase =
             ManagedContextOutboundOperationPhase::Completed));
@@ -654,7 +660,7 @@ mod tests {
             .context_plan
             .package_binding()
             .plan_digest;
-        let (_, permit) = store.start(first, &digest, false).unwrap();
+        let (_, permit) = store.start(first, &digest, false, 1).unwrap();
         write_owner_metadata(&store, first);
         assert!(store.update(first, |status| status.phase =
             ManagedContextOutboundOperationPhase::Completed));
@@ -668,7 +674,7 @@ mod tests {
         );
         drop(permit);
         store.finish(first);
-        let (_, second_permit) = store.start(second, &digest, false).unwrap();
+        let (_, second_permit) = store.start(second, &digest, false, 1).unwrap();
         write_owner_metadata(&store, second);
         // Model a shared plan index already rebound while an old receipt remains.
         crate::config::write_private_file(
@@ -710,7 +716,7 @@ mod tests {
             .context_plan
             .package_binding()
             .plan_digest;
-        let (_, permit) = store.start(id, &digest, false).unwrap();
+        let (_, permit) = store.start(id, &digest, false, 1).unwrap();
         write_owner_metadata(&store, id);
         let mut old = store.get(id).unwrap();
         old.phase = ManagedContextOutboundOperationPhase::Completed;
@@ -790,7 +796,12 @@ mod tests {
         let held = (0..2)
             .map(|index| {
                 store
-                    .start(&format!("context-held-{index}"), "sha256:held", false)
+                    .start(
+                        &format!("context-held-{index}"),
+                        "sha256:held",
+                        false,
+                        BULK_TRANSFER_SLOTS,
+                    )
                     .unwrap()
                     .1
                     .unwrap()
@@ -806,7 +817,7 @@ mod tests {
                 .expect("distinct rejected selections must not fill durable capacity");
             let plan = ticket.context_plan.package_binding();
             let error = store
-                .start(&plan.context_id, &plan.plan_digest, false)
+                .start(&plan.context_id, &plan.plan_digest, false, 1)
                 .unwrap_err();
             assert!(error.to_string().contains("concurrency limit"));
             assert!(store.get(&plan.context_id).is_none());
@@ -824,7 +835,7 @@ mod tests {
             .unwrap();
         let plan = ticket.context_plan.package_binding();
         let (_, permit) = reopened
-            .start(&plan.context_id, &plan.plan_digest, false)
+            .start(&plan.context_id, &plan.plan_digest, false, 1)
             .expect("fresh copy admitted after released slots and reopen");
         assert!(permit.is_some());
         drop(permit);
@@ -923,7 +934,12 @@ mod tests {
             .expect("MP-08 enrolled runtime owner Project must be admitted");
         let project_plan = project_ticket.context_plan.package_binding();
         let (_, project_permit) = store
-            .start(&project_plan.context_id, &project_plan.plan_digest, false)
+            .start(
+                &project_plan.context_id,
+                &project_plan.plan_digest,
+                false,
+                1,
+            )
             .unwrap();
         assert!(project_permit.is_some());
         drop(project_permit);
@@ -978,7 +994,8 @@ mod tests {
             .start(
                 &failed_context,
                 &ticket.context_plan.package_binding().plan_digest,
-                false
+                false,
+                1
             )
             .is_err());
         assert!(store.get(&failed_context).is_none());
@@ -1018,7 +1035,7 @@ mod tests {
             assert!(store.get(&plan.context_id).is_none());
         }
         let (_, permit) = store
-            .start(&plan.context_id, &plan.plan_digest, false)
+            .start(&plan.context_id, &plan.plan_digest, false, 1)
             .unwrap();
         drop(permit);
         let reopened = ManagedContextOutboundOperationStore::open(root.join("outbound")).unwrap();
@@ -1064,7 +1081,12 @@ mod tests {
         let held = (0..2)
             .map(|index| {
                 reopened
-                    .start(&format!("context-slot-{index}"), "sha256:slot", false)
+                    .start(
+                        &format!("context-slot-{index}"),
+                        "sha256:slot",
+                        false,
+                        BULK_TRANSFER_SLOTS,
+                    )
                     .unwrap()
                     .1
                     .expect("occupy a transfer slot")
@@ -1078,7 +1100,7 @@ mod tests {
                 .unwrap();
             let plan = ticket.context_plan.package_binding();
             assert!(reopened
-                .start(&plan.context_id, &plan.plan_digest, false)
+                .start(&plan.context_id, &plan.plan_digest, false, 1)
                 .is_err());
             assert!(!root
                 .join("outbound/.operations")
@@ -1115,7 +1137,7 @@ mod tests {
             .unwrap();
         let plan = ticket.context_plan.package_binding();
         assert!(reopened
-            .start(&plan.context_id, &plan.plan_digest, false)
+            .start(&plan.context_id, &plan.plan_digest, false, 1)
             .is_ok());
         drop(router);
         fs::remove_dir_all(root).unwrap();

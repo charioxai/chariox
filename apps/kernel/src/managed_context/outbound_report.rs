@@ -263,6 +263,7 @@ mod tests {
                 "context-1",
                 &ticket.context_plan.package_binding().plan_digest,
                 false,
+                1,
             )
             .unwrap();
         store.update("context-1", |status| {
