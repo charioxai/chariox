@@ -156,7 +156,8 @@ impl CommandFingerprint {
 
 fn receipt_request_bytes(command: &KernelCommand, request: &LocalDaemonRequest) -> Vec<u8> {
     // A fingerprint is written to disk, and the hash of a four-digit SIM PIN gives the PIN to
-    // whoever reads it. A device request is told apart by its payload without the typed secret.
+    // whoever reads it, as the hash of a contact gives a phone number. A device request is told
+    // apart by its payload, which holds neither a typed secret nor a contact.
     if matches!(request, LocalDaemonRequest::Device(_)) {
         return serde_json::to_vec(&command.payload).expect("command payload serializes");
     }
@@ -1131,6 +1132,9 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
         "kernel_browser"
             | "vault.owner"
             | "notes"
+            // A reply to a contacts change holds the contact; the person's address book is
+            // the only place on disk for it.
+            | "device.contacts"
             | "credential_enrollment.interaction.request"
             | "interaction.respond"
             | "native_provider.interaction.request"

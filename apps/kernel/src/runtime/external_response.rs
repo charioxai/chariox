@@ -198,6 +198,8 @@ response_policies! {
     Public => [
         // The machine's Wi-Fi, Bluetooth, mobile, sound, screen and battery state: names, switches
         // and levels. The Wi-Fi password and SIM PIN travel only in the request and are in no reply.
+        // The person's contacts are in the contacts replies: reading them is what an agent the
+        // person let onto the machine asks for, and they are no credential.
         Device,
         ControlPlane,
         MachineAcquisition,
