@@ -953,6 +953,15 @@ impl DurableKernelStateStore {
     }
 
     pub fn load_events_by_kind(&self, kind: &str) -> Result<Vec<DurableStateEvent>, DaemonError> {
+        self.load_restore_events_by_kind(kind)
+            .map_err(|failure| *failure.error)
+    }
+
+    /// Like `load_events_by_kind`, but a row that does not decode names its record.
+    pub(crate) fn load_restore_events_by_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<DurableStateEvent>, ReplayFailure> {
         let connection = self.lock_connection("durable_state.load_events_by_kind")?;
         let mut statement = connection
             .prepare(
@@ -977,25 +986,7 @@ impl DurableKernelStateStore {
             operation: "durable_state.load_events_by_kind",
             message: error.to_string(),
         })? {
-            let payload_json =
-                row.get::<_, String>(5)
-                    .map_err(|error| DaemonError::LocalTransport {
-                        operation: "durable_state.load_events_by_kind",
-                        message: error.to_string(),
-                    })?;
-            events.push(DurableStateEvent {
-                sequence: row.get::<_, i64>(0).unwrap_or_default().max(0) as u64,
-                event_id: row.get::<_, String>(1).unwrap_or_default(),
-                kind: row.get::<_, String>(2).unwrap_or_default(),
-                subject_id: row.get::<_, Option<String>>(3).unwrap_or_default(),
-                timestamp_ms: row.get::<_, i64>(4).unwrap_or_default().max(0) as u64,
-                payload: serde_json::from_str(&payload_json).map_err(|error| {
-                    DaemonError::LocalTransport {
-                        operation: "durable_state.decode_event",
-                        message: error.to_string(),
-                    }
-                })?,
-            });
+            events.push(decode_replay_event(row, "durable_state.decode_event")?);
         }
         Ok(events)
     }

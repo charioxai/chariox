@@ -59,7 +59,7 @@ impl WorkerPromptReceiptStore {
         durable_state: crate::durable_state::DurableKernelStateStore,
     ) -> Result<Self, ReplayFailure> {
         let mut records: BTreeMap<(String, String), WorkerPromptReceiptRecord> = BTreeMap::new();
-        for event in durable_state.load_events_by_kind(EVENT_KIND)? {
+        for event in durable_state.load_restore_events_by_kind(EVENT_KIND)? {
             let record: WorkerPromptReceiptRecord =
                 serde_json::from_value(event.payload).map_err(|error| {
                     ReplayFailure::at_event(
@@ -791,6 +791,50 @@ mod tests {
         assert!(
             WorkerPromptReceiptStore::restore(durable).is_err(),
             "corrupt phase must fail startup replay clearly"
+        );
+    }
+
+    /// A receipt row whose JSON does not parse fails the state check with its record kind,
+    /// event ID and sequence, like every other receipt replay failure.
+    #[test]
+    fn undecodable_receipt_names_its_record() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-undecodable");
+        let path = directory.path().join("state.db");
+        let durable = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("fresh durable state should open");
+        durable
+            .append_event(
+                EVENT_KIND,
+                Some("leased-agent-1".to_string()),
+                serde_json::json!({ "leased_agent_id": "leased-agent-1" }),
+            )
+            .expect("fixture event should append");
+        drop(durable);
+        let (event_id, sequence): (String, i64) = {
+            let conn = rusqlite::Connection::open(&path).expect("db should open");
+            conn.execute(
+                "UPDATE durable_state_events SET payload_json = '{not json' WHERE kind = ?1",
+                [EVENT_KIND],
+            )
+            .expect("payload should be corrupted");
+            conn.query_row(
+                "SELECT event_id, sequence FROM durable_state_events WHERE kind = ?1",
+                [EVENT_KIND],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row should remain")
+        };
+
+        let durable = crate::durable_state::DurableKernelStateStore::open(path)
+            .expect("open should leave the undecodable row to replay");
+        let failure = WorkerPromptReceiptStore::restore_checked(durable)
+            .expect_err("an undecodable receipt must fail replay");
+        let message = failure.to_string();
+        assert!(
+            message.contains(&format!("record kind {EVENT_KIND:?}"))
+                && message.contains(&format!("id {event_id:?}"))
+                && message.contains(&format!("sequence {sequence}")),
+            "failure must name the receipt record: {message}"
         );
     }
 
