@@ -1200,7 +1200,13 @@ async fn a_late_refusal_of_an_overlapping_try_keeps_the_option_the_committed_try
         let service = service(vec![option("big", "north", true)], &[]).await;
         let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
         let agent = agent_of(&state, &token);
-        let acquire = || state.machine_tool(&token, "chariox.machines.acquire", acquire_args("r1"));
+        let acquire = || {
+            state.machine_tool(
+                &token,
+                "chariox.machines.acquire",
+                serde_json::json!({"request_id":"r1","class_id":"big","region":"north"}),
+            )
+        };
         let refusal = Arc::new(tokio::sync::Notify::new());
         service.answers.lock().unwrap().extend([
             Answer::RefuseLater(status, code, refusal.clone()),
@@ -1425,7 +1431,11 @@ async fn a_try_that_loses_the_choice_sends_the_winners_option() {
         )
         .unwrap());
     let result = state
-        .machine_tool(&token, "chariox.machines.acquire", acquire_args("r1"))
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"r1"}),
+        )
         .await
         .unwrap();
     assert_eq!(result.payload["option"]["class_id"], "big");
@@ -1647,7 +1657,11 @@ async fn a_closed_refusal_keeps_the_request_for_a_new_window() {
     let agent = agent_of(&state, &token);
     choose_big(&state, &agent, "r1", now() - WINDOW_MS + 60_000);
     let error = state
-        .machine_tool(&token, "chariox.machines.acquire", acquire_args("r1"))
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"r1"}),
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -1688,7 +1702,16 @@ async fn a_success_whose_row_is_swept_while_the_try_waits_is_still_recorded() {
             });
         let interleaving = async {
             tokio::join!(
-                state.machine_tool(&token, "chariox.machines.acquire", acquire_args("r1")),
+                // A retry keeps the option its row holds; a first try names its machine.
+                state.machine_tool(
+                    &token,
+                    "chariox.machines.acquire",
+                    if near_expiry {
+                        serde_json::json!({"request_id":"r1"})
+                    } else {
+                        acquire_args("r1")
+                    },
+                ),
                 async {
                     arrived.notified().await;
                     // Another agent's write a window on removes every row past its window.
