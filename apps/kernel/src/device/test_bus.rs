@@ -41,6 +41,7 @@ impl PrivateBus {
             session_bus: super::BusAddress::At(self.address.clone()),
             backlight_dir: dir.join("no-backlight"),
             runtime_dir: None,
+            tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             waits: super::DeviceWaits {

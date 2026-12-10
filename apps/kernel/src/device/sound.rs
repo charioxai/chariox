@@ -1,0 +1,321 @@
+//! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
+//! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
+//! shell's volume slider and this one are the same slider.
+use crate::error::DaemonError;
+use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
+use futures_util::future::join_all;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+const NODE: &str = "PipeWire:Interface:Node";
+const METADATA: &str = "PipeWire:Interface:Metadata";
+
+/// What a machine without sound control is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Missing {
+    /// No PipeWire socket in the kernel user's runtime directory.
+    PipeWire,
+    /// PipeWire is there, `pw-dump` or `wpctl` is not.
+    Tools,
+}
+
+impl Missing {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::PipeWire => "PipeWire is not running for this kernel's user.",
+            Self::Tools => {
+                "The PipeWire tools pw-dump and wpctl are not installed on this machine."
+            }
+        }
+    }
+
+    pub(super) fn refusal(self) -> DaemonError {
+        let next = match self {
+            Self::PipeWire => "A machine without sound has nothing to set here.",
+            Self::Tools => "Install them (Debian: pipewire-bin and wireplumber), then try again.",
+        };
+        failure("sound_absent", format!("{} {next}", self.reason()))
+    }
+}
+
+/// One output or input as `pw-dump` lists it.
+struct Node {
+    id: u32,
+    target: SoundTarget,
+    name: String,
+    default: bool,
+}
+
+/// The audio outputs and inputs in a `pw-dump` answer. Streams of apps, video devices and the
+/// other objects PipeWire lists are not sound devices. WirePlumber names the default output and
+/// input by node name in the metadata object called `default`.
+fn nodes(dump: &serde_json::Value) -> Vec<Node> {
+    let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
+    let default_named = |key: &str| {
+        objects
+            .iter()
+            .filter(|object| {
+                object["type"] == METADATA && object["props"]["metadata.name"] == "default"
+            })
+            .flat_map(|object| object["metadata"].as_array().into_iter().flatten())
+            .find(|entry| entry["key"] == key)
+            .and_then(|entry| entry["value"]["name"].as_str())
+    };
+    let default_output = default_named("default.audio.sink");
+    let default_input = default_named("default.audio.source");
+    objects
+        .iter()
+        .filter(|object| object["type"] == NODE)
+        .filter_map(|object| {
+            let props = &object["info"]["props"];
+            let (target, default) = match props["media.class"].as_str()? {
+                "Audio/Sink" => (SoundTarget::Output, default_output),
+                "Audio/Source" => (SoundTarget::Input, default_input),
+                _ => return None,
+            };
+            let node_name = props["node.name"].as_str();
+            Some(Node {
+                id: u32::try_from(object["id"].as_u64()?).ok()?,
+                target,
+                name: props["node.description"].as_str().or(node_name)?.to_owned(),
+                default: default.is_some() && default == node_name,
+            })
+        })
+        .collect()
+}
+
+/// `wpctl get-volume` prints `Volume: 0.40`, followed by ` [MUTED]` for a muted device. The
+/// volume is on the scale the shell's slider shows; above 1.00 it is boosted.
+fn volume(printed: &str) -> Option<(u8, bool)> {
+    let mut words = printed.strip_prefix("Volume:")?.split_whitespace();
+    let volume: f64 = words.next()?.parse().ok()?;
+    let muted = words.next() == Some("[MUTED]");
+    Some(((volume * 100.0).round().clamp(0.0, 100.0) as u8, muted))
+}
+
+fn devices(state: &SoundState, target: SoundTarget) -> &[SoundDevice] {
+    match target {
+        SoundTarget::Output => &state.outputs,
+        SoundTarget::Input => &state.inputs,
+    }
+}
+
+fn kind(target: SoundTarget) -> &'static str {
+    match target {
+        SoundTarget::Output => "sound output",
+        SoundTarget::Input => "sound input",
+    }
+}
+
+pub(super) struct Sound {
+    runtime_dir: PathBuf,
+    pw_dump: PathBuf,
+    wpctl: PathBuf,
+    /// How long one run of a tool may take.
+    call: Duration,
+}
+
+impl Sound {
+    /// Sound control for the PipeWire in `runtime_dir` with the tools found on `tool_path`, or
+    /// what this machine is missing for it.
+    pub(super) fn find(
+        runtime_dir: Option<&Path>,
+        tool_path: Option<&OsStr>,
+        call: Duration,
+    ) -> Result<Self, Missing> {
+        let runtime_dir = runtime_dir
+            .filter(|dir| dir.join("pipewire-0").exists())
+            .ok_or(Missing::PipeWire)?;
+        let tool = |name: &str| {
+            std::env::split_paths(tool_path?)
+                .map(|dir| dir.join(name))
+                .find(|file| file.is_file())
+        };
+        Ok(Self {
+            runtime_dir: runtime_dir.to_owned(),
+            pw_dump: tool("pw-dump").ok_or(Missing::Tools)?,
+            wpctl: tool("wpctl").ok_or(Missing::Tools)?,
+            call,
+        })
+    }
+
+    pub(super) async fn run(&self, command: SoundCommand) -> Result<SoundState, DaemonError> {
+        match command {
+            SoundCommand::Status => self.status().await,
+            SoundCommand::SetVolume { target, percent } => self.set_volume(target, percent).await,
+            SoundCommand::SetMuted { target, muted } => self.set_muted(target, muted).await,
+            SoundCommand::SetDefault { target, id } => self.set_default(target, id).await,
+        }
+    }
+
+    async fn status(&self) -> Result<SoundState, DaemonError> {
+        let dump = self.read(&self.pw_dump, &[]).await?;
+        let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
+            tracing::warn!(%error, "pw-dump did not print its JSON list");
+            unavailable()
+        })?;
+        let nodes = nodes(&dump);
+        let volumes = join_all(nodes.iter().map(|node| self.volume(node.id))).await;
+        let mut state = SoundState {
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+        };
+        for (node, volume) in nodes.into_iter().zip(volumes) {
+            let (volume_percent, muted) = volume?;
+            let device = SoundDevice {
+                id: node.id,
+                name: node.name,
+                default: node.default,
+                volume_percent,
+                muted,
+            };
+            match node.target {
+                SoundTarget::Output => state.outputs.push(device),
+                SoundTarget::Input => state.inputs.push(device),
+            }
+        }
+        for devices in [&mut state.outputs, &mut state.inputs] {
+            devices.sort_by(|a, b| {
+                b.default
+                    .cmp(&a.default)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
+        Ok(state)
+    }
+
+    async fn volume(&self, id: u32) -> Result<(u8, bool), DaemonError> {
+        let printed = self
+            .read(&self.wpctl, &["get-volume", &id.to_string()])
+            .await?;
+        let printed = String::from_utf8_lossy(&printed);
+        volume(&printed).ok_or_else(|| {
+            tracing::warn!(%printed, "wpctl did not print a volume");
+            unavailable()
+        })
+    }
+
+    async fn set_volume(
+        &self,
+        target: SoundTarget,
+        percent: u8,
+    ) -> Result<SoundState, DaemonError> {
+        if percent > 100 {
+            return Err(failure(
+                "sound_volume_invalid",
+                "Volume is 0 to 100 percent. Send a percent in that range.".to_owned(),
+            ));
+        }
+        let id = self.default_device(target).await?.to_string();
+        let volume = format!("{:.2}", f64::from(percent) / 100.0);
+        self.change(&["set-volume", &id, &volume]).await?;
+        self.status().await
+    }
+
+    async fn set_muted(&self, target: SoundTarget, muted: bool) -> Result<SoundState, DaemonError> {
+        let id = self.default_device(target).await?.to_string();
+        self.change(&["set-mute", &id, if muted { "1" } else { "0" }])
+            .await?;
+        self.status().await
+    }
+
+    async fn set_default(&self, target: SoundTarget, id: u32) -> Result<SoundState, DaemonError> {
+        let state = self.status().await?;
+        if !devices(&state, target).iter().any(|device| device.id == id) {
+            let kind = kind(target);
+            return Err(failure(
+                "sound_device_unknown",
+                format!("No {kind} has the id {id}. Read the sound status and use an id it shows."),
+            ));
+        }
+        self.change(&["set-default", &id.to_string()]).await?;
+        self.status().await
+    }
+
+    /// The device volume and mute commands change: the one sound plays through or is recorded
+    /// from right now.
+    async fn default_device(&self, target: SoundTarget) -> Result<u32, DaemonError> {
+        let state = self.status().await?;
+        devices(&state, target)
+            .iter()
+            .find(|device| device.default)
+            .map(|device| device.id)
+            .ok_or_else(|| {
+                let kind = kind(target);
+                failure(
+                    "sound_no_device",
+                    format!("This machine has no {kind} right now. Connect one, then try again."),
+                )
+            })
+    }
+
+    /// What a tool prints when asked to read.
+    async fn read(&self, tool: &Path, arguments: &[&str]) -> Result<Vec<u8>, DaemonError> {
+        let output = self.tool(tool, arguments).await?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            tool = %tool.display(),
+            said = %said.trim(),
+            "a PipeWire tool could not read the sound state"
+        );
+        Err(unavailable())
+    }
+
+    /// One change through `wpctl`; what it says when it refuses goes to the log.
+    async fn change(&self, arguments: &[&str]) -> Result<(), DaemonError> {
+        let output = self.tool(&self.wpctl, arguments).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(said = %said.trim(), "wpctl refused a sound change");
+        Err(failure(
+            "sound_refused",
+            "WirePlumber refused that; its reason is in the kernel's log. Try again.".to_owned(),
+        ))
+    }
+
+    /// Runs a tool against the kernel user's PipeWire until it ends, at most `call` long; a tool
+    /// still running then is stopped. The C locale keeps `0.40` from being printed as `0,40`.
+    async fn tool(&self, tool: &Path, arguments: &[&str]) -> Result<Output, DaemonError> {
+        let mut command = tokio::process::Command::new(tool);
+        command
+            .args(arguments)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(self.call, command.output()).await {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, tool = %tool.display(), "a PipeWire tool did not start");
+                Err(unavailable())
+            }
+            Err(_) => Err(failure(
+                "sound_unavailable",
+                "PipeWire did not answer in time. Try again.".to_owned(),
+            )),
+        }
+    }
+}
+
+fn failure(code: &str, message: String) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: code.to_owned(),
+        message,
+    }
+}
+
+fn unavailable() -> DaemonError {
+    failure(
+        "sound_unavailable",
+        "PipeWire does not answer. Check that PipeWire and WirePlumber run for this kernel's user, then try again."
+            .to_owned(),
+    )
+}

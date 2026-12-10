@@ -48,6 +48,8 @@ pub enum DeviceCommand {
     Bluetooth(BluetoothCommand),
     /// Mobile data and the SIM through ModemManager and NetworkManager.
     Mobile(MobileCommand),
+    /// Volume, mute and the default output and input through PipeWire and WirePlumber.
+    Sound(SoundCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -67,6 +69,7 @@ impl DeviceCommand {
                 | Self::Wifi(WifiCommand::Status)
                 | Self::Bluetooth(BluetoothCommand::Status)
                 | Self::Mobile(MobileCommand::Status)
+                | Self::Sound(SoundCommand::Status)
         )
     }
 
@@ -136,6 +139,30 @@ pub enum MobileCommand {
     SetDataRoaming { allowed: bool },
     /// Unlocks a PIN-locked SIM with its PIN.
     UnlockSim { pin: SimPin },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SoundCommand {
+    /// The sound outputs and inputs, each with its volume and whether it is muted.
+    Status,
+    /// Sets the volume of the default output or input, 0 to 100 percent. Mute stays as it is.
+    SetVolume { target: SoundTarget, percent: u8 },
+    /// Mutes or unmutes the default output or input. The volume stays as it is.
+    SetMuted { target: SoundTarget, muted: bool },
+    /// Makes the output or input with this `id` the default one: sound plays through it, or is
+    /// recorded from it.
+    SetDefault { target: SoundTarget, id: u32 },
+}
+
+/// Which side of the sound a command is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundTarget {
+    /// Speakers and headphones.
+    Output,
+    /// Microphones.
+    Input,
 }
 
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
@@ -225,6 +252,8 @@ pub enum DeviceResult {
     Bluetooth { bluetooth: BluetoothState },
     /// The mobile state after the command.
     Mobile { mobile: MobileState },
+    /// The sound state after the command.
+    Sound { sound: SoundState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,4 +395,28 @@ pub enum MobileAccessTechnology {
     G4,
     #[serde(rename = "5g")]
     G5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundState {
+    /// Speakers and headphones: the default one first, then by name.
+    pub outputs: Vec<SoundDevice>,
+    /// Microphones: the default one first, then by name.
+    pub inputs: Vec<SoundDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundDevice {
+    /// PipeWire's number for the device; `set_default` names a device by it. It changes when
+    /// the device is plugged in again or PipeWire restarts.
+    pub id: u32,
+    /// The name the person sees in the shell's sound settings.
+    pub name: String,
+    /// Sound plays through this output, or is recorded from this input.
+    pub default: bool,
+    /// Volume in percent; 100 also for a volume boosted above it.
+    pub volume_percent: u8,
+    pub muted: bool,
 }

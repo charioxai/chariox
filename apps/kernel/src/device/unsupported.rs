@@ -40,12 +40,13 @@ impl DeviceServices {
                     })
                     .collect(),
             }),
-            DeviceCommand::Wifi(_) | DeviceCommand::Bluetooth(_) | DeviceCommand::Mobile(_) => {
-                Err(DaemonError::MachineRequest {
-                    code: "device_unsupported".to_owned(),
-                    message: NEEDS_LINUX.to_owned(),
-                })
-            }
+            DeviceCommand::Wifi(_)
+            | DeviceCommand::Bluetooth(_)
+            | DeviceCommand::Mobile(_)
+            | DeviceCommand::Sound(_) => Err(DaemonError::MachineRequest {
+                code: "device_unsupported".to_owned(),
+                message: NEEDS_LINUX.to_owned(),
+            }),
         }
     }
 }
