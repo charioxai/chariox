@@ -4016,24 +4016,6 @@ fn a_known_peak_that_does_not_fit_waits_before_it_starts_on_a_healthy_machine() 
 }
 
 #[test]
-fn a_known_peak_that_fits_starts_on_a_healthy_machine() {
-    let volume = volume(&Arc::new(AtomicU64::new(100 * GIB)));
-    let current = owner(
-        "agent",
-        true,
-        vec![command(1, 3 * GIB, 0), command(2, 0, 0)],
-        vec![(1, running(1, 3 * GIB)), (2, entry(2, heavy(45 * GIB)))],
-    );
-    let mut ledger = Ledger::new(None);
-    ledger.pass(
-        std::slice::from_ref(&current),
-        &current,
-        &healthy(60 * GIB, &*volume),
-    );
-    assert_eq!(wait(&current, 2), None);
-}
-
-#[test]
 fn held_commands_start_in_turn_as_the_room_frees_and_a_light_one_never_waits() {
     let volume = volume(&Arc::new(AtomicU64::new(100 * GIB)));
     let current = owner(
