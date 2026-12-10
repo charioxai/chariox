@@ -110,15 +110,13 @@ async fn known_peer_request_rechecks_authority_after_enqueue_lock_wait() {
     assert!(state.read().await.pending_peer_requests.is_empty());
 }
 
-// The relay's claimed sender and the encrypted sender must both match discovery.
-// This peer-client test injects hostile wire responses, not mocked kernel code.
 #[tokio::test]
-async fn temporary_peer_request_rejects_response_from_another_key() {
+async fn temporary_peer_request_rejects_a_response_from_another_key_or_kernel() {
+    // The relay's claimed sender and the encrypted sender must both match discovery.
+    // This peer-client test injects hostile wire responses, not mocked kernel code.
+    eprintln!("case temporary_peer_request_rejects_response_from_another_key");
     rejects_mismatched_identity(true).await;
-}
-
-#[tokio::test]
-async fn temporary_peer_request_rejects_response_from_another_kernel() {
+    eprintln!("case temporary_peer_request_rejects_response_from_another_kernel");
     rejects_mismatched_identity(false).await;
 }
 

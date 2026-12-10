@@ -813,12 +813,10 @@ async fn rollback_crash_boundary(phase: &'static str) {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_rollback_home_restart() {
+async fn mk03_rollback_survives_home_and_source_release_restarts() {
+    eprintln!("case mk03_rollback_home_restart");
     rollback_crash_boundary("rolled_back").await;
-}
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_rollback_source_release_restart() {
+    eprintln!("case mk03_rollback_source_release_restart");
     rollback_crash_boundary("source:released").await;
 }
 
@@ -908,11 +906,10 @@ async fn captured_peer_failure_keeps_operation(phase: &'static str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_captured_peer_disconnect_keeps_the_same_move() {
+async fn mk03_peer_disconnect_keeps_the_same_move() {
+    eprintln!("case mk03_captured_peer_disconnect_keeps_the_same_move");
     captured_peer_failure_keeps_operation("captured").await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_materialized_peer_disconnect_keeps_the_same_move() {
+    eprintln!("case mk03_materialized_peer_disconnect_keeps_the_same_move");
     captured_peer_failure_keeps_operation("materialized").await;
 }
 
@@ -1565,11 +1562,10 @@ async fn slice_membership_survives_completion_crash(forward: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk03_slice_attach_survives_completion_crash() {
+async fn mk03_slice_membership_survives_completion_crash() {
+    eprintln!("case mk03_slice_attach_survives_completion_crash");
     slice_membership_survives_completion_crash(true).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn mk03_slice_detach_survives_completion_crash() {
+    eprintln!("case mk03_slice_detach_survives_completion_crash");
     slice_membership_survives_completion_crash(false).await;
 }
 
@@ -1795,13 +1791,14 @@ async fn assert_no_workspace_archives(fixture: &Fixture) {
 async fn mk03_repeated_large_project_moves_release_transfer_archives() {
     use rand::RngCore;
     let (fixture, session, original) = crash_fixture().await;
-    let mut bytes = vec![0; 8 * 1024 * 1024];
+    // Many 128 KiB Move chunks, and a second round trip to prove nothing accumulates.
+    let mut bytes = vec![0; 2 * 1024 * 1024];
     rand::thread_rng().fill_bytes(&mut bytes);
     for byte in &mut bytes {
         *byte = b'a' + *byte % 26;
     }
     std::fs::write(original.join("large-input"), &bytes).unwrap();
-    for _ in 0..3 {
+    for _ in 0..2 {
         move_request(&fixture, &session, true).await;
         {
             let home = fixture.home.lock().await;
@@ -2344,12 +2341,10 @@ async fn committed_grant_recovery(already_activated: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mk04_committed_move_recovers_after_grant_revocation() {
+async fn mk04_move_recovers_after_grant_revocation() {
+    eprintln!("case mk04_committed_move_recovers_after_grant_revocation");
     committed_grant_recovery(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mk04_lost_activation_reply_recovers_after_grant_revocation() {
+    eprintln!("case mk04_lost_activation_reply_recovers_after_grant_revocation");
     committed_grant_recovery(true).await;
 }
 

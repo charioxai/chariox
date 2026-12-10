@@ -1897,12 +1897,12 @@ mod tests {
     }
 
     #[test]
-    fn leased_profile_update_rejects_missing_account_without_retiring_provider() {
+    fn leased_profile_update_rejects_a_missing_or_foreign_account_without_retiring_provider() {
+        eprintln!("case leased_profile_update_rejects_missing_account_without_retiring_provider");
         assert_leased_profile_account_rejection(false);
-    }
-
-    #[test]
-    fn leased_profile_update_rejects_another_owners_account_without_retiring_provider() {
+        eprintln!(
+            "case leased_profile_update_rejects_another_owners_account_without_retiring_provider"
+        );
         assert_leased_profile_account_rejection(true);
     }
 
