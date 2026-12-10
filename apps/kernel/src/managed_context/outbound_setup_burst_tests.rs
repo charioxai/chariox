@@ -84,7 +84,7 @@ fn packages_of_stopped_copies_never_refuse_a_new_setup() {
     let _cleanup = ArtifactRootCleanup::new(parent.clone());
     let store = ManagedContextOutboundOperationStore::open(parent.clone()).expect("store");
     let now = crate::session::unix_epoch_ms();
-    let stopped = MAX_RETAINED_OUTBOUND_ARTIFACTS + 2;
+    let stopped = RETAINED_OUTBOUND_ARTIFACT_ROOM + 2;
     for index in 0..stopped {
         let context_id = format!("context-stopped-{index:02}");
         write_persisted_test_artifact(
@@ -137,4 +137,62 @@ fn packages_of_stopped_copies_never_refuse_a_new_setup() {
             "stopped copies must not refuse a new setup: {error}"
         );
     }
+}
+
+// Row 980: a package with a kernel copy or source projects can be large, so only two are kept.
+#[test]
+fn only_the_two_newest_bulk_packages_of_stopped_copies_are_kept() {
+    let parent = std::env::temp_dir().join(format!(
+        "chariox-managed-context-outbound-bulk-retained-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let _cleanup = ArtifactRootCleanup::new(parent.clone());
+    let store = ManagedContextOutboundOperationStore::open(parent.clone()).expect("store");
+    let now = crate::session::unix_epoch_ms();
+    for index in 0..3_u64 {
+        let context_id = format!("context-bulk-{index}");
+        let ticket = persisted_test_ticket(&context_id);
+        let root = parent.join(&context_id);
+        write_persisted_test_artifact(&root, &ticket, now, Some(b"package"));
+        let mut bulk = super::tests::persisted_test_artifact(
+            &ticket,
+            now.saturating_sub(60_000).saturating_add(index),
+            7,
+        );
+        bulk.development_archive_sha256s = vec!["d".repeat(64)];
+        crate::config::write_private_file(
+            &root.join("state.json"),
+            &serde_json::to_vec(&bulk).expect("state JSON"),
+        )
+        .expect("persist state");
+    }
+    let logins = "context-logins";
+    write_persisted_test_artifact(
+        &parent.join(logins),
+        &persisted_test_ticket(logins),
+        now.saturating_sub(120_000),
+        Some(b"package"),
+    );
+    let provider_accounts = crate::account_profile::ProviderAccountProfileRegistry::open(
+        parent.with_extension("accounts.json"),
+    )
+    .expect("account registry");
+    let _accounts = crate::test_support::TestTempPath::new(parent.with_extension("accounts.json"));
+    // Any preparation trims what is kept; its own outcome is not the subject here.
+    let _ = prepare_managed_context_package(
+        &DaemonConfig::for_tests(),
+        &store,
+        &provider_accounts,
+        &persisted_test_ticket("context-new"),
+    );
+    assert!(parent.join("context-bulk-0/retired").is_file());
+    for kept in ["context-bulk-1", "context-bulk-2"] {
+        assert!(!parent.join(kept).join("retired").exists(), "{kept}");
+        assert!(parent.join(kept).join("managed-context.pkg").is_file());
+    }
+    assert!(
+        parent.join(logins).join("retired").is_file(),
+        "the two bulk packages took the room"
+    );
 }

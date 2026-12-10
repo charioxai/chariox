@@ -62,9 +62,11 @@ const MAX_OUTBOUND_OPERATIONS: usize = 256;
 const OUTBOUND_TRANSFER_SLOTS: u32 = 8;
 /// A copy of this kernel or of source projects packages far more: two of those run at once.
 const BULK_TRANSFER_SLOTS: u32 = OUTBOUND_TRANSFER_SLOTS / 2;
-/// Packages kept for copies that stopped and may resume. They never refuse a new transfer: when
-/// more are kept, the oldest is retired.
-const MAX_RETAINED_OUTBOUND_ARTIFACTS: usize = 16;
+/// Room for packages kept for copies that stopped and may resume. A package with a kernel copy or
+/// source projects takes half of it, so two of those are kept; one with only logins and settings
+/// takes 1. Kept packages never refuse a new transfer: the oldest beyond the room are retired.
+const RETAINED_OUTBOUND_ARTIFACT_ROOM: usize = 16;
+const BULK_RETAINED_ARTIFACT_ROOM: usize = RETAINED_OUTBOUND_ARTIFACT_ROOM / 2;
 const MAX_OUTBOUND_ARTIFACT_SCAN_ENTRIES: usize = 256;
 const OUTBOUND_ARTIFACT_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -1288,10 +1290,13 @@ struct RetainedOutboundArtifact {
     context_id: String,
     created_at_ms: u64,
     root: PathBuf,
+    /// How much of `RETAINED_OUTBOUND_ARTIFACT_ROOM` the package takes.
+    room: usize,
 }
 
-/// Keeps the newest retained packages and retires the rest, so copies that stopped long ago
-/// never stand in the way of a new one. The copy being prepared keeps its own package.
+/// Keeps retained packages, newest first, while they fit the room and retires the rest, so copies
+/// that stopped long ago never stand in the way of a new one. The copy being prepared keeps its
+/// own package.
 fn retire_oldest_retained_artifacts(
     mut retained: Vec<RetainedOutboundArtifact>,
     preparing_context_id: &str,
@@ -1300,8 +1305,13 @@ fn retire_oldest_retained_artifacts(
     retained.sort_by(|left, right| {
         (right.created_at_ms, &right.context_id).cmp(&(left.created_at_ms, &left.context_id))
     });
-    for artifact in retained.iter().skip(MAX_RETAINED_OUTBOUND_ARTIFACTS) {
-        retire_artifact_root(&artifact.root)?;
+    let mut room = RETAINED_OUTBOUND_ARTIFACT_ROOM;
+    for artifact in &retained {
+        if artifact.room <= room {
+            room -= artifact.room;
+        } else {
+            retire_artifact_root(&artifact.root)?;
+        }
     }
     Ok(())
 }
@@ -1411,10 +1421,17 @@ fn reconcile_outbound_artifacts(
         }
         validate_settled_artifact_entries(&root)?;
         inventory.root_count = inventory.root_count.saturating_add(1);
+        let logins_and_settings_only = persisted.development_archive_sha256s.is_empty()
+            && persisted.kernel_context_snapshot_sha256.is_none();
         inventory.retained.push(RetainedOutboundArtifact {
             context_id: name,
             created_at_ms: persisted.created_at_ms,
             root,
+            room: if logins_and_settings_only {
+                1
+            } else {
+                BULK_RETAINED_ARTIFACT_ROOM
+            },
         });
     }
     Ok(inventory)
