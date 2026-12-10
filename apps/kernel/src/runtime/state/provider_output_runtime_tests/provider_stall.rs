@@ -981,6 +981,126 @@ async fn row818_background_tool_and_runtime_tool_call_raise_no_stall_card() {
     assert!(!activity[&team.child].liveness.stalled);
 }
 
+/// Row 818 (review P2 @ 91a4d311f6): an Antigravity ACP background launch (`ephemeral_background`)
+/// survives the batch that records it and the metadata-only ACP updates that trail it, so it keeps
+/// the stall card away; only the provider's next real turn progress clears it.
+#[tokio::test]
+async fn row818_antigravity_ephemeral_background_launch_survives_its_batch_until_turn_progress() {
+    let team = team_with("row818-ephemeral-bg", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+    let tool = |status: &str, background: bool| {
+        let mut payload = serde_json::json!({
+            "id": "call_sub_1",
+            "tool": "invoke_subagent",
+            "status": status,
+            "title": "Spawn helper",
+            "input": {"Role": "Builder", "Prompt": "run cargo test"},
+            "output": null,
+            "started_at_ms": started_at_ms,
+        });
+        if background {
+            // What `antigravity_runtime::events::emit_tool_update` sends for the finished launch RPC.
+            payload["output"] = serde_json::json!({"conversationId": "sub-conv-1"});
+            payload["background"] = serde_json::json!(true);
+            payload["ephemeral_background"] = serde_json::json!(true);
+            payload["finished_at_ms"] = serde_json::Value::Null;
+        }
+        crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("antigravity-tool:call_sub_1".into()),
+            bytes: serde_json::to_vec(&payload).unwrap(),
+        }
+    };
+    let holds_launch = || {
+        team.runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(&team.child_run)
+            .is_some_and(|state| {
+                state
+                    .active_background_tools
+                    .get("call_sub_1")
+                    .is_some_and(|tool| tool.ephemeral)
+            })
+    };
+    // The ACP `tool_call` and its `tool_call_update` arrive in one batch, and every ACP
+    // `session/update` also marks provider activity.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![tool("in_progress", false), tool("completed", true)],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        holds_launch(),
+        "the background launch must survive the batch that records it"
+    );
+    // A metadata-only ACP update (usage_update / config_option_update) is not turn progress.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        holds_launch(),
+        "a metadata-only ACP update must not clear the background launch"
+    );
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    for at in [at, at + 1_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "an Antigravity background launch waiting in its open turn must not raise a stall card"
+    );
+    assert!(
+        !team.runtime.agent_activity_for_session_at(&room, None, at)[&team.child]
+            .liveness
+            .stalled
+    );
+    // The provider resumes the turn: its text is progress and the launch no longer holds it open.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"The helper finished; the tests pass.".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !holds_launch(),
+        "turn progress after the launch clears the ephemeral background entry"
+    );
+}
+
 /// Row 818 Seam 1c: an open ProviderTool chunk observed even when prompt_activity has no entry yet
 /// (e.g. after a hot reload or native bridge race) must still record the running tool and prevent a stall.
 #[tokio::test]

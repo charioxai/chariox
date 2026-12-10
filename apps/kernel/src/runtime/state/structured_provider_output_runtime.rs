@@ -909,6 +909,13 @@ impl KernelRuntimeState {
                     | crate::terminal::TerminalOutputKind::ProviderTool
             )
         });
+        // Turn progress clears the ephemeral background launches recorded before this batch, never
+        // one a ProviderTool chunk of this same batch records (it is applied before them); usage,
+        // config and other metadata-only ACP updates are not progress.
+        if saw_response_content || (!saw_runtime_activity && poll_result.thinking_tokens.is_some())
+        {
+            owned.note_prompt_turn_progress(provider_run_id);
+        }
         for chunk in &poll_result.chunks {
             if chunk.kind == crate::terminal::TerminalOutputKind::ProviderTool {
                 owned.note_prompt_tool_output(

@@ -174,11 +174,18 @@ pub(crate) fn note_prompt_tool_output(
     }
 }
 
+/// The provider resumed its turn after a background launch: ephemeral background entries no longer
+/// hold it open (see `KernelRuntimeOwnedState::note_prompt_turn_progress`).
+pub(crate) fn note_prompt_turn_progress(app: &mut DaemonApp, provider_run_id: &str) {
+    if let Some(state) = app.prompt_activity.write().get_mut(provider_run_id) {
+        state.clear_ephemeral_background_tools();
+    }
+}
+
 pub(crate) fn note_prompt_output(app: &mut DaemonApp, provider_run_id: &str) {
     let _ = app.providers().record_run_output(provider_run_id);
     if let Some(state) = app.prompt_activity.write().get_mut(provider_run_id) {
         state.last_output_at = Some(Instant::now());
-        state.clear_ephemeral_background_tools();
     }
     app.active_turns.mark_streaming(provider_run_id);
 }
@@ -188,7 +195,6 @@ pub(crate) fn note_prompt_response_content(app: &mut DaemonApp, provider_run_id:
     let first_response_content = {
         let mut prompt_activity = app.prompt_activity.write();
         if let Some(state) = prompt_activity.get_mut(provider_run_id) {
-            state.clear_ephemeral_background_tools();
             let first_response_content = !state.saw_response_content;
             state.last_output_at = Some(Instant::now());
             state.saw_response_content = true;

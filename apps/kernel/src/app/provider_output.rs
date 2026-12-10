@@ -933,6 +933,10 @@ impl<'a> ProviderOutputPumpContext<'a> {
                     | TerminalOutputKind::ProviderTool
             )
         });
+        // Turn progress clears ephemeral background launches recorded before this batch only.
+        if saw_response_content {
+            crate::transport::flow_control::note_prompt_turn_progress(self.app, provider_run_id);
+        }
         for chunk in &poll_result.chunks {
             if chunk.kind == TerminalOutputKind::ProviderTool {
                 crate::transport::flow_control::note_prompt_tool_output(

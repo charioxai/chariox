@@ -1097,7 +1097,6 @@ impl KernelRuntimeOwnedState {
         let _ = self.provider_store.record_run_output(provider_run_id);
         let tracked = if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
             state.last_output_at = Some(Instant::now());
-            state.clear_ephemeral_background_tools();
             true
         } else {
             false
@@ -1111,7 +1110,6 @@ impl KernelRuntimeOwnedState {
         let _ = self.provider_store.record_run_output(provider_run_id);
         let tracked = if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
             state.last_output_at = Some(Instant::now());
-            state.clear_ephemeral_background_tools();
             true
         } else {
             false
@@ -1130,7 +1128,6 @@ impl KernelRuntimeOwnedState {
                 let first_response_content = !state.saw_response_content;
                 state.last_output_at = Some(Instant::now());
                 state.saw_response_content = true;
-                state.clear_ephemeral_background_tools();
                 first_response_content
             } else {
                 false
@@ -1148,6 +1145,15 @@ impl KernelRuntimeOwnedState {
         }
         if self.prompt_activity.read().contains_key(provider_run_id) {
             self.schedule_quiet_provider_recheck(provider_run_id);
+        }
+    }
+
+    /// The provider resumed its turn (text, reasoning or thinking) after a background launch:
+    /// Antigravity's ephemeral background entries no longer hold the turn open. Output alone is
+    /// not this: a metadata-only update or the launch's own tool chunk must not clear them.
+    pub(super) fn note_prompt_turn_progress(&self, provider_run_id: &str) {
+        if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
+            state.clear_ephemeral_background_tools();
         }
     }
 
