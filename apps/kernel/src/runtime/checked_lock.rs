@@ -262,6 +262,75 @@ pub(crate) fn write_watched<'a, T>(
     }
 }
 
+/// A std `RwLock` read guard that stays registered with the stall watchdog as a `lock_hold`
+/// while it lives: [`read_watched`] names who waits, this names who they wait for.
+pub struct HeldReadGuard<'a, T> {
+    guard: RwLockReadGuard<'a, T>,
+    _hold: Watch,
+}
+
+/// [`HeldReadGuard`] for the write side.
+pub struct HeldWriteGuard<'a, T> {
+    guard: RwLockWriteGuard<'a, T>,
+    _hold: Watch,
+}
+
+impl<T> Deref for HeldReadGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> Deref for HeldWriteGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for HeldWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+/// [`read_watched`] for a guard its caller keeps across its own work: the hold is registered
+/// too, so the watchdog names its call site once it lasts. The registration costs a registry
+/// entry; a lock taken for one in-memory call uses [`read_watched`].
+#[track_caller]
+pub(crate) fn read_held<'a, T>(
+    name: &'static str,
+    lock: &'a RwLock<T>,
+) -> LockResult<HeldReadGuard<'a, T>> {
+    let location = std::panic::Location::caller();
+    let held = |guard| HeldReadGuard {
+        guard,
+        _hold: stall_watchdog::watch_at(name, "lock_hold", location),
+    };
+    match read_watched(name, lock) {
+        Ok(guard) => Ok(held(guard)),
+        Err(error) => Err(PoisonError::new(held(error.into_inner()))),
+    }
+}
+
+/// [`read_held`] for the write side of a std `RwLock`.
+#[track_caller]
+pub(crate) fn write_held<'a, T>(
+    name: &'static str,
+    lock: &'a RwLock<T>,
+) -> LockResult<HeldWriteGuard<'a, T>> {
+    let location = std::panic::Location::caller();
+    let held = |guard| HeldWriteGuard {
+        guard,
+        _hold: stall_watchdog::watch_at(name, "lock_hold", location),
+    };
+    match write_watched(name, lock) {
+        Ok(guard) => Ok(held(guard)),
+        Err(error) => Err(PoisonError::new(held(error.into_inner()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +378,32 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    // Row 963: a session store guard held for minutes was invisible; only its waiters were
+    // logged.
+    #[test]
+    fn watchdog_logs_the_call_site_of_a_long_held_read_guard() {
+        let capture = crate::logging::capture::start();
+        let lock = RwLock::new(());
+        let guard = read_held("watchdog_read_hold_test", &lock).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let notice = loop {
+            if let Some(record) = capture.records().into_iter().find(|record| {
+                record.contains("watchdog_read_hold_test") && record.contains("lock_hold")
+            }) {
+                break record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watchdog did not log a held read guard"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(notice.contains("checked_lock.rs"));
+        assert!(lock.try_write().is_err());
+        drop(guard);
+        assert!(write_held("watchdog_read_hold_test", &lock).is_ok());
     }
 
     #[test]

@@ -890,7 +890,7 @@ impl DaemonApp {
         self.provider_process_projection.update_list(processes);
     }
 
-    pub fn sessions_mut(&self) -> std::sync::RwLockWriteGuard<'_, SessionService> {
+    pub fn sessions_mut(&self) -> crate::runtime::checked_lock::HeldWriteGuard<'_, SessionService> {
         self.sessions.write()
     }
 

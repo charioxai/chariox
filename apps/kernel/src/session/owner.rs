@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use crate::error::DaemonError;
+use crate::runtime::checked_lock::{HeldReadGuard, HeldWriteGuard};
 
 use super::{
     CanonicalViewport, CreateSessionRequest, EnvironmentError, PromptQueueItem,
@@ -33,44 +34,62 @@ impl SessionStateStore {
         Weak::ptr_eq(identity, &self.weak_identity())
     }
 
+    /// A guard its caller keeps across its own work. The stall watchdog is told who holds it,
+    /// so a wait behind a long hold names the holder's call site.
     #[track_caller]
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, SessionService> {
+    pub(crate) fn read(&self) -> HeldReadGuard<'_, SessionService> {
+        crate::runtime::checked_lock::read_held("session_state", &self.inner)
+            .expect("session state rwlock poisoned")
+    }
+
+    /// [`Self::read`] for the write side.
+    #[track_caller]
+    pub(crate) fn write(&self) -> HeldWriteGuard<'_, SessionService> {
+        crate::runtime::checked_lock::write_held("session_state", &self.inner)
+            .expect("session state rwlock poisoned")
+    }
+
+    /// The service for one in-memory call of this file. Such a hold ends with its call, so it
+    /// is not registered as held: every lookup would pay for a registry entry.
+    #[track_caller]
+    fn service(&self) -> RwLockReadGuard<'_, SessionService> {
         crate::runtime::checked_lock::read_watched("session_state", &self.inner)
             .expect("session state rwlock poisoned")
     }
 
+    /// [`Self::service`] for the write side.
     #[track_caller]
-    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, SessionService> {
+    fn service_mut(&self) -> RwLockWriteGuard<'_, SessionService> {
         crate::runtime::checked_lock::write_watched("session_state", &self.inner)
             .expect("session state rwlock poisoned")
     }
 
     pub(crate) fn snapshot(&self) -> SessionService {
-        self.read().clone()
+        self.service().clone()
     }
 
     pub(crate) fn prompt_id_allocator(&self) -> super::PromptIdAllocator {
-        self.read().prompt_id_allocator()
+        self.service().prompt_id_allocator()
     }
 
     pub(crate) fn reserve_prompt_id(&self) -> String {
-        self.read().reserve_prompt_id()
+        self.service().reserve_prompt_id()
     }
 
     pub(crate) fn retire_ended_session(&self, session_id: &str) {
-        self.write().retire_ended_session(session_id);
+        self.service_mut().retire_ended_session(session_id);
     }
 
     pub(crate) fn get_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        self.read().get_session(session_id)
+        self.service().get_session(session_id)
     }
 
     pub(crate) fn session_owner_user_id(&self, session_id: &str) -> Option<String> {
-        self.read().session_owner_user_id(session_id)
+        self.service().session_owner_user_id(session_id)
     }
 
     pub(crate) fn owner_of_session(&self, session_id: &str) -> Result<String, DaemonError> {
-        self.read().owner_of_session(session_id)
+        self.service().owner_of_session(session_id)
     }
 
     pub(crate) fn try_get_session_for_projection(
@@ -85,19 +104,19 @@ impl SessionStateStore {
     }
 
     pub(crate) fn has_session(&self, session_id: &str) -> bool {
-        self.read().has_session(session_id)
+        self.service().has_session(session_id)
     }
 
     pub(crate) fn list_sessions(&self) -> Vec<RuntimeSession> {
-        self.read().list_sessions()
+        self.service().list_sessions()
     }
 
     pub(crate) fn list_non_ended_sessions_including_hidden(&self) -> Vec<RuntimeSession> {
-        self.read().list_non_ended_sessions_including_hidden()
+        self.service().list_non_ended_sessions_including_hidden()
     }
 
     pub(crate) fn list_all_sessions(&self) -> Vec<RuntimeSession> {
-        self.read().list_all_sessions()
+        self.service().list_all_sessions()
     }
 
     pub(crate) fn list_projects(
@@ -105,7 +124,8 @@ impl SessionStateStore {
         owner_user_id: &str,
         include_archived: bool,
     ) -> Vec<RuntimeProject> {
-        self.read().list_projects(owner_user_id, include_archived)
+        self.service()
+            .list_projects(owner_user_id, include_archived)
     }
 
     pub(crate) fn list_visible_projects(
@@ -114,12 +134,12 @@ impl SessionStateStore {
         include_archived: bool,
         is_member: impl Fn(&RuntimeSession) -> bool,
     ) -> Vec<RuntimeProject> {
-        self.read()
+        self.service()
             .list_visible_projects(owner_user_id, include_archived, is_member)
     }
 
     pub(crate) fn get_project(&self, project_id: &str) -> Result<RuntimeProject, DaemonError> {
-        self.read().get_project(project_id)
+        self.service().get_project(project_id)
     }
 
     /// A leased session retains the source Project even when its checkout is newly created.
@@ -213,32 +233,33 @@ impl SessionStateStore {
         &self,
         project_id: &str,
     ) -> Result<Vec<RuntimeSession>, DaemonError> {
-        self.read().sessions_in_project(project_id)
+        self.service().sessions_in_project(project_id)
     }
 
     pub(crate) fn sessions_ended_by_project_archive(
         &self,
         project_id: &str,
     ) -> Result<Vec<RuntimeSession>, DaemonError> {
-        self.read().sessions_ended_by_project_archive(project_id)
+        self.service().sessions_ended_by_project_archive(project_id)
     }
 
     pub(crate) fn durable_projects(&self) -> Vec<RuntimeProject> {
-        self.read().durable_projects()
+        self.service().durable_projects()
     }
 
     pub(crate) fn restore_projects(&self, projects: Vec<RuntimeProject>) {
-        self.write().restore_projects(projects)
+        self.service_mut().restore_projects(projects)
     }
 
     pub(crate) fn remove_projects_without_visible_sessions(
         &self,
     ) -> Result<Vec<RuntimeProject>, DaemonError> {
-        self.write().remove_projects_without_visible_sessions()
+        self.service_mut()
+            .remove_projects_without_visible_sessions()
     }
 
     pub(crate) fn reconcile_duplicate_project_names(&self) -> Vec<RuntimeProject> {
-        self.write().reconcile_duplicate_project_names()
+        self.service_mut().reconcile_duplicate_project_names()
     }
 
     pub(crate) fn migrate_default_project_workspace(
@@ -248,7 +269,7 @@ impl SessionStateStore {
         default_project_name_hint: Option<&str>,
         replaced_project_ids: &std::collections::BTreeSet<String>,
     ) -> Result<Option<RuntimeSession>, DaemonError> {
-        self.write().migrate_default_project_workspace(
+        self.service_mut().migrate_default_project_workspace(
             session_id,
             workspace_id,
             default_project_name_hint,
@@ -262,7 +283,7 @@ impl SessionStateStore {
         pinned: bool,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write()
+        self.service_mut()
             .set_project_pinned(project_id, pinned, caller_user_id)
     }
 
@@ -271,7 +292,7 @@ impl SessionStateStore {
         name: String,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write().create_project(name, caller_user_id)
+        self.service_mut().create_project(name, caller_user_id)
     }
 
     pub(crate) fn rename_project(
@@ -280,7 +301,7 @@ impl SessionStateStore {
         name: String,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write()
+        self.service_mut()
             .rename_project(project_id, name, caller_user_id)
     }
 
@@ -290,7 +311,7 @@ impl SessionStateStore {
         workspace_ids: Vec<String>,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write()
+        self.service_mut()
             .update_project_workspaces(project_id, workspace_ids, caller_user_id)
     }
 
@@ -299,7 +320,8 @@ impl SessionStateStore {
         project_id: &str,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write().archive_project(project_id, caller_user_id)
+        self.service_mut()
+            .archive_project(project_id, caller_user_id)
     }
 
     pub(crate) fn restore_project_status(
@@ -307,7 +329,7 @@ impl SessionStateStore {
         project_id: &str,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write()
+        self.service_mut()
             .restore_project_status(project_id, caller_user_id)
     }
 
@@ -316,7 +338,7 @@ impl SessionStateStore {
         project_id: &str,
         caller_user_id: &str,
     ) -> Result<RuntimeProject, DaemonError> {
-        self.write()
+        self.service_mut()
             .delete_project_record(project_id, caller_user_id)
     }
 
@@ -324,36 +346,36 @@ impl SessionStateStore {
         &self,
         request: CreateSessionRequest,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write().create_session(request)
+        self.service_mut().create_session(request)
     }
 
     pub(crate) fn create_ephemeral_session(
         &self,
         request: CreateSessionRequest,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write().create_ephemeral_session(request)
+        self.service_mut().create_ephemeral_session(request)
     }
 
     pub(crate) fn restore_ephemeral_session(
         &self,
         session: RuntimeSession,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write().restore_ephemeral_session(session)
+        self.service_mut().restore_ephemeral_session(session)
     }
 
     pub(crate) fn is_ephemeral_session(&self, session_id: &str) -> bool {
-        self.read().is_ephemeral_session(session_id)
+        self.service().is_ephemeral_session(session_id)
     }
 
     pub(crate) fn restore_session(&self, session: RuntimeSession) -> RuntimeSession {
-        self.write().restore_session(session)
+        self.service_mut().restore_session(session)
     }
 
     pub(crate) fn commit_publication_runtime_configuration(
         &self,
         session: RuntimeSession,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
+        self.service_mut()
             .commit_publication_runtime_configuration(session)
     }
 
@@ -361,12 +383,12 @@ impl SessionStateStore {
         &self,
         session_id: &str,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
+        self.service_mut()
             .transition_session(session_id, super::SessionStatus::Parked)
     }
 
     pub(crate) fn remove_restored_session(&self, session_id: &str) -> Option<RuntimeSession> {
-        self.write().remove_restored_session(session_id)
+        self.service_mut().remove_restored_session(session_id)
     }
 
     #[cfg(test)]
@@ -376,7 +398,7 @@ impl SessionStateStore {
         environment_id: impl Into<String>,
         viewport: CanonicalViewport,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .create_room_environment(session_id, environment_id, viewport)
     }
 
@@ -384,7 +406,7 @@ impl SessionStateStore {
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.read().room_environment_snapshot(session_id)
+        self.service().room_environment_snapshot(session_id)
     }
 
     pub(crate) fn room_environment_events_after(
@@ -392,7 +414,7 @@ impl SessionStateStore {
         session_id: &str,
         cursor: u64,
     ) -> Result<super::EnvironmentReplay, EnvironmentError> {
-        self.read()
+        self.service()
             .room_environment_events_after(session_id, cursor)
     }
 
@@ -402,7 +424,7 @@ impl SessionStateStore {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<super::EnvironmentActionHistoryPage, EnvironmentError> {
-        self.read()
+        self.service()
             .room_environment_action_history(session_id, before_sequence, limit)
     }
 
@@ -411,35 +433,37 @@ impl SessionStateStore {
         session_id: &str,
         viewport: CanonicalViewport,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().start_room_environment(session_id, viewport)
+        self.service_mut()
+            .start_room_environment(session_id, viewport)
     }
 
     pub(crate) fn stop_room_environment(
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().stop_room_environment(session_id)
+        self.service_mut().stop_room_environment(session_id)
     }
 
     pub(crate) fn begin_stop_room_environment(
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().begin_stop_room_environment(session_id)
+        self.service_mut().begin_stop_room_environment(session_id)
     }
 
     pub(crate) fn complete_stop_room_environment(
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().complete_stop_room_environment(session_id)
+        self.service_mut()
+            .complete_stop_room_environment(session_id)
     }
 
     pub(crate) fn retry_room_environment(
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().retry_room_environment(session_id)
+        self.service_mut().retry_room_environment(session_id)
     }
 
     pub(crate) fn transition_room_environment(
@@ -447,7 +471,7 @@ impl SessionStateStore {
         session_id: &str,
         lifecycle: super::EnvironmentLifecycle,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .transition_room_environment(session_id, lifecycle)
     }
 
@@ -458,7 +482,7 @@ impl SessionStateStore {
         state: super::EnvironmentComponentHealthState,
         diagnostic_code: Option<&str>,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().update_room_environment_component_health(
+        self.service_mut().update_room_environment_component_health(
             session_id,
             component,
             state,
@@ -472,7 +496,7 @@ impl SessionStateStore {
         actor: super::EnvironmentActor,
         visible: bool,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .set_room_browser_bar_visible_as_actor(session_id, actor, visible)
     }
 
@@ -483,7 +507,7 @@ impl SessionStateStore {
         expected_revision: u64,
         viewport: CanonicalViewport,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.read()
+        self.service()
             .preview_update_room_environment_viewport_as_actor(
                 session_id,
                 actor,
@@ -499,12 +523,13 @@ impl SessionStateStore {
         expected_revision: u64,
         viewport: CanonicalViewport,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().update_room_environment_viewport_as_actor(
-            session_id,
-            actor,
-            expected_revision,
-            viewport,
-        )
+        self.service_mut()
+            .update_room_environment_viewport_as_actor(
+                session_id,
+                actor,
+                expected_revision,
+                viewport,
+            )
     }
 
     pub(crate) fn update_room_environment_pointer_as_actor(
@@ -515,7 +540,7 @@ impl SessionStateStore {
         viewport_revision: u64,
         position: Option<super::EnvironmentPointerPosition>,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().update_room_environment_pointer_as_actor(
+        self.service_mut().update_room_environment_pointer_as_actor(
             session_id,
             actor,
             runtime_generation,
@@ -529,7 +554,7 @@ impl SessionStateStore {
         session_id: &str,
         actors: Vec<super::EnvironmentActor>,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .reconcile_room_environment_actors(session_id, actors)
     }
 
@@ -539,18 +564,15 @@ impl SessionStateStore {
         tabs: Vec<super::EnvironmentTabObservation>,
         focused_runtime_target_id: Option<&str>,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write().reconcile_room_environment_controller_tabs(
-            session_id,
-            tabs,
-            focused_runtime_target_id,
-        )
+        self.service_mut()
+            .reconcile_room_environment_controller_tabs(session_id, tabs, focused_runtime_target_id)
     }
 
     pub(crate) fn room_environment_prepare_app_recovery(
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .room_environment_prepare_app_recovery(session_id)
     }
 
@@ -558,7 +580,7 @@ impl SessionStateStore {
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .room_environment_cancel_app_recovery_focus(session_id)
     }
 
@@ -569,7 +591,7 @@ impl SessionStateStore {
         apps: std::collections::BTreeMap<String, (String, crate::session::AppPanelLayout)>,
         app_panels: bool,
     ) -> Result<std::collections::BTreeMap<String, (u32, u32)>, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .set_room_environment_app_tabs(session_id, apps, app_panels)
     }
 
@@ -578,7 +600,7 @@ impl SessionStateStore {
         session_id: &str,
         tab_id: &str,
     ) -> Result<super::EnvironmentTabRuntimeBinding, EnvironmentError> {
-        self.read()
+        self.service()
             .room_environment_controller_tab_binding(session_id, tab_id)
     }
 
@@ -587,7 +609,7 @@ impl SessionStateStore {
         session_id: &str,
         controller_target_id: &str,
     ) -> Result<Option<String>, EnvironmentError> {
-        self.read()
+        self.service()
             .room_environment_tab_id_for_controller_target(session_id, controller_target_id)
     }
 
@@ -599,13 +621,14 @@ impl SessionStateStore {
         document_revision: u64,
         controller_node_refs: impl IntoIterator<Item = String>,
     ) -> Result<std::collections::BTreeMap<String, String>, EnvironmentError> {
-        self.write().register_room_environment_element_references(
-            session_id,
-            tab_id,
-            runtime_generation,
-            document_revision,
-            controller_node_refs,
-        )
+        self.service_mut()
+            .register_room_environment_element_references(
+                session_id,
+                tab_id,
+                runtime_generation,
+                document_revision,
+                controller_node_refs,
+            )
     }
 
     pub(crate) fn resolve_room_environment_element_reference(
@@ -613,7 +636,7 @@ impl SessionStateStore {
         session_id: &str,
         reference_id: &str,
     ) -> Result<super::EnvironmentElementTarget, EnvironmentError> {
-        self.read()
+        self.service()
             .resolve_room_environment_element_reference(session_id, reference_id)
     }
 
@@ -622,7 +645,7 @@ impl SessionStateStore {
         session_id: &str,
         request: super::EnvironmentActionRequest,
     ) -> Result<(super::ActionAdmission, RoomEnvironmentSnapshot), EnvironmentError> {
-        self.write()
+        self.service_mut()
             .submit_room_environment_action(session_id, request)
     }
 
@@ -631,7 +654,7 @@ impl SessionStateStore {
         session_id: &str,
         request: &super::EnvironmentActionRequest,
     ) -> Result<Option<super::ActionAdmission>, EnvironmentError> {
-        self.read()
+        self.service()
             .existing_room_environment_action(session_id, request)
     }
 
@@ -641,7 +664,7 @@ impl SessionStateStore {
         action_id: &str,
         terminal: super::EnvironmentActionTerminal,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .finish_room_environment_action(session_id, action_id, terminal)
     }
 
@@ -649,7 +672,7 @@ impl SessionStateStore {
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .begin_room_environment_browser_controller_recovery(session_id)
     }
 
@@ -657,7 +680,7 @@ impl SessionStateStore {
         &self,
         session_id: &str,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .complete_room_environment_browser_controller_recovery(session_id)
     }
 
@@ -667,7 +690,7 @@ impl SessionStateStore {
         actor: super::EnvironmentActor,
         target: super::InputTarget,
     ) -> Result<(super::TakeoverOutcome, RoomEnvironmentSnapshot), EnvironmentError> {
-        self.write()
+        self.service_mut()
             .request_room_environment_takeover_as_actor(session_id, actor, target)
     }
 
@@ -677,7 +700,7 @@ impl SessionStateStore {
         actor_id: &str,
         target: &super::InputTarget,
     ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
-        self.write()
+        self.service_mut()
             .release_room_environment_input(session_id, actor_id, target)
     }
 
@@ -687,7 +710,7 @@ impl SessionStateStore {
         actor: super::EnvironmentActor,
         action_id: &str,
     ) -> Result<(super::ActionCancellationOutcome, RoomEnvironmentSnapshot), EnvironmentError> {
-        self.write()
+        self.service_mut()
             .cancel_room_environment_action_as_actor(session_id, actor, action_id)
     }
 
@@ -698,7 +721,7 @@ impl SessionStateStore {
         workflow_prompt_queues: Vec<super::WorkflowPromptQueueDefinition>,
         workflow_watchdogs: Vec<super::WorkflowWatchdogDefinition>,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write().replace_publication_runtime_workflows(
+        self.service_mut().replace_publication_runtime_workflows(
             session_id,
             workflows,
             workflow_prompt_queues,
@@ -707,18 +730,19 @@ impl SessionStateStore {
     }
 
     pub(crate) fn end_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        self.write().end_session(session_id)
+        self.service_mut().end_session(session_id)
     }
 
     pub(crate) fn delete_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        self.write().delete_session(session_id)
+        self.service_mut().delete_session(session_id)
     }
 
     pub(crate) fn delete_session_with_project_cleanup(
         &self,
         session_id: &str,
     ) -> Result<(RuntimeSession, Option<RuntimeProject>), DaemonError> {
-        self.write().delete_session_with_project_cleanup(session_id)
+        self.service_mut()
+            .delete_session_with_project_cleanup(session_id)
     }
 
     pub(crate) fn set_active_provider_run(
@@ -726,7 +750,7 @@ impl SessionStateStore {
         session_id: &str,
         provider_run_id: Option<String>,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
+        self.service_mut()
             .set_active_provider_run(session_id, provider_run_id)
     }
 
@@ -736,7 +760,7 @@ impl SessionStateStore {
         from: Option<&str>,
         to: Option<String>,
     ) -> Result<bool, DaemonError> {
-        self.write()
+        self.service_mut()
             .hand_back_active_provider_run(session_id, from, to)
     }
 
@@ -747,7 +771,7 @@ impl SessionStateStore {
         named: Option<&str>,
         older_launches: &[String],
     ) -> Result<bool, DaemonError> {
-        self.write()
+        self.service_mut()
             .publish_launched_provider_run(session_id, run_id, named, older_launches)
     }
 
@@ -758,8 +782,12 @@ impl SessionStateStore {
         active_prompt: Option<PromptQueueItem>,
         queued_prompts: VecDeque<PromptQueueItem>,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
-            .mirror_agent_prompt_state(session_id, agent_id, active_prompt, queued_prompts)
+        self.service_mut().mirror_agent_prompt_state(
+            session_id,
+            agent_id,
+            active_prompt,
+            queued_prompts,
+        )
     }
 
     pub(crate) fn note_session_activity(
@@ -767,7 +795,8 @@ impl SessionStateStore {
         session_id: &str,
         timestamp_ms: u64,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write().note_session_activity(session_id, timestamp_ms)
+        self.service_mut()
+            .note_session_activity(session_id, timestamp_ms)
     }
 
     pub(crate) fn note_prompt_sent(
@@ -776,7 +805,7 @@ impl SessionStateStore {
         agent_id: &str,
         timestamp_ms: u64,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
+        self.service_mut()
             .note_prompt_sent(session_id, agent_id, timestamp_ms)
     }
 
@@ -785,7 +814,8 @@ impl SessionStateStore {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        self.write().clear_agent_unread_output(session_id, agent_id)
+        self.service_mut()
+            .clear_agent_unread_output(session_id, agent_id)
     }
 
     pub(crate) fn note_agent_output_sequence(
@@ -794,7 +824,7 @@ impl SessionStateStore {
         agent_id: &str,
         sequence: u64,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.write()
+        self.service_mut()
             .note_agent_output_sequence(session_id, agent_id, sequence)
     }
 
@@ -804,7 +834,7 @@ impl SessionStateStore {
         workflow_node_run_id: &str,
         message: impl Into<String>,
     ) -> Result<Option<RuntimeSession>, DaemonError> {
-        self.write()
+        self.service_mut()
             .record_workflow_node_thinking_trace_for_node_run(
                 session_id,
                 workflow_node_run_id,
@@ -824,7 +854,7 @@ impl SessionStateReader {
     }
 
     pub(crate) fn get_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        self.store.read().get_session(session_id)
+        self.store.service().get_session(session_id)
     }
 }
 
@@ -842,7 +872,7 @@ impl SessionStateOwner {
         &mut self,
         request: CreateSessionRequest,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.store.write().create_session(request)
+        self.store.service_mut().create_session(request)
     }
 
     pub(crate) fn assign_session_alias(
@@ -850,7 +880,9 @@ impl SessionStateOwner {
         session_id: &str,
         alias: String,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.store.write().assign_session_alias(session_id, alias)
+        self.store
+            .service_mut()
+            .assign_session_alias(session_id, alias)
     }
 
     pub(crate) fn update_config(
@@ -866,7 +898,7 @@ impl SessionStateOwner {
     }
 
     pub(crate) fn end_session(&mut self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        self.store.write().end_session(session_id)
+        self.store.service_mut().end_session(session_id)
     }
 
     pub(crate) fn set_active_provider_run(
