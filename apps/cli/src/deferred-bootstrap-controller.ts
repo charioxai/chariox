@@ -7,7 +7,7 @@ import type {
   TranscriptEntry,
 } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
-import type { ProviderCommandCatalogs } from "./provider-command-catalog.js"
+import { registerProviderCommandCatalogs, type ProviderCommandCatalogs } from "./provider-command-catalog.js"
 import type { SessionHistoryPageEntry, TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
 import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-preview"
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
@@ -204,7 +204,8 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
     const applyComposer = (data: import("./cli-types.js").ComposerInventory) => {
       if (attachment !== deps.currentAttachmentId() || selectedScope !== deps.getDeferred()?.composerScopeKey?.()) return
       deps.setProviderCatalog(data.providerCatalog)
-      deps.setProviderCommandCatalogs(data.providerCommandCatalogs)
+      // A cached inventory never passed through the kernel answer that registers providers.
+      deps.setProviderCommandCatalogs(registerProviderCommandCatalogs(data.providerCommandCatalogs))
       deps.setTerminalCommandCatalog(data.terminalCommandCatalog)
       deps.updateSessionChrome()
     }
