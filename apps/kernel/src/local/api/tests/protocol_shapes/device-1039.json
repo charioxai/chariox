@@ -156,6 +156,69 @@
       }
     }
   },
+  "sound_status_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "status"
+      }
+    }
+  },
+  "sound_set_volume_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_volume",
+        "target": "output",
+        "percent": 40
+      }
+    }
+  },
+  "sound_set_muted_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_muted",
+        "target": "input",
+        "muted": true
+      }
+    }
+  },
+  "sound_set_default_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_default",
+        "target": "output",
+        "id": 46
+      }
+    }
+  },
+  "display_status_request": {
+    "Device": {
+      "command": {
+        "op": "display",
+        "action": "status"
+      }
+    }
+  },
+  "display_set_brightness_request": {
+    "Device": {
+      "command": {
+        "op": "display",
+        "action": "set_brightness",
+        "percent": 50
+      }
+    }
+  },
+  "power_status_request": {
+    "Device": {
+      "command": {
+        "op": "power",
+        "action": "status"
+      }
+    }
+  },
   "areas": {
     "Device": {
       "result": {
@@ -408,6 +471,149 @@
           "data_enabled": false,
           "data_connected": false,
           "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "sound_state": {
+    "Device": {
+      "result": {
+        "op": "sound",
+        "sound": {
+          "outputs": [
+            {
+              "id": 47,
+              "name": "Built-in Audio Speaker",
+              "default": true,
+              "volume_percent": 40,
+              "muted": false
+            },
+            {
+              "id": 46,
+              "name": "Built-in Audio Headphones",
+              "default": false,
+              "volume_percent": 74,
+              "muted": false
+            }
+          ],
+          "inputs": [
+            {
+              "id": 50,
+              "name": "Built-in Audio Bottom Microphone",
+              "default": true,
+              "volume_percent": 85,
+              "muted": false
+            },
+            {
+              "id": 48,
+              "name": "Built-in Audio Headset Microphone",
+              "default": false,
+              "volume_percent": 100,
+              "muted": true
+            }
+          ]
+        }
+      }
+    }
+  },
+  "sound_state_no_devices": {
+    "Device": {
+      "result": {
+        "op": "sound",
+        "sound": {
+          "outputs": [],
+          "inputs": []
+        }
+      }
+    }
+  },
+  "display_state": {
+    "Device": {
+      "result": {
+        "op": "display",
+        "display": {
+          "brightness_percent": 31
+        }
+      }
+    }
+  },
+  "power_state": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 98,
+          "state": "full",
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_discharging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 18,
+          "state": "discharging",
+          "seconds_to_empty": 5400,
+          "on_external_power": false,
+          "warning": "low"
+        }
+      }
+    }
+  },
+  "power_state_charging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 57,
+          "state": "charging",
+          "seconds_to_full": 2700,
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_not_charging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 80,
+          "state": "not_charging",
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_critical": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 4,
+          "state": "discharging",
+          "seconds_to_empty": 600,
+          "on_external_power": false,
+          "warning": "critical"
+        }
+      }
+    }
+  },
+  "power_state_shutdown_imminent": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 1,
+          "state": "unknown",
+          "on_external_power": false,
+          "warning": "shutdown_imminent"
         }
       }
     }
