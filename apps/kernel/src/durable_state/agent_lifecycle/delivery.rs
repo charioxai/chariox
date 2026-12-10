@@ -256,7 +256,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             event: e,
         } => {
             let mut t = load(tx, &task)?;
-            current(&t, &prompt)?;
+            super::working_questions::working_turn(tx, &mut t, &prompt)?;
             // A message to another room lives in the recipient's room and names the sender's.
             let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
             if e.source_id != t.agent_id || sender_room != t.room_id || e.kind != "message" {

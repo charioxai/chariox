@@ -10,6 +10,7 @@ mod stale_waits;
 mod timer_fire_lifecycle;
 mod unwaited_timers;
 mod wakeable_agents;
+mod working_questions;
 struct Fixture {
     root: std::path::PathBuf,
     store: DurableKernelStateStore,

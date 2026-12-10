@@ -1405,7 +1405,11 @@ one choice labelled **Dismiss** (id `cancel`, kept for older clients), never Res
 resumes the task and reaches the agent as "The owner answered your question". Dismiss only
 hides the card from the Room: the task keeps waiting, the card stays actionable in the person's
 Inbox, and every client reads the same projection. Only the separate **Stop <agent>'s task**
-choice (id `stop`) cancels the task. The correction and Resume
+choice (id `stop`) cancels the task. The question blocks the task only while nothing else of it
+runs: beside a running delegate, job, watched process or terminal watch, or once the asking turn
+starts, follows or messages other work, the task works and the question is the non-blocking
+question card of `request_popup` with `wait:false` (the tool result carries `blocked: false` or
+`owner_question {interaction_id, registration_id}`; see `docs/AGENT_WAKES.md`). The correction and Resume
 instruction name every unresolved obligation, its source label when available,
 and the calls that settle it, using the actual registrations and receipt sequences.
 Resume revalidates the blocked revision and

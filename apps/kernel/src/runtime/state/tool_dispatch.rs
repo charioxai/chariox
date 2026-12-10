@@ -403,11 +403,14 @@ impl KernelRuntimeState {
             .map(|run| run.session_id().to_string())
             .collect::<std::collections::BTreeSet<_>>();
         // MD-4: do not inline every provider/tool future into transport callers.
-        let mut result = match Box::pin(
+        let dispatched = Box::pin(
             self.dispatch_authenticated_runtime_tool_call_inner(auth_token, tool_name, arguments),
         )
-        .await
-        {
+        .await;
+        let dispatched = self
+            .open_working_questions_after(auth_token, dispatched)
+            .await;
+        let mut result = match dispatched {
             Ok(result) => result,
             Err(mut error) => {
                 for room in rooms {
@@ -430,6 +433,38 @@ impl KernelRuntimeState {
             }
         }
         Ok(result)
+    }
+
+    /// Row 773: a call that left its task working beside a question to the owner opens that
+    /// question, whether or not the call itself succeeded, and a result names it.
+    async fn open_working_questions_after(
+        &self,
+        auth_token: &str,
+        mut dispatched: Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError>,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        if !self.owned.config_projection.snapshot().room_agent_tools {
+            return dispatched;
+        }
+        let mut unnamed = crate::transport::runtime_tools::RuntimeToolResult {
+            ok: false,
+            payload: serde_json::Value::Null,
+        };
+        for run in self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+        {
+            if let Some(agent) = run.agent_instance_id() {
+                Box::pin(self.with_working_question(
+                    run.session_id(),
+                    agent,
+                    Some(&run),
+                    dispatched.as_mut().unwrap_or(&mut unnamed),
+                ))
+                .await;
+            }
+        }
+        dispatched
     }
 
     async fn dispatch_authenticated_runtime_tool_call_inner(
