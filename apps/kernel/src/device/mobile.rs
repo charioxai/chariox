@@ -1,0 +1,702 @@
+//! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
+//! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
+//! data switch and this one are the same switch.
+use crate::error::DaemonError;
+use crate::local::{
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
+};
+use std::collections::HashMap;
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::Connection;
+
+const MODEM: &str = "org.freedesktop.ModemManager1.Modem";
+const MODEM_3GPP: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
+const MODEM_MANAGER_ERROR: &str = "org.freedesktop.ModemManager1.Error.";
+const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
+const DEVICE_TYPE_MODEM: u32 = 8;
+const DEVICE_STATE_ACTIVATED: u32 = 100;
+// MMModemLock.
+const LOCK_SIM_PIN: u32 = 2;
+const LOCK_SIM_PIN2: u32 = 3;
+const LOCK_SIM_PUK: u32 = 4;
+const LOCK_SIM_PUK2: u32 = 5;
+const RETRIES_UNKNOWN: u32 = 999;
+// MMModemStateFailedReason.
+const FAILED_SIM_MISSING: u32 = 2;
+// MMModemAccessTechnology bits, grouped by generation.
+const TECH_5G: u32 = 1 << 15;
+const TECH_4G: u32 = (1 << 14) | (1 << 16) | (1 << 17);
+const TECH_3G: u32 = (0b11111 << 5) | (0b111 << 11);
+const TECH_2G: u32 = (0b1111 << 1) | (1 << 10);
+
+type Properties = HashMap<String, OwnedValue>;
+type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
+type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
+
+#[zbus::proxy(
+    interface = "org.freedesktop.DBus.ObjectManager",
+    default_service = "org.freedesktop.ModemManager1",
+    default_path = "/org/freedesktop/ModemManager1"
+)]
+trait ModemObjects {
+    fn get_managed_objects(&self) -> zbus::Result<ManagedObjects>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.ModemManager1.Sim",
+    default_service = "org.freedesktop.ModemManager1"
+)]
+trait Sim {
+    fn send_pin(&self, pin: &str) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager",
+    default_service = "org.freedesktop.NetworkManager",
+    default_path = "/org/freedesktop/NetworkManager"
+)]
+trait NetworkManager {
+    fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+    fn activate_connection(
+        &self,
+        connection: &ObjectPath<'_>,
+        device: &ObjectPath<'_>,
+        specific_object: &ObjectPath<'_>,
+    ) -> zbus::Result<OwnedObjectPath>;
+    fn add_and_activate_connection(
+        &self,
+        connection: HashMap<&str, HashMap<&str, Value<'_>>>,
+        device: &ObjectPath<'_>,
+        specific_object: &ObjectPath<'_>,
+    ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
+    #[zbus(property)]
+    fn wwan_enabled(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_wwan_enabled(&self, enabled: bool) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager.Device",
+    default_service = "org.freedesktop.NetworkManager"
+)]
+trait Device {
+    fn disconnect(&self) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn device_type(&self) -> zbus::Result<u32>;
+    /// For a modem, the ModemManager object path of the modem.
+    #[zbus(property)]
+    fn udi(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn interface(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager.Settings",
+    default_service = "org.freedesktop.NetworkManager",
+    default_path = "/org/freedesktop/NetworkManager/Settings"
+)]
+trait Settings {
+    fn list_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+    fn add_connection(
+        &self,
+        connection: HashMap<&str, HashMap<&str, Value<'_>>>,
+    ) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager.Settings.Connection",
+    default_service = "org.freedesktop.NetworkManager"
+)]
+trait SavedConnection {
+    fn get_settings(&self) -> zbus::Result<SettingsMap>;
+    fn update(&self, properties: &SettingsMap) -> zbus::Result<()>;
+}
+
+/// The modem as one `GetManagedObjects` answer shows it.
+struct Modem {
+    path: OwnedObjectPath,
+    /// Set whenever `sim` is not `Missing`.
+    sim_path: Option<OwnedObjectPath>,
+    sim: SimState,
+    operator: Option<String>,
+    registration: MobileRegistration,
+    access_technology: Option<MobileAccessTechnology>,
+    signal_percent: u8,
+}
+
+impl Modem {
+    fn read(managed: ManagedObjects) -> Result<Self, DaemonError> {
+        let (path, interfaces) = managed
+            .into_iter()
+            .filter(|(_, interfaces)| interfaces.contains_key(MODEM))
+            .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
+            .ok_or_else(|| {
+                failure(
+                    "mobile_absent",
+                    "This machine has no mobile modem.".to_owned(),
+                )
+            })?;
+        let modem = &interfaces[MODEM];
+        let sim_path = modem
+            .get("Sim")
+            .and_then(|sim| sim.downcast_ref::<ObjectPath<'_>>().ok())
+            .filter(|sim| sim.as_str() != "/")
+            .map(OwnedObjectPath::from);
+        let sim = if sim_path.is_none() || number(modem, "StateFailedReason") == FAILED_SIM_MISSING
+        {
+            SimState::Missing
+        } else {
+            sim_state(modem)
+        };
+        // The 3GPP interface appears once the SIM is unlocked and the modem is up.
+        let network = interfaces.get(MODEM_3GPP);
+        let operator = network
+            .and_then(|network| network.get("OperatorName"))
+            .and_then(|name| name.downcast_ref::<&str>().ok())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let registration = network.map_or(MobileRegistration::None, |network| {
+            registration(number(network, "RegistrationState"))
+        });
+        let signal_percent = modem
+            .get("SignalQuality")
+            .and_then(|quality| quality.try_clone().ok())
+            .and_then(|quality| <(u32, bool)>::try_from(quality).ok())
+            .map_or(0, |(percent, _recent)| percent.min(100) as u8);
+        Ok(Self {
+            access_technology: generation(number(modem, "AccessTechnologies")),
+            path,
+            sim_path,
+            sim,
+            operator,
+            registration,
+            signal_percent,
+        })
+    }
+
+    /// Refuses unless the SIM can carry data.
+    fn sim_ready(&self) -> Result<(), DaemonError> {
+        match self.sim {
+            SimState::Ready => Ok(()),
+            SimState::PinRequired { .. } => Err(failure(
+                "sim_pin_required",
+                "The SIM is locked. Unlock it with its PIN first.".to_owned(),
+            )),
+            SimState::PukRequired { .. } => Err(puk_required()),
+            SimState::CarrierLocked => Err(failure(
+                "sim_carrier_locked",
+                "This phone is locked to another carrier or SIM. Ask that carrier to unlock it."
+                    .to_owned(),
+            )),
+            SimState::Missing => Err(sim_missing()),
+        }
+    }
+}
+
+fn number(properties: &Properties, name: &str) -> u32 {
+    properties
+        .get(name)
+        .and_then(|value| value.downcast_ref::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// SIM-PIN2 and SIM-PUK2 guard only fixed dialing numbers: such a SIM still works, and modems
+/// report them while registered.
+fn sim_state(modem: &Properties) -> SimState {
+    let retries = modem
+        .get("UnlockRetries")
+        .and_then(|retries| retries.try_clone().ok())
+        .and_then(|retries| HashMap::<u32, u32>::try_from(retries).ok())
+        .unwrap_or_default();
+    let retries_left = |lock: u32| {
+        retries
+            .get(&lock)
+            .filter(|left| **left != RETRIES_UNKNOWN)
+            .and_then(|left| u8::try_from(*left).ok())
+    };
+    match number(modem, "UnlockRequired") {
+        LOCK_SIM_PIN => SimState::PinRequired {
+            retries_left: retries_left(LOCK_SIM_PIN),
+        },
+        LOCK_SIM_PUK => SimState::PukRequired {
+            retries_left: retries_left(LOCK_SIM_PUK),
+        },
+        0 | 1 | LOCK_SIM_PIN2 | LOCK_SIM_PUK2 => SimState::Ready,
+        // The PH-* personalization locks.
+        _ => SimState::CarrierLocked,
+    }
+}
+
+/// MMModem3gppRegistrationState.
+fn registration(state: u32) -> MobileRegistration {
+    match state {
+        1 | 6 | 9 => MobileRegistration::Home,
+        5 | 7 | 10 => MobileRegistration::Roaming,
+        2 => MobileRegistration::Searching,
+        3 => MobileRegistration::Denied,
+        _ => MobileRegistration::None,
+    }
+}
+
+fn generation(technologies: u32) -> Option<MobileAccessTechnology> {
+    if technologies & TECH_5G != 0 {
+        Some(MobileAccessTechnology::G5)
+    } else if technologies & TECH_4G != 0 {
+        Some(MobileAccessTechnology::G4)
+    } else if technologies & TECH_3G != 0 {
+        Some(MobileAccessTechnology::G3)
+    } else if technologies & TECH_2G != 0 {
+        Some(MobileAccessTechnology::G2)
+    } else {
+        None
+    }
+}
+
+/// A saved NetworkManager mobile (gsm) connection the modem can use.
+struct DataConnection {
+    path: OwnedObjectPath,
+    settings: SettingsMap,
+}
+
+impl DataConnection {
+    fn flag(&self, section: &str, key: &str, unset: bool) -> bool {
+        self.settings
+            .get(section)
+            .and_then(|values| values.get(key))
+            .and_then(|value| value.downcast_ref::<bool>().ok())
+            .unwrap_or(unset)
+    }
+
+    fn autoconnect(&self) -> bool {
+        self.flag("connection", "autoconnect", true)
+    }
+
+    fn roaming_allowed(&self) -> bool {
+        !self.flag("gsm", "home-only", false)
+    }
+}
+
+/// The connection created the first time data is switched on or roaming is set: NetworkManager
+/// picks the APN for the SIM's carrier from its provider database.
+fn new_data_connection(
+    autoconnect: bool,
+    roaming_allowed: bool,
+) -> HashMap<&'static str, HashMap<&'static str, Value<'static>>> {
+    HashMap::from([
+        (
+            "connection",
+            HashMap::from([
+                ("type", Value::from("gsm")),
+                ("id", Value::from("Mobile data")),
+                ("uuid", Value::from(uuid::Uuid::new_v4().to_string())),
+                ("autoconnect", Value::from(autoconnect)),
+            ]),
+        ),
+        (
+            "gsm",
+            HashMap::from([
+                ("auto-config", Value::from(true)),
+                ("home-only", Value::from(!roaming_allowed)),
+            ]),
+        ),
+    ])
+}
+
+pub(super) struct Mobile<'a> {
+    bus: &'a Connection,
+}
+
+impl<'a> Mobile<'a> {
+    pub(super) fn new(bus: &'a Connection) -> Self {
+        Self { bus }
+    }
+
+    pub(super) async fn run(&self, command: MobileCommand) -> Result<MobileState, DaemonError> {
+        match command {
+            MobileCommand::Status => self.status().await,
+            MobileCommand::SetDataEnabled { on } => self.set_data_enabled(on).await,
+            MobileCommand::SetDataRoaming { allowed } => self.set_data_roaming(allowed).await,
+            MobileCommand::UnlockSim { pin } => self.unlock_sim(&pin).await,
+        }
+    }
+
+    async fn status(&self) -> Result<MobileState, DaemonError> {
+        let modem = self.modem().await?;
+        let manager = self.manager().await?;
+        let wwan_enabled = manager.wwan_enabled().await.map_err(network_refused)?;
+        let device = self.device(&manager, &modem.path).await?;
+        let connections = self.connections(device.as_ref()).await?;
+        let data_connected = match &device {
+            Some(device) => {
+                device.state().await.map_err(network_refused)? == DEVICE_STATE_ACTIVATED
+            }
+            None => false,
+        };
+        Ok(MobileState {
+            sim: modem.sim,
+            operator: modem.operator,
+            registration: modem.registration,
+            access_technology: modem.access_technology,
+            signal_percent: modem.signal_percent,
+            data_enabled: wwan_enabled && connections.iter().any(DataConnection::autoconnect),
+            data_connected,
+            data_roaming_allowed: !connections.is_empty()
+                && connections.iter().all(DataConnection::roaming_allowed),
+        })
+    }
+
+    /// The switch is the connections' autoconnect, as in the phone shell, so it outlasts restarts.
+    /// Off never turns the modem off (`WwanEnabled`): calls and SMS keep working.
+    async fn set_data_enabled(&self, on: bool) -> Result<MobileState, DaemonError> {
+        let modem = self.modem().await?;
+        let manager = self.manager().await?;
+        let device = self.device(&manager, &modem.path).await?;
+        let connections = self.connections(device.as_ref()).await?;
+        if !on {
+            for connection in connections.iter().filter(|c| c.autoconnect()) {
+                self.update(connection, "connection", "autoconnect", false)
+                    .await?;
+            }
+            if let Some(device) = &device {
+                if device
+                    .active_connection()
+                    .await
+                    .map_err(network_refused)?
+                    .as_str()
+                    != "/"
+                {
+                    device.disconnect().await.map_err(network_refused)?;
+                }
+            }
+            return self.status().await;
+        }
+        modem.sim_ready()?;
+        let device = device.ok_or_else(|| {
+            failure(
+                "mobile_data_unavailable",
+                "NetworkManager has not taken up this phone's modem yet. Try again in a moment."
+                    .to_owned(),
+            )
+        })?;
+        if !manager.wwan_enabled().await.map_err(network_refused)? {
+            manager
+                .set_wwan_enabled(true)
+                .await
+                .map_err(network_refused)?;
+        }
+        for connection in connections.iter().filter(|c| !c.autoconnect()) {
+            self.update(connection, "connection", "autoconnect", true)
+                .await?;
+        }
+        if device
+            .active_connection()
+            .await
+            .map_err(network_refused)?
+            .as_str()
+            == "/"
+        {
+            let root = ObjectPath::from_static_str_unchecked("/");
+            match connections.first() {
+                Some(connection) => {
+                    manager
+                        .activate_connection(&connection.path, device.inner().path(), &root)
+                        .await
+                        .map_err(network_refused)?;
+                }
+                None => {
+                    manager
+                        .add_and_activate_connection(
+                            new_data_connection(true, false),
+                            device.inner().path(),
+                            &root,
+                        )
+                        .await
+                        .map_err(network_refused)?;
+                }
+            }
+        }
+        self.status().await
+    }
+
+    /// While roaming with data on, a changed setting starts the connection again so it holds now:
+    /// data drops when roaming is forbidden and comes up when roaming is allowed.
+    async fn set_data_roaming(&self, allowed: bool) -> Result<MobileState, DaemonError> {
+        let modem = self.modem().await?;
+        let manager = self.manager().await?;
+        let device = self.device(&manager, &modem.path).await?;
+        let connections = self.connections(device.as_ref()).await?;
+        if connections.is_empty() {
+            SettingsProxy::new(self.bus)
+                .await
+                .map_err(network_refused)?
+                .add_connection(new_data_connection(false, allowed))
+                .await
+                .map_err(network_refused)?;
+            return self.status().await;
+        }
+        let changed: Vec<_> = connections
+            .iter()
+            .filter(|c| c.roaming_allowed() != allowed)
+            .collect();
+        for connection in &changed {
+            self.update(connection, "gsm", "home-only", !allowed)
+                .await?;
+        }
+        let data_on = manager.wwan_enabled().await.map_err(network_refused)?
+            && connections.iter().any(DataConnection::autoconnect);
+        if let (MobileRegistration::Roaming, true, false, Some(device)) =
+            (modem.registration, data_on, changed.is_empty(), &device)
+        {
+            let root = ObjectPath::from_static_str_unchecked("/");
+            manager
+                .activate_connection(&connections[0].path, device.inner().path(), &root)
+                .await
+                .map_err(network_refused)?;
+        }
+        self.status().await
+    }
+
+    /// Only a well-formed PIN reaches the SIM, so a typo never costs one of its few tries.
+    async fn unlock_sim(&self, pin: &SimPin) -> Result<MobileState, DaemonError> {
+        let digits = pin.expose_secret();
+        if !(4..=8).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(failure(
+                "sim_pin_invalid",
+                "A SIM PIN is 4 to 8 digits. Check it and try again; nothing was sent to the SIM."
+                    .to_owned(),
+            ));
+        }
+        let modem = self.modem().await?;
+        match modem.sim {
+            SimState::Ready => return self.status().await,
+            SimState::PinRequired { .. } => {}
+            _ => modem.sim_ready()?,
+        }
+        let sim_path = modem.sim_path.ok_or_else(sim_missing)?;
+        let sim = SimProxy::builder(self.bus)
+            .path(sim_path)
+            .map_err(modem_refused)?
+            .build()
+            .await
+            .map_err(modem_refused)?;
+        match sim.send_pin(digits).await {
+            Ok(()) => self.status().await,
+            Err(error) => match modem_error(&error) {
+                Some("MobileEquipment.IncorrectPassword") => match self.modem().await?.sim {
+                    SimState::PinRequired { retries_left } => Err(wrong_pin(retries_left)),
+                    SimState::PukRequired { .. } => Err(puk_required()),
+                    _ => Err(wrong_pin(None)),
+                },
+                Some("MobileEquipment.SimPuk") => Err(puk_required()),
+                _ => Err(modem_refused(error)),
+            },
+        }
+    }
+
+    async fn modem(&self) -> Result<Modem, DaemonError> {
+        let managed = ModemObjectsProxy::new(self.bus)
+            .await
+            .map_err(modem_refused)?
+            .get_managed_objects()
+            .await
+            .map_err(modem_refused)?;
+        Modem::read(managed)
+    }
+
+    async fn manager(&self) -> Result<NetworkManagerProxy<'a>, DaemonError> {
+        NetworkManagerProxy::new(self.bus)
+            .await
+            .map_err(network_refused)
+    }
+
+    /// NetworkManager's device for the modem; none while NetworkManager has not taken it up.
+    async fn device(
+        &self,
+        manager: &NetworkManagerProxy<'a>,
+        modem: &ObjectPath<'_>,
+    ) -> Result<Option<DeviceProxy<'a>>, DaemonError> {
+        for path in manager.get_devices().await.map_err(network_refused)? {
+            let device = DeviceProxy::builder(self.bus)
+                .path(path)
+                .map_err(network_refused)?
+                .build()
+                .await
+                .map_err(network_refused)?;
+            if device.device_type().await.map_err(network_refused)? == DEVICE_TYPE_MODEM
+                && device.udi().await.map_err(network_refused)? == modem.as_str()
+            {
+                return Ok(Some(device));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Saved gsm connections not bound to another interface than the modem's.
+    async fn connections(
+        &self,
+        device: Option<&DeviceProxy<'a>>,
+    ) -> Result<Vec<DataConnection>, DaemonError> {
+        let interface = match device {
+            Some(device) => Some(device.interface().await.map_err(network_refused)?),
+            None => None,
+        };
+        let settings = SettingsProxy::new(self.bus)
+            .await
+            .map_err(network_refused)?;
+        let mut found = Vec::new();
+        for path in settings.list_connections().await.map_err(network_refused)? {
+            let values = self
+                .saved_connection(path.clone())
+                .await?
+                .get_settings()
+                .await
+                .map_err(network_refused)?;
+            let text = |key: &str| {
+                values
+                    .get("connection")
+                    .and_then(|connection| connection.get(key))
+                    .and_then(|value| value.downcast_ref::<&str>().ok())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
+            let bound_elsewhere = text("interface-name")
+                .is_some_and(|bound| interface.as_deref() != Some(bound.as_str()));
+            if text("type").as_deref() == Some("gsm") && !bound_elsewhere {
+                found.push(DataConnection {
+                    path,
+                    settings: values,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    async fn update(
+        &self,
+        connection: &DataConnection,
+        section: &str,
+        key: &str,
+        value: bool,
+    ) -> Result<(), DaemonError> {
+        let mut settings = connection.settings.clone();
+        settings
+            .entry(section.to_owned())
+            .or_default()
+            .insert(key.to_owned(), OwnedValue::from(value));
+        self.saved_connection(connection.path.clone())
+            .await?
+            .update(&settings)
+            .await
+            .map_err(network_refused)
+    }
+
+    async fn saved_connection(
+        &self,
+        path: OwnedObjectPath,
+    ) -> Result<SavedConnectionProxy<'a>, DaemonError> {
+        SavedConnectionProxy::builder(self.bus)
+            .path(path)
+            .map_err(network_refused)?
+            .build()
+            .await
+            .map_err(network_refused)
+    }
+}
+
+fn failure(code: &str, message: String) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: code.to_owned(),
+        message,
+    }
+}
+
+fn wrong_pin(retries_left: Option<u8>) -> DaemonError {
+    let message = match retries_left {
+        Some(1) => "That SIM PIN is wrong. 1 try is left before the SIM is blocked and needs its PUK from your carrier.".to_owned(),
+        Some(left) => format!("That SIM PIN is wrong. {left} tries are left before the SIM is blocked and needs its PUK from your carrier."),
+        None => "That SIM PIN is wrong. Check it before trying again: a few wrong tries block the SIM until its PUK from your carrier is entered.".to_owned(),
+    };
+    failure("sim_pin_wrong", message)
+}
+
+fn sim_missing() -> DaemonError {
+    failure(
+        "sim_missing",
+        "No SIM card is in the phone. Insert one and try again.".to_owned(),
+    )
+}
+
+fn puk_required() -> DaemonError {
+    failure(
+        "sim_puk_required",
+        "The SIM is blocked after too many wrong PINs and needs its PUK. Get the PUK from your carrier (it is often on the card the SIM came on); Chariox cannot enter a PUK yet.".to_owned(),
+    )
+}
+
+fn permission_denied() -> DaemonError {
+    failure(
+        "device_permission_denied",
+        "This machine does not let Chariox change mobile data or the SIM. Install the Chariox device permission rule for the kernel's user (/etc/polkit-1/rules.d/50-chariox-device.rules).".to_owned(),
+    )
+}
+
+fn modem_error(error: &zbus::Error) -> Option<&str> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => name.as_str().strip_prefix(MODEM_MANAGER_ERROR),
+        _ => None,
+    }
+}
+
+/// ModemManager's own refusal, named for the person; a permission refusal says how to grant it.
+fn modem_refused(error: zbus::Error) -> DaemonError {
+    match &error {
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied" =>
+        {
+            permission_denied()
+        }
+        zbus::Error::MethodError(..) if modem_error(&error) == Some("Core.Unauthorized") => {
+            permission_denied()
+        }
+        zbus::Error::MethodError(name, detail, _) if modem_error(&error).is_some() => failure(
+            "mobile_refused",
+            format!(
+                "ModemManager refused: {}",
+                detail.as_deref().unwrap_or(name.as_str())
+            ),
+        ),
+        _ => failure(
+            "mobile_unavailable",
+            format!("ModemManager does not answer ({error})."),
+        ),
+    }
+}
+
+/// NetworkManager's own refusal, named for the person; a permission refusal says how to grant it.
+fn network_refused(error: zbus::Error) -> DaemonError {
+    match &error {
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str().starts_with(NETWORK_MANAGER)
+                && name.as_str().ends_with(".PermissionDenied") =>
+        {
+            permission_denied()
+        }
+        zbus::Error::MethodError(name, detail, _) if name.as_str().starts_with(NETWORK_MANAGER) => {
+            failure(
+                "mobile_refused",
+                format!(
+                    "NetworkManager refused: {}",
+                    detail.as_deref().unwrap_or(name.as_str())
+                ),
+            )
+        }
+        _ => failure(
+            "mobile_unavailable",
+            format!("NetworkManager does not answer ({error})."),
+        ),
+    }
+}

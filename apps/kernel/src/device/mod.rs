@@ -10,6 +10,9 @@ use zbus::{fdo::DBusProxy, names::BusName, Connection};
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
+mod mobile;
+#[cfg(test)]
+mod mobile_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
@@ -94,6 +97,11 @@ impl DeviceServices {
                     .run(command)
                     .await?;
                 Ok(DeviceResult::Bluetooth { bluetooth })
+            }
+            DeviceCommand::Mobile(command) => {
+                let system = self.system().await?;
+                let mobile = mobile::Mobile::new(&system).run(command).await?;
+                Ok(DeviceResult::Mobile { mobile })
             }
         }
     }
