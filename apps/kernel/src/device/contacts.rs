@@ -100,6 +100,8 @@ pub(super) async fn follow(bus: &Connection, tell: &Tell) {
     };
     loop {
         if let Some(mut said) = Contacts::new(bus).view().await {
+            // A contact changed while the view was being made reached nobody: said once.
+            tell.changed();
             while let Some(Ok(message)) = said.next().await {
                 let header = message.header();
                 match header.member().map(|member| member.as_str()) {

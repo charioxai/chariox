@@ -162,7 +162,7 @@ impl Book {
     }
 
     fn get_view(&self, query: &str) -> Result<OwnedObjectPath, EdsError> {
-        self.called(format!("GetView {query}"))?;
+        drop(self.called(format!("GetView {query}"))?);
         Ok(OwnedObjectPath::try_from(VIEW_PATH).unwrap())
     }
 
@@ -1244,6 +1244,10 @@ async fn the_contacts_panel_hears_the_address_book_change_whoever_changed_it() {
             "View.Start".to_owned(),
         ]
     );
+
+    // The view is there: what changed while it was made is said once.
+    assert!(heard(&mut watch).await);
+    tokio::time::sleep(Duration::from_millis(900)).await;
 
     // The phone's own contacts app adds one, changes one and removes one.
     let ana = card(&["VERSION:3.0", "UID:pas-id-1", "FN:Ana García"]);

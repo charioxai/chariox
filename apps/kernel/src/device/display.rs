@@ -54,8 +54,13 @@ pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
         Ok(watcher)
     });
     match watching {
-        // The watch lasts as long as this waits.
-        Ok(_watcher) => std::future::pending::<()>().await,
+        Ok(_watcher) => {
+            // A change made while the watch was being set up reached nobody: said once, so
+            // whoever watches reads what is so now.
+            tell.changed();
+            // The watch lasts as long as this waits.
+            std::future::pending::<()>().await;
+        }
         Err(error) => log_warn(
             "the backlight's files cannot be followed",
             serde_json::json!({"panel": panel.name, "error": error.to_string()}),

@@ -869,6 +869,17 @@ mod device {
         (kernel, brightness)
     }
 
+    /// No resource is answered or pushed for `time`; the feed's heartbeat is no resource.
+    async fn no_change(events: &mut mpsc::UnboundedReceiver<KernelEvent>, time: Duration) {
+        let until = tokio::time::Instant::now() + time;
+        while let Ok(event) = tokio::time::timeout_at(until, events.recv()).await {
+            assert!(
+                !matches!(event, Some(KernelEvent::KernelResourceChanged { .. })),
+                "{event:?}"
+            );
+        }
+    }
+
     fn brightness(body: &Value) -> &Value {
         &body["snapshot"]["data"]["result"]["display"]["brightness_percent"]
     }
@@ -889,8 +900,7 @@ mod device {
 
         // Written again with the value it has: the panel shows the same, and nothing is sent.
         std::fs::write(&file, "160\n").unwrap();
-        let nothing = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
-        assert!(nothing.is_err(), "{nothing:?}");
+        no_change(&mut events, Duration::from_secs(2)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -934,31 +944,33 @@ mod device {
             body["snapshot"]["data"]["result"]["power"]["battery_percent"],
             60
         );
-        let reads = upower.reads.load(Ordering::SeqCst);
+        // Once its follower has its signals, the battery is read once more for what changed
+        // meanwhile, and after that only when UPower says so.
+        for _ in 0..500 {
+            if upower.reads.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 2);
 
         // The battery moves and UPower has not said so yet. What makes the feed read its other
         // resources again (a request that changes one, its ten-second round) reads no device.
         upower.set(DISCHARGING, 41.0, LEVEL_NONE);
         kernel.router.kernel_resource_changes().notify();
-        let nothing = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
-        assert!(nothing.is_err(), "{nothing:?}");
-        assert_eq!(upower.reads.load(Ordering::SeqCst), reads);
+        no_change(&mut events, Duration::from_secs(2)).await;
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 2);
 
-        // UPower says it: one reading, one snapshot. The follower asks the bus for its signals
-        // a moment after the watch, so the signal is said until it is heard.
-        let body = loop {
-            properties_changed(
-                &service,
-                DISPLAY_DEVICE,
-                UPOWER_DEVICE,
-                vec![("Percentage", zbus::zvariant::Value::from(41.0))],
-            )
-            .await;
-            let pushed = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
-            if let Ok(Some(KernelEvent::KernelResourceChanged { body, .. })) = pushed {
-                break serde_json::to_value(body).unwrap();
-            }
-        };
+        // UPower says it: one reading, one snapshot.
+        properties_changed(
+            &service,
+            DISPLAY_DEVICE,
+            UPOWER_DEVICE,
+            vec![("Percentage", zbus::zvariant::Value::from(41.0))],
+        )
+        .await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 3);
         let power = &body["snapshot"]["data"]["result"]["power"];
         assert_eq!(power["battery_percent"], 41);
         assert_eq!(power["state"], "discharging");

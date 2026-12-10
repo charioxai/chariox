@@ -296,8 +296,8 @@ impl Feed {
             if self.watched.contains_key(&resource) {
                 continue;
             }
-            // Followed before it is read, so no change falls between the reading and the
-            // following.
+            // Followed before it is read, and the follower says once when it has its signals:
+            // no change falls between the reading and the following.
             if let Some(area) = resource.followed() {
                 let following = followed
                     .remove(&resource)

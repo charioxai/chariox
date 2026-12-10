@@ -5948,7 +5948,8 @@ away always lists again. A status the machine cannot give (`power_no_battery`, `
 `device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
 tells when to watch again. Unlike the other resources, these are never read to find a change:
 the device services follow each watched area and the feed reads it when they say it changed,
-at most once per 500 ms per area, and sends a snapshot only if its revision moved. Followed
+at most once per 500 ms per area, and sends a snapshot only if its revision moved. A follower
+that has just started says so once, so what changed while it started is read too. Followed
 while at least one client watches the area and not otherwise: NetworkManager, BlueZ,
 ModemManager and UPower by the D-Bus signals of the properties the panel shows (a Wi-Fi
 strength or a modem signal quality counts once it moved 5 points); sound by one
