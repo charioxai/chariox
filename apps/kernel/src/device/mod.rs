@@ -30,13 +30,20 @@ mod network_tests;
 mod power;
 #[cfg(test)]
 mod power_tests;
+mod shell;
+#[cfg(test)]
+mod shell_tests;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
 #[cfg(test)]
-mod test_bus;
+pub(crate) mod test_bus;
+#[cfg(test)]
+pub(crate) mod test_shell;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use shell::Shell;
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
@@ -74,6 +81,9 @@ pub struct DeviceWaits {
     /// A Bluetooth scan ends by itself after this long: scanning takes radio time from the
     /// devices already connected, and the phone shell also scans only while its panel is open.
     pub bluetooth_scan: Duration,
+    /// One call to the shell's notification service. Short: an Inbox card is already stored when
+    /// the shell is asked to show it, and a stuck shell must not hold up the cards after it.
+    pub shell_notify: Duration,
 }
 
 impl Default for DeviceWaits {
@@ -84,6 +94,7 @@ impl Default for DeviceWaits {
             bluetooth_link: BLUETOOTH_LINK_WAIT,
             bluetooth_unblock: Duration::from_secs(5),
             bluetooth_scan: Duration::from_secs(120),
+            shell_notify: Duration::from_secs(5),
         }
     }
 }

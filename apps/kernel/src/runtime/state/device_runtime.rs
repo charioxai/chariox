@@ -9,4 +9,8 @@ impl KernelRuntimeState {
     ) -> Result<DeviceResult, DaemonError> {
         self.owned.device.handle(command).await
     }
+
+    pub(crate) fn device_services(&self) -> &crate::device::DeviceServices {
+        &self.owned.device
+    }
 }
