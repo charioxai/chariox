@@ -34,17 +34,23 @@ mod mobile_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
+mod panel;
+#[cfg(test)]
+mod panel_tests;
 mod power;
 #[cfg(test)]
 mod power_tests;
 mod shell;
 #[cfg(test)]
 mod shell_tests;
+mod signals;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
 #[cfg(test)]
 pub(crate) mod test_bus;
+#[cfg(test)]
+pub(crate) mod test_services;
 #[cfg(test)]
 pub(crate) mod test_shell;
 #[cfg(test)]
@@ -54,6 +60,8 @@ mod vcard;
 mod vcard_tests;
 
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use panel::{Followed, PanelWatch};
+use panel::{Panels, Tell};
 pub(crate) use shell::Shell;
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
@@ -164,6 +172,7 @@ enum Bus {
 pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
+    panels: Panels,
 }
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -182,10 +191,38 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             environment,
+            panels: Panels::new(),
         }
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        let changes = command.area().filter(|_| !command.is_read());
+        let result = self.run(command).await;
+        // Said whether the change went through or not: a refused one may have changed part of
+        // what the panel shows, and the service itself says nothing of a change made here in
+        // some areas.
+        if let Some(area) = changes {
+            self.panels.tell(Followed::Area(area));
+        }
+        result
+    }
+
+    /// Follows what the panel of `followed` shows for as long as the returned watch lives.
+    /// Nothing of an area is followed while nobody watches it.
+    pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
+        let environment = self.environment.clone();
+        self.panels.follow(followed, move |tell| async move {
+            follow_source(&environment, followed, &tell).await
+        })
+    }
+
+    /// A mark of the address book that moves whenever a contact may have changed. It stands
+    /// for the contacts in a feed, which carries none of them.
+    pub(crate) fn contacts_mark(&self) -> String {
+        self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    }
+
+    async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         let waits = self.environment.waits;
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
@@ -318,12 +355,62 @@ impl DeviceServices {
         })
     }
 
+    async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
+        self.environment.connect(bus, call).await
+    }
+}
+
+/// The services whose start and stop change which areas the machine has.
+static AREA_SERVICES: [signals::Watched; 5] = [
+    signals::Watched::running(NETWORK),
+    signals::Watched::running(BLUETOOTH),
+    signals::Watched::running(MODEM),
+    signals::Watched::running(POWER),
+    signals::Watched::running((LOGIND, "logind")),
+];
+
+/// Says every change of what the panel of `followed` shows, from the source that costs the
+/// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
+async fn follow_source(environment: &DeviceEnvironment, followed: Followed, tell: &Tell) {
+    let on_system = |watched: &'static [signals::Watched]| {
+        signals::tell_changes(environment, Bus::System, watched, tell)
+    };
+    match followed {
+        Followed::Areas => on_system(&AREA_SERVICES).await,
+        Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
+        Followed::Area(DeviceArea::Bluetooth) => on_system(bluetooth::PANEL).await,
+        Followed::Area(DeviceArea::Modem) => on_system(mobile::PANEL).await,
+        Followed::Area(DeviceArea::Power) => on_system(power::PANEL).await,
+        Followed::Area(DeviceArea::Sound) => {
+            sound::follow(
+                environment.runtime_dir.as_deref(),
+                environment.tool_path.as_deref(),
+                environment.waits.call,
+                tell,
+            )
+            .await;
+        }
+        Followed::Area(DeviceArea::Display) => {
+            display::follow(&environment.backlight_dir, tell).await;
+        }
+        Followed::Area(DeviceArea::Contacts) => {
+            if let Ok(session) = environment
+                .connect(Bus::Session, environment.waits.call)
+                .await
+            {
+                contacts::follow(&session, tell).await;
+            }
+        }
+    }
+}
+
+impl DeviceEnvironment {
     /// A connection whose every method call ends within `call`; zbus itself waits without end.
     async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
         use zbus::connection::Builder;
         let (address, label) = match bus {
-            Bus::System => (&self.environment.system_bus, "system"),
-            Bus::Session => (&self.environment.session_bus, "session"),
+            Bus::System => (&self.system_bus, "system"),
+            Bus::Session => (&self.session_bus, "session"),
         };
         let builder = match (address, bus) {
             (BusAddress::Default, Bus::System) => Builder::system(),

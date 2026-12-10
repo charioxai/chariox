@@ -19,6 +19,12 @@ struct Kernel {
 
 impl Kernel {
     fn new() -> Self {
+        Self::with(|_, _| {})
+    }
+
+    /// A kernel whose app `prepare` changed before its router was made; it is handed the
+    /// kernel's scratch directory.
+    fn with(prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path)) -> Self {
         let environment = crate::env_lock::lock();
         let root = std::env::temp_dir().join(format!(
             "chariox-resource-feed-{}-{}",
@@ -28,7 +34,8 @@ impl Kernel {
         std::fs::create_dir_all(&root).unwrap();
         let previous_home = std::env::var_os("CHARIOX_HOME");
         std::env::set_var("CHARIOX_HOME", root.join("home"));
-        let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        prepare(&mut app, &root);
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
             8,
@@ -808,4 +815,218 @@ async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
     drop(inbox_b);
     drop(events_b);
     state.shutdown_cleanup().await.unwrap();
+}
+
+/// The device resources: what a settings panel shows is answered when it is watched and pushed
+/// when the device services say it changed, and never read to find a change.
+#[cfg(target_os = "linux")]
+mod device {
+    use super::*;
+    use crate::device::test_bus::PrivateBus;
+    use crate::device::test_services::{
+        properties_changed, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, UPOWER_DEVICE,
+    };
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use std::sync::atomic::Ordering;
+
+    fn area(area: &str, known_revision: Option<&str>) -> KernelResourceWatch {
+        KernelResourceWatch {
+            resource: "device_area".into(),
+            params: json!({ "area": area }),
+            known_revision: known_revision.map(str::to_owned),
+        }
+    }
+
+    async fn watching(
+        kernel: &Kernel,
+        watch: KernelResourceWatch,
+    ) -> (
+        KernelResourceWatchSender,
+        mpsc::UnboundedReceiver<KernelEvent>,
+    ) {
+        let (inbox, events) = kernel.feed();
+        let refused = submit_watch_set(&inbox, vec![watch], owner())
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        (inbox, events)
+    }
+
+    /// A kernel on a machine with a screen backlight at half brightness and no bus.
+    fn kernel_with_a_screen() -> (Kernel, PathBuf) {
+        let mut brightness = PathBuf::new();
+        let kernel = Kernel::with(|app, root| {
+            let panel = root.join("backlight").join("ae94000.dsi.0");
+            std::fs::create_dir_all(&panel).unwrap();
+            std::fs::write(panel.join("max_brightness"), "200\n").unwrap();
+            std::fs::write(panel.join("brightness"), "100\n").unwrap();
+            brightness = panel.join("brightness");
+            app.device = Arc::new(DeviceServices::new(DeviceEnvironment {
+                backlight_dir: root.join("backlight"),
+                ..DeviceEnvironment::without_buses(root)
+            }));
+        });
+        (kernel, brightness)
+    }
+
+    fn brightness(body: &Value) -> &Value {
+        &body["snapshot"]["data"]["result"]["display"]["brightness_percent"]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_area_is_answered_with_its_status_and_pushed_when_it_changes() {
+        let (kernel, file) = kernel_with_a_screen();
+        let (_inbox, mut events) = watching(&kernel, area("display", None)).await;
+        let (first, body) = next_change(&mut events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["op"], "display");
+        assert_eq!(brightness(&body), 50);
+
+        // The phone shell's slider moves: nobody asked the kernel anything.
+        std::fs::write(&file, "160\n").unwrap();
+        let (second, body) = next_change(&mut events).await;
+        assert_eq!(brightness(&body), 80);
+        assert_ne!(first, second);
+
+        // Written again with the value it has: the panel shows the same, and nothing is sent.
+        std::fs::write(&file, "160\n").unwrap();
+        let nothing = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+        assert!(nothing.is_err(), "{nothing:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_comes_back_is_told_unchanged_or_what_it_missed() {
+        let (kernel, file) = kernel_with_a_screen();
+        let (inbox, mut events) = watching(&kernel, area("display", None)).await;
+        let (held, _) = next_change(&mut events).await;
+        drop((inbox, events));
+
+        // A reload with the copy it holds.
+        let (inbox, mut events) = watching(&kernel, area("display", Some(&held))).await;
+        let (answered, body) = next_change(&mut events).await;
+        assert_eq!(
+            (answered.as_str(), &body),
+            (held.as_str(), &json!({ "unchanged": {} }))
+        );
+        drop((inbox, events));
+
+        // The brightness changes while no client is there, and nothing follows it.
+        std::fs::write(&file, "20\n").unwrap();
+        let (_inbox, mut events) = watching(&kernel, area("display", Some(&held))).await;
+        let (caught_up, body) = next_change(&mut events).await;
+        assert_eq!(brightness(&body), 10);
+        assert_ne!(caught_up, held);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_area_is_read_when_its_service_says_it_changed_and_at_no_other_time() {
+        let upower = UPowerWorld::charging_at(60.0);
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let service = upower.serve(&bus).await;
+        let (_inbox, mut events) = watching(&kernel, area("power", None)).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(
+            body["snapshot"]["data"]["result"]["power"]["battery_percent"],
+            60
+        );
+        let reads = upower.reads.load(Ordering::SeqCst);
+
+        // The battery moves and UPower has not said so yet. What makes the feed read its other
+        // resources again (a request that changes one, its ten-second round) reads no device.
+        upower.set(DISCHARGING, 41.0, LEVEL_NONE);
+        kernel.router.kernel_resource_changes().notify();
+        let nothing = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+        assert!(nothing.is_err(), "{nothing:?}");
+        assert_eq!(upower.reads.load(Ordering::SeqCst), reads);
+
+        // UPower says it: one reading, one snapshot. The follower asks the bus for its signals
+        // a moment after the watch, so the signal is said until it is heard.
+        let body = loop {
+            properties_changed(
+                &service,
+                DISPLAY_DEVICE,
+                UPOWER_DEVICE,
+                vec![("Percentage", zbus::zvariant::Value::from(41.0))],
+            )
+            .await;
+            let pushed = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
+            if let Ok(Some(KernelEvent::KernelResourceChanged { body, .. })) = pushed {
+                break serde_json::to_value(body).unwrap();
+            }
+        };
+        let power = &body["snapshot"]["data"]["result"]["power"];
+        assert_eq!(power["battery_percent"], 41);
+        assert_eq!(power["state"], "discharging");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn contacts_are_a_mark_that_moves_for_a_client_that_was_away_and_carry_no_contact() {
+        let kernel = Kernel::new();
+        let (inbox, mut events) = watching(&kernel, area("contacts", None)).await;
+        let (held, body) = next_change(&mut events).await;
+        let data = body["snapshot"]["data"].as_object().unwrap();
+        assert_eq!(data.keys().collect::<Vec<_>>(), ["mark"]);
+
+        // A second tab while the first still watches: the address book was followed all along.
+        let (_second, mut second_events) = watching(&kernel, area("contacts", Some(&held))).await;
+        let (_, body) = next_change(&mut second_events).await;
+        assert_eq!(body, json!({ "unchanged": {} }));
+        drop((inbox, events, _second, second_events));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Nobody watched for a while: whoever comes back lists the contacts again.
+        let (_inbox, mut events) = watching(&kernel, area("contacts", Some(&held))).await;
+        let (after, body) = next_change(&mut events).await;
+        assert_ne!(after, held);
+        assert!(body["snapshot"]["data"]["mark"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_areas_are_a_resource_and_an_area_the_machine_lacks_refuses_its_watch() {
+        let kernel = Kernel::new();
+        let (inbox, mut events) = kernel.feed();
+        let unknown = KernelResourceWatch {
+            resource: "device_area".into(),
+            params: json!({ "area": "camera" }),
+            known_revision: None,
+        };
+        let refused = submit_watch_set(
+            &inbox,
+            vec![watch("device_areas", None), area("power", None), unknown],
+            owner(),
+        )
+        .await
+        .unwrap();
+
+        let (_, body) = next_change(&mut events).await;
+        let areas = body["snapshot"]["data"]["result"]["areas"]
+            .as_array()
+            .unwrap();
+        assert_eq!(areas.len(), 7);
+        assert!(areas
+            .iter()
+            .all(|area| area["availability"]["state"] == "absent"));
+        let codes: Vec<_> = refused
+            .iter()
+            .map(|refusal| {
+                (
+                    refusal.params["area"].as_str().unwrap(),
+                    refusal.code.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                ("power", "device_bus_unavailable"),
+                ("camera", "invalid_params")
+            ],
+            "a refused watch carries the request's own code, never an empty snapshot"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
 //! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
 //! shell's volume slider and this one are the same slider.
-use super::log_warn;
+use super::{log_warn, Tell};
 use crate::error::DaemonError;
 use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
 use futures_util::future::join_all;
@@ -314,6 +314,108 @@ impl Sound {
                 "PipeWire did not answer in time. Try again.".to_owned(),
             )),
         }
+    }
+}
+
+/// Says each change of the sound devices, their volume, mute and defaults until the caller
+/// stops waiting. PipeWire tells its clients every change of its graph and has no bus to
+/// follow, so one `pw-dump --monitor` runs meanwhile and prints on each; nothing runs while
+/// nobody follows. A monitor that ends (PipeWire stopped) is started again when PipeWire's
+/// socket changes, never on a timer. Ends at once on a machine without PipeWire's tools.
+pub(super) async fn follow(
+    runtime_dir: Option<&Path>,
+    tool_path: Option<&OsStr>,
+    call: Duration,
+    tell: &Tell,
+) {
+    use notify::{RecursiveMode, Watcher as _};
+    let Some(runtime_dir) = runtime_dir else {
+        return;
+    };
+    let (socket_changed, mut socket_changes) = tokio::sync::mpsc::channel(1);
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let socket = event.is_ok_and(|event| {
+            event.paths.iter().any(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("pipewire-0"))
+            })
+        });
+        if socket {
+            let _ = socket_changed.try_send(());
+        }
+    });
+    let watching = watcher.and_then(|mut watcher| {
+        watcher.watch(runtime_dir, RecursiveMode::NonRecursive)?;
+        Ok(watcher)
+    });
+    let Ok(_watcher) = watching else {
+        return;
+    };
+    loop {
+        match Sound::find(Some(runtime_dir), tool_path, call) {
+            Ok(sound) => {
+                if let Some(mut printed) = sound.monitor() {
+                    let mut chunk = [0u8; 4096];
+                    // What it prints is not read: the state is asked for as a whole.
+                    while matches!(printed.read(&mut chunk).await, Ok(read) if read > 0) {
+                        tell.changed();
+                    }
+                }
+                // The monitor ended: sound is gone or about to come back changed.
+                tell.changed();
+            }
+            Err(Missing::Tools) => return,
+            Err(Missing::PipeWire) => {}
+        }
+        if socket_changes.recv().await.is_none() {
+            return;
+        }
+    }
+}
+
+impl Sound {
+    /// Starts `pw-dump --monitor`, which prints PipeWire's objects and then every change of
+    /// them, and hands over what it prints. The monitor is stopped when that is dropped.
+    fn monitor(&self) -> Option<MonitorOutput> {
+        let child = tokio::process::Command::new(&self.pw_dump)
+            .arg("--monitor")
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        match child {
+            Ok(mut child) => {
+                let printed = child.stdout.take()?;
+                Some(MonitorOutput {
+                    printed,
+                    _child: child,
+                })
+            }
+            Err(error) => {
+                log_warn(
+                    "the PipeWire monitor did not start",
+                    serde_json::json!({"tool": self.pw_dump.display().to_string(), "error": error.to_string()}),
+                );
+                None
+            }
+        }
+    }
+}
+
+/// What a running monitor prints; dropping it stops the monitor.
+struct MonitorOutput {
+    printed: tokio::process::ChildStdout,
+    _child: tokio::process::Child,
+}
+
+impl MonitorOutput {
+    async fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt as _;
+        self.printed.read(chunk).await
     }
 }
 
