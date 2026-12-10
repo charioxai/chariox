@@ -804,6 +804,70 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
     assert_eq!(status.payload["access_reason"], "kernel_offline");
 }
 
+// Row 981: an agent searches the catalog for the machine its work needs.
+#[tokio::test]
+async fn the_options_can_be_searched_by_words_region_size_and_rate() {
+    let sized = |class: &str, region: &str, vcpu: u32, ram_gb: f64, rate: u64, note: &str| {
+        let mut option = option(class, region, true);
+        (option.vcpu, option.ram_gb, option.note) = (vcpu, ram_gb, Some(note.into()));
+        option.rate_per_minute.amount_micros = rate;
+        option
+    };
+    let service = service(
+        vec![
+            sized("small", "north", 2, 4.0, 284, "Shared CPUs"),
+            sized("big", "north", 8, 16.0, 1_100, "Dedicated CPUs"),
+            sized("big", "south", 8, 16.0, 1_300, "Dedicated CPUs"),
+            sized("huge", "south", 16, 32.0, 3_500, "Dedicated CPUs, GPU"),
+        ],
+        &[],
+    )
+    .await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let found = |args: serde_json::Value| {
+        let (state, token) = (&state, &token);
+        async move {
+            let listed = state
+                .machine_tool(token, "chariox.machines.options", args)
+                .await
+                .unwrap()
+                .payload;
+            listed["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| {
+                    format!(
+                        "{}@{}",
+                        option["class_id"].as_str().unwrap(),
+                        option["region"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        found(serde_json::json!({})).await,
+        ["small@north", "big@north", "big@south", "huge@south"],
+        "no filter lists everything, in the service's order"
+    );
+    assert_eq!(
+        found(serde_json::json!({"query":"DEDICATED south"})).await,
+        ["big@south", "huge@south"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"min_vcpu":8,"max_rate_per_minute_micros":1_200})).await,
+        ["big@north"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"region":"south","min_ram_gb":32})).await,
+        ["huge@south"]
+    );
+    assert!(found(serde_json::json!({"query":"gpu","region":"north"}))
+        .await
+        .is_empty());
+}
+
 // Row 981: the caller names the machine; the kernel never picks a size for it.
 #[tokio::test]
 async fn acquire_without_a_class_is_refused_and_nothing_is_picked() {
