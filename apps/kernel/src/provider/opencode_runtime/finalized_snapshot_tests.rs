@@ -47,19 +47,14 @@ fn rendered_then_delta(kind: &str, completed: bool, metadata_only: bool) -> Stri
 }
 
 #[test]
-fn completed_http_text_snapshot_fences_late_sse_delta() {
+fn only_a_completed_http_snapshot_fences_a_late_sse_delta() {
+    // Completed http text snapshot fences late sse delta.
     assert_eq!(rendered_then_delta("text", true, false), "answer");
-}
-#[test]
-fn completed_http_reasoning_snapshot_fences_late_sse_delta() {
+    // Completed http reasoning snapshot fences late sse delta.
     assert_eq!(rendered_then_delta("reasoning", true, false), "answer");
-}
-#[test]
-fn unfinished_http_snapshot_preserves_repeated_text_delta() {
+    // Unfinished http snapshot preserves repeated text delta.
     assert_eq!(rendered_then_delta("text", false, false), "answeranswer");
-}
-#[test]
-fn completion_metadata_without_completed_snapshot_preserves_delta() {
+    // Completion metadata without completed snapshot preserves delta.
     assert_eq!(rendered_then_delta("text", false, true), "answeranswer");
 }
 

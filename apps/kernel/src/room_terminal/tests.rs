@@ -814,16 +814,13 @@ async fn a_hot_reload_keeps_the_stopped_kernel_and_its_terminals_until_exec() {
 const SLEEPER: &str = "sh -c 'echo $$ > {dir}/sleeper; exec sleep 120'";
 
 #[tokio::test]
-async fn an_agents_background_job_stays_the_agents_when_a_person_submits_before_the_shell_launches_it(
+async fn a_background_job_stays_who_launched_it_when_the_other_submits_next(// An agents background job stays the agents when a person submits before the shell launches it.
 ) {
     assert!(
         who_owns_the_job_two_lines_launch(&agent("a"), &TerminalActor::User).await,
         "the person's later line took the agent's job"
     );
-}
-
-#[tokio::test]
-async fn a_persons_background_job_stays_the_persons_when_an_agent_submits_at_the_next_prompt() {
+    // A persons background job stays the persons when an agent submits at the next prompt.
     assert!(
         !who_owns_the_job_two_lines_launch(&TerminalActor::User, &agent("a")).await,
         "the agent's later line took the person's job"

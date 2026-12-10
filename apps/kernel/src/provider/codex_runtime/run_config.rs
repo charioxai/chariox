@@ -47,13 +47,11 @@ mod tests {
     use super::normalize_codex_model;
 
     #[test]
-    fn default_codex_model_omits_resume_override() {
+    fn codex_model_override_omits_default_and_provider_prefix() {
+        // Default codex model omits resume override.
         assert_eq!(normalize_codex_model("default"), None);
         assert_eq!(normalize_codex_model("  "), None);
-    }
-
-    #[test]
-    fn explicit_codex_model_is_sent_without_provider_prefix() {
+        // Explicit codex model is sent without provider prefix.
         assert_eq!(
             normalize_codex_model("codex/gpt-5.5"),
             Some("gpt-5.5".to_string())

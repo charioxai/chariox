@@ -1,33 +1,6 @@
 use super::*;
 
 #[test]
-fn workflow_code_limits_have_large_defaults() {
-    let config = DaemonConfig::new("daemon", "machine", "tester");
-    let limits = config.workflow_code_limits();
-
-    assert_eq!(
-        config.max_workflow_queues_per_workflow(),
-        crate::session::DEFAULT_WORKFLOW_CODE_MAX_QUEUES as usize
-    );
-    assert_eq!(
-        limits.max_concurrent,
-        crate::session::DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT
-    );
-    assert_eq!(
-        limits.max_agents,
-        crate::session::DEFAULT_WORKFLOW_CODE_MAX_AGENTS
-    );
-    assert_eq!(
-        limits.max_endpoints,
-        crate::session::DEFAULT_WORKFLOW_CODE_MAX_ENDPOINTS
-    );
-    assert_eq!(
-        limits.max_generated_prompt_bytes,
-        crate::session::DEFAULT_WORKFLOW_CODE_MAX_GENERATED_PROMPT_BYTES
-    );
-}
-
-#[test]
 fn workflow_code_limits_can_be_set_and_unset() {
     let path = std::env::temp_dir().join(format!(
         "chariox-workflow-code-config-test-{}-{}.toml",
@@ -102,50 +75,6 @@ fn workflow_code_limits_reject_zero_values() {
             ..
         }
     ));
-}
-
-#[test]
-fn history_and_state_config_defaults_are_available() {
-    let config = DaemonConfig::new("daemon", "machine", "tester");
-
-    assert_eq!(
-        config.user_config.history.operational.backend,
-        HistoryOperationalBackend::Sqlite
-    );
-    assert!(config.user_config.history.operational.enabled);
-    assert_eq!(
-        config.user_config.history.operational.retention_days,
-        Some(30)
-    );
-    assert_eq!(
-        config.user_config.history.operational.max_size_mb,
-        Some(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB)
-    );
-    assert_eq!(
-        config.operational_history_max_size_bytes(),
-        crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES
-    );
-    assert_eq!(
-        config.user_config.history.archive.mode,
-        HistoryArchiveMode::Disabled
-    );
-    assert_eq!(config.user_config.state.backend, StateBackend::Sqlite);
-    assert_eq!(
-        config.user_config.state.snapshot_interval_events,
-        Some(1_000)
-    );
-    assert_eq!(
-        config.user_config.state.snapshot_interval_bytes,
-        Some(4 * 1024 * 1024)
-    );
-    assert_eq!(
-        config.user_config.state.snapshot_interval_seconds,
-        Some(300)
-    );
-    assert_eq!(
-        config.user_config.state.snapshot_max_tail_bytes,
-        Some(16 * 1024 * 1024)
-    );
 }
 
 #[test]

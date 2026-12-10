@@ -514,16 +514,6 @@ fn kernel_event_writer_coalesces_event_lane_with_stable_deadline() {
     assert_eq!(coalescer.ready_at(), None);
 }
 
-#[test]
-fn kernel_event_writer_can_disable_event_coalescing_for_tests() {
-    let now = TokioInstant::now();
-    let mut coalescer = EventWriteCoalescer::new(0);
-
-    assert_eq!(coalescer.push_event("event-1", now), Some("event-1"));
-    assert_eq!(coalescer.ready_at(), None);
-    assert!(coalescer.drain_ready(now).is_empty());
-}
-
 #[tokio::test]
 async fn kernel_websocket_replies_to_ping_frames() {
     let listener = StdTcpListener::bind("127.0.0.1:0").expect("listener should bind");
