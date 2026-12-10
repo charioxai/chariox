@@ -9193,8 +9193,9 @@ access grant sends; an agent in a Room reaches the same operations through `char
 serves all three, so the option choice, request-id handling, refusals and owner card are the same:
 
 - `options` answers `{ options, default }`: every machine the connected service offers (class, region, size, rate,
-  stock). A kernel with no connected machine service refuses with `capacity_unavailable`.
-- `acquire { request_id?, class_id?, region? }` acquires the named class and region, else the first option in stock, and
+  stock), narrowed by the optional filters `query`, `region`, `min_vcpu`, `min_ram_gb` and `max_rate_per_minute_micros`. A kernel with no connected machine service refuses with `capacity_unavailable`.
+- `acquire { request_id?, class_id?, region? }` acquires the named class and region (nothing is picked for a caller that
+  names none while the service lists options: see the no-ask budget section) and
   answers `{ allocation, option | offer, estimate }`. A repeated `request_id` returns the allocation its first try got and
   never acquires twice. A refusal names the option and whether the service closed the request (a closed request needs a new
   one). The owner's own connection needs no card; an agent holding a grant raises the owner's card unless the owner
