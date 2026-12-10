@@ -1,0 +1,178 @@
+//! Row 1012: the machine's shell shows the owner's Inbox. A real kernel and a real agent tool
+//! call on one side, a stand-in for the shell's notification service on a private session bus
+//! on the other.
+use super::person_inbox_notify::{room, Room};
+use super::*;
+use crate::device::test_bus::PrivateBus;
+use crate::device::test_shell::{stop, ShellWorld};
+use crate::device::{DeviceServices, DeviceWaits};
+use crate::local::InboxCardChange;
+use crate::test_support::TestTempDir;
+
+/// A machine with a session bus, and the kernel of `room` showing its Inbox on it.
+struct Phone {
+    _temp: TestTempDir,
+    bus: PrivateBus,
+    services: DeviceServices,
+    room: Room,
+}
+
+fn phone_with(label: &str, shorten: fn(&mut DeviceWaits)) -> Phone {
+    let temp = TestTempDir::new(label);
+    let bus = PrivateBus::start(temp.path(), "session");
+    let mut environment = bus.environment(temp.path());
+    shorten(&mut environment.waits);
+    Phone {
+        services: DeviceServices::new(environment),
+        room: room(label),
+        _temp: temp,
+        bus,
+    }
+}
+
+fn phone(label: &str) -> Phone {
+    phone_with(label, |_| {})
+}
+
+impl Phone {
+    /// Starts the kernel's shell task as the kernel does at its own start.
+    async fn start_showing(&self) -> tokio::task::JoinHandle<()> {
+        let shell = self.services.shell().await.unwrap();
+        let state = self.room.router.runtime_state.clone();
+        let view = state.inbox_on_shell(shell);
+        tokio::spawn(async move { state.keep_showing(view).await })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notice_an_agent_sends_is_shown_by_the_shell_and_leaves_it_when_read() {
+    let phone = phone("shell-notice");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+
+    let card_id = phone
+        .room
+        .notify(serde_json::json!({
+            "title": "PR #976 is ready",
+            "body": "Review <main> & merge",
+        }))
+        .await
+        .unwrap();
+
+    let sent = world.sent(1).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].app_name, "Chariox");
+    assert_eq!(sent[0].replaces_id, 0);
+    assert_eq!(sent[0].summary, "PR #976 is ready");
+    assert_eq!(sent[0].body, "Review &lt;main&gt; &amp; merge");
+
+    phone
+        .room
+        .set(&[&card_id], InboxCardChange::Read { read: true })
+        .await
+        .unwrap();
+
+    assert_eq!(world.closed(1).await, vec![sent[0].id]);
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kernel_that_starts_under_a_running_shell_shows_only_what_arrives_after() {
+    let phone = phone("shell-baseline");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    phone
+        .room
+        .notify(serde_json::json!({"title": "Sent before the restart"}))
+        .await
+        .unwrap();
+
+    let task = phone.start_showing().await;
+    phone
+        .room
+        .notify(serde_json::json!({"title": "Sent after the restart"}))
+        .await
+        .unwrap();
+
+    let sent = world.sent(1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let summaries: Vec<_> = world
+        .get()
+        .sent
+        .iter()
+        .map(|sent| sent.summary.clone())
+        .collect();
+    assert_eq!(summaries, ["Sent after the restart"], "{sent:?}");
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_that_starts_later_is_shown_everything_that_waits() {
+    let phone = phone("shell-late");
+    let task = phone.start_showing().await;
+    for title in ["First", "Second"] {
+        phone
+            .room
+            .notify(serde_json::json!({ "title": title }))
+            .await
+            .unwrap();
+    }
+
+    let world = ShellWorld::phosh();
+    let service = world.serve(&phone.bus).await;
+    let mut summaries: Vec<_> = world
+        .sent(2)
+        .await
+        .into_iter()
+        .map(|sent| sent.summary)
+        .collect();
+    summaries.sort();
+    assert_eq!(summaries, ["First", "Second"]);
+
+    // The shell restarts: what it showed is gone, and the cards still wait.
+    stop(service).await;
+    let restarted = ShellWorld::phosh();
+    let _service = restarted.serve(&phone.bus).await;
+    assert_eq!(restarted.sent(2).await.len(), 2);
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_that_never_answers_holds_no_notice_back() {
+    let phone = phone_with("shell-stuck", |waits| {
+        waits.shell_notify = std::time::Duration::from_millis(300);
+    });
+    let world = ShellWorld::phosh();
+    world.get().hangs = true;
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+
+    let asked = std::time::Instant::now();
+    let card_id = phone
+        .room
+        .notify(serde_json::json!({"title": "Stored whatever the shell does"}))
+        .await
+        .unwrap();
+
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(5),
+        "notify_person never waits for the shell, took {:?}",
+        asked.elapsed()
+    );
+    assert!(card_id.starts_with("notice_"));
+    // The shell answers again, well after the kernel gave up on its one call: the card it never
+    // took is not offered again, a new one is shown.
+    world.called(1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    world.get().hangs = false;
+    phone
+        .room
+        .notify(serde_json::json!({"title": "Shown once the shell answers"}))
+        .await
+        .unwrap();
+
+    let sent = world.sent(1).await;
+    assert_eq!(sent[0].summary, "Shown once the shell answers");
+    task.abort();
+}
