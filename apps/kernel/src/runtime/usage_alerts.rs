@@ -30,17 +30,16 @@ fn refused(message: impl Into<String>) -> DaemonError {
 }
 
 fn validate_request(request: &SetUsageAlertRequest) -> Result<(), DaemonError> {
-    let unit_ok = match (&request.target, request.unit) {
+    let unit_ok = matches!(
+        (&request.target, request.unit),
         (
             UsageAlertTarget::Agent { .. },
             UsageAlertUnit::PercentPerHour | UsageAlertUnit::UsdPerHour,
-        ) => true,
-        (
+        ) | (
             UsageAlertTarget::Account { .. },
             UsageAlertUnit::WindowPercent | UsageAlertUnit::SpendUsd,
-        ) => true,
-        _ => false,
-    };
+        )
+    );
     if !unit_ok {
         return Err(refused(
             "Agent usage alerts use percent_per_hour or usd_per_hour; account alerts use window_percent or spend_usd.",
@@ -419,7 +418,7 @@ impl UsageAlertAccountObserver {
             let agent_family = crate::provider::canonical_provider_family(agent.provider())
                 .unwrap_or_else(|| agent.provider());
             let profile_family = crate::provider::canonical_provider_family(&profile.provider)
-                .unwrap_or_else(|| profile.provider.as_str());
+                .unwrap_or(profile.provider.as_str());
             if agent.session_id() != session_id || agent_family != profile_family {
                 continue;
             }
