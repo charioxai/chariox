@@ -730,22 +730,15 @@ mod receiver_enrollment_tests {
     }
 
     #[test]
-    fn an_owner_enrolled_kernel_is_admitted_only_with_its_own_identity() {
+    fn receiver_enrolled_cases() {
+        eprintln!("case: an_owner_enrolled_kernel_is_admitted_only_with_its_own_identity");
         assert!(receiver_enrolled(&kernel(), "kernel-a", THUMB));
         assert!(!receiver_enrolled(&kernel(), "kernel-b", THUMB));
         assert!(!receiver_enrolled(&kernel(), "kernel-a", "bb"));
         let mut empty = kernel();
         empty.kernel_credential = Some(String::new());
         assert!(!receiver_enrolled(&empty, "kernel-a", THUMB));
-    }
-
-    #[test]
-    fn a_rented_machine_with_only_its_machine_credential_is_admitted() {
-        assert!(receiver_enrolled(&rented(), "kernel-r", THUMB));
-    }
-
-    #[test]
-    fn an_unenrolled_or_half_enrolled_profile_is_refused() {
+        eprintln!("case: an_unenrolled_or_half_enrolled_profile_is_refused");
         assert!(!receiver_enrolled(
             &PersistedCloudRelayProfile::default(),
             "k",
@@ -757,5 +750,10 @@ mod receiver_enrollment_tests {
         let mut half = rented();
         half.kernel_id = Some("kernel-r".into());
         assert!(!receiver_enrolled(&half, "kernel-r", THUMB));
+    }
+
+    #[test]
+    fn a_rented_machine_with_only_its_machine_credential_is_admitted() {
+        assert!(receiver_enrolled(&rented(), "kernel-r", THUMB));
     }
 }

@@ -2382,7 +2382,10 @@ mod tests {
     }
 
     #[test]
-    fn ingress_runtime_port_uses_requested_port_or_the_first_free_one_from_the_default() {
+    fn publication_runtime_port_cases() {
+        eprintln!(
+            "case: ingress_runtime_port_uses_requested_port_or_the_first_free_one_from_the_default"
+        );
         assert_eq!(
             publication_runtime_port("127.0.0.1", Some(43123), false).expect("requested port"),
             43123
@@ -2392,6 +2395,15 @@ mod tests {
         let next = super::first_free_runtime_port("127.0.0.1", taken_port).expect("free port");
         assert!(next > taken_port, "a taken port is skipped, got {next}");
         assert!(TcpListener::bind(("127.0.0.1", next)).is_ok());
+        eprintln!("case: schedule_only_runtime_port_is_ephemeral_internal_port");
+        assert_eq!(
+            publication_runtime_port("127.0.0.1", Some(43123), true).unwrap(),
+            0
+        );
+        assert_eq!(
+            publication_runtime_port("127.0.0.1", None, true).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -2449,18 +2461,6 @@ mod tests {
         assert_eq!(
             publication_local_url("127.0.0.1", 43123),
             "http://127.0.0.1:43123/"
-        );
-    }
-
-    #[test]
-    fn schedule_only_runtime_port_is_ephemeral_internal_port() {
-        assert_eq!(
-            publication_runtime_port("127.0.0.1", Some(43123), true).unwrap(),
-            0
-        );
-        assert_eq!(
-            publication_runtime_port("127.0.0.1", None, true).unwrap(),
-            0
         );
     }
 
@@ -2535,7 +2535,8 @@ mod tests {
     }
 
     #[test]
-    fn bound_deployment_digest_validation_uses_a_portable_kernel_url() {
+    fn publication_runtime_package_kernel_url_cases() {
+        eprintln!("case: bound_deployment_digest_validation_uses_a_portable_kernel_url");
         assert_eq!(
             super::publication_runtime_package_kernel_url(
                 "ws://127.0.0.1:43118",
@@ -2543,10 +2544,7 @@ mod tests {
             ),
             None,
         );
-    }
-
-    #[test]
-    fn direct_runtime_digest_validation_keeps_its_requested_kernel_url() {
+        eprintln!("case: direct_runtime_digest_validation_keeps_its_requested_kernel_url");
         assert_eq!(
             super::publication_runtime_package_kernel_url("ws://127.0.0.1:43118", None),
             Some("ws://127.0.0.1:43118".to_string()),

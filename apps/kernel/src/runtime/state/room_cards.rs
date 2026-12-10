@@ -491,7 +491,8 @@ mod card_findings_tests {
     }
 
     #[test]
-    fn a_card_bound_to_an_old_generation_or_document_says_which() {
+    fn card_findings_cases() {
+        eprintln!("case: a_card_bound_to_an_old_generation_or_document_says_which");
         let now =
             json!({"tab_known":true,"generation":10,"document_id":"DOC-B","input_held_by":[]});
         let found = card_findings(&bound(), Some(&now), None, None);
@@ -501,10 +502,7 @@ mod card_findings_tests {
         );
         assert!(found[0]["text"].as_str().unwrap().contains("restarted"));
         assert!(found[1]["text"].as_str().unwrap().contains("navigated"));
-    }
-
-    #[test]
-    fn a_current_card_whose_input_is_held_names_the_holder() {
+        eprintln!("case: a_current_card_whose_input_is_held_names_the_holder");
         let now = json!({"tab_known":true,"generation":9,"document_id":"DOC-A",
             "input_held_by":[{"actor_id":"agent:a","kind":"agent","label":"Agent"}]});
         let found = card_findings(&bound(), Some(&now), None, None);

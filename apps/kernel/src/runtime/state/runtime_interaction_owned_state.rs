@@ -1410,16 +1410,14 @@ mod tests {
     }
 
     #[test]
-    fn timeout_without_default_returns_explicit_timeout_result() {
+    fn timeout_runtime_interaction_resolution_cases() {
+        eprintln!("case: timeout_without_default_returns_explicit_timeout_result");
         let resolution = timeout_runtime_interaction_resolution(&interaction(None));
 
         assert_eq!(resolution.status, "timed_out");
         assert_eq!(resolution.choice_id, None);
         assert_eq!(resolution.reply, None);
-    }
-
-    #[test]
-    fn timeout_with_default_returns_timed_out_status_never_answered() {
+        eprintln!("case: timeout_with_default_returns_timed_out_status_never_answered");
         let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
 
         assert_eq!(resolution.status, "timed_out");

@@ -104,16 +104,15 @@ mod tests {
             .is_valid(value)
     }
     #[test]
-    fn mp10_computer_schema_refuses_observer_handles_on_input() {
+    fn target_cases() {
+        eprintln!("case: mp10_computer_schema_refuses_observer_handles_on_input");
         let value = json!({"command":{"op":"input","target":target(),"input":{"kind":"key","key":"Alt+F10"},"tree_revision":1,"target_id":"atspi-public"}});
         assert!(serde_json::from_value::<KernelComputerCommand>(value["command"].clone()).is_err());
         assert!(
             !valid(&value),
             "MP-10: official provider schema must refuse the shape the typed parser rejects"
         );
-    }
-    #[test]
-    fn mp10_computer_schema_requires_each_operation_and_input_fields() {
+        eprintln!("case: mp10_computer_schema_requires_each_operation_and_input_fields");
         for command in [
             json!({"op":"input","input":{"kind":"key","key":"Return"}}),
             json!({"op":"input","target":target(),"input":{"kind":"text","key":"Return"}}),

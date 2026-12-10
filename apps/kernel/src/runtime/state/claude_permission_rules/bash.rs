@@ -211,23 +211,26 @@ mod tests {
     }
 
     #[test]
-    fn the_wrappers_claude_strips_do_not_hide_the_command() {
+    fn rules_cases() {
+        eprintln!("case: the_wrappers_claude_strips_do_not_hide_the_command");
         assert_eq!(
             rules("timeout 600 cargo clippy --all-targets"),
             Some(vec!["cargo clippy:*".into()])
         );
         assert_eq!(rules("time npm run lint"), Some(vec!["npm run:*".into()]));
         assert_eq!(rules("timeout -k 5 10 cargo test"), None);
-    }
-
-    #[test]
-    fn only_a_redirect_to_dev_null_leaves_the_rules_enough() {
+        eprintln!("case: only_a_redirect_to_dev_null_leaves_the_rules_enough");
         assert_eq!(
             rules("cargo test 2>/dev/null && cargo check >/dev/null 2>&1"),
             Some(vec!["cargo test:*".into(), "cargo check:*".into()])
         );
         assert_eq!(rules("cargo test > out.log 2>&1"), None);
         assert_eq!(rules("cargo test < input.txt"), None);
+        eprintln!("case: more_rules_than_claude_saves_for_one_command_get_none");
+        assert_eq!(
+            rules("git status; git diff; git log; git show; git add .; git commit -m x"),
+            None
+        );
     }
 
     #[test]
@@ -295,13 +298,5 @@ mod tests {
         for command in ["cd app && ls -la | head", "echo hi > out.txt", "cat a b"] {
             assert_eq!(rules(command), None, "{command:?}");
         }
-    }
-
-    #[test]
-    fn more_rules_than_claude_saves_for_one_command_get_none() {
-        assert_eq!(
-            rules("git status; git diff; git log; git show; git add .; git commit -m x"),
-            None
-        );
     }
 }

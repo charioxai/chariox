@@ -256,24 +256,21 @@ mod tests {
     const MAC_CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
     #[test]
-    fn a_mac_renders_with_the_chrome_in_applications() {
+    fn found_cases() {
+        eprintln!("case: a_mac_renders_with_the_chrome_in_applications");
         assert_eq!(
             found("macos", Some("/Users/a"), "/usr/bin", &[MAC_CHROME]).as_deref(),
             Some(MAC_CHROME)
         );
-    }
-
-    #[test]
-    fn a_mac_renders_with_a_chrome_in_the_users_applications() {
+        eprintln!("case: a_mac_renders_with_a_chrome_in_the_users_applications");
         let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
         assert_eq!(
             found("macos", Some("/Users/a"), "", &[user]).as_deref(),
             Some(user)
         );
-    }
-
-    #[test]
-    fn a_mac_prefers_the_system_applications_and_chromium_like_the_kernel_browser() {
+        eprintln!(
+            "case: a_mac_prefers_the_system_applications_and_chromium_like_the_kernel_browser"
+        );
         let chromium = "/Applications/Chromium.app/Contents/MacOS/Chromium";
         let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
         assert_eq!(
@@ -284,10 +281,7 @@ mod tests {
             found("macos", Some("/Users/a"), "", &[MAC_CHROME, user]).as_deref(),
             Some(MAC_CHROME)
         );
-    }
-
-    #[test]
-    fn a_linux_machine_renders_with_a_chromium_on_the_path_or_the_pinned_one() {
+        eprintln!("case: a_linux_machine_renders_with_a_chromium_on_the_path_or_the_pinned_one");
         assert_eq!(
             found("linux", None, "/opt/bin:/usr/bin", &["/usr/bin/chromium"]).as_deref(),
             Some("/usr/bin/chromium")

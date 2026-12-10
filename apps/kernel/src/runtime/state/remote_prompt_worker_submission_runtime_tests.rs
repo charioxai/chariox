@@ -1185,7 +1185,8 @@ fn remote_prompt_submission_classifies_pre_send_rejection_and_indeterminate_tran
 }
 
 #[test]
-fn remote_prompt_dispatch_holds_after_worker_timeout() {
+fn classify_error_cases() {
+    eprintln!("case: remote_prompt_dispatch_holds_after_worker_timeout");
     let outcome = classify_error(
         DaemonError::LocalTransport {
             operation: "submit remote prepared prompt",
@@ -1198,10 +1199,7 @@ fn remote_prompt_dispatch_holds_after_worker_timeout() {
         outcome,
         RemotePromptSubmissionOutcome::Indeterminate(_)
     ));
-}
-
-#[test]
-fn remote_prompt_dispatch_does_not_trust_missing_lease_text_after_send() {
+    eprintln!("case: remote_prompt_dispatch_does_not_trust_missing_lease_text_after_send");
     let outcome = classify_error(
         DaemonError::LocalTransport {
             operation: "submit remote prepared prompt",
@@ -1268,7 +1266,8 @@ fn remote_prompt_error_should_retry_transport_cases() {
 }
 
 #[test]
-fn remote_prompt_dispatch_retries_structured_temporary_relay_responses() {
+fn remote_prompt_error_should_retry_transport_more_cases() {
+    eprintln!("case: remote_prompt_dispatch_retries_structured_temporary_relay_responses");
     let error = DaemonError::RelayTransport {
         operation: "read temporary relay peer response",
         code: "target_disconnected".to_string(),
@@ -1277,10 +1276,9 @@ fn remote_prompt_dispatch_retries_structured_temporary_relay_responses() {
     };
 
     assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_does_not_retry_structured_relay_authorization_failures() {
+    eprintln!(
+        "case: remote_prompt_dispatch_does_not_retry_structured_relay_authorization_failures"
+    );
     let error = DaemonError::RelayTransport {
         operation: "read relay peer response",
         code: "invalid_relay_token".to_string(),

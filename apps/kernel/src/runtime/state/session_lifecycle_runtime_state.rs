@@ -2170,7 +2170,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_linux_slice_sessions_keep_live_sync_off_by_default() {
+    fn with_agent_defaults_cases() {
+        eprintln!("case: codex_linux_slice_sessions_keep_live_sync_off_by_default");
         let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
             .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
             .with_slice_ref("linux-slice");
@@ -2179,10 +2180,7 @@ mod tests {
             .expect("codex linux slice should be adjusted");
 
         assert_eq!(adjusted.workspace_live_sync_mode, None);
-    }
-
-    #[test]
-    fn codex_linux_slice_sessions_reject_explicit_managed_live_sync() {
+        eprintln!("case: codex_linux_slice_sessions_reject_explicit_managed_live_sync");
         let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
             .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
             .with_slice_ref("linux-slice")
@@ -2194,10 +2192,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("do not support managed workspace live sync"));
-    }
-
-    #[test]
-    fn codex_linux_slice_sessions_keep_explicit_tracked_live_sync() {
+        eprintln!("case: codex_linux_slice_sessions_keep_explicit_tracked_live_sync");
         let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
             .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
             .with_slice_ref("linux-slice")
@@ -2210,10 +2205,7 @@ mod tests {
             adjusted.workspace_live_sync_mode,
             Some(crate::config::WorkspaceLiveSyncMode::Tracked)
         );
-    }
-
-    #[test]
-    fn non_codex_linux_slice_sessions_keep_requested_live_sync() {
+        eprintln!("case: non_codex_linux_slice_sessions_keep_requested_live_sync");
         let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
             .with_agent_defaults(crate::session::SessionAgentDefaults::new("opencode"))
             .with_slice_ref("linux-slice");

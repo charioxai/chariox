@@ -137,7 +137,8 @@ mod tests {
     }
 
     #[test]
-    fn an_excluded_entry_does_not_make_a_name_ambiguous() {
+    fn entry_cases() {
+        eprintln!("case: an_excluded_entry_does_not_make_a_name_ambiguous");
         let entries = [
             entry("src", Some("deploy key")),
             entry("copy", Some("deploy key")),
@@ -145,19 +146,13 @@ mod tests {
         assert!(resolve_entry_ref(&entries, "deploy key").is_err());
         let rest = without(&entries, "copy");
         assert_eq!(resolve_entry_ref(&rest, "deploy key").unwrap(), "src");
-    }
-
-    #[test]
-    fn the_exact_id_wins_even_when_another_entry_is_described_with_it() {
+        eprintln!("case: the_exact_id_wins_even_when_another_entry_is_described_with_it");
         let entries = [
             entry("gen-1", Some("gen-2")),
             entry("gen-2", Some("webhook")),
         ];
         assert_eq!(resolve_entry_ref(&entries, "gen-2").unwrap(), "gen-2");
-    }
-
-    #[test]
-    fn a_unique_description_names_its_entry_ignoring_case_and_edges() {
+        eprintln!("case: a_unique_description_names_its_entry_ignoring_case_and_edges");
         let entries = [
             entry("a1", Some("Webhook signing secret")),
             entry("b2", Some("deploy key")),
@@ -166,10 +161,7 @@ mod tests {
             resolve_entry_ref(&entries, "  webhook SIGNING secret ").unwrap(),
             "a1"
         );
-    }
-
-    #[test]
-    fn an_ambiguous_description_is_refused_and_lists_the_ids() {
+        eprintln!("case: an_ambiguous_description_is_refused_and_lists_the_ids");
         let entries = [
             entry("a1", Some("deploy key")),
             entry("b2", Some("Deploy key")),

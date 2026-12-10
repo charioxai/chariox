@@ -431,18 +431,17 @@ mod tests {
         );
     }
     #[test]
-    fn correction_with_no_open_obligation_asks_only_for_the_final_answer() {
+    fn task_correction_text_cases() {
+        eprintln!("case: correction_with_no_open_obligation_asks_only_for_the_final_answer");
         let text = task_correction_text(&correction_task(&["satisfied", "cancelled"]));
         assert!(text.contains("final"), "{text}");
         assert!(
             !text.contains("yield") && !text.contains("blocked") && !text.contains("ob-0"),
             "{text}"
         );
-    }
-    // MP-08 / MP-10 / MP-11: a real parent was blocked with a reply obligation
-    // stuck settling after its child answered; the correction must name the ack.
-    #[test]
-    fn correction_tells_a_settling_obligation_to_acknowledge_its_receipt() {
+        // MP-08 / MP-10 / MP-11: a real parent was blocked with a reply obligation
+        // stuck settling after its child answered; the correction must name the ack.
+        eprintln!("case: correction_tells_a_settling_obligation_to_acknowledge_its_receipt");
         let text = task_correction_text(&correction_task(&["satisfied", "settling"]));
         assert!(text.contains("ob-1") && !text.contains("ob-0"), "{text}");
         assert!(
@@ -450,18 +449,14 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("chariox.events.yield"), "{text}");
-    }
-    // MP-08 / MP-10 / MP-11: live Codex read the reply while the child
-    // was still confirming completion, then ended its sole correction early.
-    #[test]
-    fn r16_running_source_correction_covers_the_later_completion_receipt() {
+        // MP-08 / MP-10 / MP-11: live Codex read the reply while the child
+        // was still confirming completion, then ended its sole correction early.
+        eprintln!("case: r16_running_source_correction_covers_the_later_completion_receipt");
         let text = task_correction_text(&correction_task(&["open"]));
         assert!(text.contains("provider Idle") && text.contains("registrations are live"));
         assert!(text.contains("source_completed") && text.contains("chariox.events.inbox"));
         assert!(text.contains("chariox.events.ack with handled:true"));
-    }
-    #[test]
-    fn correction_lists_only_unresolved_obligations_and_names_the_wait_route() {
+        eprintln!("case: correction_lists_only_unresolved_obligations_and_names_the_wait_route");
         let text = task_correction_text(&correction_task(&["satisfied", "open"]));
         assert!(text.contains("ob-1") && !text.contains("ob-0"), "{text}");
         assert!(

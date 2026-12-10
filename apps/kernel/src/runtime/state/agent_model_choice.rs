@@ -446,7 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn a_model_the_account_offers_is_kept_with_a_supported_variant() {
+    fn choose_more_cases() {
+        eprintln!("case: a_model_the_account_offers_is_kept_with_a_supported_variant");
         let choice = choose(
             &catalog(),
             "codex",
@@ -456,10 +457,7 @@ mod tests {
         .unwrap();
         assert_eq!(choice.model, "gpt-6-luna");
         assert_eq!(choice.effort.as_deref(), Some("medium"));
-    }
-
-    #[test]
-    fn an_unsupported_variant_becomes_high_else_the_first_variant() {
+        eprintln!("case: an_unsupported_variant_becomes_high_else_the_first_variant");
         let choice = choose(
             &catalog(),
             "codex",
@@ -468,10 +466,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(choice.effort.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn a_model_the_new_account_does_not_offer_becomes_its_default() {
+        eprintln!("case: a_model_the_new_account_does_not_offer_becomes_its_default");
         let choice = choose(
             &catalog(),
             "codex",
@@ -481,10 +476,7 @@ mod tests {
         .unwrap();
         assert_eq!(choice.model, "gpt-6.1-sol");
         assert_eq!(choice.effort.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn a_named_model_the_account_does_not_list_is_refused_with_the_offered_ones() {
+        eprintln!("case: a_named_model_the_account_does_not_list_is_refused_with_the_offered_ones");
         assert_eq!(
             choose(&catalog(), "claude-p", named("haiku-5-5"), NONE),
             Err(ModelRefusal::NotOffered {

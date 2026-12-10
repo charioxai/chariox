@@ -413,7 +413,8 @@ mod tests {
     use super::stated_wait;
 
     #[test]
-    fn a_stated_wait_is_the_sentence_that_says_it() {
+    fn stated_wait_cases() {
+        eprintln!("case: a_stated_wait_is_the_sentence_that_says_it");
         assert_eq!(
             stated_wait("Pushed the PR. Waiting for the review.").as_deref(),
             Some("Waiting for the review")
@@ -423,22 +424,16 @@ mod tests {
                 .as_deref(),
             Some("I will wake me when the build is green, awaiting the farm")
         );
-    }
-
-    #[test]
-    fn an_answer_that_waits_for_nothing_states_no_wait() {
+        eprintln!("case: an_answer_that_waits_for_nothing_states_no_wait");
         assert_eq!(stated_wait("All done, nothing to wait for."), None);
         assert_eq!(
             stated_wait("The fix is in. I am not waiting for anything."),
             None
         );
         assert_eq!(stated_wait(""), None);
-    }
-
-    /// Row 868, 20A7 12-02: a summary that quoted the new client wording ("Waiting on: …") armed
-    /// a backstop, and its firing was a turn for nothing. A quoted wait is not the agent's.
-    #[test]
-    fn a_quoted_wait_phrase_states_no_wait() {
+        // Row 868, 20A7 12-02: a summary that quoted the new client wording ("Waiting on: …") armed
+        // a backstop, and its firing was a turn for nothing. A quoted wait is not the agent's.
+        eprintln!("case: a_quoted_wait_phrase_states_no_wait");
         assert_eq!(
             stated_wait("Wording: the web app now says \"Waiting on: …\" and shows declared waits"),
             None
@@ -451,6 +446,14 @@ mod tests {
             stated_wait("Pushed it. Waiting for the \"build\" check.").as_deref(),
             Some("Waiting for the \"build\" check")
         );
+        eprintln!("case: parked_work_does_not_veto_the_agents_wait");
+        let answer = "I'm waiting for review while the branch is parked";
+        assert_eq!(stated_wait(answer).as_deref(), Some(answer));
+        assert_eq!(
+            stated_wait("The agent is parked, still waiting on review"),
+            None
+        );
+        assert_eq!(stated_wait("We are parked, awaiting review"), None);
     }
 
     /// Row 554, 20A7 11-27: the fleet's own negations and parked answers armed backstops for
@@ -474,17 +477,6 @@ mod tests {
             Some("Waiting for the review of the branch I parked yesterday"),
             "parked as a plain word describes the work, not the agent's own idle state"
         );
-    }
-
-    #[test]
-    fn parked_work_does_not_veto_the_agents_wait() {
-        let answer = "I'm waiting for review while the branch is parked";
-        assert_eq!(stated_wait(answer).as_deref(), Some(answer));
-        assert_eq!(
-            stated_wait("The agent is parked, still waiting on review"),
-            None
-        );
-        assert_eq!(stated_wait("We are parked, awaiting review"), None);
     }
 
     #[test]

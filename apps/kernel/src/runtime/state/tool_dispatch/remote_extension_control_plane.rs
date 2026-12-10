@@ -715,20 +715,20 @@ fn origin_rejected(
 mod origin_rejection_tests {
     use super::origin_rejected;
 
-    // MP-08 / MP-10 / MP-11: a stale origin on a leased skill tool must not be
-    // reported as a rejected agent message, or the agent cannot recover.
     #[test]
-    fn leased_skill_tool_origin_rejection_names_the_current_prompt() {
+    fn origin_rejected_cases() {
+        // MP-08 / MP-10 / MP-11: a stale origin on a leased skill tool must not be
+        // reported as a rejected agent message, or the agent cannot recover.
+        eprintln!("case: leased_skill_tool_origin_rejection_names_the_current_prompt");
         let skill = origin_rejected(true, Some("prompt-now")).payload["error"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(skill.contains("skill tool") && skill.contains("current prompt_id"));
-    }
-
-    // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
-    #[test]
-    fn leased_agent_message_origin_rejection_names_the_current_turn_and_the_retry() {
+        // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
+        eprintln!(
+            "case: leased_agent_message_origin_rejection_names_the_current_turn_and_the_retry"
+        );
         let stale = origin_rejected(false, Some("prompt-now")).payload["error"]
             .as_str()
             .unwrap()

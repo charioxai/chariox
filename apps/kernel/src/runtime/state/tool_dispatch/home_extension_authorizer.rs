@@ -218,7 +218,8 @@ mod tests {
     }
 
     #[test]
-    fn authorizer_rejects_stale_projected_version_hash() {
+    fn tool_cases() {
+        eprintln!("case: authorizer_rejects_stale_projected_version_hash");
         let current = tool(Some("hash-current"));
         let hinted = tool(Some("hash-stale"));
         let error = validate_projected_tool_matches_current(&current, &hinted)
@@ -229,10 +230,7 @@ mod tests {
                 .contains("stale; retry after manifest sync"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn authorizer_rejects_stale_projected_timeout() {
+        eprintln!("case: authorizer_rejects_stale_projected_timeout");
         let current = tool(Some("hash-current"));
         let mut hinted = tool(Some("hash-current"));
         hinted.timeout_sec = Some(5);

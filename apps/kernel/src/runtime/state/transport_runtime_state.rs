@@ -808,15 +808,13 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
-    fn transport_runtime_pump_interval_uses_idle_sweep_without_active_work() {
+    fn transport_runtime_pump_interval_for_state_cases() {
+        eprintln!("case: transport_runtime_pump_interval_uses_idle_sweep_without_active_work");
         assert_eq!(
             transport_runtime_pump_interval_for_state(None, None, 10_000, 500, 5_000),
             5_000,
         );
-    }
-
-    #[test]
-    fn transport_runtime_pump_interval_tracks_due_watchdogs() {
+        eprintln!("case: transport_runtime_pump_interval_tracks_due_watchdogs");
         assert_eq!(
             transport_runtime_pump_interval_for_state(None, Some(10_250), 10_000, 500, 5_000),
             500,
@@ -825,10 +823,7 @@ mod tests {
             transport_runtime_pump_interval_for_state(None, Some(12_000), 10_000, 500, 5_000),
             2_000,
         );
-    }
-
-    #[test]
-    fn transport_runtime_pump_interval_tracks_structured_output_poll_due_time() {
+        eprintln!("case: transport_runtime_pump_interval_tracks_structured_output_poll_due_time");
         assert_eq!(
             transport_runtime_pump_interval_for_state(Some(10_250), None, 10_000, 500, 5_000),
             500,
