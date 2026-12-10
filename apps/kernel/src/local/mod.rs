@@ -344,6 +344,11 @@ pub use api::{
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
+    BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState, DeviceArea,
+    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult, WifiCommand,
+    WifiNetwork, WifiPassword, WifiSecurity, WifiState,
+};
+pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,
     FileTransferEndpoint, FileTransferJob, FileTransferRef, FileTransferState,
     ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult, GatewayCommandStatus,
@@ -359,10 +364,6 @@ pub use api::{
     RevokeKernelAccessGrantRequest, StartFileTransferRequest, StatKernelFileRequest,
     TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
     VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
-};
-pub use api::{
-    DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
-    WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState,
 };
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
