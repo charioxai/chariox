@@ -756,5 +756,6 @@ pub use workspace::*;
 /// Local 1034 (rows 1005-1014): the `Device` request and reply, a phone's Wi-Fi, Bluetooth, mobile
 /// data, sound, screen brightness and battery controls and its address book, on the Linux services
 /// its shell and apps use, and the notification source kind `device` for the events those services
-/// report.
+/// report. The kernel resources `device_areas` and `device_area { area }` push what a settings
+/// panel shows.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1034;

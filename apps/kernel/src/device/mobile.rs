@@ -1,7 +1,7 @@
 //! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
 //! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
 //! data switch and this one are the same switch.
-use super::events::{Place, Watched};
+use super::signals::{Place, Watched};
 use super::{log_warn, refusal_name, timed_out};
 use crate::error::DaemonError;
 use crate::local::{
@@ -321,8 +321,56 @@ pub(super) const WATCHED: Watched = Watched {
         ),
         (MODEM_3GPP, &["RegistrationState"]),
     ],
+    levels: &[],
+    signals: &[],
     object_manager: Some(MODEM_MANAGER),
 };
+
+/// What the mobile panel shows: the SIM and its lock, the carrier, the registration, the
+/// generation and the signal from ModemManager, and from NetworkManager the mobile data switch,
+/// its connection and the roaming setting of the saved connection. The modem reports its
+/// signal quality all the time.
+pub(super) const PANEL: &[Watched] = &[
+    Watched {
+        service: super::MODEM,
+        objects: Place::Under(MODEM_MANAGER),
+        properties: &[
+            (
+                MODEM,
+                &[
+                    "AccessTechnologies",
+                    "Sim",
+                    "State",
+                    "StateFailedReason",
+                    "UnlockRequired",
+                    "UnlockRetries",
+                ],
+            ),
+            (MODEM_3GPP, &["OperatorName", "RegistrationState"]),
+        ],
+        levels: &[(MODEM, "SignalQuality")],
+        signals: &[],
+        object_manager: Some(MODEM_MANAGER),
+    },
+    Watched {
+        service: super::NETWORK,
+        objects: Place::Under("/org/freedesktop/NetworkManager"),
+        properties: &[
+            (NETWORK_MANAGER, &["WwanEnabled"]),
+            (
+                "org.freedesktop.NetworkManager.Device",
+                &["ActiveConnection", "State"],
+            ),
+            ("org.freedesktop.NetworkManager.Settings", &["Connections"]),
+        ],
+        levels: &[],
+        signals: &[(
+            "org.freedesktop.NetworkManager.Settings.Connection",
+            "Updated",
+        )],
+        object_manager: None,
+    },
+];
 
 /// The SIM and its network as the device's events see them.
 pub(super) struct Sim {

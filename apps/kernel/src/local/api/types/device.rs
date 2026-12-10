@@ -82,6 +82,34 @@ impl DeviceCommand {
         )
     }
 
+    /// The area whose state the command reads or changes; listing the areas belongs to none.
+    pub fn area(&self) -> Option<DeviceArea> {
+        Some(match self {
+            Self::Areas => return None,
+            Self::Wifi(_) => DeviceArea::Network,
+            Self::Bluetooth(_) => DeviceArea::Bluetooth,
+            Self::Mobile(_) => DeviceArea::Modem,
+            Self::Sound(_) => DeviceArea::Sound,
+            Self::Display(_) => DeviceArea::Display,
+            Self::Power(_) => DeviceArea::Power,
+            Self::Contacts(_) => DeviceArea::Contacts,
+        })
+    }
+
+    /// The read that answers everything the settings panel of `area` shows. The address book
+    /// has none: its list depends on what the person searches for.
+    pub fn status_of(area: DeviceArea) -> Option<Self> {
+        Some(match area {
+            DeviceArea::Network => Self::Wifi(WifiCommand::Status),
+            DeviceArea::Bluetooth => Self::Bluetooth(BluetoothCommand::Status),
+            DeviceArea::Modem => Self::Mobile(MobileCommand::Status),
+            DeviceArea::Sound => Self::Sound(SoundCommand::Status),
+            DeviceArea::Display => Self::Display(DisplayCommand::Status),
+            DeviceArea::Power => Self::Power(PowerCommand::Status),
+            DeviceArea::Contacts => return None,
+        })
+    }
+
     /// How long the command may wait for a network or another device before it answers; zero
     /// for a command that answers as soon as the machine's own service has.
     pub fn outside_wait(&self) -> Duration {
