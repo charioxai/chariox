@@ -3238,14 +3238,14 @@ mod bounded_output_tests {
         let mut stalled = crate::process_spawn::command("sh");
         stalled.args([
             "-c",
-            &format!("(sleep 1; touch '{}') & sleep 30", survived.display()),
+            &format!("(sleep 0.5; touch '{}') & sleep 30", survived.display()),
         ]);
         let started = std::time::Instant::now();
         let error = bounded_output(stalled, "stalled probe", Duration::from_millis(200))
             .expect_err("a stalled probe fails at its deadline");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(error.to_string().contains("stalled probe did not answer"));
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
         assert!(
             !survived.exists(),
             "the timed-out probe's descendant is ended"

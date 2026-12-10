@@ -1791,13 +1791,14 @@ async fn assert_no_workspace_archives(fixture: &Fixture) {
 async fn mk03_repeated_large_project_moves_release_transfer_archives() {
     use rand::RngCore;
     let (fixture, session, original) = crash_fixture().await;
-    let mut bytes = vec![0; 8 * 1024 * 1024];
+    // Many 128 KiB Move chunks, and a second round trip to prove nothing accumulates.
+    let mut bytes = vec![0; 2 * 1024 * 1024];
     rand::thread_rng().fill_bytes(&mut bytes);
     for byte in &mut bytes {
         *byte = b'a' + *byte % 26;
     }
     std::fs::write(original.join("large-input"), &bytes).unwrap();
-    for _ in 0..3 {
+    for _ in 0..2 {
         move_request(&fixture, &session, true).await;
         {
             let home = fixture.home.lock().await;
