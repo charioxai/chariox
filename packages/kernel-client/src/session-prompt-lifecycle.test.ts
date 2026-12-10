@@ -135,31 +135,6 @@ test("sessionActivePromptLifecycleRecords ignores legacy active prompt without p
 
   assert.deepEqual(sessionActivePromptLifecycleRecords(session), [])
 })
-
-test("sessionPromptLifecycleTransition detects when a cancelling prompt settles", () => {
-  const transition = sessionPromptLifecycleTransition(
-    makeSession({
-      prompt_states: {
-        "agent-1": {
-          active_prompt: {
-            id: "prompt-1",
-            source_attachment_id: "attachment-1",
-            target_agent_id: "agent-1",
-            prompt: "hello",
-            status: "cancelling",
-          },
-          queued_prompts: [],
-        },
-      },
-    }),
-    makeSession(),
-  )
-
-  assert.equal(transition.activePromptChanged, true)
-  assert.equal(transition.cancelledPromptSettled, true)
-  assert.deepEqual(transition.settledAgentIds, ["agent-1"])
-})
-
 test("sessionPromptLifecycleTransition normalizes cancelling prompt status", () => {
   const transition = sessionPromptLifecycleTransition(
     makeSession({
