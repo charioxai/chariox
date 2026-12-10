@@ -282,6 +282,13 @@ pub(crate) async fn execute_provider_account_request(
             .reconcile_provider_account_sign_in_notice(profile)
             .await?;
     }
+    if let Ok(
+        LocalDaemonResponse::ProviderAccountProfileRemoved { profile }
+        | LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile },
+    ) = &response
+    {
+        runtime_state.clear_provider_account_sign_in_notice(profile)?;
+    }
     if let Ok(LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. }) = &response {
         for profile in profiles {
             runtime_state

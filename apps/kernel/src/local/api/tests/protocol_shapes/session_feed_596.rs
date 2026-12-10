@@ -93,7 +93,7 @@ fn session_feed_596_shapes_are_pinned() {
     let bytes = include_bytes!("session-feed-596.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "00f14db7b52fa90477a885214f0b36e9cbfa1027b50caa5ca44bc659855c0940"
+        "be8850914779207981800743afa1b9df760330506c333da8f09769cfda1845d6"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture, fixture_events());

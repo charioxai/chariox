@@ -782,3 +782,163 @@ async fn ended_agent_retires_open_blocked_question_from_person_inbox() {
     );
     assert!(inbox(&router).await.is_empty());
 }
+
+/// Row 1024: dismissing a cloud-machine notice keeps it closed across reconciliation polls, and
+/// stale provider sign-in notices (removed, authenticated, or foreign-kernel accounts) clear
+/// themselves automatically on Inbox read.
+#[tokio::test]
+async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_clear() {
+    use crate::account_profile::ProviderAccountAuthState;
+    use crate::local::{
+        ControlPlaneMachineRow, InboxCardChange, PersonInboxNoticeAction,
+        SetInboxCardStateRequest,
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+
+    // 1. Dismissing a cloud-machine notice hides it across repeated reconciliations for the same event.
+    let failed = ControlPlaneMachineRow {
+        allocation_ref: "machine-dismiss-1".into(),
+        name: "Build box".into(),
+        state: "failed".into(),
+        revision: 4,
+        since: chrono::Utc::now().to_rfc3339(),
+        kernel_id: None,
+        machine_id: None,
+        available_actions: vec![],
+        reason: Some("copy_failed".to_owned()),
+        class_id: None,
+        region: None,
+        created_at: None,
+        hard_stop_at: None,
+    };
+    router
+        .runtime_state
+        .reconcile_cloud_machine_notices(&[failed.clone()])
+        .unwrap();
+    let cards = inbox(&router).await;
+    assert_eq!(cards.len(), 1);
+    let card_id = cards[0].card_id.clone();
+
+    let dismiss = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec![card_id.clone()],
+        change: InboxCardChange::Dismiss {},
+    });
+    let cmd = KernelCommand::from_local_request("dismiss-machine", None, None, &dismiss);
+    router.dispatch(cmd, dismiss).await.unwrap();
+    assert!(inbox(&router).await.is_empty());
+
+    // Reconciling the same unchanged failure must not resurrect the dismissed card.
+    router
+        .runtime_state
+        .reconcile_cloud_machine_notices(&[failed])
+        .unwrap();
+    assert!(inbox(&router).await.is_empty());
+
+    // 2. Stale sign-in notices clear themselves on Inbox read, while a genuinely expired profile keeps its notice.
+    let registry = router.runtime_state.provider_account_profile_registry();
+    let authenticated = registry
+        .create_managed(DEFAULT_LOCAL_USER_ID, "codex", "healthy")
+        .unwrap();
+    registry
+        .update_observation(
+            DEFAULT_LOCAL_USER_ID,
+            "codex",
+            &authenticated.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let expired = registry
+        .create_managed(DEFAULT_LOCAL_USER_ID, "codex", "expired")
+        .unwrap();
+    let expired = registry
+        .update_observation(
+            DEFAULT_LOCAL_USER_ID,
+            "codex",
+            &expired.profile_id,
+            ProviderAccountAuthState::Expired,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Seed three high-priority sign-in notices: one for the authenticated profile, one for a removed
+    // profile, and one for the genuinely expired profile.
+    router
+        .runtime_state
+        .notify_provider_account_sign_in(&authenticated)
+        .await
+        .unwrap();
+    router
+        .runtime_state
+        .notify_provider_account_sign_in(&expired)
+        .await
+        .unwrap();
+    let removed_action = PersonInboxNoticeAction::ProviderSignIn {
+        kernel_id: router.runtime_state.provider_login_kernel_id(),
+        provider: "codex".into(),
+        account_profile: "missing-profile".into(),
+        label: "Sign in on ns3042610 (F897)".into(),
+    };
+    router
+        .runtime_state
+        .durable_state_store()
+        .replace_person_notice(crate::durable_state::StoredNotice {
+            card_id: format!("provider-account:{DEFAULT_LOCAL_USER_ID}:codex:missing-profile"),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            session_id: String::new(),
+            agent_id: "provider-account:missing-profile".into(),
+            title: "Sign in on ns3042610 (F897)".into(),
+            body: Some("Account copy sign-in".into()),
+            link: Some(format!(
+                "chariox://provider-sign-in/{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&removed_action).unwrap())
+            )),
+            priority: crate::local::PersonInboxPriority::High,
+            created_at_ms: crate::session::unix_epoch_ms(),
+            read: false,
+            folded: 0,
+        })
+        .unwrap();
+
+    let cards = inbox(&router).await;
+    assert_eq!(
+        cards.len(),
+        1,
+        "authenticated and missing-profile sign-in notices must auto-clear, leaving only the expired profile"
+    );
+    assert_eq!(
+        cards[0].card_id,
+        format!(
+            "provider-account:{DEFAULT_LOCAL_USER_ID}:codex:{}",
+            expired.profile_id
+        )
+    );
+
+    // Dismissing the remaining expired sign-in notice closes it and keeps it closed across reconciliation.
+    let dismiss_expired = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec![cards[0].card_id.clone()],
+        change: InboxCardChange::Dismiss {},
+    });
+    let cmd = KernelCommand::from_local_request("dismiss-signin", None, None, &dismiss_expired);
+    router.dispatch(cmd, dismiss_expired).await.unwrap();
+    assert!(inbox(&router).await.is_empty());
+
+    router
+        .runtime_state
+        .reconcile_provider_account_sign_in_notice(&expired)
+        .await
+        .unwrap();
+    assert!(
+        inbox(&router).await.is_empty(),
+        "reconciling the same unchanged auth error must not resurrect a dismissed sign-in notice"
+    );
+}

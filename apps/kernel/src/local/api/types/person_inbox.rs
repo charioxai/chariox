@@ -94,7 +94,7 @@ pub struct PersonInboxOrigin {
     pub agent_id: String,
 }
 
-/// Read applies to notices only; snooze to any card. The new state comes back as `PersonInbox`.
+/// Read and dismiss apply to notices only; snooze to any card. The new state comes back as `PersonInbox`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetInboxCardStateRequest {
@@ -112,6 +112,8 @@ pub enum InboxCardChange {
     Snooze {
         until_ms: Option<u64>,
     },
+    /// Closes the notice for every client; needs-you cards leave when answered or dismissed.
+    Dismiss {},
 }
 
 /// A muted origin's notices arrive read. Needs-you cards cannot be muted: an agent waits on them.

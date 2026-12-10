@@ -402,9 +402,42 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         "{visible:?}"
     );
 
+    let inbox_seq_before = t.runtime.person_inbox_change_sequence();
     t.runtime
         .owned
         .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .unwrap();
+    assert!(
+        t.runtime.person_inbox_change_sequence() > inbox_seq_before,
+        "dismissing a blocked-work question must notify PersonInbox subscribers"
+    );
+    assert!(t
+        .runtime
+        .owned
+        .session_snapshot(&t.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .all(|card| card.id() != id));
+    let crate::local::LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::execute_person_inbox_request(
+            &t.runtime,
+            &crate::runtime::command::KernelCaller::default(),
+        )
+        .unwrap()
+    else {
+        panic!("expected the person's Inbox");
+    };
+    assert!(
+        cards.iter().all(|card| card.card_id != id),
+        "dismissing a blocked-work question closes the card in the person's Inbox too"
+    );
+    assert_eq!(store.agent_task(&task.task_id).unwrap().unwrap(), task);
+
+    // Re-running owner interaction reconciliation after a kernel reload keeps the dismissed card closed.
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
         .unwrap();
     assert!(t
         .runtime
@@ -424,48 +457,47 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         panic!("expected the person's Inbox");
     };
     assert!(
-        cards.iter().any(|card| card.card_id == id),
-        "the dismissed card remains actionable in the person's Inbox"
+        cards.iter().all(|card| card.card_id != id),
+        "reloading/re-sweeping must not bring a dismissed card back to the Inbox"
     );
-    assert_eq!(store.agent_task(&task.task_id).unwrap().unwrap(), task);
 
-    // Reattaching the decision after a kernel reload must keep the same card out of the Room.
+    // Meanwhile, an undismissed question card's Stop choice still cancels its task.
+    let second_task = t.working_task_of(&t.p);
+    let Outcome::Task(second_blocked) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: second_task.task_id.clone(),
+            prompt: second_task.prompt_id.clone(),
+            reason: "Second question to cancel with stop".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a second blocked task");
+    };
+    let second_id = Tree::blocked_card_id(&second_blocked);
     t.runtime
-        .owned
-        .timeout_runtime_interaction(&t.room, &id)
-        .unwrap();
-    t.runtime
-        .ensure_task_owner_interaction(task.clone())
+        .ensure_task_owner_interaction(second_blocked.clone())
         .await
         .unwrap();
-    assert!(t
-        .runtime
-        .owned
-        .session_snapshot(&t.room)
-        .unwrap()
-        .active_interactions()
-        .iter()
-        .all(|card| card.id() != id));
-
     t.runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "stop", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &second_id, "stop", None, Some("local"), false)
         .unwrap();
     for _ in 0..100 {
-        if store.agent_task(&task.task_id).unwrap().unwrap().state == ExecutionState::Cancelled {
+        if store.agent_task(&second_task.task_id).unwrap().unwrap().state == ExecutionState::Cancelled {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(
-        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        store.agent_task(&second_task.task_id).unwrap().unwrap().state,
         ExecutionState::Cancelled
     );
     assert!(t
         .session()
         .active_interactions()
         .iter()
-        .all(|card| card.id() != id));
+        .all(|card| card.id() != second_id));
 }
 
 /// The kernel before the work rename stored a blocked work's card as `task-blocked-…`. After the
@@ -1389,7 +1421,7 @@ async fn d1_dismissing_a_question_card_does_not_cancel_the_task() {
         .all(|card| card.id() != id));
 }
 
-/// Row 684: Dismiss leaves the card for the person's Inbox. The agent that held it no longer
+/// Row 684 + Row 1023: Dismiss closes the card everywhere. The agent that held it no longer
 /// does, so its decision event acknowledges by sequence instead of needing an answer.
 #[tokio::test]
 async fn a_dismissed_card_its_agent_held_acknowledges_once() {
@@ -1428,7 +1460,10 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
         .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
         .unwrap();
 
-    assert_eq!(t.holder(&id), DecisionHolder::User);
+    assert!(
+        !t.runtime.owned.pending_interactions.write().contains_key(&id),
+        "dismissed card is removed from pending interactions"
+    );
     let acked = t
         .runtime
         .ack_agent_inbox(
@@ -1448,10 +1483,10 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
     );
 }
 
-/// A card dismissed while an agent held it waits for the person in the Inbox; registered again
-/// after a restart it stays the person's and reopens no decision for that agent.
+/// A card dismissed while an agent held it stays closed after a restart and reopens no decision
+/// for that agent or for the person's Inbox.
 #[tokio::test]
-async fn a_dismissed_card_stays_with_the_person_after_a_restart() {
+async fn a_dismissed_card_stays_closed_after_a_restart() {
     use crate::durable_state::agent_lifecycle::{Operation, Outcome};
     let t = tree(
         "d684-dismiss-restart",
@@ -1486,17 +1521,16 @@ async fn a_dismissed_card_stays_with_the_person_after_a_restart() {
         .unwrap();
     let events = t.decision_events(&t.p);
 
-    // The kernel restarts: the decision is registered again from the blocked task.
-    t.runtime
-        .owned
-        .timeout_runtime_interaction(&t.room, &id)
-        .unwrap();
+    // The kernel restarts and reconciles blocked tasks: the dismissed card stays closed everywhere.
     t.runtime
         .ensure_task_owner_interaction(task.clone())
         .await
         .unwrap();
 
-    assert_eq!(t.holder(&id), DecisionHolder::User);
+    assert!(
+        !t.runtime.owned.pending_interactions.write().contains_key(&id),
+        "restart must not reopen a dismissed card"
+    );
     assert_eq!(
         t.decision_events(&t.p),
         events,
@@ -1512,14 +1546,13 @@ async fn a_dismissed_card_stays_with_the_person_after_a_restart() {
         panic!("expected the person's Inbox");
     };
     assert!(
-        cards.iter().any(|card| card.card_id == id),
-        "the dismissed card stays in the person's Inbox"
+        cards.iter().all(|card| card.card_id != id),
+        "the dismissed card stays out of the person's Inbox after restart"
     );
 }
 
-/// D4: a child's question card that its parents passed up to the person (`agent pass`) is only
-/// set aside by the person's Cancel/Dismiss: the child's task keeps waiting and the decision
-/// stays answerable in the person's Inbox.
+/// D4 + Row 1023: a child's question card that its parents passed up to the person (`agent pass`)
+/// is closed everywhere by the person's Dismiss, while the child's task keeps waiting.
 #[tokio::test]
 async fn d4_dismissing_a_passed_up_question_card_does_not_cancel_the_childs_task() {
     use crate::durable_state::agent_lifecycle::{Operation, Outcome};
@@ -1589,8 +1622,8 @@ async fn d4_dismissing_a_passed_up_question_card_does_not_cancel_the_childs_task
         panic!("expected the person's Inbox");
     };
     assert!(
-        cards.iter().any(|card| card.card_id == id),
-        "the dismissed card stays answerable in the person's Inbox"
+        cards.iter().all(|card| card.card_id != id),
+        "the dismissed card is closed in the person's Inbox too"
     );
 }
 

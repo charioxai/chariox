@@ -31,7 +31,7 @@ impl InteractionRequest {
     ) -> Self {
         let choices = vec![
             RuntimeInteractionChoice::new(dismiss, "Dismiss", dismiss, None).with_description(
-                "Hide this card from the Room. The agent keeps waiting and you can answer in the Inbox.",
+                "Close this card everywhere. The agent keeps waiting until you message or resume it.",
             ),
             RuntimeInteractionChoice::new(
                 cancel,

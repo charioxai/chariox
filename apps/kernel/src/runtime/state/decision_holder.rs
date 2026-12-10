@@ -808,26 +808,19 @@ impl KernelRuntimeOwnedState {
     /// The holder and tenure a question that does not block its turn had before a restart.
     /// `None` when it was never handed on (or was stored by a kernel that predates the stored
     /// holder), or when the stored agent can no longer hold it: it is then handed on at raise.
-    /// A blocked task's card the person dismissed waits for them in the Inbox: it stays theirs.
     pub(super) fn restored_decision_holder(
         &self,
         rooms: &crate::session::SessionService,
         pending: &PendingInteraction,
         interaction: &crate::session::RuntimeInteraction,
     ) -> Result<Option<(DecisionHolder, u32)>, DaemonError> {
-        let dismissed_card = interaction.room_dismissed()
-            && super::agent_task_owner_interactions::is_blocked_task_decision(interaction.id());
-        if pending.async_task_id.is_none() && !dismissed_card {
+        if pending.async_task_id.is_none() {
             return Ok(None);
         }
         let stored = self
             .durable_state_store
             .decision_holder(interaction.id())?
             .filter(|stored| stored.room_id == pending.session_id);
-        if dismissed_card {
-            let tenure = stored.map_or(pending.holder_tenure, |stored| stored.tenure);
-            return Ok(Some((DecisionHolder::User, tenure)));
-        }
         let Some(stored) = stored.filter(|stored| stored.tenure > 0) else {
             return Ok(None);
         };

@@ -60,6 +60,11 @@ pub(crate) fn execute_set_inbox_card_state(
                     "A needs-you card is not marked read: it leaves when it is answered.",
                 ))
             }
+            (Some((_, CardKind::NeedsYou)), InboxCardChange::Dismiss {}) => {
+                return Err(refused(
+                    "A needs-you card leaves when it is answered or dismissed in its decision.",
+                ))
+            }
             (None, _) => {
                 return Err(refused(format!(
                     "No card {card_id} in your Inbox. Read the Inbox again and pick a card from it."
@@ -191,20 +196,31 @@ impl OwnedInbox {
             owners.insert(DEFAULT_LOCAL_USER_ID.to_string());
         }
         let mut state = PersonInboxState::default();
+        let mut cleared_stale = false;
         for owner in owners {
             let owned = runtime_state
                 .durable_state_store()
                 .person_inbox_state(&owner, now_ms)?;
-            state
-                .notices
-                .extend(owned.notices.into_iter().filter(|notice| {
-                    let room_owner = room_owners.get(notice.session_id.as_str());
-                    room_owner == Some(&owner)
-                        || (owner == account_owner
-                            && (provider_account::action(notice).is_some()
-                                || notice.is_cloud_machine()))
-                        || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()))
-                }));
+            for notice in owned.notices {
+                if provider_account::is_sign_in_notice(&notice)
+                    && !provider_account::notice_still_applies(runtime_state, &notice)
+                {
+                    let _ = runtime_state
+                        .durable_state_store()
+                        .remove_person_notice(&notice.owner_user_id, &notice.card_id);
+                    cleared_stale = true;
+                    continue;
+                }
+                let room_owner = room_owners.get(notice.session_id.as_str());
+                let keep = room_owner == Some(&owner)
+                    || (owner == account_owner
+                        && (provider_account::action(&notice).is_some()
+                            || notice.is_cloud_machine()))
+                    || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()));
+                if keep {
+                    state.notices.push(notice);
+                }
+            }
             state.snoozes.extend(owned.snoozes);
             state.mutes.extend(
                 owned
@@ -212,6 +228,9 @@ impl OwnedInbox {
                     .into_iter()
                     .filter(|origin| room_owners.get(origin.session_id.as_str()) == Some(&owner)),
             );
+        }
+        if cleared_stale {
+            runtime_state.record_person_inbox_change();
         }
         state.mutes.sort();
         Ok(Self {
