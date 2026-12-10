@@ -374,6 +374,14 @@ impl RemoteRelayInventoryProjectionStore {
         state.appeared_kernels.extend(appeared);
         state.refreshed_at_ms = unix_epoch_ms();
         state.refresh_requested_at_ms = state.refreshed_at_ms;
+        // Row 682: what this list changed for the owner's other kernels. Reported under the lock,
+        // so the feed keeps the order of the lists; a list that changed nothing is reported too,
+        // it tells the reader that a pass ran.
+        let state = &mut *state;
+        let changes = state
+            .presence
+            .observe(&state.remote_kernels, state.refreshed_at_ms);
+        self.presence_feed.report(changes);
         LivePassVerdict::Publish
     }
 
@@ -474,6 +482,7 @@ impl RemoteRelayInventoryProjectionState {
     }
 
     fn remove_machine(&mut self, machine_id: &str) {
+        self.presence.forget_machine(machine_id);
         self.remote_machines
             .retain(|machine| machine.machine_id != machine_id);
         self.offline_machines

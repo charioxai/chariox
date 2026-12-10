@@ -54,29 +54,49 @@ impl KernelRuntimeOwnedState {
         self.register_notification_source_if_changed(stored, kernel_presence_source(&home, owner))
     }
 
-    /// One change becomes one occurrence on the presence source of each identity the owner has
-    /// here. A source nobody listed yet has no follower and gets nothing.
-    pub(crate) fn emit_kernel_presence(
+    /// The presence sources registered on this kernel, one for each identity its owner has here,
+    /// each with the number of subscriptions that follow it. A source nobody listed yet is not
+    /// registered and has no follower.
+    fn kernel_presence_sources(
         &self,
-        change: &KernelPresenceChange,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<Vec<(crate::local::WorkflowNotificationSource, usize)>, DaemonError> {
         let home = self.config_projection.snapshot().daemon_id;
         let enrolled = self.config_projection.local_owner_user_id();
         let mut owners = vec![crate::session::DEFAULT_LOCAL_USER_ID.to_owned()];
         if enrolled != owners[0] {
             owners.push(enrolled);
         }
+        let mut registered = Vec::new();
         for owner in owners {
             let wanted = kernel_presence_source(&home, &owner);
-            let (stored, _, _) = self.durable_state_store.notification_inventory(&owner)?;
+            let (stored, subscriptions, _) =
+                self.durable_state_store.notification_inventory(&owner)?;
             if !stored.iter().any(|source| {
                 source.kind == wanted.kind && source.source_id == wanted.source_id && source.enabled
             }) {
                 continue;
             }
+            let followers = subscriptions
+                .iter()
+                .filter(|subscription| {
+                    subscription.source_id == wanted.source_id
+                        && subscription.source_kernel_id == home
+                })
+                .count();
+            registered.push((wanted, followers));
+        }
+        Ok(registered)
+    }
+
+    /// One change becomes one occurrence on each presence source of this kernel.
+    pub(crate) fn emit_kernel_presence(
+        &self,
+        change: &KernelPresenceChange,
+    ) -> Result<(), DaemonError> {
+        for (source, _) in self.kernel_presence_sources()? {
             self.durable_state_store
                 .notify(NotificationOperation::EmitKernelPresence {
-                    source_id: wanted.source_id,
+                    source_id: source.source_id,
                     occurrence_id: change.occurrence_id(),
                     output: crate::session::WorkflowOutputPayload::new(
                         change.message(),
@@ -86,6 +106,29 @@ impl KernelRuntimeOwnedState {
                 })?;
         }
         Ok(())
+    }
+
+    /// The changes about the other kernels come from refreshes of the machine list, and the list
+    /// is refreshed only while somebody follows it: this kernel follows it exactly while its
+    /// presence source has a follower. Called where a follow starts or ends, and after every
+    /// pass of the list, so a follow that ended any other way is noticed by the next pass.
+    pub(super) fn sync_kernel_presence_watch(&self) {
+        let followed = match self.kernel_presence_sources() {
+            Ok(sources) => sources.iter().any(|(_, followers)| *followers > 0),
+            Err(error) => {
+                tracing::warn!(%error, "kernel presence followers not read; the machine list watch is kept as it is");
+                return;
+            }
+        };
+        let mut watch = self
+            .kernel_presence_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (followed, watch.is_some()) {
+            (true, false) => *watch = Some(self.notification_inventory_projection.watch()),
+            (false, true) => *watch = None,
+            _ => {}
+        }
     }
 }
 
@@ -101,7 +144,7 @@ impl Drop for KernelPresenceFollower {
 impl KernelRuntimeState {
     /// Turns what this kernel sees into records on its presence source for as long as the
     /// returned follower lives: its own relay link, as `relay_connection` tells it, and whatever
-    /// is reported into the projection's presence feed.
+    /// is reported into the projection's presence feed (the other kernels of each list).
     pub(crate) fn follow_kernel_presence(
         &self,
         mut relay_connection: tokio::sync::watch::Receiver<bool>,
@@ -114,6 +157,8 @@ impl KernelRuntimeState {
             // A link that is already up when following starts was up: its loss is told.
             let connected = *relay_connection.borrow_and_update();
             projection.relay_link_changed(&kernel_id, connected);
+            // Follows that survived a restart keep the machine list fresh from the start.
+            runtime.owned.sync_kernel_presence_watch();
             loop {
                 tokio::select! {
                     changed = relay_connection.changed() => {
@@ -130,6 +175,7 @@ impl KernelRuntimeState {
                         tracing::warn!(%error, occurrence = %change.occurrence_id(), "kernel presence change not recorded");
                     }
                 }
+                runtime.owned.sync_kernel_presence_watch();
             }
         }))
     }

@@ -321,3 +321,178 @@ async fn losing_the_relay_link_is_told_once_and_its_return_once() {
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+fn listed_kernel(id: &str, name: &str) -> chariox_relay::protocol::RelayKernelPresence {
+    chariox_relay::protocol::RelayKernelPresence {
+        kernel_id: id.into(),
+        machine_id: format!("machine-{id}"),
+        machine_alias: None,
+        relay_alias: Some(name.into()),
+        kernel_alias: None,
+        available_providers: Vec::new(),
+        provider_accounts: Vec::new(),
+        capabilities: Vec::new(),
+        accepting_remote_leases: false,
+        leased_agent_count: 0,
+        local_session_count: 0,
+        public_key: "key".into(),
+        local_protocol: None,
+    }
+}
+
+/// The kernels of the events, in order, with what happened to each.
+fn told(events: &[(String, serde_json::Value)]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .map(|(event, message)| {
+            (
+                event.as_str(),
+                message["kernel_name"].as_str().unwrap_or("this kernel"),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_kernel_that_leaves_the_owners_list_is_told_offline_and_online_when_it_returns() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let (studio, laptop) = (
+        listed_kernel("kernel-b", "studio"),
+        listed_kernel("kernel-c", "laptop"),
+    );
+    let list = |kernels: &[&chariox_relay::protocol::RelayKernelPresence]| {
+        projection.update(
+            Default::default(),
+            kernels.iter().map(|kernel| (*kernel).clone()).collect(),
+        )
+    };
+
+    // The first list after the kernel started is the baseline.
+    list(&[&studio, &laptop]);
+    assert!(delivered(&router, &grant).await.is_empty());
+
+    list(&[&laptop]);
+    let events = delivered(&router, &grant).await;
+    assert_eq!(told(&events), [("offline", "studio")]);
+    assert_eq!(events[0].1["kernel_id"], "kernel-b");
+    assert!(events[0].1["since_ms"].as_u64().unwrap() <= events[0].1["at_ms"].as_u64().unwrap());
+    // It stays away: nothing more is told.
+    list(&[&laptop]);
+    assert_eq!(delivered(&router, &grant).await.len(), 1);
+
+    list(&[&studio, &laptop]);
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [("offline", "studio"), ("online", "studio")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kernel_offline() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let (studio, laptop) = (
+        listed_kernel("kernel-b", "studio"),
+        listed_kernel("kernel-c", "laptop"),
+    );
+    set_relay_link(&kernel, true).await;
+    follower_runs().await;
+    projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
+
+    // The link drops: the connector shows the remembered machines, with no live kernel, and
+    // even a list read meanwhile over another socket is not compared.
+    set_relay_link(&kernel, false).await;
+    follower_runs().await;
+    projection.retain_remembered(Default::default());
+    projection.update(Default::default(), Vec::new());
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [("relay_link_lost", "this kernel")]
+    );
+
+    // Back: the first list is compared with the last one before the loss, so the kernel that
+    // really went away meanwhile is told once and the one still there not at all.
+    set_relay_link(&kernel, true).await;
+    follower_runs().await;
+    projection.update(Default::default(), vec![studio.clone()]);
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [
+            ("relay_link_lost", "this kernel"),
+            ("relay_link_restored", "this kernel"),
+            ("offline", "laptop"),
+        ]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn the_machine_list_is_kept_fresh_exactly_while_kernel_presence_is_followed() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    assert!(!projection.watched(), "nobody follows the list yet");
+
+    let grant = following_grant(&router, &f).await;
+    assert!(
+        projection.watched(),
+        "a follower's changes come from the list's refreshes"
+    );
+    let source = presence_sources(&router, &grant).await.remove(0).source_id;
+    dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"UnsubscribeEvents":{"sources":[source]}}),
+    )
+    .await
+    .unwrap();
+    assert!(!projection.watched(), "the last follower left");
+
+    // A grant that ends takes its follow, and the watch, with it.
+    let grant = following_grant(&router, &f).await;
+    assert!(projection.watched());
+    kernel.retire_notification_grants(Some(grant.as_str()));
+    assert!(!projection.watched());
+
+    // A follow that ended without telling is noticed by the next pass of the list.
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let (_, subscriptions, _) = kernel
+        .owned
+        .durable_state_store
+        .notification_inventory("local")
+        .unwrap();
+    for subscription in subscriptions
+        .into_iter()
+        .filter(|subscription| subscription.endpoint_id == grant)
+    {
+        kernel
+            .owned
+            .durable_state_store
+            .notify(NotificationOperation::Detach {
+                subscription_id: subscription.subscription_id,
+                owner: "local".into(),
+                kernel: subscription.target_kernel_id,
+            })
+            .unwrap();
+    }
+    assert!(projection.watched(), "nothing told the kernel yet");
+    projection.update(Default::default(), Vec::new());
+    follower_runs().await;
+    assert!(!projection.watched());
+    drop((follower, router, kernel));
+    cleanup(f);
+}

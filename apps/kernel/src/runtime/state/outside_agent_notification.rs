@@ -116,6 +116,7 @@ impl KernelRuntimeState {
             self.retire_notification_grants(Some(grant));
             return Err(refused("grant revoked or expired"));
         }
+        self.owned.sync_kernel_presence_watch();
         Ok(remote)
     }
 
@@ -160,6 +161,7 @@ impl KernelRuntimeState {
                 });
             }
         }
+        self.owned.sync_kernel_presence_watch();
         Ok(())
     }
 

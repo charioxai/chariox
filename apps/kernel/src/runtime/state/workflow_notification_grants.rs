@@ -61,6 +61,7 @@ impl KernelRuntimeState {
                 return;
             }
         };
+        self.owned.sync_kernel_presence_watch();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
