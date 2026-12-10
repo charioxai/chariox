@@ -26,8 +26,9 @@ fn gone() -> io::Error {
 }
 
 /// Sorts an OS error into the three answers a caller acts on: `NotFound` (the process
-/// is gone), `PermissionDenied` (another user's process) and the rest (transient:
-/// out of memory or descriptors, a busy host), which prove nothing about the process.
+/// is gone), `PermissionDenied` (a process the OS won't let the kernel's user read:
+/// another user's, or their own non-dumpable one) and the rest (transient: out of
+/// memory or descriptors, a busy host), which prove nothing about the process.
 fn classify(error: io::Error) -> io::Error {
     match error.raw_os_error() {
         Some(libc::ESRCH | libc::ENOENT) => gone(),
@@ -113,7 +114,9 @@ pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity
         current = match inspect(parent) {
             Ok((parent, _)) => parent,
             // A user's kernel can't inspect another user's process (an sshd or login
-            // above the user's shell): the chain the kernel's user owns ends there.
+            // above the user's shell) or the user's own non-dumpable one (their
+            // `systemd --user`, another kernel): the chain the kernel can confirm ends
+            // there, so a holder is only ever found below it.
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => break,
             Err(error) => return Err(error),
         };
@@ -224,20 +227,7 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
         .parse()
         .map_err(|_| invalid())?;
     let uid = std::fs::metadata(&path).map_err(classify)?.uid();
-    // A process without an executable is exiting. Only another user's process may answer
-    // PermissionDenied; the kernel user's own unreadable process is an identity the
-    // kernel can't confirm.
-    let executable = std::fs::read_link(format!("{path}/exe"))
-        .map_err(|error| {
-            let error = classify(error);
-            if error.kind() == io::ErrorKind::NotFound || uid != unsafe { libc::geteuid() } {
-                error
-            } else {
-                invalid()
-            }
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let executable = read_executable(pid).map_err(classify);
     let after = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
     if after
         .rsplit_once(')')
@@ -249,6 +239,12 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
     {
         return Err(gone());
     }
+    // A process without an executable is exiting (`NotFound`). One whose executable the OS
+    // hides answers `PermissionDenied` whoever owns it: another user's process, or the
+    // kernel user's own non-dumpable one, which stays hidden however often it is asked.
+    // The answer counts only now that the process is confirmed still there: the OS gives
+    // the same refusal for a process that was collected while its executable was read.
+    let executable = executable?.to_string_lossy().into_owned();
     Ok((
         ProcessIdentity {
             pid,
@@ -259,6 +255,13 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
         },
         parent,
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn read_executable(pid: u32) -> io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    fault::check_executable(pid)?;
+    std::fs::read_link(format!("/proc/{pid}/exe"))
 }
 
 #[cfg(target_os = "linux")]
@@ -334,9 +337,9 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
             return Err(failed());
         }
         if libc::proc_pidpath(pid as i32, path.as_mut_ptr() as *mut _, path.len() as u32) <= 0 {
-            // As on Linux: an exiting process is gone, and only another user's process
-            // answers PermissionDenied (libproc reports its path as unavailable with
-            // whatever errno the OS version picks).
+            // An exiting process is gone. libproc reports any other unavailable path with
+            // whatever errno the OS version picks, so the owner decides: only another
+            // user's process answers PermissionDenied.
             let error = failed();
             return Err(if error.kind() == io::ErrorKind::NotFound {
                 error
@@ -469,35 +472,60 @@ pub(crate) fn born_after(_: &ProcessIdentity, _: u64) -> bool {
 }
 
 /// Makes `inspect` fail for one pid with an OS error, as a host out of memory or
-/// descriptors does. Keyed by pid so tests running side by side do not disturb each other.
+/// descriptors does, or makes only the read of its executable fail, as the OS does for
+/// a process it hides. Keyed by pid so tests running side by side do not disturb each other.
 #[cfg(test)]
 pub(crate) mod fault {
     use super::*;
-    static FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Read {
+        Process,
+        #[cfg(target_os = "linux")]
+        Executable,
+    }
+
+    static FAULTS: std::sync::Mutex<Vec<(u32, Read, i32)>> = std::sync::Mutex::new(Vec::new());
 
     pub(crate) struct Fault(u32);
 
     pub(crate) fn inject(pid: u32, errno: i32) -> Fault {
-        FAULTS.lock().unwrap().push((pid, errno));
+        FAULTS.lock().unwrap().push((pid, Read::Process, errno));
+        Fault(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inject_executable(pid: u32, errno: i32) -> Fault {
+        FAULTS.lock().unwrap().push((pid, Read::Executable, errno));
         Fault(pid)
     }
 
     impl Drop for Fault {
         fn drop(&mut self) {
-            FAULTS.lock().unwrap().retain(|(pid, _)| *pid != self.0);
+            FAULTS.lock().unwrap().retain(|(pid, ..)| *pid != self.0);
         }
     }
 
-    pub(super) fn check(pid: u32) -> io::Result<()> {
+    fn injected(pid: u32, read: Read) -> io::Result<()> {
         match FAULTS
             .lock()
             .unwrap()
             .iter()
-            .find(|(faulted, _)| *faulted == pid)
+            .find(|(faulted, at, _)| *faulted == pid && *at == read)
         {
-            Some((_, errno)) => Err(classify(io::Error::from_raw_os_error(*errno))),
+            Some((.., errno)) => Err(io::Error::from_raw_os_error(*errno)),
             None => Ok(()),
         }
+    }
+
+    pub(super) fn check(pid: u32) -> io::Result<()> {
+        injected(pid, Read::Process).map_err(classify)
+    }
+
+    /// The OS error as the read reports it: `inspect` sorts it as it does a real one.
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_executable(pid: u32) -> io::Result<()> {
+        injected(pid, Read::Executable)
     }
 }
 
@@ -621,5 +649,237 @@ mod tests {
         let me = inspect(std::process::id()).unwrap().0;
         let chain = ancestry(&me).unwrap();
         assert_eq!(chain[0], me);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_ends_below_the_users_own_process_the_os_hides() {
+        // `sh` stays the parent; the `sleep` it starts is the requester.
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let parent = inspect(shell.id()).unwrap().0;
+        let started = std::time::Instant::now();
+        let peer = loop {
+            let below = descendants(&parent);
+            if let Some(peer) = below.iter().find(|p| p.executable.ends_with("sleep")) {
+                break peer.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "no requester");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            ancestry(&peer).unwrap()[..2],
+            [peer.clone(), parent.clone()]
+        );
+        {
+            // What the OS answers for the executable of a non-dumpable process of the
+            // kernel's own user: their `systemd --user`, above every program it starts.
+            let _hidden = fault::inject_executable(parent.pid, libc::EACCES);
+            assert_eq!(
+                inspect(parent.pid).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(ancestry(&peer).unwrap(), [peer.clone()]);
+            // Only a confirmed process holds a grant.
+            assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
+            assert!(holder(&peer, parent.pid).is_err());
+        }
+        {
+            // The requester itself is never taken on trust.
+            let _hidden = fault::inject_executable(peer.pid, libc::EACCES);
+            assert_eq!(
+                ancestry(&peer).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        {
+            // An exiting ancestor is no end of the chain: the requester is changing parents.
+            let _exiting = fault::inject_executable(parent.pid, libc::ENOENT);
+            assert_eq!(ancestry(&peer).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        {
+            // Nor is one the OS could not read just now.
+            let _busy = fault::inject_executable(parent.pid, libc::ENOMEM);
+            assert_eq!(
+                ancestry(&peer).unwrap_err().raw_os_error(),
+                Some(libc::ENOMEM)
+            );
+        }
+        assert_eq!(ancestry(&peer).unwrap()[..2], [peer.clone(), parent]);
+        assert!(peer.alive());
+        // SAFETY: the pid is this test's own running `sleep`, confirmed just above.
+        assert_eq!(unsafe { libc::kill(peer.pid as i32, libc::SIGKILL) }, 0);
+        shell.wait().unwrap();
+    }
+
+    /// Root reads every process. Without CAP_SYS_PTRACE in effect a thread reads what an
+    /// ordinary user's kernel reads: the processes that hold no capability it lacks, unless
+    /// they are non-dumpable. Capabilities belong to the thread, so no other test notices,
+    /// and the drop gives them back.
+    #[cfg(target_os = "linux")]
+    struct WithoutPtraceCapability([CapabilityData; 2]);
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct CapabilityHeader {
+        version: u32,
+        pid: libc::pid_t,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapabilityData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl WithoutPtraceCapability {
+        // _LINUX_CAPABILITY_VERSION_3; pid 0 is the calling thread.
+        const THIS_THREAD: CapabilityHeader = CapabilityHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        const CAP_SYS_PTRACE: u32 = 19;
+
+        fn on_this_thread() -> Self {
+            let held = Self::held().unwrap();
+            let mut without = held;
+            without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
+            Self::set(&without).unwrap();
+            Self(held)
+        }
+
+        /// For a process forked from the test: it and the programs it starts hold no
+        /// capability the thread above lacks, so only the non-dumpable flag hides one of
+        /// them. Plain system calls only: it runs between fork and exec.
+        fn in_this_process_for_good() -> io::Result<()> {
+            // Root's next program gets back whatever its bounding set allows. An ordinary
+            // user may not shrink the set and holds no capability to get back.
+            // SAFETY: PR_CAPBSET_DROP takes no pointers.
+            unsafe { libc::prctl(libc::PR_CAPBSET_DROP, Self::CAP_SYS_PTRACE as libc::c_ulong) };
+            let mut without = Self::held()?;
+            without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
+            without[0].permitted &= !(1 << Self::CAP_SYS_PTRACE);
+            without[0].inheritable &= !(1 << Self::CAP_SYS_PTRACE);
+            Self::set(&without)
+        }
+
+        fn held() -> io::Result<[CapabilityData; 2]> {
+            let mut thread = Self::THIS_THREAD;
+            let mut held = [CapabilityData::default(); 2];
+            // SAFETY: the header and the two-element array are what capability version 3 takes.
+            let read = unsafe {
+                libc::syscall(
+                    libc::SYS_capget,
+                    &mut thread as *mut CapabilityHeader,
+                    held.as_mut_ptr(),
+                )
+            };
+            if read != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(held)
+        }
+
+        fn set(capabilities: &[CapabilityData; 2]) -> io::Result<()> {
+            let mut thread = Self::THIS_THREAD;
+            // SAFETY: as in `held`; the OS only reads the array.
+            let set = unsafe {
+                libc::syscall(
+                    libc::SYS_capset,
+                    &mut thread as *mut CapabilityHeader,
+                    capabilities.as_ptr(),
+                )
+            };
+            if set != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for WithoutPtraceCapability {
+        fn drop(&mut self) {
+            Self::set(&self.0).unwrap();
+        }
+    }
+
+    /// The real case: a requester whose parent is a non-dumpable process of the same user,
+    /// as below `systemd --user` (`systemd-run --user`, a terminal GNOME starts over D-Bus).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requester_below_its_users_non_dumpable_process_is_confirmed() {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut told, tell) = std::os::unix::net::UnixStream::pair().unwrap();
+        told.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let tell_fd = tell.as_raw_fd();
+        let sleep = std::ffi::CString::new("sleep").unwrap();
+        let seconds = std::ffi::CString::new("30").unwrap();
+        // The paused copy of this test process is the non-dumpable parent. The flag lasts
+        // until a process runs another program, so the `sleep` it starts is readable again.
+        // SAFETY: only async-signal-safe calls after the fork; the strings were made before it.
+        let parent = unsafe {
+            crate::test_support::PreExecChild::pause_after_fork(move || {
+                WithoutPtraceCapability::in_this_process_for_good()?;
+                if libc::prctl(libc::PR_SET_DUMPABLE, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                match libc::fork() {
+                    -1 => Err(io::Error::last_os_error()),
+                    0 => {
+                        let argv = [sleep.as_ptr(), seconds.as_ptr(), std::ptr::null()];
+                        libc::execvp(sleep.as_ptr(), argv.as_ptr());
+                        libc::_exit(127)
+                    }
+                    child => {
+                        let pid = child.to_ne_bytes();
+                        if libc::write(tell_fd, pid.as_ptr().cast(), pid.len()) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    }
+                }
+            })
+        };
+        let mut pid = [0; std::mem::size_of::<libc::pid_t>()];
+        told.read_exact(&mut pid).unwrap();
+        let child = u32::try_from(libc::pid_t::from_ne_bytes(pid)).unwrap();
+        let unprivileged = WithoutPtraceCapability::on_this_thread();
+        let me = inspect(std::process::id()).unwrap().0;
+        let started = std::time::Instant::now();
+        let (peer, parent_pid) = loop {
+            // Until it runs `sleep` the child is a copy of this test process.
+            match inspect(child) {
+                Ok(found) if found.0.executable != me.executable => break found,
+                _ => assert!(started.elapsed() < Duration::from_secs(5), "no requester"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The parent is the user's own, and the OS hides which program it runs.
+        assert_eq!(
+            std::fs::metadata(format!("/proc/{parent_pid}"))
+                .unwrap()
+                .uid(),
+            me.uid
+        );
+        assert_eq!(
+            inspect(parent_pid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(ancestry(&peer).unwrap(), [peer.clone()]);
+        assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
+        assert!(holder(&peer, parent_pid).is_err());
+        drop(unprivileged);
+        // SAFETY: the pid is this test's own running `sleep`, confirmed by `ancestry`.
+        assert_eq!(unsafe { libc::kill(peer.pid as i32, libc::SIGKILL) }, 0);
+        parent.resume_and_wait();
     }
 }
