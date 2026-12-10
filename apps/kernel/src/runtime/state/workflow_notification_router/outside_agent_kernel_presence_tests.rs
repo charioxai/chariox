@@ -692,3 +692,43 @@ async fn the_wedge_watchdog_tells_degraded_once_and_recovered_once_from_its_own_
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn a_presence_source_nobody_follows_gets_no_record() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = kernel.insert_access_grant_for_test(&f.session);
+    // Listed, so registered, and not followed.
+    let source = presence_sources(&router, &grant).await.remove(0).source_id;
+    let db = rusqlite::Connection::open(kernel.owned.durable_state_store.path()).unwrap();
+    let records = || -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM workflow_notification_occurrences WHERE source_id=?1",
+            [&source],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let t = crate::session::unix_epoch_ms();
+    for seen in [seen_list(true, t + 10), seen_list(false, t + 20)] {
+        kernel.owned.record_kernel_presence(&seen).unwrap();
+    }
+    assert_eq!(records(), 0);
+
+    // Followed, its next change is recorded.
+    dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[source]}}),
+    )
+    .await
+    .unwrap();
+    kernel
+        .owned
+        .record_kernel_presence(&seen_list(true, t + 30))
+        .unwrap();
+    assert_eq!(records(), 1);
+    drop((router, kernel));
+    cleanup(f);
+}

@@ -89,9 +89,11 @@ impl KernelRuntimeOwnedState {
     }
 
     /// Compares one thing this kernel saw with what its presence source last told. Each change
-    /// becomes one occurrence on each presence source of this kernel, written together with
-    /// what is told from now on: after a write that failed, or a kernel that stopped before it,
-    /// the same change is found again against what was told.
+    /// becomes one occurrence on each followed presence source of this kernel, written together
+    /// with what is told from now on: after a write that failed, or a kernel that stopped before
+    /// it, the same change is found again against what was told. A source nobody follows gets no
+    /// occurrence; what is told is kept current all the same (one row, written only when it
+    /// changes), so a follow that begins later starts from the present.
     pub(crate) fn record_kernel_presence(
         &self,
         seen: &KernelPresenceSeen,
@@ -99,6 +101,7 @@ impl KernelRuntimeOwnedState {
         let source_ids = self
             .kernel_presence_sources()?
             .into_iter()
+            .filter(|(_, followers)| *followers > 0)
             .map(|(source, _)| source.source_id)
             .collect();
         self.durable_state_store
