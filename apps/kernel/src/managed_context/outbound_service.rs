@@ -7,6 +7,9 @@ mod outbound_report;
 #[cfg(test)]
 #[path = "outbound_owner_expiry_tests.rs"]
 mod owner_expiry_tests;
+#[cfg(test)]
+#[path = "outbound_setup_burst_tests.rs"]
+mod setup_burst_tests;
 use completion::{
     cleanup_durable_completion, complete_outbound_operation, load_transfer_checkpoint,
     persist_transfer_checkpoint,
