@@ -9,12 +9,10 @@ use tokio::time::timeout;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_native_launch_rechecks_after_temporary_discovery() {
+async fn revoked_native_launch_cases() {
+    eprintln!("case: kernel_access_native_launch_rechecks_after_temporary_discovery");
     revoked_native_launch(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_native_launch_rechecks_after_connected_uncached_discovery() {
+    eprintln!("case: kernel_access_native_launch_rechecks_after_connected_uncached_discovery");
     revoked_native_launch(true).await;
 }
 

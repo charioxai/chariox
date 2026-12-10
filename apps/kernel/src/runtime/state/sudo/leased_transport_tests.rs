@@ -6,12 +6,10 @@ use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
-async fn managed_slice_sudo_fence_uses_connected_peer_without_metadata_discovery() {
+async fn connected_fence_cases() {
+    eprintln!("case: managed_slice_sudo_fence_uses_connected_peer_without_metadata_discovery");
     check_connected_fence(false).await;
-}
-
-#[tokio::test]
-async fn managed_slice_sudo_fence_rejects_another_peer_reply() {
+    eprintln!("case: managed_slice_sudo_fence_rejects_another_peer_reply");
     check_connected_fence(true).await;
 }
 

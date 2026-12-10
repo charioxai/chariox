@@ -488,11 +488,9 @@ async fn detach_after_an_interrupted_repeat_attach(attempt_differs: bool) {
 }
 
 #[tokio::test]
-async fn a_detach_supersedes_an_interrupted_repeat_attach_that_changed_the_follow() {
+async fn detach_after_an_interrupted_repeat_attach_cases() {
+    eprintln!("case: a_detach_supersedes_an_interrupted_repeat_attach_that_changed_the_follow");
     detach_after_an_interrupted_repeat_attach(true).await;
-}
-
-#[tokio::test]
-async fn a_detach_supersedes_an_interrupted_repeat_attach_that_matched_the_follow() {
+    eprintln!("case: a_detach_supersedes_an_interrupted_repeat_attach_that_matched_the_follow");
     detach_after_an_interrupted_repeat_attach(false).await;
 }

@@ -5640,22 +5640,14 @@ pub(in crate::runtime::state) mod tests {
     }
 
     #[tokio::test]
-    async fn owned_async_rejection_records_current_failed_request() {
+    async fn async_rejection_settlement_cases() {
+        eprintln!("case: owned_async_rejection_records_current_failed_request");
         assert_async_rejection_settlement(false, false).await;
-    }
-
-    #[tokio::test]
-    async fn owned_async_rejection_preserves_successor_prompt() {
+        eprintln!("case: owned_async_rejection_preserves_successor_prompt");
         assert_async_rejection_settlement(false, true).await;
-    }
-
-    #[tokio::test]
-    async fn app_async_rejection_records_current_failed_request() {
+        eprintln!("case: app_async_rejection_records_current_failed_request");
         assert_async_rejection_settlement(true, false).await;
-    }
-
-    #[tokio::test]
-    async fn app_async_rejection_preserves_successor_prompt() {
+        eprintln!("case: app_async_rejection_preserves_successor_prompt");
         assert_async_rejection_settlement(true, true).await;
     }
 
@@ -6857,11 +6849,10 @@ pub(in crate::runtime::state) mod tests {
         );
     }
     #[tokio::test]
-    async fn mp11_retirement_while_app_admission_waits_prevents_credential_spawn() {
+    async fn mp11_retirement_launch_fixture_cases() {
+        eprintln!("case: mp11_retirement_while_app_admission_waits_prevents_credential_spawn");
         mp11_retirement_launch_fixture(false).await;
-    }
-    #[tokio::test]
-    async fn mp11_retirement_during_init_delay_prevents_credential_binding() {
+        eprintln!("case: mp11_retirement_during_init_delay_prevents_credential_binding");
         mp11_retirement_launch_fixture(true).await;
     }
 }

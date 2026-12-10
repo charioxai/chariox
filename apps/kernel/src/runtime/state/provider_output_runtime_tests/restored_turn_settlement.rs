@@ -132,16 +132,14 @@ async fn sweep_assesses_an_answered_turn_whose_end_never_reached_the_ledger() {
     assert_ne!(task.state, ExecutionState::Working);
 }
 
-// After a restart the client that sent the turn is gone; the kernel-owned
-// assessment of its answer must go out through a client that is attached now.
 #[tokio::test]
-async fn assessment_of_a_restored_turn_survives_its_source_client_being_gone() {
+async fn assessment_after_source_client_left_cases() {
+    // After a restart the client that sent the turn is gone; the kernel-owned
+    // assessment of its answer must go out through a client that is attached now.
+    eprintln!("case: assessment_of_a_restored_turn_survives_its_source_client_being_gone");
     assessment_after_source_client_left(true).await;
-}
-
-// The user closed the CLI while the agent worked: nobody is attached at all.
-#[tokio::test]
-async fn assessment_of_a_turn_ending_with_no_client_attached_is_not_blocked() {
+    // The user closed the CLI while the agent worked: nobody is attached at all.
+    eprintln!("case: assessment_of_a_turn_ending_with_no_client_attached_is_not_blocked");
     assessment_after_source_client_left(false).await;
 }
 

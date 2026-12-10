@@ -454,11 +454,10 @@ async fn refuses_bad_receipt(missing: bool) {
 }
 
 #[tokio::test]
-async fn mk03_launch_refuses_missing_move_receipt() {
+async fn refuses_bad_receipt_cases() {
+    eprintln!("case: mk03_launch_refuses_missing_move_receipt");
     refuses_bad_receipt(true).await;
-}
-#[tokio::test]
-async fn mk03_launch_refuses_invalid_move_primary() {
+    eprintln!("case: mk03_launch_refuses_invalid_move_primary");
     refuses_bad_receipt(false).await;
 }
 

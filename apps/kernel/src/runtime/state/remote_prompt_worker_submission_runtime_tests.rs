@@ -1236,33 +1236,35 @@ fn remote_prompt_dispatch_refreshes_binding_for_structured_missing_lease_errors(
 }
 
 #[test]
-fn remote_prompt_dispatch_retries_disconnected_relay_targets() {
+fn remote_prompt_error_should_retry_transport_cases() {
+    eprintln!("case: remote_prompt_dispatch_retries_disconnected_relay_targets");
     let error = DaemonError::LocalTransport {
         operation: "read relay peer response",
         message: "target daemon is not connected to relay".to_string(),
     };
 
     assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_retries_relay_reported_disconnected_targets() {
+    eprintln!("case: remote_prompt_dispatch_retries_relay_reported_disconnected_targets");
     let error = DaemonError::LocalTransport {
         operation: "read relay peer response",
         message: "target daemon disconnected from relay".to_string(),
     };
 
     assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_retries_temporary_relay_responses() {
+    eprintln!("case: remote_prompt_dispatch_retries_temporary_relay_responses");
     let error = DaemonError::LocalTransport {
         operation: "read temporary relay peer response",
         message: "target daemon disconnected from relay".to_string(),
     };
 
     assert!(remote_prompt_error_should_retry_transport(&error));
+    eprintln!("case: remote_prompt_dispatch_does_not_retry_relay_authorization_failures");
+    let error = DaemonError::LocalTransport {
+        operation: "read relay peer response",
+        message: "invalid relay token".to_string(),
+    };
+
+    assert!(!remote_prompt_error_should_retry_transport(&error));
 }
 
 #[test]
@@ -1275,16 +1277,6 @@ fn remote_prompt_dispatch_retries_structured_temporary_relay_responses() {
     };
 
     assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_does_not_retry_relay_authorization_failures() {
-    let error = DaemonError::LocalTransport {
-        operation: "read relay peer response",
-        message: "invalid relay token".to_string(),
-    };
-
-    assert!(!remote_prompt_error_should_retry_transport(&error));
 }
 
 #[test]

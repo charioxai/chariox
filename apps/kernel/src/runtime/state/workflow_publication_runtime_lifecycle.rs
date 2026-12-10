@@ -2353,13 +2353,11 @@ mod tests {
     }
 
     #[test]
-    fn launched_ingress_runtime_waits_for_endpoint_registration() {
+    fn launched_publication_runtime_status_cases() {
+        eprintln!("case: launched_ingress_runtime_waits_for_endpoint_registration");
         assert_eq!(launched_publication_runtime_status(false), "starting");
         assert!(launched_publication_runtime_message(false).contains("endpoint registration"));
-    }
-
-    #[test]
-    fn launched_runtime_without_ingress_is_running_without_registration() {
+        eprintln!("case: launched_runtime_without_ingress_is_running_without_registration");
         assert_eq!(launched_publication_runtime_status(true), "running");
         assert!(launched_publication_runtime_message(true).contains("no ingress endpoint"));
     }
@@ -2476,17 +2474,15 @@ mod tests {
     }
 
     #[test]
-    fn ingress_runtime_rejects_occupied_port() {
+    fn bind_cases() {
+        eprintln!("case: ingress_runtime_rejects_occupied_port");
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
         let port = listener.local_addr().expect("local addr").port();
         let error = validate_publication_runtime_bind_address("127.0.0.1", port, false)
             .expect_err("occupied ingress port should be rejected");
         assert!(error.to_string().contains("not available"));
         assert!(error.to_string().contains(&port.to_string()));
-    }
-
-    #[test]
-    fn schedule_only_runtime_skips_ingress_port_check() {
+        eprintln!("case: schedule_only_runtime_skips_ingress_port_check");
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
         let port = listener.local_addr().expect("local addr").port();
         validate_publication_runtime_bind_address("127.0.0.1", port, true)

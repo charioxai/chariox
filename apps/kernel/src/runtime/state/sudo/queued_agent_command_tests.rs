@@ -7,37 +7,20 @@ use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::session_actor::FocusedAgentProjection;
 
 #[tokio::test]
-async fn queued_sudo_agent_submit_rejects_a_later_continuation() {
+async fn queued_prompt_cases() {
+    eprintln!("case: queued_sudo_agent_submit_rejects_a_later_continuation");
     assert_queued_prompt(false, true, true, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_submit_accepts_its_submitting_turn() {
+    eprintln!("case: queued_sudo_agent_submit_accepts_its_submitting_turn");
     assert_queued_prompt(false, false, true, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_submit_rejects_a_missing_binding() {
+    eprintln!("case: queued_sudo_agent_submit_rejects_a_missing_binding");
     assert_queued_prompt(false, false, false, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_cancel_rejects_a_later_continuation() {
+    eprintln!("case: queued_sudo_agent_cancel_rejects_a_later_continuation");
     assert_queued_prompt(true, true, true, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_cancel_accepts_its_submitting_turn() {
+    eprintln!("case: queued_sudo_agent_cancel_accepts_its_submitting_turn");
     assert_queued_prompt(true, false, true, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_cancel_rejects_a_missing_binding() {
+    eprintln!("case: queued_sudo_agent_cancel_rejects_a_missing_binding");
     assert_queued_prompt(true, false, false, false).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_agent_cold_submit_rechecks_after_waiting_for_app_lock() {
+    eprintln!("case: queued_sudo_agent_cold_submit_rechecks_after_waiting_for_app_lock");
     assert_queued_prompt(false, true, true, true).await;
 }
 

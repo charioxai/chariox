@@ -317,8 +317,14 @@ async fn serve_worker_metadata_query(listener: TcpListener, worker_public_key: S
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn temporary_cancel_response_wait_keeps_home_app_lock_available() {
+async fn cancel_response_wait_keeps_home_app_lock_available_cases() {
+    eprintln!("case: temporary_cancel_response_wait_keeps_home_app_lock_available");
     cancel_response_wait_keeps_home_app_lock_available(None).await;
+    // MP-08 / MP-10 / MP-11: owner and parent cancellation share the exact worker receipt path.
+    eprintln!("case: durable_owner_cancel_reaches_exact_remote_worker");
+    cancel_response_wait_keeps_home_app_lock_available(Some(false)).await;
+    eprintln!("case: durable_parent_cancel_reaches_exact_remote_worker");
+    cancel_response_wait_keeps_home_app_lock_available(Some(true)).await;
 }
 
 async fn cancel_response_wait_keeps_home_app_lock_available(cancel_parent: Option<bool>) {
@@ -1606,17 +1612,6 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
     })
     .await
     .expect("the exact terminal projection should settle the cancelled prompt");
-}
-
-// MP-08 / MP-10 / MP-11: owner and parent cancellation share the exact worker receipt path.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn durable_owner_cancel_reaches_exact_remote_worker() {
-    cancel_response_wait_keeps_home_app_lock_available(Some(false)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn durable_parent_cancel_reaches_exact_remote_worker() {
-    cancel_response_wait_keeps_home_app_lock_available(Some(true)).await;
 }
 
 #[tokio::test]

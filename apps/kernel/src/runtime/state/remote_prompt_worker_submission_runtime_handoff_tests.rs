@@ -383,32 +383,18 @@ async fn assert_home_handoff_scenario(
 }
 
 #[tokio::test]
-async fn recreated_lease_replays_home_history_in_hidden_context() {
+async fn home_handoff_envelope_cases() {
+    eprintln!("case: recreated_lease_replays_home_history_in_hidden_context");
     assert_home_handoff_envelope(false, false, false).await;
-}
-
-#[tokio::test]
-async fn accepted_worker_run_does_not_replay_home_history() {
+    eprintln!("case: accepted_worker_run_does_not_replay_home_history");
     assert_home_handoff_envelope(true, false, false).await;
-}
-
-#[tokio::test]
-async fn current_lease_history_keeps_native_continuity() {
+    eprintln!("case: current_lease_history_keeps_native_continuity");
     assert_home_handoff_envelope(false, true, false).await;
-}
-
-#[tokio::test]
-async fn recreated_lease_handoff_uses_current_room_protection() {
+    eprintln!("case: recreated_lease_handoff_uses_current_room_protection");
     assert_home_handoff_envelope(false, false, true).await;
-}
-
-#[tokio::test]
-async fn active_lease_scrubs_cached_context_without_replaying_history() {
+    eprintln!("case: active_lease_scrubs_cached_context_without_replaying_history");
     assert_home_handoff_envelope(true, false, true).await;
-}
-
-#[tokio::test]
-async fn current_lease_scrubs_cached_context_without_replaying_history() {
+    eprintln!("case: current_lease_scrubs_cached_context_without_replaying_history");
     assert_home_handoff_envelope(false, true, true).await;
 }
 
@@ -725,23 +711,17 @@ async fn review976_history_read_failure_keeps_scrubbed_existing_context() {
     assert!(!context.contains("history-canary"));
 }
 
-// MP-08 / MP-10 / MP-11: actual workflow policy, outgoing envelope, submission and durable ACK.
 #[tokio::test]
-async fn review976r2_continuing_workflow_receives_pending_replay() {
+async fn home_handoff_scenario_cases() {
+    // MP-08 / MP-10 / MP-11: actual workflow policy, outgoing envelope, submission and durable ACK.
+    eprintln!("case: review976r2_continuing_workflow_receives_pending_replay");
     assert_home_handoff_scenario(false, false, false, false, Some(false), false).await;
-}
-#[tokio::test]
-async fn review976r2_fresh_workflow_ack_preserves_pending_replay() {
+    eprintln!("case: review976r2_fresh_workflow_ack_preserves_pending_replay");
     assert_home_handoff_scenario(false, false, false, false, Some(true), false).await;
-}
-#[tokio::test]
-async fn review976r3_unavailable_room_preserves_current_context_without_replay() {
+    eprintln!("case: review976r3_unavailable_room_preserves_current_context_without_replay");
     assert_home_handoff_scenario(false, false, false, false, None, true).await;
-}
-
-// MP-08 / MP-10 / MP-11: workflow instructions survive the actual worker envelope.
-#[tokio::test]
-async fn review976r3_unavailable_room_preserves_workflow_instructions_without_replay() {
+    // MP-08 / MP-10 / MP-11: workflow instructions survive the actual worker envelope.
+    eprintln!("case: review976r3_unavailable_room_preserves_workflow_instructions_without_replay");
     assert_home_handoff_scenario(false, false, false, false, Some(false), true).await;
 }
 

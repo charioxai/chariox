@@ -592,22 +592,14 @@ async fn assert_meta_request_append_failure_rolls_back(kind: &str) {
 }
 
 #[tokio::test]
-async fn meta_update_request_append_failure_rolls_back() {
+async fn meta_request_append_failure_rolls_back_cases() {
+    eprintln!("case: meta_update_request_append_failure_rolls_back");
     assert_meta_request_append_failure_rolls_back("update").await;
-}
-
-#[tokio::test]
-async fn meta_pause_request_append_failure_rolls_back() {
+    eprintln!("case: meta_pause_request_append_failure_rolls_back");
     assert_meta_request_append_failure_rolls_back("pause").await;
-}
-
-#[tokio::test]
-async fn meta_resume_request_append_failure_rolls_back() {
+    eprintln!("case: meta_resume_request_append_failure_rolls_back");
     assert_meta_request_append_failure_rolls_back("resume").await;
-}
-
-#[tokio::test]
-async fn meta_abort_request_append_failure_rolls_back() {
+    eprintln!("case: meta_abort_request_append_failure_rolls_back");
     assert_meta_request_append_failure_rolls_back("abort").await;
 }
 

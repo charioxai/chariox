@@ -4446,14 +4446,12 @@ async fn notification_trigger_after_source_room_removal(delete: bool) {
     assert_eq!(rig.subscriptions().len(), 1);
 }
 
-// MP-08 / MP-10 / MP-11: source removal updates listeners in other local Rooms too.
 #[tokio::test]
-async fn a_notification_trigger_follows_its_ended_source_room() {
+async fn notification_trigger_after_source_room_removal_cases() {
+    // MP-08 / MP-10 / MP-11: source removal updates listeners in other local Rooms too.
+    eprintln!("case: a_notification_trigger_follows_its_ended_source_room");
     notification_trigger_after_source_room_removal(false).await;
-}
-
-#[tokio::test]
-async fn a_notification_trigger_follows_its_deleted_source_room() {
+    eprintln!("case: a_notification_trigger_follows_its_deleted_source_room");
     notification_trigger_after_source_room_removal(true).await;
 }
 

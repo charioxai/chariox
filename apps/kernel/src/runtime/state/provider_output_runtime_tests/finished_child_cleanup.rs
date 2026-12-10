@@ -734,19 +734,19 @@ async fn kfinish_the_turn_that_handled_the_newest_receipt_answers_the_wait() {
     assert_eq!(answer["task_id"], event_task.task_id.as_str(), "{answer}");
 }
 
-/// Row 816 review: another task of the parent holds the handled wait open past the receipt turn's
-/// end, until the wait's deadline. The sweep that then closes the wait is not that turn's end:
-/// the wait publishes its own answer, not the earlier receipt turn's.
 #[tokio::test]
-async fn kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_own_answer() {
+async fn wait_closed_after_its_receipt_turn_answers_for_itself_cases() {
+    // Row 816 review: another task of the parent holds the handled wait open past the receipt turn's
+    // end, until the wait's deadline. The sweep that then closes the wait is not that turn's end:
+    // the wait publishes its own answer, not the earlier receipt turn's.
+    eprintln!(
+        "case: kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_own_answer"
+    );
     wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-sweep-closes", false).await;
-}
-
-/// The same wait, closed instead by a repeated acknowledgement of the handled receipt once the
-/// deadline has passed: the retry still reconciles the wait, but the receipt turn has ended and
-/// cannot answer for it.
-#[tokio::test]
-async fn kfinish_a_wait_a_repeated_ack_closes_after_its_receipt_turn_publishes_its_own_answer() {
+    // The same wait, closed instead by a repeated acknowledgement of the handled receipt once the
+    // deadline has passed: the retry still reconciles the wait, but the receipt turn has ended and
+    // cannot answer for it.
+    eprintln!("case: kfinish_a_wait_a_repeated_ack_closes_after_its_receipt_turn_publishes_its_own_answer");
     wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-ack-retry-closes", true).await;
 }
 

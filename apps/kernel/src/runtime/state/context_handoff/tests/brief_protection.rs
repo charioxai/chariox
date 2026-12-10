@@ -119,12 +119,10 @@ async fn assert_direct_and_no_new_history(recovered: bool) {
 }
 
 #[tokio::test]
-async fn persisted_brief_reuse_applies_later_secret_registration() {
+async fn direct_and_no_new_history_cases() {
+    eprintln!("case: persisted_brief_reuse_applies_later_secret_registration");
     assert_direct_and_no_new_history(false).await;
-}
-
-#[tokio::test]
-async fn persisted_brief_reuse_discards_recovered_cache_and_watermark() {
+    eprintln!("case: persisted_brief_reuse_discards_recovered_cache_and_watermark");
     assert_direct_and_no_new_history(true).await;
 }
 
@@ -237,12 +235,10 @@ async fn assert_utility_input(recovered: bool) {
 }
 
 #[tokio::test]
-async fn persisted_brief_utility_input_applies_later_secret_registration() {
+async fn utility_input_cases() {
+    eprintln!("case: persisted_brief_utility_input_applies_later_secret_registration");
     assert_utility_input(false).await;
-}
-
-#[tokio::test]
-async fn persisted_brief_utility_input_rebuilds_after_room_recovery() {
+    eprintln!("case: persisted_brief_utility_input_rebuilds_after_room_recovery");
     assert_utility_input(true).await;
 }
 

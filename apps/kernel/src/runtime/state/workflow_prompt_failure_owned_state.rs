@@ -609,17 +609,15 @@ mod tests {
         }
     }
 
-    // MP-08/MP-10: an abort during native provider startup can surface as a
-    // dispatch error after the user's workflow interrupt already committed.
-    // MP-08/MP-10/MP-11: delayed settlement belongs to the cancelled invocation,
-    // even when the user has resumed the same workflow node in the meantime.
     #[tokio::test]
-    async fn resumed_workflow_survives_previous_prompt_cancellation() {
+    async fn resumed_workflow_survives_previous_cancellation_cases() {
+        // MP-08/MP-10: an abort during native provider startup can surface as a
+        // dispatch error after the user's workflow interrupt already committed.
+        // MP-08/MP-10/MP-11: delayed settlement belongs to the cancelled invocation,
+        // even when the user has resumed the same workflow node in the meantime.
+        eprintln!("case: resumed_workflow_survives_previous_prompt_cancellation");
         assert_resumed_workflow_survives_previous_cancellation(false).await;
-    }
-
-    #[tokio::test]
-    async fn queued_resumed_workflow_survives_previous_prompt_cancellation() {
+        eprintln!("case: queued_resumed_workflow_survives_previous_prompt_cancellation");
         assert_resumed_workflow_survives_previous_cancellation(true).await;
     }
 
@@ -3017,12 +3015,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_workflow_survives_late_provider_dispatch_failure() {
+    async fn interrupted_workflow_survives_dispatch_failure_cases() {
+        eprintln!("case: paused_workflow_survives_late_provider_dispatch_failure");
         assert_interrupted_workflow_survives_dispatch_failure(true).await;
-    }
-
-    #[tokio::test]
-    async fn stopped_workflow_survives_late_provider_dispatch_failure() {
+        eprintln!("case: stopped_workflow_survives_late_provider_dispatch_failure");
         assert_interrupted_workflow_survives_dispatch_failure(false).await;
     }
 

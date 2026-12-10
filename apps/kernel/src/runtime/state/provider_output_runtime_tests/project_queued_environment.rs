@@ -12,27 +12,16 @@ enum Case {
 }
 
 #[tokio::test]
-async fn mp08_mp10_mp11_queued_project_refresh_preserves_native_conversation() {
+async fn run_case_cases() {
+    eprintln!("case: mp08_mp10_mp11_queued_project_refresh_preserves_native_conversation");
     run_case(Case::Refresh).await;
-}
-
-#[tokio::test]
-async fn mp08_mp10_mp11_queued_project_replacement_failure_preserves_queue() {
+    eprintln!("case: mp08_mp10_mp11_queued_project_replacement_failure_preserves_queue");
     run_case(Case::ReplacementFailure).await;
-}
-
-#[tokio::test]
-async fn mp08_mp10_mp11_queued_project_vault_cancellation_ends_the_queued_prompt() {
+    eprintln!("case: mp08_mp10_mp11_queued_project_vault_cancellation_ends_the_queued_prompt");
     run_case(Case::VaultCancellation).await;
-}
-
-#[tokio::test]
-async fn mp08_mp10_mp11_queued_project_synchronous_completion_defers_activation() {
+    eprintln!("case: mp08_mp10_mp11_queued_project_synchronous_completion_defers_activation");
     run_case(Case::SynchronousCompletion).await;
-}
-
-#[tokio::test]
-async fn ordinary_submission_retries_failed_project_promotion_in_fifo_order() {
+    eprintln!("case: ordinary_submission_retries_failed_project_promotion_in_fifo_order");
     run_case(Case::PromotionRetry).await;
 }
 

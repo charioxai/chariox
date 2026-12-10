@@ -10,12 +10,10 @@ use crate::runtime::state::kernel_access::test_support::worker_spy::WorkerSpy;
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
-async fn remote_sudo_completion_rejects_replaced_turn_after_executor_admission() {
+async fn remote_wait_cases() {
+    eprintln!("case: remote_sudo_completion_rejects_replaced_turn_after_executor_admission");
     assert_remote_wait(true).await;
-}
-
-#[tokio::test]
-async fn remote_sudo_completion_accepts_its_original_turn_after_executor_admission() {
+    eprintln!("case: remote_sudo_completion_accepts_its_original_turn_after_executor_admission");
     assert_remote_wait(false).await;
 }
 

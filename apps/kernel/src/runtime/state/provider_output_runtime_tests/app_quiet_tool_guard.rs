@@ -228,21 +228,13 @@ async fn quiet_settlement_during_runtime_mcp(path: SettlementPath) {
 }
 
 #[tokio::test]
-async fn app_output_quiet_settlement_preserves_active_runtime_mcp_handler() {
+async fn quiet_settlement_during_runtime_mcp_cases() {
+    eprintln!("case: app_output_quiet_settlement_preserves_active_runtime_mcp_handler");
     quiet_settlement_during_runtime_mcp(SettlementPath::AppOutput).await;
-}
-
-#[tokio::test]
-async fn leased_projection_quiet_settlement_preserves_active_runtime_mcp_handler() {
+    eprintln!("case: leased_projection_quiet_settlement_preserves_active_runtime_mcp_handler");
     quiet_settlement_during_runtime_mcp(SettlementPath::LeasedQuiet).await;
-}
-
-#[tokio::test]
-async fn leased_output_history_preserves_active_runtime_mcp_handler() {
+    eprintln!("case: leased_output_history_preserves_active_runtime_mcp_handler");
     quiet_settlement_during_runtime_mcp(SettlementPath::LeasedOutputHistory).await;
-}
-
-#[tokio::test]
-async fn leased_completion_record_preserves_active_runtime_mcp_handler() {
+    eprintln!("case: leased_completion_record_preserves_active_runtime_mcp_handler");
     quiet_settlement_during_runtime_mcp(SettlementPath::LeasedCompletionRecord).await;
 }

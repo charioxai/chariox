@@ -232,12 +232,10 @@ async fn owner_cancel_starts_no_turn(label: &str, queued_tick: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_person_cancelling_an_idle_schedule_starts_no_turn() {
+async fn owner_cancel_starts_no_turn_cases() {
+    eprintln!("case: the_person_cancelling_an_idle_schedule_starts_no_turn");
     owner_cancel_starts_no_turn("recurring-cancel-idle", false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_person_cancelling_a_schedule_with_a_queued_fire_starts_no_turn() {
+    eprintln!("case: the_person_cancelling_a_schedule_with_a_queued_fire_starts_no_turn");
     owner_cancel_starts_no_turn("recurring-cancel-queued", true).await;
 }
 
@@ -329,12 +327,10 @@ async fn admitted_fire_then_cancel_starts_no_turn(label: &str, steer: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_busy_refusal_after_the_person_cancels_retires_the_admitted_fire() {
+async fn admitted_fire_then_cancel_starts_no_turn_cases() {
+    eprintln!("case: a_busy_refusal_after_the_person_cancels_retires_the_admitted_fire");
     admitted_fire_then_cancel_starts_no_turn("recurring-cancel-refused", false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unread_steer_after_the_person_cancels_retires_the_fire() {
+    eprintln!("case: an_unread_steer_after_the_person_cancels_retires_the_fire");
     admitted_fire_then_cancel_starts_no_turn("recurring-cancel-unread-steer", true).await;
 }
 
@@ -442,25 +438,20 @@ enum Meanwhile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fire_the_person_cancels_while_it_waits_for_the_provider_is_never_sent() {
+async fn a_fire_cancelled_before_its_send_starts_no_turn_cases() {
+    eprintln!("case: a_fire_the_person_cancels_while_it_waits_for_the_provider_is_never_sent");
     a_fire_cancelled_before_its_send_starts_no_turn(
         "recurring-cancel-before-send",
         Meanwhile::Nothing,
     )
     .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fire_cancelled_before_its_send_is_never_sent_after_a_restart() {
+    eprintln!("case: a_fire_cancelled_before_its_send_is_never_sent_after_a_restart");
     a_fire_cancelled_before_its_send_starts_no_turn(
         "recurring-cancel-before-send-restart",
         Meanwhile::Restart,
     )
     .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_fire_the_delivery_sweep_counts_as_taken_is_never_sent() {
+    eprintln!("case: a_cancelled_fire_the_delivery_sweep_counts_as_taken_is_never_sent");
     a_fire_cancelled_before_its_send_starts_no_turn(
         "recurring-cancel-before-send-sweep",
         Meanwhile::DeliveryWindowEnds,

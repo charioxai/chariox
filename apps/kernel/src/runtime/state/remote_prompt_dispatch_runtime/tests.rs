@@ -2054,61 +2054,52 @@ mod receipt_reconciliation {
         ReceiptRetry,
     }
 
-    // Review P1 (#1850 r4): the home stops after committing the turn's ending and before its
-    // history. The restarted home finishes it from its record: one terminal event, its task
-    // ended, and the queued successor goes to the worker once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_home_stopped_after_committing_a_leased_turns_ending_finishes_it_once_after_restart()
-    {
+    async fn restarted_home_finishes_the_committed_ending_cases() {
+        // Review P1 (#1850 r4): the home stops after committing the turn's ending and before its
+        // history. The restarted home finishes it from its record: one terminal event, its task
+        // ended, and the queued successor goes to the worker once.
+        eprintln!("case: a_home_stopped_after_committing_a_leased_turns_ending_finishes_it_once_after_restart");
         restarted_home_finishes_the_committed_ending(
             SettlementStop::AfterCommit,
             false,
             SettlementResume::Restart,
         )
         .await;
-    }
-
-    // The same home's receipt retry finds the exact prompt gone: it finishes the recorded ending
-    // instead of stopping there.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_receipt_retry_finishes_the_committed_ending_of_its_exact_prompt() {
+        // The same home's receipt retry finds the exact prompt gone: it finishes the recorded ending
+        // instead of stopping there.
+        eprintln!("case: a_receipt_retry_finishes_the_committed_ending_of_its_exact_prompt");
         restarted_home_finishes_the_committed_ending(
             SettlementStop::AfterCommit,
             true,
             SettlementResume::ReceiptRetry,
         )
         .await;
-    }
-
-    // Same stop for a workflow node's turn: its node also ends, failed with the turn.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_workflow_turn_whose_home_stopped_after_its_commit_ends_its_node_after_restart() {
+        // Same stop for a workflow node's turn: its node also ends, failed with the turn.
+        eprintln!(
+            "case: a_workflow_turn_whose_home_stopped_after_its_commit_ends_its_node_after_restart"
+        );
         restarted_home_finishes_the_committed_ending(
             SettlementStop::AfterCommit,
             true,
             SettlementResume::Restart,
         )
         .await;
-    }
-
-    // The home stops after the terminal event: the restart ends the task and node without a
-    // second terminal event.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_home_stopped_after_a_leased_turns_history_finishes_it_without_a_second_event() {
+        // The home stops after the terminal event: the restart ends the task and node without a
+        // second terminal event.
+        eprintln!(
+            "case: a_home_stopped_after_a_leased_turns_history_finishes_it_without_a_second_event"
+        );
         restarted_home_finishes_the_committed_ending(
             SettlementStop::AfterHistory,
             true,
             SettlementResume::Restart,
         )
         .await;
-    }
-
-    // Review P1 (#1869 r9): the home stops right after appending the terminal history event,
-    // before the turn's git turn and completion message. The restarted home still shows both,
-    // and writes no second terminal event.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_home_stopped_right_after_a_leased_turns_terminal_event_shows_its_end_after_restart()
-    {
+        // Review P1 (#1869 r9): the home stops right after appending the terminal history event,
+        // before the turn's git turn and completion message. The restarted home still shows both,
+        // and writes no second terminal event.
+        eprintln!("case: a_home_stopped_right_after_a_leased_turns_terminal_event_shows_its_end_after_restart");
         restarted_home_finishes_the_committed_ending(
             SettlementStop::BeforeGitTurn,
             false,
@@ -2274,19 +2265,17 @@ mod receipt_reconciliation {
             .and_then(|binding| binding.active_worker_provider_run_id.clone())
     }
 
-    // Review P1 (#1850 r9): turn A ends while bound to its worker run and its ending cannot
-    // finish yet (its terminal event and any separate unbinding write fail); its successor B
-    // starts and the worker acknowledges B on the SAME provider run. Finishing A afterwards
-    // leaves B bound: B's forwarded tools are admitted and its cancellation finds its run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finishing_an_ended_turn_keeps_its_successor_on_the_same_run_bound() {
+    async fn an_ended_turns_successor_on_the_same_run_stays_bound_cases() {
+        // Review P1 (#1850 r9): turn A ends while bound to its worker run and its ending cannot
+        // finish yet (its terminal event and any separate unbinding write fail); its successor B
+        // starts and the worker acknowledges B on the SAME provider run. Finishing A afterwards
+        // leaves B bound: B's forwarded tools are admitted and its cancellation finds its run.
+        eprintln!("case: finishing_an_ended_turn_keeps_its_successor_on_the_same_run_bound");
         an_ended_turns_successor_on_the_same_run_stays_bound(false).await;
-    }
-
-    // The same, then the home restarts: replaying A's ending before B's acknowledgement keeps
-    // B bound.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_restarted_home_keeps_an_ended_turns_successor_on_the_same_run_bound() {
+        // The same, then the home restarts: replaying A's ending before B's acknowledgement keeps
+        // B bound.
+        eprintln!("case: a_restarted_home_keeps_an_ended_turns_successor_on_the_same_run_bound");
         an_ended_turns_successor_on_the_same_run_stays_bound(true).await;
     }
 
@@ -5837,17 +5826,15 @@ mod projection_drain {
             .is_none());
     }
 
-    /// A worker provider login retires the run the home still names and finishes the retained
-    /// prompt on a replacement run: the home must show that run's output and one completion.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn home_shows_the_replacement_run_after_worker_provider_login_recovery() {
+    async fn home_shows_the_replacement_run_cases() {
+        // A worker provider login retires the run the home still names and finishes the retained
+        // prompt on a replacement run: the home must show that run's output and one completion.
+        eprintln!("case: home_shows_the_replacement_run_after_worker_provider_login_recovery");
         home_shows_the_replacement_run(false).await;
-    }
-
-    /// The replacement may exit before the home's first drain; its output, termination and
-    /// completion must still reach the home through the retired run id the home asks about.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn home_shows_an_already_ended_replacement_run_after_worker_provider_login_recovery() {
+        // The replacement may exit before the home's first drain; its output, termination and
+        // completion must still reach the home through the retired run id the home asks about.
+        eprintln!("case: home_shows_an_already_ended_replacement_run_after_worker_provider_login_recovery");
         home_shows_the_replacement_run(true).await;
     }
 
@@ -7087,8 +7074,12 @@ mod dispatch_settlement {
     }
 
     #[tokio::test]
-    async fn late_remote_dispatch_success_preserves_successor() {
+    async fn late_remote_dispatch_preserves_successor_cases() {
+        eprintln!("case: late_remote_dispatch_success_preserves_successor");
         assert_late_remote_dispatch_preserves_successor(Ok("worker-run-a-late".to_string()), true)
+            .await;
+        eprintln!("case: late_remote_dispatch_success_on_same_binding_preserves_successor");
+        assert_late_remote_dispatch_preserves_successor(Ok("worker-run-a-late".to_string()), false)
             .await;
     }
 
@@ -7176,8 +7167,15 @@ mod dispatch_settlement {
     }
 
     #[tokio::test]
-    async fn duplicate_remote_dispatch_success_after_delivered_is_inert() {
+    async fn duplicate_remote_settlement_is_inert_cases() {
+        eprintln!("case: duplicate_remote_dispatch_success_after_delivered_is_inert");
         assert_duplicate_remote_settlement_is_inert(Ok("worker-run-b".to_string())).await;
+        eprintln!("case: late_remote_dispatch_error_after_delivered_is_inert");
+        assert_duplicate_remote_settlement_is_inert(Err(DaemonError::LocalTransport {
+            operation: "submit remote prompt",
+            message: "late transport error after delivery".to_string(),
+        }))
+        .await;
     }
 
     async fn pending_remote_settlement_fixture(
@@ -7581,15 +7579,6 @@ mod dispatch_settlement {
     }
 
     #[tokio::test]
-    async fn late_remote_dispatch_error_after_delivered_is_inert() {
-        assert_duplicate_remote_settlement_is_inert(Err(DaemonError::LocalTransport {
-            operation: "submit remote prompt",
-            message: "late transport error after delivery".to_string(),
-        }))
-        .await;
-    }
-
-    #[tokio::test]
     async fn late_remote_dispatch_error_preserves_successor() {
         assert_late_remote_dispatch_preserves_successor(
             Err(DaemonError::LocalTransport {
@@ -7599,12 +7588,6 @@ mod dispatch_settlement {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn late_remote_dispatch_success_on_same_binding_preserves_successor() {
-        assert_late_remote_dispatch_preserves_successor(Ok("worker-run-a-late".to_string()), false)
-            .await;
     }
 
     #[tokio::test]

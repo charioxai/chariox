@@ -1013,13 +1013,11 @@ async fn queued_generation_ignores_sudo_end(expire: bool) {
 }
 
 #[tokio::test]
-async fn vopen_generation_storage_wait_rejects_cancelled_prompt() {
+async fn queued_generation_ignores_sudo_end_cases() {
+    eprintln!("case: vopen_generation_storage_wait_rejects_cancelled_prompt");
     crate::test_support::isolated_env_test!();
     queued_generation_ignores_sudo_end(false).await;
-}
-
-#[tokio::test]
-async fn vopen_generation_storage_wait_survives_expired_window() {
+    eprintln!("case: vopen_generation_storage_wait_survives_expired_window");
     crate::test_support::isolated_env_test!();
     queued_generation_ignores_sudo_end(true).await;
 }
@@ -3374,23 +3372,18 @@ enum PaymentWithdrawal {
     AgentStopped,
 }
 
-// MP-08 / MP-09 / MP-10 / MP-11: a payment card withdrawn before anyone answers it closes its
-// passkey popup on every owner terminal at once, on each withdrawal path. Nothing else is asked,
-// another open prompt of the owner stays, and another owner's feed hears nothing.
 #[tokio::test]
-async fn vopen_a_payment_card_whose_wake_is_cancelled_closes_its_passkey_popup() {
+async fn a_withdrawn_payment_card_closes_the_popup_cases() {
+    // MP-08 / MP-09 / MP-10 / MP-11: a payment card withdrawn before anyone answers it closes its
+    // passkey popup on every owner terminal at once, on each withdrawal path. Nothing else is asked,
+    // another open prompt of the owner stays, and another owner's feed hears nothing.
+    eprintln!("case: vopen_a_payment_card_whose_wake_is_cancelled_closes_its_passkey_popup");
     crate::test_support::isolated_env_test!();
     a_withdrawn_payment_card_closes_the_popup(PaymentWithdrawal::WakeCancelled).await;
-}
-
-#[tokio::test]
-async fn vopen_a_payment_card_withdrawn_at_a_restart_closes_its_passkey_popup() {
+    eprintln!("case: vopen_a_payment_card_withdrawn_at_a_restart_closes_its_passkey_popup");
     crate::test_support::isolated_env_test!();
     a_withdrawn_payment_card_closes_the_popup(PaymentWithdrawal::KernelRestarted).await;
-}
-
-#[tokio::test]
-async fn vopen_a_payment_card_of_a_stopped_agent_closes_its_passkey_popup() {
+    eprintln!("case: vopen_a_payment_card_of_a_stopped_agent_closes_its_passkey_popup");
     crate::test_support::isolated_env_test!();
     a_withdrawn_payment_card_closes_the_popup(PaymentWithdrawal::AgentStopped).await;
 }

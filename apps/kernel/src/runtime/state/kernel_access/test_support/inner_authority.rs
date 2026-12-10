@@ -120,11 +120,10 @@ async fn revoked_input_helper(kind: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_inner_native_recovery_rechecks_app_wait() {
+async fn revoked_native_recovery_cases() {
+    eprintln!("case: kernel_access_inner_native_recovery_rechecks_app_wait");
     revoked_native_recovery(false).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_inner_native_recovery_rechecks_discovery_wait() {
+    eprintln!("case: kernel_access_inner_native_recovery_rechecks_discovery_wait");
     revoked_native_recovery(true).await;
 }
 

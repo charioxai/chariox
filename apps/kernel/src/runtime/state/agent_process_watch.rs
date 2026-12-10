@@ -1363,13 +1363,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn review_r3_cancelled_child_retains_delegation_until_process_exit() {
+    async fn cancelled_child_retains_resources_cases() {
+        eprintln!("case: review_r3_cancelled_child_retains_delegation_until_process_exit");
         cancelled_child_retains_resources(false).await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn review_r3_matched_child_retains_delegation_and_workflow_until_process_exit() {
+        eprintln!(
+            "case: review_r3_matched_child_retains_delegation_and_workflow_until_process_exit"
+        );
         cancelled_child_retains_resources(true).await;
     }
 
@@ -1967,13 +1966,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a03_termination_settles_a_resisting_descendant_after_its_leader_exits() {
+    fn resisting_descendant_cases() {
+        eprintln!("case: a03_termination_settles_a_resisting_descendant_after_its_leader_exits");
         verify_resisting_descendant(false);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a03_termination_settles_a_descendant_that_changes_its_process_group() {
+        eprintln!("case: a03_termination_settles_a_descendant_that_changes_its_process_group");
         verify_resisting_descendant(true);
     }
 

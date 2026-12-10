@@ -152,13 +152,11 @@ async fn compact_fixture_with_lease(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn profile_queue_claims_reject_downshift_during_preparation() {
+async fn profile_queue_claims_keep_app_available_cases() {
+    eprintln!("case: profile_queue_claims_reject_downshift_during_preparation");
     crate::test_support::isolated_env_test!();
     assert_profile_queue_claims_keep_app_available(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn profile_queue_claims_defer_reserved_queue_without_holding_app_lock() {
+    eprintln!("case: profile_queue_claims_defer_reserved_queue_without_holding_app_lock");
     crate::test_support::isolated_env_test!();
     assert_profile_queue_claims_keep_app_available(false).await;
 }
@@ -882,13 +880,11 @@ async fn profile_compaction_does_not_block_session_commands_or_interaction_respo
 }
 
 #[tokio::test]
-async fn a_prompt_queued_during_compaction_reaches_the_committed_profile() {
+async fn queued_prompt_reaches_committed_profile_cases() {
+    eprintln!("case: a_prompt_queued_during_compaction_reaches_the_committed_profile");
     crate::test_support::isolated_env_test!();
     assert_queued_prompt_reaches_committed_profile(false).await;
-}
-
-#[tokio::test]
-async fn a_leased_backlog_uses_the_workers_own_account_and_receipt() {
+    eprintln!("case: a_leased_backlog_uses_the_workers_own_account_and_receipt");
     crate::test_support::isolated_env_test!();
     assert_queued_prompt_reaches_committed_profile(true).await;
 }
@@ -1268,15 +1264,17 @@ async fn profile_compaction_preserves_history_for_the_next_native_session_turn()
 #[path = "profile_compaction/remote_profile_notice.rs"]
 mod remote_profile_notice;
 
-// MP-08 / MP-10 / MP-11: failed source compaction must not give the smaller
-// model the same oversized native transcript, on local or ordinary worker paths.
 #[tokio::test]
-async fn failed_source_compaction_clears_only_matching_native_resume_before_local_commit() {
+async fn failed_source_compaction_starts_fresh_cases() {
+    // MP-08 / MP-10 / MP-11: failed source compaction must not give the smaller
+    // model the same oversized native transcript, on local or ordinary worker paths.
+    eprintln!(
+        "case: failed_source_compaction_clears_only_matching_native_resume_before_local_commit"
+    );
     assert_failed_source_compaction_starts_fresh(false).await;
-}
-
-#[tokio::test]
-async fn failed_source_compaction_clears_only_matching_native_resume_before_worker_commit() {
+    eprintln!(
+        "case: failed_source_compaction_clears_only_matching_native_resume_before_worker_commit"
+    );
     assert_failed_source_compaction_starts_fresh(true).await;
 }
 
@@ -1546,12 +1544,12 @@ async fn check_deferred_downshift_without_a_live_source(ended_only: bool) {
 }
 
 #[tokio::test]
-async fn a_deferred_downshift_after_the_source_run_ended_does_not_resume_the_oversized_session() {
+async fn deferred_downshift_without_a_live_source_cases() {
+    eprintln!("case: a_deferred_downshift_after_the_source_run_ended_does_not_resume_the_oversized_session");
     check_deferred_downshift_without_a_live_source(true).await;
-}
-
-#[tokio::test]
-async fn a_deferred_downshift_after_a_restart_does_not_resume_the_retained_native_session() {
+    eprintln!(
+        "case: a_deferred_downshift_after_a_restart_does_not_resume_the_retained_native_session"
+    );
     check_deferred_downshift_without_a_live_source(false).await;
 }
 

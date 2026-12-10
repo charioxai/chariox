@@ -881,37 +881,20 @@ async fn workflow_prompt_with_completed_tool_advances_when_output_pump_consumed_
 }
 
 #[tokio::test]
-async fn workflow_missing_output_gets_one_follow_up_before_failure() {
+async fn workflow_output_follow_up_cases() {
+    eprintln!("case: workflow_missing_output_gets_one_follow_up_before_failure");
     assert_workflow_output_follow_up(false, false, false, HelperWait::None, false).await;
-}
-
-#[tokio::test]
-async fn workflow_missing_output_follow_up_can_complete_run() {
+    eprintln!("case: workflow_missing_output_follow_up_can_complete_run");
     assert_workflow_output_follow_up(false, true, false, HelperWait::None, false).await;
-}
-
-#[tokio::test]
-async fn workflow_valid_first_output_sends_no_follow_up() {
+    eprintln!("case: workflow_valid_first_output_sends_no_follow_up");
     assert_workflow_output_follow_up(true, false, false, HelperWait::None, false).await;
-}
-
-#[tokio::test]
-async fn workflow_missing_output_with_helpers_still_fails_after_one_follow_up() {
+    eprintln!("case: workflow_missing_output_with_helpers_still_fails_after_one_follow_up");
     assert_workflow_output_follow_up(false, false, true, HelperWait::None, false).await;
-}
-
-#[tokio::test]
-async fn workflow_yield_wait_preserves_supervision_until_helper_completes() {
+    eprintln!("case: workflow_yield_wait_preserves_supervision_until_helper_completes");
     assert_workflow_output_follow_up(false, true, true, HelperWait::FirstTurn, false).await;
-}
-
-#[tokio::test]
-async fn workflow_retried_exhausted_reminder_completion_still_fails_node() {
+    eprintln!("case: workflow_retried_exhausted_reminder_completion_still_fails_node");
     assert_workflow_output_follow_up(false, false, true, HelperWait::None, true).await;
-}
-
-#[tokio::test]
-async fn workflow_yield_during_reminder_keeps_supervision_until_helper_completes() {
+    eprintln!("case: workflow_yield_during_reminder_keeps_supervision_until_helper_completes");
     assert_workflow_output_follow_up(false, true, true, HelperWait::Reminder, false).await;
 }
 

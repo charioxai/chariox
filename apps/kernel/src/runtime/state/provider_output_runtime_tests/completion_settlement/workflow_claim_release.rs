@@ -1,12 +1,14 @@
 use super::*;
 
 #[tokio::test]
-async fn archived_validated_publication_settlement_releases_claim_and_retries_successor() {
+async fn exercise_archived_claim_release_cases() {
+    eprintln!(
+        "case: archived_validated_publication_settlement_releases_claim_and_retries_successor"
+    );
     exercise_archived_claim_release(false).await;
-}
-
-#[tokio::test]
-async fn archived_completed_claim_reconciliation_preserves_live_owner_and_retries_successor() {
+    eprintln!(
+        "case: archived_completed_claim_reconciliation_preserves_live_owner_and_retries_successor"
+    );
     exercise_archived_claim_release(true).await;
 }
 

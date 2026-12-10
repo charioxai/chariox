@@ -87,24 +87,20 @@ async fn sudo_goal_resume_refuses_unsettled_goal_before_passkey() {
 }
 
 #[tokio::test]
-async fn sudo_goal_resume_reauthorizes_existing_goal() {
+async fn reauthorize_existing_goal_cases() {
+    eprintln!("case: sudo_goal_resume_reauthorizes_existing_goal");
     reauthorize_existing_goal(false).await;
-}
-
-#[tokio::test]
-async fn sudo_goal_resume_never_starts_ordinary_work_when_busy_turn_settles() {
+    eprintln!("case: sudo_goal_resume_never_starts_ordinary_work_when_busy_turn_settles");
     reauthorize_existing_goal(true).await;
 }
 
 #[tokio::test]
-async fn sudo_goal_resume_busy_wait_ends_when_window_is_revoked() {
+async fn queued_goal_resume_window_ends_cases() {
+    eprintln!("case: sudo_goal_resume_busy_wait_ends_when_window_is_revoked");
     for reload in [false, true] {
         queued_goal_resume_window_ends(reload, false).await;
     }
-}
-
-#[tokio::test]
-async fn sudo_goal_resume_busy_wait_ends_when_window_expires() {
+    eprintln!("case: sudo_goal_resume_busy_wait_ends_when_window_expires");
     for reload in [false, true] {
         queued_goal_resume_window_ends(reload, true).await;
     }

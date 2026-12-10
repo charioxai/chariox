@@ -474,15 +474,13 @@ mod tests {
     use super::workflow_output_submission_next_action;
 
     #[test]
-    fn invalid_final_output_submission_requires_revision() {
+    fn workflow_output_submission_next_action_cases() {
+        eprintln!("case: invalid_final_output_submission_requires_revision");
         let action = workflow_output_submission_next_action(true, false);
         assert!(action.contains("failed validation"));
         assert!(action.contains("call validate_and_submit_workflow_run_output again"));
         assert!(action.contains("Do not finish"));
-    }
-
-    #[test]
-    fn valid_final_output_submission_allows_turn_completion() {
+        eprintln!("case: valid_final_output_submission_allows_turn_completion");
         let action = workflow_output_submission_next_action(true, true);
         assert!(action.contains("submitted and validated"));
         assert!(action.contains("Finish this same workflow turn"));

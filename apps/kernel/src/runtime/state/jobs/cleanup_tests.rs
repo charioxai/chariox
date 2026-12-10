@@ -353,31 +353,23 @@ async fn offload_job_follows_the_project_policy_until_the_room_overrides_it() {
 }
 
 #[tokio::test]
-async fn offload_job_waits_locally_when_the_service_refuses_for_capacity() {
+async fn refused_job_waits_locally_cases() {
+    eprintln!("case: offload_job_waits_locally_when_the_service_refuses_for_capacity");
     refused_job_waits_locally(409, "capacity_exceeded", "No remote machine free").await;
-}
-
-#[tokio::test]
-async fn offload_job_waits_locally_when_the_service_rate_limits_it() {
+    eprintln!("case: offload_job_waits_locally_when_the_service_rate_limits_it");
     refused_job_waits_locally(
         429,
         "rate_limited",
         "rate limited right now; waiting locally",
     )
     .await;
-}
-
-#[tokio::test]
-async fn offload_job_waits_locally_when_the_service_is_unavailable() {
+    eprintln!("case: offload_job_waits_locally_when_the_service_is_unavailable");
     refused_job_waits_locally(
         503,
         "dependency_unavailable",
         "service is unavailable right now",
     )
     .await;
-}
-
-#[tokio::test]
-async fn offload_job_waits_locally_when_the_service_fails_internally() {
+    eprintln!("case: offload_job_waits_locally_when_the_service_fails_internally");
     refused_job_waits_locally(500, "internal_error", "service had an internal error").await;
 }

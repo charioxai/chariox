@@ -1157,17 +1157,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn same_tab_controller_mutations_execute_in_ledger_order() {
+    async fn queued_mutation_scenario_cases() {
+        eprintln!("case: same_tab_controller_mutations_execute_in_ledger_order");
         queued_mutation_scenario(ImportScenario::None).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_import_cancels_already_queued_controller_mutation() {
+        eprintln!("case: pending_import_cancels_already_queued_controller_mutation");
         queued_mutation_scenario(ImportScenario::PendingRecovery).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn exclusive_import_drains_controller_actions_before_recording_recovery() {
+        eprintln!("case: exclusive_import_drains_controller_actions_before_recording_recovery");
         queued_mutation_scenario(ImportScenario::ExclusiveStart).await;
     }
 

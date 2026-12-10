@@ -150,17 +150,12 @@ async fn status_leaves_a_live_job_alone(stage: RemoteStage) {
 }
 
 #[tokio::test]
-async fn offload_job_idle_status_leaves_the_worker_alone() {
+async fn status_leaves_a_live_job_alone_cases() {
+    eprintln!("case: offload_job_idle_status_leaves_the_worker_alone");
     status_leaves_a_live_job_alone(RemoteStage::Idle).await;
-}
-
-#[tokio::test]
-async fn offload_job_planned_status_leaves_the_worker_alone() {
+    eprintln!("case: offload_job_planned_status_leaves_the_worker_alone");
     status_leaves_a_live_job_alone(RemoteStage::Planned).await;
-}
-
-#[tokio::test]
-async fn offload_job_running_status_leaves_the_worker_and_files_alone() {
+    eprintln!("case: offload_job_running_status_leaves_the_worker_and_files_alone");
     status_leaves_a_live_job_alone(RemoteStage::Running {
         room: "room".into(),
         exec_id: "exec".into(),

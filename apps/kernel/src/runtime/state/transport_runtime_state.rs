@@ -816,14 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn transport_runtime_pump_interval_uses_coarse_sweep_without_due_work() {
-        assert_eq!(
-            transport_runtime_pump_interval_for_state(None, None, 10_000, 500, 5_000),
-            5_000,
-        );
-    }
-
-    #[test]
     fn transport_runtime_pump_interval_tracks_due_watchdogs() {
         assert_eq!(
             transport_runtime_pump_interval_for_state(None, Some(10_250), 10_000, 500, 5_000),

@@ -1157,15 +1157,13 @@ async fn sudo_warning_is_retried_when_its_durable_receipt_fails() {
         .unwrap();
 }
 
-// MP-08/MP-10/MP-11: admission is not authority to finish an effect
-// after revocation while waiting for the app mutex.
 #[tokio::test]
-async fn sudo_config_effect_rechecks_authority_after_app_lock_wait() {
+async fn config_effect_after_app_lock_wait_cases() {
+    // MP-08/MP-10/MP-11: admission is not authority to finish an effect
+    // after revocation while waiting for the app mutex.
+    eprintln!("case: sudo_config_effect_rechecks_authority_after_app_lock_wait");
     config_effect_after_app_lock_wait(false).await;
-}
-
-#[tokio::test]
-async fn sudo_config_effect_rechecks_expiry_after_app_lock_wait() {
+    eprintln!("case: sudo_config_effect_rechecks_expiry_after_app_lock_wait");
     config_effect_after_app_lock_wait(true).await;
 }
 

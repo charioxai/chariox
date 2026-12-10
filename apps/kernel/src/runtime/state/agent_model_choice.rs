@@ -418,10 +418,31 @@ mod tests {
     }
 
     #[test]
-    fn no_model_becomes_the_account_default_with_its_variant() {
+    fn choose_cases() {
+        eprintln!("case: no_model_becomes_the_account_default_with_its_variant");
         let choice = choose(&catalog(), "codex", NONE, NONE).unwrap();
         assert_eq!(choice.model, "gpt-6.1-sol");
         assert_eq!(choice.effort.as_deref(), Some("high"));
+        eprintln!("case: a_kept_model_and_a_named_variant_stay_even_when_unlisted");
+        let choice = choose(&catalog(), "codex", kept("future"), named("ultra")).unwrap();
+        assert_eq!(choice.model, "future");
+        assert_eq!(choice.effort.as_deref(), Some("ultra"));
+        eprintln!("case: a_named_model_the_account_lists_is_chosen");
+        let choice = choose(&catalog(), "claude-p", named("claude-sonnet-5-5"), NONE).unwrap();
+        assert_eq!(choice.model, "claude-sonnet-5-5");
+        eprintln!("case: opencode_keeps_its_provider_prefix_and_picks_a_connected_default");
+        let choice = choose(&catalog(), "opencode", NONE, NONE).unwrap();
+        assert_eq!(choice.model, "opencode-go/kimi");
+        assert_eq!(choice.effort, None);
+        eprintln!("case: claude_models_are_bare_ids");
+        let choice = choose(&catalog(), "claude-p", NONE, NONE).unwrap();
+        assert_eq!(choice.model, "claude-sonnet-5-5");
+        assert_eq!(choice.effort.as_deref(), Some("high"));
+        eprintln!("case: a_catalog_without_models_is_an_error");
+        assert_eq!(
+            choose(&catalog(), "claude-headless", NONE, NONE),
+            Err(ModelRefusal::NoModelOffered)
+        );
     }
 
     #[test]
@@ -463,13 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_model_and_a_named_variant_stay_even_when_unlisted() {
-        let choice = choose(&catalog(), "codex", kept("future"), named("ultra")).unwrap();
-        assert_eq!(choice.model, "future");
-        assert_eq!(choice.effort.as_deref(), Some("ultra"));
-    }
-
-    #[test]
     fn a_named_model_the_account_does_not_list_is_refused_with_the_offered_ones() {
         assert_eq!(
             choose(&catalog(), "claude-p", named("haiku-5-5"), NONE),
@@ -478,12 +492,6 @@ mod tests {
                 available: vec!["claude-sonnet-5-5".to_string()],
             })
         );
-    }
-
-    #[test]
-    fn a_named_model_the_account_lists_is_chosen() {
-        let choice = choose(&catalog(), "claude-p", named("claude-sonnet-5-5"), NONE).unwrap();
-        assert_eq!(choice.model, "claude-sonnet-5-5");
     }
 
     #[test]
@@ -545,28 +553,6 @@ mod tests {
         let catalog = with_aliases(catalog(), "claude-sonnet-5-5", &["sonnet"]);
         let choice = choose(&catalog, "claude", kept("sonnet"), NONE).unwrap();
         assert_eq!(choice.model, "claude-sonnet-5-5");
-    }
-
-    #[test]
-    fn opencode_keeps_its_provider_prefix_and_picks_a_connected_default() {
-        let choice = choose(&catalog(), "opencode", NONE, NONE).unwrap();
-        assert_eq!(choice.model, "opencode-go/kimi");
-        assert_eq!(choice.effort, None);
-    }
-
-    #[test]
-    fn claude_models_are_bare_ids() {
-        let choice = choose(&catalog(), "claude-p", NONE, NONE).unwrap();
-        assert_eq!(choice.model, "claude-sonnet-5-5");
-        assert_eq!(choice.effort.as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn a_catalog_without_models_is_an_error() {
-        assert_eq!(
-            choose(&catalog(), "claude-headless", NONE, NONE),
-            Err(ModelRefusal::NoModelOffered)
-        );
     }
 
     #[test]

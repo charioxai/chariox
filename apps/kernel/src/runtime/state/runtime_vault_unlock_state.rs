@@ -2007,14 +2007,12 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    // PCD-04: a wrong passphrase asks again in a card that says so; the agent's operation waits and then goes on.
     #[tokio::test(start_paused = true)]
-    async fn a_wrong_passphrase_asks_again_instead_of_failing_the_agents_operation() {
+    async fn wrong_passphrase_retry_cases() {
+        // PCD-04: a wrong passphrase asks again in a card that says so; the agent's operation waits and then goes on.
+        eprintln!("case: a_wrong_passphrase_asks_again_instead_of_failing_the_agents_operation");
         wrong_passphrase_retry(false).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_wrong_passphrase_keeps_the_card_open_past_the_tool_budget() {
+        eprintln!("case: a_wrong_passphrase_keeps_the_card_open_past_the_tool_budget");
         wrong_passphrase_retry(true).await;
     }
 
@@ -2217,15 +2215,13 @@ mod tests {
         );
     }
 
-    // Two agents of one Room need the locked Vault: the second joins the first one's card, and
-    // the card's end answers both.
     #[tokio::test]
-    async fn a_second_use_in_the_room_joins_the_open_card() {
+    async fn joined_vault_unlock_cases() {
+        // Two agents of one Room need the locked Vault: the second joins the first one's card, and
+        // the card's end answers both.
+        eprintln!("case: a_second_use_in_the_room_joins_the_open_card");
         joined_vault_unlock(true).await;
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_card_refuses_every_use_that_joined_it() {
+        eprintln!("case: a_cancelled_card_refuses_every_use_that_joined_it");
         joined_vault_unlock(false).await;
     }
 

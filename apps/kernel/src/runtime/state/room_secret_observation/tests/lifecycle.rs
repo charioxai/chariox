@@ -20,19 +20,14 @@ impl Drop for IsolatedHome {
 }
 
 #[tokio::test]
-async fn waiting_secret_input_reloads_removed_handle() {
+async fn waiting_secret_input_reloads_metadata_cases() {
+    eprintln!("case: waiting_secret_input_reloads_removed_handle");
     waiting_secret_input_reloads_metadata("remove").await;
-}
-#[tokio::test]
-async fn waiting_browser_secret_input_reloads_host_policy() {
+    eprintln!("case: waiting_browser_secret_input_reloads_host_policy");
     waiting_secret_input_reloads_metadata("host").await;
-}
-#[tokio::test]
-async fn waiting_secret_input_reloads_source_and_provenance() {
+    eprintln!("case: waiting_secret_input_reloads_source_and_provenance");
     waiting_secret_input_reloads_metadata("source").await;
-}
-#[tokio::test]
-async fn waiting_computer_secret_input_reloads_use_policy() {
+    eprintln!("case: waiting_computer_secret_input_reloads_use_policy");
     waiting_secret_input_reloads_metadata("computer-use").await;
 }
 
@@ -116,12 +111,10 @@ async fn waiting_secret_input_reloads_metadata(change: &str) {
 }
 
 #[tokio::test]
-async fn corrupt_restarted_room_cannot_block_unrelated_credential_removal() {
+async fn corrupt_restarted_room_public_lifecycle_cases() {
+    eprintln!("case: corrupt_restarted_room_cannot_block_unrelated_credential_removal");
     corrupt_restarted_room_public_lifecycle(false).await;
-}
-
-#[tokio::test]
-async fn corrupt_restarted_room_remains_publicly_deletable() {
+    eprintln!("case: corrupt_restarted_room_remains_publicly_deletable");
     corrupt_restarted_room_public_lifecycle(true).await;
 }
 

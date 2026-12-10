@@ -686,47 +686,42 @@ async fn a_late_finish_keeps_the_provenance_of_its_launch(
 }
 
 #[tokio::test]
-async fn a_workflow_launched_background_finish_under_a_person_prompt_stays_with_the_workflow() {
+async fn a_late_finish_keeps_the_provenance_of_its_launch_cases() {
+    eprintln!(
+        "case: a_workflow_launched_background_finish_under_a_person_prompt_stays_with_the_workflow"
+    );
     a_late_finish_keeps_the_provenance_of_its_launch(
         Submitter::Workflow("workflow-a"),
         Submitter::Person,
         OutputPath::Structured,
     )
     .await;
-}
-
-#[tokio::test]
-async fn a_workflow_launched_background_finish_under_another_workflow_stays_with_its_own() {
+    eprintln!(
+        "case: a_workflow_launched_background_finish_under_another_workflow_stays_with_its_own"
+    );
     a_late_finish_keeps_the_provenance_of_its_launch(
         Submitter::Workflow("workflow-a"),
         Submitter::Workflow("workflow-b"),
         OutputPath::Structured,
     )
     .await;
-}
-
-#[tokio::test]
-async fn a_person_launched_background_finish_under_a_workflow_stays_out_of_that_workflow() {
+    eprintln!(
+        "case: a_person_launched_background_finish_under_a_workflow_stays_out_of_that_workflow"
+    );
     a_late_finish_keeps_the_provenance_of_its_launch(
         Submitter::Person,
         Submitter::Workflow("workflow-b"),
         OutputPath::Structured,
     )
     .await;
-}
-
-#[tokio::test]
-async fn a_native_claude_background_finish_under_another_workflow_stays_with_its_own() {
+    eprintln!("case: a_native_claude_background_finish_under_another_workflow_stays_with_its_own");
     a_late_finish_keeps_the_provenance_of_its_launch(
         Submitter::Workflow("workflow-a"),
         Submitter::Workflow("workflow-b"),
         OutputPath::NativeTranscript,
     )
     .await;
-}
-
-#[tokio::test]
-async fn a_native_claude_background_finish_under_a_workflow_stays_in_its_person_turn() {
+    eprintln!("case: a_native_claude_background_finish_under_a_workflow_stays_in_its_person_turn");
     a_late_finish_keeps_the_provenance_of_its_launch(
         Submitter::Person,
         Submitter::Workflow("workflow-b"),

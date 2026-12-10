@@ -122,21 +122,13 @@ while IFS= read -r line; do :; done"#,
 }
 
 #[tokio::test]
-async fn a_detached_job_ends_with_its_room() {
+async fn the_detached_job_ends_with_cases() {
+    eprintln!("case: a_detached_job_ends_with_its_room");
     the_detached_job_ends_with(Teardown::EndRoom, "teardown-end-room").await;
-}
-
-#[tokio::test]
-async fn a_detached_job_ends_with_its_deleted_room() {
+    eprintln!("case: a_detached_job_ends_with_its_deleted_room");
     the_detached_job_ends_with(Teardown::DeleteRoom, "teardown-delete-room").await;
-}
-
-#[tokio::test]
-async fn a_detached_job_ends_with_its_deleted_agent() {
+    eprintln!("case: a_detached_job_ends_with_its_deleted_agent");
     the_detached_job_ends_with(Teardown::DeleteAgent, "teardown-delete-agent").await;
-}
-
-#[tokio::test]
-async fn a_detached_job_ends_with_the_kernel() {
+    eprintln!("case: a_detached_job_ends_with_the_kernel");
     the_detached_job_ends_with(Teardown::StopKernel, "teardown-stop-kernel").await;
 }
