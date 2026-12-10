@@ -681,7 +681,7 @@ mod tests {
                 inspect(parent.pid).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
-            assert_eq!(ancestry(&peer).unwrap(), [peer.clone()]);
+            assert_eq!(ancestry(&peer).unwrap(), std::slice::from_ref(&peer));
             // Only a confirmed process holds a grant.
             assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
             assert!(holder(&peer, parent.pid).is_err());
@@ -875,7 +875,7 @@ mod tests {
             inspect(parent_pid).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert_eq!(ancestry(&peer).unwrap(), [peer.clone()]);
+        assert_eq!(ancestry(&peer).unwrap(), std::slice::from_ref(&peer));
         assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
         assert!(holder(&peer, parent_pid).is_err());
         drop(unprivileged);
