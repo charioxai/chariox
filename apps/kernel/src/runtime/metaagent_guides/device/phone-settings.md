@@ -1,9 +1,10 @@
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
-Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, or to read its battery.
-The kernel controls each one through the same Linux service the phone's own shell uses, so what
-you change shows up in the shell's quick settings too, and the other way around.
+Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, to read its battery,
+or to look up, add or change a contact in its address book. The kernel controls each one through
+the same Linux service the phone's own shell and apps use, so what you change shows up in the
+shell's quick settings and in the phone's contacts app too, and the other way around.
 
 Send one kernel request with `chariox.kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
@@ -15,7 +16,7 @@ naming the area in `op` and the step in `action`:
 Add `"kernel": "<name>"` next to `request` to change the settings of another of the person's
 kernels, for example their phone while you run on their computer.
 
-Every command answers with the state after it, so you rarely need a separate `status`.
+Every settings command answers with the state after it, so you rarely need a separate `status`.
 
 ## Start with `areas`
 
@@ -31,7 +32,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`, read only |
-| `contacts` | the shell's address book (evolution-data-server) | none yet |
+| `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 
 ## Wi-Fi (`op: "wifi"`)
 
@@ -136,6 +137,42 @@ The battery is read only. `not_charging` on external power is normal, for exampl
 limit. A machine with several batteries reports them as one. A desktop or a server answers
 `power_no_battery`: that is normal, so say so and do not retry.
 
+## Contacts (`op: "contacts"`)
+
+The address book is the one the phone's own apps use: a contact you add shows up in the phone's
+contacts app, in its call list and in its messages, and you see every contact the person saved
+there. Each contact has an `id`, a `name`, `phones` (each a `number` and, when it has one, a
+`label`: `mobile`, `home`, `work` or `other`) and `emails` (each an `address` and, when it has one,
+a `label`: `home`, `work` or `other`).
+
+- `{"op": "contacts", "action": "list"}`: the contacts sorted by name, 50 at most. `total` says how
+  many there are: when it is larger than the list, narrow the list with a `query` or raise `limit`
+  (1 to 200).
+- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name or email
+  address contains the text, whatever its capitals. A `query` that is a phone number, or a part of
+  one, finds the contacts with that number however it was saved: spaces, dashes and brackets do not
+  count, and `612345678` finds `+34 612 345 678`. To learn who called or wrote, send the number
+  exactly as you got it.
+- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note` and
+  `organization` when it has them.
+- `{"op": "contacts", "action": "create", "name": "Ana García", "phones": [{"number": "+34 612 345
+  678", "label": "mobile"}], "emails": []}` adds a contact and answers with it and its new `id`.
+  `phones` and `emails` are always sent, empty when there are none; `note` and `organization` are
+  optional. A contact needs a name, a phone number or an email address.
+- `{"op": "contacts", "action": "update", "id": "...", "name": ..., "phones": [...], "emails":
+  [...]}` replaces all of these fields at once: a phone, an email, the `note` or the `organization`
+  you leave out is removed. So `get` the contact first, change what the person asked for, and send
+  everything else back as you read it. The contact's photo, addresses, birthday and whatever else
+  the phone's apps keep about it stay untouched.
+- `{"op": "contacts", "action": "delete", "id": "..."}` removes the contact for good, from the
+  phone's own apps too. Delete only what the person asked you to delete, and say which contact it
+  was.
+
+Contacts are the person's own data. Read and change them for what the person asked, and do not
+copy the address book anywhere else. Write a number the way the person gave it, with its country
+code when they gave one. Ids come from the address book: take them from `list` or `create`, never
+make one up.
+
 ## When a request is refused
 
 Every refusal has a `code` and a message saying what to do next. Pass the message on in your own
@@ -144,7 +181,7 @@ show the person the code alone.
 
 | Code | Meaning and next step |
 |---|---|
-| `device_bus_unavailable`, `device_unsupported` | This machine has no system bus, or is not Linux. Not a phone: say so, do not retry. |
+| `device_bus_unavailable`, `device_unsupported` | This machine has no system bus (for contacts: no session bus), or is not Linux. Not a phone: say so, do not retry. |
 | `device_permission_denied` | The machine's setup does not let the kernel's user change this area. The message says what to allow. Tell the person; do not work around it. |
 | `wifi_absent`, `bluetooth_absent`, `mobile_absent` | The machine has no such radio or modem. |
 | `sound_absent`, `display_absent` | The machine has no PipeWire sound (or lacks its tools `pw-dump` and `wpctl`), or no screen backlight. The message says which. Normal for a server: say so, do not retry. |
@@ -173,5 +210,9 @@ show the person the code alone.
 | `sound_device_unknown` | Read the sound `status` and use an `id` from the list of that `target`. |
 | `display_screen_off` | The screen is off, and this screen takes no brightness while off. Ask the person to turn the screen on, then repeat the command. |
 | `display_no_session` | The kernel's user is not signed in on the machine's screen. Ask the person to sign in on the phone screen, then repeat the command. |
-| `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
-| `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable` | The service does not answer. Try once more, then tell the person. |
+| `contacts_absent` | The machine has no address book: evolution-data-server is not installed, or has no address book of its own yet. The message says which. Normal for a server: say so, do not retry. |
+| `contacts_not_found` | No contact has that `id`; it may have been deleted on the phone. Read `list` again and use an `id` it shows. |
+| `contacts_invalid` | The contact has no name, phone number or email address, or an entry is blank. The message says which. Send the missing part. |
+| `contacts_limit_invalid` | Send a `limit` from 1 to 200, and a `query` to narrow the list. |
+| `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused`, `contacts_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
+| `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable`, `contacts_unavailable` | The service does not answer. Try once more, then tell the person. After a `create` that ended this way, read `list` before you add the contact again. |
