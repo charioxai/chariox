@@ -1,11 +1,10 @@
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
-use super::{refusal_name, timed_out, uncached};
+use super::{refusal_name, timed_out, uncached, DeviceEnvironment};
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
@@ -235,15 +234,32 @@ fn flag(properties: &Properties, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What the radio switch (rfkill) does to this machine's Bluetooth radios.
+enum RadioBlock {
+    None,
+    /// Switched off in software, as the phone shell's Bluetooth switch does. Chariox can lift it.
+    Soft,
+    /// Held off below the software switch; only the person can lift it.
+    Hard,
+}
+
 pub(super) struct Bluetooth<'a> {
     bus: &'a Connection,
     scan: &'a Scan,
-    rfkill: &'a Path,
+    environment: &'a DeviceEnvironment,
 }
 
 impl<'a> Bluetooth<'a> {
-    pub(super) fn new(bus: &'a Connection, scan: &'a Scan, rfkill: &'a Path) -> Self {
-        Self { bus, scan, rfkill }
+    pub(super) fn new(
+        bus: &'a Connection,
+        scan: &'a Scan,
+        environment: &'a DeviceEnvironment,
+    ) -> Self {
+        Self {
+            bus,
+            scan,
+            environment,
+        }
     }
 
     pub(super) async fn run(
@@ -266,29 +282,75 @@ impl<'a> Bluetooth<'a> {
     }
 
     /// The phone shell switches Bluetooth off with the radio switch (rfkill), and BlueZ cannot
-    /// power a blocked radio. Switching on lifts that block; switching off leaves the switch
-    /// alone, as BlueZ's own switch does.
+    /// power a blocked radio. Its refusal does not say so (BlueZ 5.82 answers a plain `Failed`),
+    /// so the switch itself is read. Switching on lifts the shell's block; switching off leaves
+    /// the switch alone, as BlueZ's own switch does.
     async fn set_enabled(&self, enabled: bool) -> Result<BluetoothState, DaemonError> {
         let objects = self.objects().await?;
         let adapter = adapter(self.bus, &objects.adapter).await?;
-        match adapter.set_powered(enabled).await {
-            Ok(()) => {}
-            Err(error) if enabled && blocked(&error) => {
-                self.unblock_radio()?;
-                adapter.set_powered(true).await.map_err(|error| {
-                    if blocked(&error) {
-                        failure(
-                            "bluetooth_blocked",
-                            "Bluetooth is blocked by airplane mode or a hardware switch. Turn that off, then turn Bluetooth on.".to_owned(),
-                        )
-                    } else {
-                        refused(error)
-                    }
-                })?;
+        if enabled {
+            match self.radio_block() {
+                RadioBlock::None => adapter.set_powered(true).await.map_err(refused)?,
+                RadioBlock::Soft => {
+                    self.unblock_radio()?;
+                    self.power_unblocked(&adapter).await?;
+                }
+                RadioBlock::Hard => {
+                    return Err(failure(
+                        "bluetooth_blocked",
+                        "Bluetooth is blocked by airplane mode or a hardware switch. Turn that off, then turn Bluetooth on.".to_owned(),
+                    ));
+                }
             }
-            Err(error) => return Err(refused(error)),
+        } else {
+            adapter.set_powered(false).await.map_err(refused)?;
         }
         self.status().await
+    }
+
+    /// Reads the switch of every radio of the Bluetooth type: `type`, `soft` and `hard` in each
+    /// radio's directory. A machine without that directory has no radio switch to block anything.
+    fn radio_block(&self) -> RadioBlock {
+        let Ok(radios) = std::fs::read_dir(&self.environment.rfkill_dir) else {
+            return RadioBlock::None;
+        };
+        let mut block = RadioBlock::None;
+        for radio in radios.flatten() {
+            let says = |file: &str, value: &str| {
+                std::fs::read_to_string(radio.path().join(file))
+                    .is_ok_and(|text| text.trim_end() == value)
+            };
+            if !says("type", "bluetooth") {
+                continue;
+            }
+            if says("hard", "1") {
+                return RadioBlock::Hard;
+            }
+            if says("soft", "1") {
+                block = RadioBlock::Soft;
+            }
+        }
+        block
+    }
+
+    /// Powers the adapter of a radio whose block was just lifted. BlueZ brings the adapter back
+    /// in that moment and refuses meanwhile, so this asks again until BlueZ accepts or the time
+    /// for that is up; its last refusal is then the answer.
+    async fn power_unblocked(&self, adapter: &AdapterProxy<'_>) -> Result<(), DaemonError> {
+        const ASKS_EVERY: Duration = Duration::from_millis(200);
+        let give_up = tokio::time::Instant::now() + self.environment.waits.bluetooth_unblock;
+        loop {
+            match adapter.set_powered(true).await {
+                Ok(()) => return Ok(()),
+                Err(error) if tokio::time::Instant::now() + ASKS_EVERY > give_up => {
+                    return Err(refused(error));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "BlueZ does not power the unblocked radio yet");
+                    tokio::time::sleep(ASKS_EVERY).await;
+                }
+            }
+        }
     }
 
     /// Lifts the soft block from the Bluetooth radios, as the phone shell's switch does: one
@@ -310,7 +372,7 @@ impl<'a> Bluetooth<'a> {
         ];
         std::fs::OpenOptions::new()
             .write(true)
-            .open(self.rfkill)
+            .open(&self.environment.rfkill)
             .and_then(|mut rfkill| rfkill.write_all(&event))
             .map_err(|error| {
                 tracing::warn!(%error, "could not lift the Bluetooth radio block");
@@ -450,11 +512,6 @@ fn failure(code: &str, message: String) -> DaemonError {
 /// The name of a BlueZ refusal without its `org.bluez.Error.` prefix.
 fn bluez_error(error: &zbus::Error) -> Option<String> {
     Some(refusal_name(error)?.strip_prefix(BLUEZ_ERROR)?.to_owned())
-}
-
-/// BlueZ will not power a radio the radio switch (rfkill) blocks.
-fn blocked(error: &zbus::Error) -> bool {
-    bluez_error(error).as_deref() == Some("Blocked")
 }
 
 /// Why a pairing did not happen. The device and the phone settle a pairing between them, with

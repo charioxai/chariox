@@ -47,7 +47,7 @@ enum BluezError {
     AuthenticationCanceled(String),
     ConnectionAttemptFailed(String),
     Failed(String),
-    Blocked(String),
+    Busy(String),
 }
 
 /// How the devices answer a pairing or a connection.
@@ -127,19 +127,46 @@ impl Adapter {
 /// Bluetooth (2), op change-all (3) and soft block 0.
 const UNBLOCK_BLUETOOTH: [u8; 8] = [0, 0, 0, 0, 2, 3, 0, 0];
 
-/// The adapter's properties while the phone shell's radio switch blocks Bluetooth. BlueZ then
-/// refuses `Powered = true` with its own `Blocked` error until the block is lifted through the
-/// rfkill device. zbus answers a property write only with a standard D-Bus error, so this serves
-/// the adapter's `Properties.Set` itself.
+/// What the radio switch does to the Bluetooth radio.
+#[derive(Clone, Copy, PartialEq)]
+enum Radio {
+    Free,
+    /// The phone shell's Bluetooth switch is off.
+    SoftBlocked,
+    /// A hardware switch holds the radio off.
+    HardBlocked,
+}
+
+/// The adapter's properties on a phone whose radio switch blocks Bluetooth, answering as BlueZ
+/// 5.82 does: `Powered = true` gets a plain `Failed` for as long as the radio is blocked. zbus
+/// answers a property write only with a standard D-Bus error, so this serves the adapter's
+/// `Properties.Set` itself.
 struct BlockedAdapterProperties {
     rfkill: std::path::PathBuf,
+    /// The Bluetooth radio's directory under `/sys/class/rfkill`.
+    radio: std::path::PathBuf,
+    /// How many more times BlueZ answers `Busy` once the block is lifted, while it brings the
+    /// adapter back.
+    settling: u32,
     calls: Recorder,
+}
+
+impl BlockedAdapterProperties {
+    /// The kernel lifts the soft block the moment the event is written to the rfkill device.
+    fn blocked(&self) -> bool {
+        if std::fs::read(&self.rfkill).is_ok_and(|event| event == UNBLOCK_BLUETOOTH) {
+            std::fs::write(self.radio.join("soft"), "0\n").unwrap();
+        }
+        ["soft", "hard"]
+            .iter()
+            .any(|block| std::fs::read_to_string(self.radio.join(block)).unwrap() == "1\n")
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.DBus.Properties")]
 impl BlockedAdapterProperties {
     async fn set(
-        &self,
+        &mut self,
         interface_name: String,
         property_name: String,
         value: OwnedValue,
@@ -150,10 +177,14 @@ impl BlockedAdapterProperties {
             ("org.bluez.Adapter1", "Powered")
         );
         let powered = bool::try_from(value).unwrap();
-        let unblocked = std::fs::read(&self.rfkill).is_ok_and(|event| event == UNBLOCK_BLUETOOTH);
-        if powered && !unblocked {
+        if powered && self.blocked() {
             self.calls.log("Powered true while blocked".into());
-            return Err(BluezError::Blocked("Blocked through rfkill".into()));
+            return Err(BluezError::Failed("Failed".into()));
+        }
+        if powered && self.settling > 0 {
+            self.settling -= 1;
+            self.calls.log("Powered true while settling".into());
+            return Err(BluezError::Busy("Busy".into()));
         }
         let adapter = server.interface::<_, Adapter>(HCI0).await.unwrap();
         adapter.get_mut().await.set_powered(powered);
@@ -283,10 +314,11 @@ const BEACON: &str = "AA:00:00:00:00:08";
 struct Setup {
     adapter: bool,
     link: Link,
-    /// The phone shell's radio switch blocks Bluetooth.
-    blocked: bool,
+    radio: Radio,
     /// The kernel's user may write the rfkill device.
     rfkill_writable: bool,
+    /// How many times BlueZ still refuses to power the adapter once the radio's block is lifted.
+    settling: u32,
     /// Shortens the wait a test is about.
     shorten: fn(&mut DeviceWaits),
 }
@@ -296,8 +328,9 @@ impl Default for Setup {
         Self {
             adapter: true,
             link: Link::Works,
-            blocked: false,
+            radio: Radio::Free,
             rfkill_writable: true,
+            settling: 0,
             shorten: |_| {},
         }
     }
@@ -409,13 +442,31 @@ async fn phone(setup: Setup) -> Phone {
     if setup.rfkill_writable {
         std::fs::write(&rfkill, b"").unwrap();
     }
+    // The Wi-Fi radio's switch says nothing about Bluetooth.
+    let rfkill_dir = temp.path().join("rfkill-state");
+    let radios = [
+        ("rfkill0", "wlan", true, true),
+        (
+            "rfkill1",
+            "bluetooth",
+            setup.radio == Radio::SoftBlocked,
+            setup.radio == Radio::HardBlocked,
+        ),
+    ];
+    for (radio, kind, soft, hard) in radios {
+        let radio = rfkill_dir.join(radio);
+        std::fs::create_dir_all(&radio).unwrap();
+        std::fs::write(radio.join("type"), format!("{kind}\n")).unwrap();
+        std::fs::write(radio.join("soft"), format!("{}\n", u8::from(soft))).unwrap();
+        std::fs::write(radio.join("hard"), format!("{}\n", u8::from(hard))).unwrap();
+    }
     if setup.adapter {
         for adapter_path in [HCI1, HCI0] {
             server
                 .at(
                     adapter_path,
                     Adapter {
-                        powered: !setup.blocked,
+                        powered: setup.radio == Radio::Free,
                         scanning: Mutex::default(),
                         bus: service.clone(),
                         calls: calls.clone(),
@@ -425,13 +476,15 @@ async fn phone(setup: Setup) -> Phone {
                 .unwrap();
         }
     }
-    if setup.blocked {
+    if setup.radio != Radio::Free {
         server
             .remove::<zbus::fdo::Properties, _>(HCI0)
             .await
             .unwrap();
         let properties = BlockedAdapterProperties {
             rfkill: rfkill.clone(),
+            radio: rfkill_dir.join("rfkill1"),
+            settling: setup.settling,
             calls: calls.clone(),
         };
         server.at(HCI0, properties).await.unwrap();
@@ -440,6 +493,7 @@ async fn phone(setup: Setup) -> Phone {
     server.at("/", zbus::fdo::ObjectManager).await.unwrap();
     let mut environment = bus.environment(temp.path());
     environment.rfkill = rfkill;
+    environment.rfkill_dir = rfkill_dir;
     (setup.shorten)(&mut environment.waits);
     Phone {
         temp,
@@ -725,7 +779,7 @@ async fn a_scan_bluez_never_answers_ends_in_time_and_blocks_no_other_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_on_lifts_the_phone_shells_radio_block() {
     let phone = phone(Setup {
-        blocked: true,
+        radio: Radio::SoftBlocked,
         ..Setup::default()
     })
     .await;
@@ -737,16 +791,70 @@ async fn switching_on_lifts_the_phone_shells_radio_block() {
 
     assert!(on.enabled);
     assert_eq!(phone.rfkill(), UNBLOCK_BLUETOOTH);
+    assert_eq!(phone.log(), vec!["Powered true"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_on_asks_again_while_bluez_brings_the_unblocked_adapter_back() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        settling: 2,
+        ..Setup::default()
+    })
+    .await;
+
+    let on = phone
+        .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+
+    assert!(on.enabled);
     assert_eq!(
         phone.log(),
-        vec!["Powered true while blocked", "Powered true"]
+        vec![
+            "Powered true while settling",
+            "Powered true while settling",
+            "Powered true"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unblocked_radio_bluez_keeps_refusing_ends_in_time_as_refused() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        settling: u32::MAX,
+        shorten: |waits| waits.bluetooth_unblock = Duration::from_millis(500),
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_refused".to_owned(),
+            "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned()
+        )
+    );
+    assert_eq!(phone.rfkill(), UNBLOCK_BLUETOOTH);
+    let log = phone.log();
+    assert!(
+        !log.is_empty() && log.iter().all(|call| call == "Powered true while settling"),
+        "BlueZ was asked to power the unblocked radio and never did: {log:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_radio_block_chariox_may_not_lift_sends_the_person_to_the_phones_settings() {
     let phone = phone(Setup {
-        blocked: true,
+        radio: Radio::SoftBlocked,
         rfkill_writable: false,
         ..Setup::default()
     })
@@ -766,7 +874,37 @@ async fn a_radio_block_chariox_may_not_lift_sends_the_person_to_the_phones_setti
             "Bluetooth is switched off at the phone's radio switch, and this machine does not let Chariox switch it back. Turn Bluetooth on in the phone's own settings.".to_owned()
         )
     );
-    assert_eq!(phone.log(), vec!["Powered true while blocked"]);
+    assert_eq!(phone.log(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hardware_radio_block_sends_the_person_to_that_switch() {
+    let phone = phone(Setup {
+        radio: Radio::HardBlocked,
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_blocked".to_owned(),
+            "Bluetooth is blocked by airplane mode or a hardware switch. Turn that off, then turn Bluetooth on.".to_owned()
+        )
+    );
+    assert_eq!(
+        phone.rfkill(),
+        b"",
+        "only the person can lift a hardware block"
+    );
+    assert_eq!(phone.log(), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

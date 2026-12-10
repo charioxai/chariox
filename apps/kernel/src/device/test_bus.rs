@@ -42,10 +42,12 @@ impl PrivateBus {
             backlight_dir: dir.join("no-backlight"),
             runtime_dir: None,
             rfkill: dir.join("no-rfkill"),
+            rfkill_dir: dir.join("no-rfkill-state"),
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,
                 bluetooth_link: wait,
+                bluetooth_unblock: wait,
                 bluetooth_scan: Duration::from_secs(120),
             },
         }

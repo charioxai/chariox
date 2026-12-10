@@ -40,6 +40,8 @@ pub struct DeviceEnvironment {
     pub runtime_dir: Option<PathBuf>,
     /// `/dev/rfkill` on Linux: the radio switches the phone shell flips.
     pub rfkill: PathBuf,
+    /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
+    pub rfkill_dir: PathBuf,
     pub waits: DeviceWaits,
 }
 
@@ -53,6 +55,9 @@ pub struct DeviceWaits {
     pub wifi_join: Duration,
     /// One Bluetooth pairing or connection call, which BlueZ answers only when the device has.
     pub bluetooth_link: Duration,
+    /// How long switching Bluetooth on keeps asking BlueZ to power a radio whose block was just
+    /// lifted: BlueZ brings the adapter back in that moment and refuses meanwhile.
+    pub bluetooth_unblock: Duration,
     /// A Bluetooth scan ends by itself after this long: scanning takes radio time from the
     /// devices already connected, and the phone shell also scans only while its panel is open.
     pub bluetooth_scan: Duration,
@@ -64,6 +69,7 @@ impl Default for DeviceWaits {
             call: Duration::from_secs(25),
             wifi_join: WIFI_JOIN_WAIT,
             bluetooth_link: BLUETOOTH_LINK_WAIT,
+            bluetooth_unblock: Duration::from_secs(5),
             bluetooth_scan: Duration::from_secs(120),
         }
     }
@@ -85,6 +91,7 @@ impl DeviceEnvironment {
             backlight_dir: PathBuf::from("/sys/class/backlight"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             rfkill: PathBuf::from("/dev/rfkill"),
+            rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             waits: DeviceWaits::default(),
         }
     }
@@ -101,6 +108,7 @@ impl DeviceEnvironment {
             backlight_dir: dir.join("no-backlight"),
             runtime_dir: None,
             rfkill: dir.join("no-rfkill"),
+            rfkill_dir: dir.join("no-rfkill-state"),
             waits: DeviceWaits::default(),
         }
     }
@@ -157,13 +165,10 @@ impl DeviceServices {
                     _ => waits.call,
                 };
                 let system = self.system(call).await?;
-                let bluetooth = bluetooth::Bluetooth::new(
-                    &system,
-                    &self.bluetooth_scan,
-                    &self.environment.rfkill,
-                )
-                .run(command)
-                .await?;
+                let bluetooth =
+                    bluetooth::Bluetooth::new(&system, &self.bluetooth_scan, &self.environment)
+                        .run(command)
+                        .await?;
                 Ok(DeviceResult::Bluetooth { bluetooth })
             }
             DeviceCommand::Mobile(command) => {
