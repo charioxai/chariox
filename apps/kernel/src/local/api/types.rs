@@ -751,4 +751,8 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1036 (row 981): acquiring without asking has one limit, the daily budget. `NoAskLimitsReading` drops
+/// `classes`, `machines_at_once` and `effective_machines_at_once`; `set_limits` drops `classes`; `options` takes the
+/// filters `query`, `region`, `min_vcpu`, `min_ram_gb` and `max_rate_per_minute_micros`; the user config keys
+/// `agents.offload_classes` and `agents.offload_max_machines` are gone.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1036;

@@ -8072,7 +8072,7 @@ card names the chosen option, and its title names the requesting agent and the o
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.
 
-### No-ask offload and rental budget — local 1015 (relay peer 452)
+### No-ask offload and rental budget — local 1015 (relay peer 452); budget only since local 1036
 
 An owner's per-kernel no-ask budget decides when an agent's machine acquisition (`chariox.machines.acquire`, and the
 machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time. Its one limit is
@@ -8102,8 +8102,7 @@ named. `options` takes optional filters (`query`, `region`, `min_vcpu`, `min_ram
 one that is set narrows the list.
 
 The kernel decides in one place (`machine_acquisition/without_asking.rs`). When the budget is active (`Within budget`), a request
-for an allowed class, while fewer than the maximum machines acquired without asking are running and
-today's cost of those machines is below the cap, goes ahead with no card. Each one is recorded in the
+whose machine's first minute fits what is left of today's budget goes ahead with no card. Each one is recorded in the
 kernel's ledger (class, rate per minute, start, end) and the agent's Room gets a notice when it starts
 (class, rate, how many run, today's cost) and when it ends (minutes and cost, by started minute at the
 service's rate). Each record moves along one state table, every step a compare-and-set:
