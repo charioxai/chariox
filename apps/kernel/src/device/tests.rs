@@ -36,11 +36,17 @@ async fn areas_report_the_services_this_phone_runs() {
     let runtime = temp.path().join("runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     let _pipewire = std::os::unix::net::UnixListener::bind(runtime.join("pipewire-0")).unwrap();
+    let tools = temp.path().join("bin");
+    std::fs::create_dir_all(&tools).unwrap();
+    for tool in ["pw-dump", "wpctl"] {
+        std::fs::write(tools.join(tool), "").unwrap();
+    }
 
     let services = DeviceServices::new(DeviceEnvironment {
         session_bus: BusAddress::At(session.address.clone()),
         backlight_dir: backlight,
         runtime_dir: Some(runtime),
+        tool_path: Some(tools.into_os_string()),
         ..system.environment(temp.path())
     });
 

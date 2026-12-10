@@ -347,8 +347,8 @@ pub use api::{
     BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState, DeviceArea,
     DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
     MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
-    WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
-    WIFI_JOIN_WAIT,
+    SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiPassword,
+    WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,

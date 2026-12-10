@@ -305,7 +305,7 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | RoomTerminalOperation::Wait { .. }
         );
     }
-    // Listing the device areas and reading the Wi-Fi, Bluetooth or mobile state changes nothing.
+    // Listing the device areas and reading the state of one of them changes nothing.
     if let crate::local::LocalDaemonRequest::Device(request) = request {
         return request.command.is_read();
     }
@@ -1032,6 +1032,7 @@ mod tests {
             serde_json::json!({"op": "wifi", "action": "status"}),
             serde_json::json!({"op": "bluetooth", "action": "status"}),
             serde_json::json!({"op": "mobile", "action": "status"}),
+            serde_json::json!({"op": "sound", "action": "status"}),
         ] {
             let read = device(read);
             assert!(is_repeatable(&read), "{read:?}");
@@ -1052,6 +1053,9 @@ mod tests {
             serde_json::json!({"op": "mobile", "action": "set_data_enabled", "on": true}),
             serde_json::json!({"op": "mobile", "action": "set_data_roaming", "allowed": false}),
             serde_json::json!({"op": "mobile", "action": "unlock_sim", "pin": "0000"}),
+            serde_json::json!({"op": "sound", "action": "set_volume", "target": "output", "percent": 40}),
+            serde_json::json!({"op": "sound", "action": "set_muted", "target": "input", "muted": true}),
+            serde_json::json!({"op": "sound", "action": "set_default", "target": "output", "id": 46}),
         ] {
             let change = device(change);
             assert!(!is_repeatable(&change), "{change:?}");

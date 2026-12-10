@@ -751,7 +751,7 @@ fn device_reads_are_answered_again_and_device_changes_keep_a_receipt() {
     let device = |command: serde_json::Value| -> LocalDaemonRequest {
         serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
     };
-    for read in ["wifi", "bluetooth", "mobile"] {
+    for read in ["wifi", "bluetooth", "mobile", "sound"] {
         assert!(!request_is_cacheable(&device(
             serde_json::json!({"op": read, "action": "status"})
         )));
@@ -761,6 +761,9 @@ fn device_reads_are_answered_again_and_device_changes_keep_a_receipt() {
     )));
     assert!(request_is_cacheable(&device(
         serde_json::json!({"op": "wifi", "action": "forget", "ssid": "Home"})
+    )));
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "sound", "action": "set_muted", "target": "output", "muted": true})
     )));
 }
 

@@ -8,6 +8,7 @@ use crate::local::{
     DeviceResult, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 use zbus::proxy::CacheProperties;
@@ -23,6 +24,9 @@ mod mobile_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
+mod sound;
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod test_bus;
 #[cfg(test)]
@@ -38,6 +42,8 @@ pub struct DeviceEnvironment {
     pub backlight_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
     pub runtime_dir: Option<PathBuf>,
+    /// The `PATH` the desktop's own tools are found on: PipeWire's `pw-dump` and `wpctl`.
+    pub tool_path: Option<OsString>,
     /// `/dev/rfkill` on Linux: the radio switches the phone shell flips.
     pub rfkill: PathBuf,
     /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
@@ -49,7 +55,8 @@ pub struct DeviceEnvironment {
 /// service or a device that never answers.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceWaits {
-    /// One D-Bus call to a system service: the 25 seconds D-Bus clients customarily give a call.
+    /// One D-Bus call to a system service, or one run of a desktop tool: the 25 seconds D-Bus
+    /// clients customarily give a call.
     pub call: Duration,
     /// A Wi-Fi join, from asking NetworkManager until the network has accepted or refused the phone.
     pub wifi_join: Duration,
@@ -90,6 +97,7 @@ impl DeviceEnvironment {
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             waits: DeviceWaits::default(),
@@ -107,6 +115,7 @@ impl DeviceEnvironment {
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
             runtime_dir: None,
+            tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             waits: DeviceWaits::default(),
@@ -176,6 +185,14 @@ impl DeviceServices {
                 let mobile = mobile::Mobile::new(&system).run(command).await?;
                 Ok(DeviceResult::Mobile { mobile })
             }
+            DeviceCommand::Sound(command) => {
+                let sound = self
+                    .sound()
+                    .map_err(sound::Missing::refusal)?
+                    .run(command)
+                    .await?;
+                Ok(DeviceResult::Sound { sound })
+            }
         }
     }
 
@@ -200,7 +217,12 @@ impl DeviceServices {
                 DeviceArea::Modem => running(&system, MODEM).await,
                 DeviceArea::Power => running(&system, POWER).await,
                 DeviceArea::Display => self.display(&system).await,
-                DeviceArea::Sound => self.sound(),
+                DeviceArea::Sound => match self.sound() {
+                    Ok(_) => DeviceAvailability::Available {
+                        service: "PipeWire".into(),
+                    },
+                    Err(missing) => absent(missing.reason()),
+                },
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
             };
             areas.push(DeviceAreaStatus { area, availability });
@@ -223,18 +245,12 @@ impl DeviceServices {
         }
     }
 
-    fn sound(&self) -> DeviceAvailability {
-        let socket = self
-            .environment
-            .runtime_dir
-            .as_ref()
-            .map(|dir| dir.join("pipewire-0"));
-        match socket {
-            Some(socket) if socket.exists() => DeviceAvailability::Available {
-                service: "PipeWire".into(),
-            },
-            _ => absent("PipeWire is not running for this kernel's user."),
-        }
+    fn sound(&self) -> Result<sound::Sound, sound::Missing> {
+        sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+        )
     }
 
     async fn bus(&self, bus: Bus) -> Result<DBusProxy<'static>, String> {
