@@ -2080,7 +2080,7 @@ impl KernelRuntimeState {
             crate::session::DurablePromptDeliveryPhase::Dispatching,
         )?;
         let provider_run_id = match self
-            .recover_local_prompt_provider(session_id, agent_id, prompt)
+            .recover_local_prompt_provider(session_id, agent_id, &recovery_prompt)
             .await
         {
             Ok(provider_run_id) => provider_run_id,

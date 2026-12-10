@@ -959,6 +959,25 @@ async fn a_non_reload_settings_swap_failure_still_fails_the_turn_visibly() {
     );
 }
 
+/// Row 826: step output that arrives after the agent was removed is not a swap point and not an
+/// error.
+#[tokio::test]
+async fn step_output_after_the_agent_was_removed_does_not_swap_or_fail() {
+    let turn = RunningSettingsSwapTurn::start("swap-agent-removed", "next-model").await;
+    turn.runtime
+        .owned
+        .agent_store
+        .write()
+        .remove_session_agents(&turn.session_id);
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.old_run_id)
+        .await
+        .expect("a removed agent is not a step-boundary error");
+    assert!(!swapped, "nothing is swapped for a removed agent");
+}
+
 /// Row 826: if the turn is cancelled while its settings-swap continuation is held for a reload,
 /// reopening admission does not dispatch a stale continuation or post a continuing notice.
 #[tokio::test]

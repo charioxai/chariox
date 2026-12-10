@@ -75,10 +75,16 @@ impl KernelRuntimeState {
         let Ok(run) = owned.provider_store.get_run(provider_run_id) else {
             return Ok(false);
         };
+        if !run.settings_stale() {
+            return Ok(false);
+        }
         let Some(agent_id) = run.agent_instance_id().map(str::to_string) else {
             return Ok(false);
         };
-        let agent = owned.agent_store.get_agent(&agent_id)?;
+        // Output can still arrive from a run whose agent was just removed.
+        let Ok(agent) = owned.agent_store.get_agent(&agent_id) else {
+            return Ok(false);
+        };
         if !owned.run_eligible_for_mid_turn_settings_swap(&run, &agent)
             || owned.run_has_open_tools(provider_run_id)
         {
