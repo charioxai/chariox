@@ -3,6 +3,7 @@
 //! entry by handle. The agent names the entry and the command; it never holds
 //! the password, and the output it gets back is masked like every Vault tool's.
 //! The sandbox is untouched: only the kernel's own launch can elevate.
+use super::entry_ref::resolve_entry_ref;
 use super::mask::masked;
 use super::*;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
@@ -132,13 +133,21 @@ impl KernelRuntimeState {
             args.timeout_seconds,
         )?;
         let target = run.target();
-        let ids = self
-            .resolve_entry_refs(context.home.as_ref(), [args.credential_id.as_str()], None)
-            .await?;
-        let credential_id = &ids[0];
-        // A leased run's entry is the home Vault's; the home checks its binding.
-        if context.home.is_none() {
-            check_entry_machine(&self.home_runtime_secret_service()?, credential_id, &run)?;
+        let entries = self.vault_entry_names(context.home.as_ref()).await?;
+        let credential_id = &resolve_entry_ref(&entries, &args.credential_id)?;
+        match &context.home {
+            // A leased run's entry is the home Vault's; the home checks its binding. This
+            // kernel's own Vault is not the agent's, so it is never searched for the entry.
+            Some(home) if entries.iter().all(|entry| entry.id != *credential_id) => {
+                return Err(error(entry_not_in_home_vault(
+                    credential_id,
+                    &home.home_kernel_id,
+                    &run.machine,
+                    self.homes_rooms(),
+                )));
+            }
+            Some(_) => {}
+            None => check_entry_machine(&self.home_runtime_secret_service()?, credential_id, &run)?,
         }
         let _unlock = self
             .prepare_workspace_vault_uses(
@@ -245,6 +254,14 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether the owner can home a Room on this kernel, whose agents then use its own Vault.
+    /// A dedicated lease worker takes no client request, and a slice serves only its home.
+    fn homes_rooms(&self) -> bool {
+        self.owned.config_projection.snapshot().kernel_runtime_role
+            == crate::config::KernelRuntimeRole::General
+            && self.slice_home().is_none()
+    }
+
     /// The machine a run is for: this kernel, named by its id. Another machine
     /// of the owner needs its own kernel and Vault to run the command.
     fn privileged_machine(&self, named: Option<&str>) -> Result<Machine, DaemonError> {
@@ -268,6 +285,26 @@ fn cross_machine_refusal(own: &str, other: &str) -> String {
             "machine_unknown: this kernel ({own}) can run a privileged command only on its own machine using its own Vault; {target} is not this machine. Privileged commands for {target} use {target}'s Vault; run from a Room homed on {target}."
         )
     }
+}
+
+/// A leased agent uses its home kernel's Vault, also for the sudo password of the machine it
+/// runs on. The refusal names the entry the owner makes there and, where this kernel homes
+/// Rooms, the Room that uses this machine's own Vault; it says nothing of what that Vault holds.
+fn entry_not_in_home_vault(
+    entry: &str,
+    home: &str,
+    machine: &Machine,
+    homes_rooms: bool,
+) -> String {
+    let Machine { name, origin } = machine;
+    let own_vault = if homes_rooms {
+        format!("; or run from a Room homed on {name} to use {name}'s own Vault")
+    } else {
+        String::new()
+    };
+    format!(
+        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home}), which has no entry `{entry}`. To run a privileged command on {name} from this Room, the owner adds the sudo password of {name} to {home}'s Vault (use: command_stdin, origin {origin}) and you retry{own_vault}."
+    )
 }
 
 /// A sudo password is bound to one machine. Naming the origin tells the
@@ -484,5 +521,24 @@ mod unit_tests {
             "{blank}"
         );
         assert!(blank.contains("that machine's Vault"), "{blank}");
+    }
+
+    #[test]
+    fn an_entry_missing_from_the_home_vault_names_that_vault_and_the_next_steps() {
+        let machine = Machine::of("worker-1").unwrap();
+        // The whole text: the home Vault and the entry it lacks, then the owner's step with the
+        // origin to bind. Nothing in it says what the machine's own Vault holds.
+        let owner_step = "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel (home-1), which has no entry `sudo-nelpx`. To run a privileged command on worker-1 from this Room, the owner adds the sudo password of worker-1 to home-1's Vault (use: command_stdin, origin https://worker-1.machine.chariox.invalid) and you retry";
+        assert_eq!(
+            entry_not_in_home_vault("sudo-nelpx", "home-1", &machine, true),
+            format!(
+                "{owner_step}; or run from a Room homed on worker-1 to use worker-1's own Vault."
+            )
+        );
+        // A kernel that homes no Room has no such Room to name.
+        assert_eq!(
+            entry_not_in_home_vault("sudo-nelpx", "home-1", &machine, false),
+            format!("{owner_step}.")
+        );
     }
 }

@@ -1281,6 +1281,17 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
         crate::secret::VaultUnlockLease::KernelShutdown,
     )
     .expect("the home Vault unlocks");
+    let (home_kernel_id, worker_kernel_id) = (
+        app_home.lock().await.config().daemon_id.clone(),
+        app_worker.lock().await.config().daemon_id.clone(),
+    );
+    Box::pin(assert_leased_privileged_run_is_fed_from_the_home_vault(
+        &worker_router,
+        &worker_token,
+        &home_kernel_id,
+        &worker_kernel_id,
+    ))
+    .await;
     let generated = tool(
         "chariox.vault.generate",
         serde_json::json!({"request_id": "slice-generate", "origin": "https://slice.example.com"}),
@@ -1517,6 +1528,111 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
         terminal_id: user_terminal,
     })
     .await;
+}
+
+/// Row 575: the sudo password of a leased agent's privileged run comes from its home Vault.
+/// An entry that Vault lacks is refused before sudo starts, with the home Vault and the next
+/// steps named; an entry it holds for the worker machine runs the command there.
+async fn assert_leased_privileged_run_is_fed_from_the_home_vault(
+    worker_router: &crate::runtime::router::CommandRouter,
+    worker_token: &str,
+    home_kernel_id: &str,
+    worker_kernel_id: &str,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    const PASSWORD: &str = "pw-5c4d3e2f1a0b-leased-sudo-canary";
+    // Stands in for the setuid program: it records that it started, reads the password from
+    // stdin the way `sudo -S` does, and runs the command.
+    let sudo_dir = crate::test_temp_dir::TestTempDir::new("leased-privileged-run");
+    let started = sudo_dir.join("started");
+    let sudo = sudo_dir.join("sudo");
+    std::fs::write(
+        &sudo,
+        format!(
+            "#!/bin/sh\n: > '{}'\nIFS= read -r typed\n[ \"$typed\" = '{PASSWORD}' ] || exit 1\nshift 5\nexec \"$@\"\n",
+            started.display()
+        ),
+    )
+    .expect("the fake sudo is written");
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755))
+        .expect("the fake sudo is executable");
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            sudo_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let run = |arguments: serde_json::Value| async move {
+        worker_router
+            .runtime_state()
+            .dispatch_authenticated_runtime_tool_call(
+                worker_token,
+                "chariox.privileged.run",
+                arguments,
+            )
+            .await
+    };
+    let origin = format!("https://{worker_kernel_id}.machine.chariox.invalid");
+
+    // The whole refusal: it says where the agent's Vault is and what to do next, and nothing
+    // of what the worker's own Vault holds.
+    let refusal = format!(
+        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home_kernel_id}), which has no entry `sudo-of-the-worker`. To run a privileged command on {worker_kernel_id} from this Room, the owner adds the sudo password of {worker_kernel_id} to {home_kernel_id}'s Vault (use: command_stdin, origin {origin}) and you retry; or run from a Room homed on {worker_kernel_id} to use {worker_kernel_id}'s own Vault."
+    );
+    for machine in [None, Some("this"), Some(worker_kernel_id)] {
+        let mut arguments =
+            serde_json::json!({"credential_id": "sudo-of-the-worker", "argv": ["/bin/true"]});
+        if let Some(machine) = machine {
+            arguments["machine"] = machine.into();
+        }
+        let refused = run(arguments)
+            .await
+            .expect_err("the home Vault holds no such entry")
+            .to_string();
+        assert!(
+            refused.ends_with(&refusal),
+            "machine={machine:?}: {refused}"
+        );
+        assert!(
+            !started.exists(),
+            "machine={machine:?}: sudo starts for no refused run"
+        );
+    }
+
+    // The owner's step of that refusal: an entry in the home Vault for the worker machine.
+    let entry = worker_router
+        .runtime_state()
+        .dispatch_authenticated_runtime_tool_call(
+            worker_token,
+            "chariox.vault.capture_command",
+            serde_json::json!({
+                "request_id": "leased-sudo-entry",
+                "argv": ["printf", PASSWORD],
+                "host": origin.trim_start_matches("https://"),
+                "use_binding": {"target": {"kind": "command_stdin", "origin": origin}},
+            }),
+        )
+        .await
+        .expect("the home Vault stores the worker machine's sudo entry");
+    let entry = entry.payload["credential_id"]
+        .as_str()
+        .expect("captured handle")
+        .to_string();
+    let ran = run(serde_json::json!({
+        "credential_id": entry,
+        "argv": ["/bin/sh", "-c", "echo ran-on-the-worker"],
+    }))
+    .await
+    .expect("the home Vault feeds sudo on the worker");
+    assert_eq!(
+        ran.payload,
+        serde_json::json!({"status": "exited", "exit_code": 0, "stdout": "ran-on-the-worker\n",
+            "stderr": "", "machine": worker_kernel_id, "ran_as": "root", "truncated": false})
+    );
+    assert!(started.exists(), "sudo ran with the home Vault's value");
+    assert!(!ran.payload.to_string().contains(PASSWORD));
 }
 
 /// Ending the Room stops the terminals its agents' workers host and releases
