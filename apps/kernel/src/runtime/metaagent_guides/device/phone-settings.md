@@ -118,10 +118,12 @@ volume, the one the phone's volume keys change; one app's own volume is not set 
   refused, because a black screen strands the person in front of it: for "as dark as possible"
   send 1.
 
-Reading always works. Setting works while the kernel's user is signed in on the screen. Only a
-built-in screen has a backlight: the brightness of an external monitor is set on the monitor. When
-the phone adjusts its brightness to the light around it, it may change your value again; tell the
-person instead of setting it over and over.
+Reading always works. Setting works while the kernel's user is signed in on the screen. With the
+screen off, some phones keep the new value for when the screen comes back on and the command
+answers as usual; others answer `display_screen_off`. Only a built-in screen has a backlight: the
+brightness of an external monitor is set on the monitor. When the phone adjusts its brightness to
+the light around it, it may change your value again; tell the person instead of setting it over
+and over.
 
 ## Battery (`op: "power"`)
 
@@ -169,6 +171,7 @@ show the person the code alone.
 | `sound_volume_invalid`, `display_brightness_invalid` | Send a percent in range: 0 to 100 for volume, 1 to 100 for brightness. |
 | `sound_no_device` | No output or input of that kind is connected. Ask the person to connect one. |
 | `sound_device_unknown` | Read the sound `status` and use an `id` from the list of that `target`. |
+| `display_screen_off` | The screen is off, and this screen takes no brightness while off. Ask the person to turn the screen on, then repeat the command. |
 | `display_no_session` | The kernel's user is not signed in on the machine's screen. Ask the person to sign in on the phone screen, then repeat the command. |
 | `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
 | `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable` | The service does not answer. Try once more, then tell the person. |
