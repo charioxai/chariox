@@ -18,6 +18,12 @@ pub mod config;
 pub mod connector;
 pub mod credential;
 pub(crate) mod debug_trace;
+// Device services run on the Linux services a phone's shell uses; elsewhere every area is absent.
+#[cfg(target_os = "linux")]
+pub mod device;
+#[cfg(not(target_os = "linux"))]
+#[path = "device/unsupported.rs"]
+pub mod device;
 pub mod dictation;
 pub(crate) mod disk_scan;
 pub(crate) mod durable_prompt_state;

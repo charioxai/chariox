@@ -1,0 +1,73 @@
+//! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use zbus::Connection;
+
+/// A private `dbus-daemon` on a socket in the test's own directory, stopped on drop.
+pub(super) struct PrivateBus {
+    child: Child,
+    pub(super) address: String,
+}
+
+impl PrivateBus {
+    pub(super) fn start(dir: &std::path::Path, name: &str) -> Self {
+        let socket = dir.join(name);
+        let address = format!("unix:path={}", socket.display());
+        let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile"])
+            .arg(format!("--address={address}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "dbus-daemon did not open {socket:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self { child, address }
+    }
+
+    /// A machine whose system and session bus are both this bus and which has no device files.
+    /// Its waits are long enough for a busy test machine; a test of a wait shortens that one.
+    pub(super) fn environment(&self, dir: &std::path::Path) -> super::DeviceEnvironment {
+        let wait = Duration::from_secs(10);
+        super::DeviceEnvironment {
+            system_bus: super::BusAddress::At(self.address.clone()),
+            session_bus: super::BusAddress::At(self.address.clone()),
+            backlight_dir: dir.join("no-backlight"),
+            runtime_dir: None,
+            rfkill: dir.join("no-rfkill"),
+            rfkill_dir: dir.join("no-rfkill-state"),
+            waits: super::DeviceWaits {
+                call: wait,
+                wifi_join: wait,
+                bluetooth_link: wait,
+                bluetooth_unblock: wait,
+                bluetooth_scan: Duration::from_secs(120),
+            },
+        }
+    }
+
+    /// Owns `name` on this bus for as long as the returned connection lives, like the real service.
+    pub(super) async fn serve(&self, name: &str) -> Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .unwrap()
+            .name(name)
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

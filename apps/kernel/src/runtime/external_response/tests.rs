@@ -692,6 +692,39 @@ fn mp11_missing_session_reason_is_public_without_secret_shaped_reference() {
     }
 }
 
+// A device reply is the machine's Wi-Fi, Bluetooth and mobile state and holds no credential:
+// a grant holder admitted to ask also gets the answer, on the typed and the cached path.
+#[test]
+fn device_replies_reach_grant_holders_unchanged() {
+    use crate::local::{DeviceResult, WifiNetwork, WifiSecurity, WifiState};
+    let response = LocalDaemonResponse::Device {
+        result: DeviceResult::Wifi {
+            wifi: WifiState {
+                enabled: true,
+                radio_available: true,
+                networks: vec![WifiNetwork {
+                    ssid: "Home".into(),
+                    strength: 80,
+                    security: WifiSecurity::Password,
+                    connected: true,
+                    saved: true,
+                }],
+            },
+        },
+    };
+    let expected = serde_json::to_value(&response).unwrap();
+    for class in [
+        KernelConnectionClass::ExternalAgent,
+        KernelConnectionClass::KernelAgent,
+    ] {
+        let projected = finish_response(&command(class), Ok(response.clone())).unwrap();
+        assert_eq!(serde_json::to_value(projected).unwrap(), expected);
+    }
+    let mut cached = expected.clone();
+    project_response_value(&mut cached).unwrap();
+    assert_eq!(cached, expected);
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: both outside agent paths receive idle success.
 #[test]
 fn nothing_to_stop_is_public_through_typed_and_cached_projection() {

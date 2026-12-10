@@ -133,7 +133,7 @@ impl CommandFingerprint {
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Self {
-        let request_bytes = receipt_request_bytes(request);
+        let request_bytes = receipt_request_bytes(command, request);
         Self {
             command_type: command.command_type.clone(),
             source: serde_json::to_string(&command.source)
@@ -154,7 +154,12 @@ impl CommandFingerprint {
     }
 }
 
-fn receipt_request_bytes(request: &LocalDaemonRequest) -> Vec<u8> {
+fn receipt_request_bytes(command: &KernelCommand, request: &LocalDaemonRequest) -> Vec<u8> {
+    // A fingerprint is written to disk, and the hash of a four-digit SIM PIN gives the PIN to
+    // whoever reads it. A device request is told apart by its payload without the typed secret.
+    if matches!(request, LocalDaemonRequest::Device(_)) {
+        return serde_json::to_vec(&command.payload).expect("command payload serializes");
+    }
     if matches!(request, LocalDaemonRequest::SteerActivePrompt(_)) {
         let payload = serde_json::to_value(request).expect("request serializes");
         return serde_json::to_vec(&crate::runtime::command::receipt_payload(&payload))

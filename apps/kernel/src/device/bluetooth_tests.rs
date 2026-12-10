@@ -1,0 +1,1107 @@
+//! Bluetooth against a BlueZ stand-in served on a private D-Bus with BlueZ's own object paths,
+//! interfaces and property names, listed through an object manager at `/` like BlueZ's.
+use super::test_bus::PrivateBus;
+use super::*;
+use crate::local::{
+    BluetoothCommand, BluetoothDevice, BluetoothDeviceKind as Kind, BluetoothState,
+};
+use crate::test_support::TestTempDir;
+use std::sync::{Arc, Mutex};
+use zbus::message::Header;
+use zbus::zvariant::OwnedObjectPath;
+
+#[derive(Default)]
+struct Calls {
+    /// What reached BlueZ, in order: `"<Member> <object path>"`, or `"Powered <bool>"`.
+    log: Vec<String>,
+    /// The bus client behind each StartDiscovery and StopDiscovery.
+    scanners: Vec<String>,
+    /// StartDiscovery never answers.
+    scans_hang: bool,
+}
+
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Calls>>);
+
+impl Recorder {
+    fn log(&self, entry: String) {
+        self.0.lock().unwrap().log.push(entry);
+    }
+
+    fn scanner(&self, header: &Header<'_>) -> String {
+        let sender = header
+            .sender()
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        self.0.lock().unwrap().scanners.push(sender.clone());
+        sender
+    }
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+enum BluezError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    AuthenticationFailed(String),
+    AuthenticationCanceled(String),
+    ConnectionAttemptFailed(String),
+    Failed(String),
+    Busy(String),
+}
+
+/// How the devices answer a pairing or a connection.
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Works,
+    /// The device refuses the pairing or the codes do not match.
+    RefusesPairing,
+    /// Nobody confirms the pairing on the phone shell's prompt.
+    Unconfirmed,
+    /// The device is off or out of range.
+    Unreachable,
+}
+
+struct Adapter {
+    powered: bool,
+    /// The bus clients scanning; BlueZ ends a client's scan when the client leaves the bus.
+    scanning: Mutex<Vec<String>>,
+    bus: zbus::Connection,
+    calls: Recorder,
+}
+
+#[zbus::interface(name = "org.bluez.Adapter1")]
+impl Adapter {
+    async fn start_discovery(&self, #[zbus(header)] header: Header<'_>) {
+        let hangs = self.calls.0.lock().unwrap().scans_hang;
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        self.calls.log("StartDiscovery".into());
+        let scanner = self.calls.scanner(&header);
+        self.scanning.lock().unwrap().push(scanner);
+    }
+
+    fn stop_discovery(&self, #[zbus(header)] header: Header<'_>) {
+        self.calls.log("StopDiscovery".into());
+        let scanner = self.calls.scanner(&header);
+        self.scanning
+            .lock()
+            .unwrap()
+            .retain(|client| *client != scanner);
+    }
+
+    fn remove_device(&self, device: OwnedObjectPath) {
+        self.calls.log(format!("RemoveDevice {}", device.as_str()));
+    }
+
+    #[zbus(property)]
+    fn powered(&self) -> bool {
+        self.powered
+    }
+
+    #[zbus(property)]
+    fn set_powered(&mut self, powered: bool) {
+        self.powered = powered;
+        if !powered {
+            self.scanning.lock().unwrap().clear();
+        }
+        self.calls.log(format!("Powered {powered}"));
+    }
+
+    #[zbus(property)]
+    async fn discovering(&self) -> bool {
+        let scanning = self.scanning.lock().unwrap().clone();
+        let bus = zbus::fdo::DBusProxy::new(&self.bus).await.unwrap();
+        for client in scanning {
+            let client = BusName::try_from(client).unwrap();
+            if bus.name_has_owner(client).await.unwrap() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The event that lifts the soft block from every Bluetooth radio: `rfkill_event` with type
+/// Bluetooth (2), op change-all (3) and soft block 0.
+const UNBLOCK_BLUETOOTH: [u8; 8] = [0, 0, 0, 0, 2, 3, 0, 0];
+
+/// What the radio switch does to the Bluetooth radio.
+#[derive(Clone, Copy, PartialEq)]
+enum Radio {
+    Free,
+    /// The phone shell's Bluetooth switch is off.
+    SoftBlocked,
+    /// A hardware switch holds the radio off.
+    HardBlocked,
+}
+
+/// The adapter's properties on a phone whose radio switch blocks Bluetooth, answering as BlueZ
+/// 5.82 does: `Powered = true` gets a plain `Failed` for as long as the radio is blocked. zbus
+/// answers a property write only with a standard D-Bus error, so this serves the adapter's
+/// `Properties.Set` itself.
+struct BlockedAdapterProperties {
+    rfkill: std::path::PathBuf,
+    /// The Bluetooth radio's directory under `/sys/class/rfkill`.
+    radio: std::path::PathBuf,
+    /// How many more times BlueZ answers `Busy` once the block is lifted, while it brings the
+    /// adapter back.
+    settling: u32,
+    calls: Recorder,
+}
+
+impl BlockedAdapterProperties {
+    /// The kernel lifts the soft block the moment the event is written to the rfkill device.
+    fn blocked(&self) -> bool {
+        if std::fs::read(&self.rfkill).is_ok_and(|event| event == UNBLOCK_BLUETOOTH) {
+            std::fs::write(self.radio.join("soft"), "0\n").unwrap();
+        }
+        ["soft", "hard"]
+            .iter()
+            .any(|block| std::fs::read_to_string(self.radio.join(block)).unwrap() == "1\n")
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.DBus.Properties")]
+impl BlockedAdapterProperties {
+    async fn set(
+        &mut self,
+        interface_name: String,
+        property_name: String,
+        value: OwnedValue,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> Result<(), BluezError> {
+        assert_eq!(
+            (interface_name.as_str(), property_name.as_str()),
+            ("org.bluez.Adapter1", "Powered")
+        );
+        let powered = bool::try_from(value).unwrap();
+        if powered && self.blocked() {
+            self.calls.log("Powered true while blocked".into());
+            return Err(BluezError::Failed("Failed".into()));
+        }
+        if powered && self.settling > 0 {
+            self.settling -= 1;
+            self.calls.log("Powered true while settling".into());
+            return Err(BluezError::Busy("Busy".into()));
+        }
+        let adapter = server.interface::<_, Adapter>(HCI0).await.unwrap();
+        adapter.get_mut().await.set_powered(powered);
+        Ok(())
+    }
+}
+
+struct Device {
+    path: String,
+    adapter: OwnedObjectPath,
+    address: &'static str,
+    /// The name the device told, if it ever did.
+    name: Option<&'static str>,
+    icon: &'static str,
+    paired: bool,
+    connected: bool,
+    trusted: bool,
+    link: Link,
+    calls: Recorder,
+}
+
+#[zbus::interface(name = "org.bluez.Device1")]
+impl Device {
+    fn pair(&mut self) -> Result<(), BluezError> {
+        self.calls.log(format!("Pair {}", self.path));
+        match self.link {
+            Link::Works => {
+                self.paired = true;
+                Ok(())
+            }
+            Link::RefusesPairing => Err(BluezError::AuthenticationFailed(
+                "Authentication Failed".into(),
+            )),
+            Link::Unconfirmed => Err(BluezError::AuthenticationCanceled(
+                "Authentication Canceled".into(),
+            )),
+            Link::Unreachable => Err(BluezError::ConnectionAttemptFailed("Page Timeout".into())),
+        }
+    }
+
+    fn connect(&mut self) -> Result<(), BluezError> {
+        self.calls.log(format!("Connect {}", self.path));
+        if self.link == Link::Unreachable {
+            return Err(BluezError::Failed("br-connection-page-timeout".into()));
+        }
+        self.connected = true;
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        self.calls.log(format!("Disconnect {}", self.path));
+        self.connected = false;
+    }
+
+    #[zbus(property)]
+    fn adapter(&self) -> OwnedObjectPath {
+        self.adapter.clone()
+    }
+    #[zbus(property)]
+    fn address(&self) -> String {
+        self.address.to_owned()
+    }
+    /// BlueZ has no `Name` property for a device that never told its name.
+    #[zbus(property, name = "Name")]
+    fn told_name(&self) -> zbus::fdo::Result<String> {
+        self.name
+            .map(str::to_owned)
+            .ok_or_else(|| zbus::fdo::Error::UnknownProperty("Name".into()))
+    }
+    /// BlueZ falls back to the address, written with dashes.
+    #[zbus(property)]
+    fn alias(&self) -> String {
+        self.name
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.address.replace(':', "-"))
+    }
+    #[zbus(property)]
+    fn icon(&self) -> String {
+        self.icon.to_owned()
+    }
+    #[zbus(property)]
+    fn paired(&self) -> bool {
+        self.paired
+    }
+    #[zbus(property)]
+    fn connected(&self) -> bool {
+        self.connected
+    }
+    #[zbus(property)]
+    fn trusted(&self) -> bool {
+        self.trusted
+    }
+    #[zbus(property)]
+    fn set_trusted(&mut self, trusted: bool) {
+        self.trusted = trusted;
+        self.calls.log(format!("Trusted {trusted} {}", self.path));
+    }
+}
+
+struct Battery {
+    percent: u8,
+}
+
+#[zbus::interface(name = "org.bluez.Battery1")]
+impl Battery {
+    #[zbus(property)]
+    fn percentage(&self) -> u8 {
+        self.percent
+    }
+}
+
+fn path(value: &str) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(value).unwrap()
+}
+
+fn device_path(adapter: &str, address: &str) -> String {
+    format!("{adapter}/dev_{}", address.replace(':', "_"))
+}
+
+const HCI0: &str = "/org/bluez/hci0";
+const HCI1: &str = "/org/bluez/hci1";
+const BUDS: &str = "AA:00:00:00:00:02";
+const KEYBOARD: &str = "AA:00:00:00:00:03";
+const SPEAKER: &str = "AA:00:00:00:00:01";
+const BEACON: &str = "AA:00:00:00:00:08";
+
+struct Setup {
+    adapter: bool,
+    link: Link,
+    radio: Radio,
+    /// The kernel's user may write the rfkill device.
+    rfkill_writable: bool,
+    /// How many times BlueZ still refuses to power the adapter once the radio's block is lifted.
+    settling: u32,
+    /// Shortens the wait a test is about.
+    shorten: fn(&mut DeviceWaits),
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            adapter: true,
+            link: Link::Works,
+            radio: Radio::Free,
+            rfkill_writable: true,
+            settling: 0,
+            shorten: |_| {},
+        }
+    }
+}
+
+/// A phone whose adapter knows connected earbuds that report their battery, a paired speaker and
+/// laptop, nearby unpaired devices and a beacon that never told its name; a second adapter knows
+/// one more speaker.
+struct Phone {
+    temp: TestTempDir,
+    _bus: PrivateBus,
+    service: zbus::Connection,
+    services: Arc<DeviceServices>,
+    calls: Recorder,
+}
+
+async fn phone(setup: Setup) -> Phone {
+    let temp = TestTempDir::new("device-bluetooth");
+    let bus = PrivateBus::start(temp.path(), "system");
+    let service = bus.serve("org.bluez").await;
+    let calls = Recorder::default();
+    let server = service.object_server();
+    let devices = [
+        (
+            HCI0,
+            SPEAKER,
+            Some("Kitchen Speaker"),
+            "audio-card",
+            true,
+            false,
+        ),
+        (HCI0, BUDS, Some("Buds"), "audio-headphones", true, true),
+        (
+            HCI0,
+            KEYBOARD,
+            Some("Keyboard K380"),
+            "input-keyboard",
+            false,
+            false,
+        ),
+        (
+            HCI0,
+            "AA:00:00:00:00:04",
+            Some("Arc Mouse"),
+            "input-mouse",
+            false,
+            false,
+        ),
+        (
+            HCI0,
+            "AA:00:00:00:00:05",
+            Some("Pixel"),
+            "phone",
+            false,
+            false,
+        ),
+        (
+            HCI0,
+            "AA:00:00:00:00:06",
+            Some("Laptop"),
+            "computer",
+            true,
+            false,
+        ),
+        (
+            HCI0,
+            "AA:00:00:00:00:07",
+            Some("Controller"),
+            "input-gaming",
+            false,
+            false,
+        ),
+        (HCI0, BEACON, None, "", false, false),
+        (
+            HCI1,
+            "BB:00:00:00:00:01",
+            Some("Garden Speaker"),
+            "audio-card",
+            true,
+            true,
+        ),
+    ];
+    for (adapter_path, address, name, icon, paired, connected) in devices {
+        let device = device_path(adapter_path, address);
+        server
+            .at(
+                device.as_str(),
+                Device {
+                    path: device.clone(),
+                    adapter: path(adapter_path),
+                    address,
+                    name,
+                    icon,
+                    paired,
+                    connected,
+                    trusted: paired,
+                    link: setup.link,
+                    calls: calls.clone(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    server
+        .at(device_path(HCI0, BUDS), Battery { percent: 80 })
+        .await
+        .unwrap();
+    let rfkill = temp.path().join("rfkill");
+    if setup.rfkill_writable {
+        std::fs::write(&rfkill, b"").unwrap();
+    }
+    // The Wi-Fi radio's switch says nothing about Bluetooth.
+    let rfkill_dir = temp.path().join("rfkill-state");
+    let radios = [
+        ("rfkill0", "wlan", true, true),
+        (
+            "rfkill1",
+            "bluetooth",
+            setup.radio == Radio::SoftBlocked,
+            setup.radio == Radio::HardBlocked,
+        ),
+    ];
+    for (radio, kind, soft, hard) in radios {
+        let radio = rfkill_dir.join(radio);
+        std::fs::create_dir_all(&radio).unwrap();
+        std::fs::write(radio.join("type"), format!("{kind}\n")).unwrap();
+        std::fs::write(radio.join("soft"), format!("{}\n", u8::from(soft))).unwrap();
+        std::fs::write(radio.join("hard"), format!("{}\n", u8::from(hard))).unwrap();
+    }
+    if setup.adapter {
+        for adapter_path in [HCI1, HCI0] {
+            server
+                .at(
+                    adapter_path,
+                    Adapter {
+                        powered: setup.radio == Radio::Free,
+                        scanning: Mutex::default(),
+                        bus: service.clone(),
+                        calls: calls.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    if setup.radio != Radio::Free {
+        server
+            .remove::<zbus::fdo::Properties, _>(HCI0)
+            .await
+            .unwrap();
+        let properties = BlockedAdapterProperties {
+            rfkill: rfkill.clone(),
+            radio: rfkill_dir.join("rfkill1"),
+            settling: setup.settling,
+            calls: calls.clone(),
+        };
+        server.at(HCI0, properties).await.unwrap();
+    }
+    // Last, so the manager announces the whole tree at once, as zbus recommends.
+    server.at("/", zbus::fdo::ObjectManager).await.unwrap();
+    let mut environment = bus.environment(temp.path());
+    environment.rfkill = rfkill;
+    environment.rfkill_dir = rfkill_dir;
+    (setup.shorten)(&mut environment.waits);
+    Phone {
+        temp,
+        _bus: bus,
+        service,
+        services: Arc::new(DeviceServices::new(environment)),
+        calls,
+    }
+}
+
+impl Phone {
+    async fn bluetooth(&self, command: BluetoothCommand) -> Result<BluetoothState, DaemonError> {
+        bluetooth(&self.services, command).await
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.calls.0.lock().unwrap().log.clone()
+    }
+
+    fn scanners(&self) -> Vec<String> {
+        self.calls.0.lock().unwrap().scanners.clone()
+    }
+
+    fn rfkill(&self) -> Vec<u8> {
+        std::fs::read(self.temp.path().join("rfkill")).unwrap()
+    }
+
+    async fn on_bus(&self, client: &str) -> bool {
+        zbus::fdo::DBusProxy::new(&self.service)
+            .await
+            .unwrap()
+            .name_has_owner(BusName::try_from(client).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+async fn bluetooth(
+    services: &DeviceServices,
+    command: BluetoothCommand,
+) -> Result<BluetoothState, DaemonError> {
+    match services.handle(DeviceCommand::Bluetooth(command)).await? {
+        DeviceResult::Bluetooth { bluetooth } => Ok(bluetooth),
+        other => panic!("expected the Bluetooth state, got {other:?}"),
+    }
+}
+
+fn device(
+    address: &str,
+    name: &str,
+    kind: Kind,
+    paired: bool,
+    connected: bool,
+    battery_percent: Option<u8>,
+) -> BluetoothDevice {
+    BluetoothDevice {
+        address: address.into(),
+        name: name.into(),
+        kind,
+        paired,
+        connected,
+        battery_percent,
+    }
+}
+
+fn code(error: DaemonError) -> (String, String) {
+    match error {
+        DaemonError::MachineRequest { code, message } => (code, message),
+        other => panic!("expected a machine request refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_lists_connected_then_paired_then_by_name_with_kinds_and_battery() {
+    let phone = phone(Setup::default()).await;
+
+    let bluetooth = phone.bluetooth(BluetoothCommand::Status).await.unwrap();
+
+    assert_eq!(
+        bluetooth,
+        BluetoothState {
+            enabled: true,
+            discovering: false,
+            devices: vec![
+                device(BUDS, "Buds", Kind::Audio, true, true, Some(80)),
+                device(SPEAKER, "Kitchen Speaker", Kind::Audio, true, false, None),
+                device(
+                    "AA:00:00:00:00:06",
+                    "Laptop",
+                    Kind::Computer,
+                    true,
+                    false,
+                    None
+                ),
+                device(
+                    "AA:00:00:00:00:04",
+                    "Arc Mouse",
+                    Kind::Pointer,
+                    false,
+                    false,
+                    None
+                ),
+                device(
+                    "AA:00:00:00:00:07",
+                    "Controller",
+                    Kind::Other,
+                    false,
+                    false,
+                    None
+                ),
+                device(
+                    KEYBOARD,
+                    "Keyboard K380",
+                    Kind::Keyboard,
+                    false,
+                    false,
+                    None
+                ),
+                device(
+                    "AA:00:00:00:00:05",
+                    "Pixel",
+                    Kind::Phone,
+                    false,
+                    false,
+                    None
+                ),
+            ],
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_never_told_its_name_shows_only_once_paired() {
+    let phone = phone(Setup::default()).await;
+    let shows = |bluetooth: &BluetoothState| {
+        bluetooth
+            .devices
+            .iter()
+            .find(|device| device.address == BEACON)
+            .cloned()
+    };
+
+    let before = phone.bluetooth(BluetoothCommand::Status).await.unwrap();
+    // Still known by its address, so it can be paired.
+    let paired = phone
+        .bluetooth(BluetoothCommand::Pair {
+            address: BEACON.into(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(shows(&before), None);
+    assert_eq!(
+        shows(&paired),
+        Some(device(
+            BEACON,
+            "AA-00-00-00-00-08",
+            Kind::Other,
+            true,
+            false,
+            None
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_and_the_scan_reach_bluez_and_the_scan_outlives_the_request() {
+    let phone = phone(Setup::default()).await;
+
+    let off = phone
+        .bluetooth(BluetoothCommand::SetEnabled { enabled: false })
+        .await
+        .unwrap();
+    let (off_code, _) = code(
+        phone
+            .bluetooth(BluetoothCommand::SetDiscovering { on: true })
+            .await
+            .unwrap_err(),
+    );
+    phone
+        .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+    let scanning = phone
+        .bluetooth(BluetoothCommand::SetDiscovering { on: true })
+        .await
+        .unwrap();
+    let scanner = phone.scanners()[0].clone();
+    let scanner_stays = phone.on_bus(&scanner).await;
+    let stopped = phone
+        .bluetooth(BluetoothCommand::SetDiscovering { on: false })
+        .await
+        .unwrap();
+
+    assert!(!off.enabled);
+    assert_eq!(off_code, "bluetooth_off");
+    assert!(scanning.enabled && scanning.discovering);
+    assert!(
+        scanner_stays,
+        "BlueZ ends a scan when its client leaves the bus"
+    );
+    assert!(!stopped.discovering);
+    assert_eq!(phone.scanners(), vec![scanner.clone(), scanner]);
+    assert_eq!(
+        phone.log(),
+        vec![
+            "Powered false",
+            "Powered true",
+            "StartDiscovery",
+            "StopDiscovery"
+        ]
+    );
+    assert_eq!(
+        phone.rfkill(),
+        b"",
+        "the switch leaves the radio switch alone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_ends_by_itself_when_its_time_is_up() {
+    let phone = phone(Setup {
+        shorten: |waits| waits.bluetooth_scan = Duration::from_millis(300),
+        ..Setup::default()
+    })
+    .await;
+
+    let scanning = phone
+        .bluetooth(BluetoothCommand::SetDiscovering { on: true })
+        .await
+        .unwrap();
+    let scanner = phone.scanners()[0].clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while phone.on_bus(&scanner).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the scan's connection is still on the bus long after its time was up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = phone.bluetooth(BluetoothCommand::Status).await.unwrap();
+
+    assert!(scanning.discovering);
+    assert!(!after.discovering);
+    assert_eq!(phone.log(), vec!["StartDiscovery"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_bluez_never_answers_ends_in_time_and_blocks_no_other_request() {
+    let phone = phone(Setup {
+        shorten: |waits| waits.call = Duration::from_secs(4),
+        ..Setup::default()
+    })
+    .await;
+    phone.calls.0.lock().unwrap().scans_hang = true;
+
+    let services = Arc::clone(&phone.services);
+    let stuck = tokio::spawn(async move {
+        bluetooth(&services, BluetoothCommand::SetDiscovering { on: true }).await
+    });
+    // Let the scan request reach BlueZ first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let meanwhile = tokio::time::timeout(
+        Duration::from_millis(1500),
+        phone.bluetooth(BluetoothCommand::SetDiscovering { on: false }),
+    )
+    .await;
+    let stuck = code(stuck.await.unwrap().unwrap_err());
+
+    assert!(
+        matches!(meanwhile, Ok(Ok(_))),
+        "stopping the scan waited for the stuck request: {meanwhile:?}"
+    );
+    assert_eq!(
+        stuck,
+        (
+            "bluetooth_unavailable".to_owned(),
+            "BlueZ did not answer in time. Try again.".to_owned()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_on_lifts_the_phone_shells_radio_block() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        ..Setup::default()
+    })
+    .await;
+
+    let on = phone
+        .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+
+    assert!(on.enabled);
+    assert_eq!(phone.rfkill(), UNBLOCK_BLUETOOTH);
+    assert_eq!(phone.log(), vec!["Powered true"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_on_asks_again_while_bluez_brings_the_unblocked_adapter_back() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        settling: 2,
+        ..Setup::default()
+    })
+    .await;
+
+    let on = phone
+        .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+
+    assert!(on.enabled);
+    assert_eq!(
+        phone.log(),
+        vec![
+            "Powered true while settling",
+            "Powered true while settling",
+            "Powered true"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unblocked_radio_bluez_keeps_refusing_ends_in_time_as_refused() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        settling: u32::MAX,
+        shorten: |waits| waits.bluetooth_unblock = Duration::from_millis(500),
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_refused".to_owned(),
+            "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned()
+        )
+    );
+    assert_eq!(phone.rfkill(), UNBLOCK_BLUETOOTH);
+    let log = phone.log();
+    assert!(
+        !log.is_empty() && log.iter().all(|call| call == "Powered true while settling"),
+        "BlueZ was asked to power the unblocked radio and never did: {log:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_radio_block_chariox_may_not_lift_sends_the_person_to_the_phones_settings() {
+    let phone = phone(Setup {
+        radio: Radio::SoftBlocked,
+        rfkill_writable: false,
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_blocked".to_owned(),
+            "Bluetooth is switched off at the phone's radio switch, and this machine does not let Chariox switch it back. Turn Bluetooth on in the phone's own settings.".to_owned()
+        )
+    );
+    assert_eq!(phone.log(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hardware_radio_block_sends_the_person_to_that_switch() {
+    let phone = phone(Setup {
+        radio: Radio::HardBlocked,
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_blocked".to_owned(),
+            "Bluetooth is blocked by airplane mode or a hardware switch. Turn that off, then turn Bluetooth on.".to_owned()
+        )
+    );
+    assert_eq!(
+        phone.rfkill(),
+        b"",
+        "only the person can lift a hardware block"
+    );
+    assert_eq!(phone.log(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_trusts_the_device_after_bluez_pairs_it() {
+    let phone = phone(Setup::default()).await;
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let bluetooth = phone
+        .bluetooth(BluetoothCommand::Pair {
+            address: KEYBOARD.into(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        phone.log(),
+        vec![
+            format!("Pair {keyboard}"),
+            format!("Trusted true {keyboard}")
+        ]
+    );
+    let paired = bluetooth
+        .devices
+        .iter()
+        .find(|device| device.address == KEYBOARD)
+        .unwrap();
+    assert!(paired.paired);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_disconnect_and_forget_reach_the_named_device() {
+    let phone = phone(Setup::default()).await;
+
+    let connected = phone
+        .bluetooth(BluetoothCommand::Connect {
+            address: SPEAKER.to_lowercase(),
+        })
+        .await
+        .unwrap();
+    phone
+        .bluetooth(BluetoothCommand::Disconnect {
+            address: BUDS.into(),
+        })
+        .await
+        .unwrap();
+    phone
+        .bluetooth(BluetoothCommand::Forget {
+            address: SPEAKER.into(),
+        })
+        .await
+        .unwrap();
+
+    let speaker = device_path(HCI0, SPEAKER);
+    assert!(
+        connected
+            .devices
+            .iter()
+            .any(|device| device.address == SPEAKER && device.connected),
+        "{connected:?}"
+    );
+    assert_eq!(
+        phone.log(),
+        vec![
+            format!("Connect {speaker}"),
+            format!("Disconnect {}", device_path(HCI0, BUDS)),
+            format!("RemoveDevice {speaker}"),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_address_says_to_scan() {
+    let phone = phone(Setup::default()).await;
+
+    // The second adapter's speaker is not this adapter's device.
+    let (code, message) = code(
+        phone
+            .bluetooth(BluetoothCommand::Connect {
+                address: "BB:00:00:00:00:01".into(),
+            })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        (
+            "bluetooth_device_unknown",
+            "No Bluetooth device BB:00:00:00:00:01 is known. Scan and try again."
+        )
+    );
+    assert!(phone.log().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_bluetooth_says_so() {
+    let phone = phone(Setup {
+        adapter: false,
+        ..Setup::default()
+    })
+    .await;
+
+    let (code, message) = code(phone.bluetooth(BluetoothCommand::Status).await.unwrap_err());
+
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("bluetooth_absent", "This machine has no Bluetooth adapter.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_the_device_refuses_says_to_check_the_code_and_trusts_nothing() {
+    let phone = phone(Setup {
+        link: Link::RefusesPairing,
+        ..Setup::default()
+    })
+    .await;
+
+    let (code, message) = code(
+        phone
+            .bluetooth(BluetoothCommand::Pair {
+                address: KEYBOARD.into(),
+            })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        (
+            "bluetooth_pairing_failed",
+            "Keyboard K380 and the phone did not agree on the pairing. If either shows a code, check it is the same on both and confirm it, or type the device's code on the phone, then pair again."
+        )
+    );
+    assert_eq!(
+        phone.log(),
+        vec![format!("Pair {}", device_path(HCI0, KEYBOARD))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_nobody_confirms_says_to_confirm_it() {
+    let phone = phone(Setup {
+        link: Link::Unconfirmed,
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(
+        phone
+            .bluetooth(BluetoothCommand::Pair {
+                address: KEYBOARD.into(),
+            })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            "bluetooth_pairing_timeout".to_owned(),
+            "Pairing with Keyboard K380 was not confirmed in time. Put it in pairing mode, pair again, and confirm on the device and on the phone's screen.".to_owned()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_is_off_or_far_says_to_turn_it_on_and_bring_it_closer() {
+    let phone = phone(Setup {
+        link: Link::Unreachable,
+        ..Setup::default()
+    })
+    .await;
+    let unreachable = |name: &str| {
+        (
+            "bluetooth_device_unreachable".to_owned(),
+            format!("{name} does not answer. Turn the device on and bring it closer."),
+        )
+    };
+
+    let pairing = code(
+        phone
+            .bluetooth(BluetoothCommand::Pair {
+                address: KEYBOARD.into(),
+            })
+            .await
+            .unwrap_err(),
+    );
+    let connecting = code(
+        phone
+            .bluetooth(BluetoothCommand::Connect {
+                address: SPEAKER.into(),
+            })
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(pairing, unreachable("Keyboard K380"));
+    assert_eq!(connecting, unreachable("Kitchen Speaker"));
+}

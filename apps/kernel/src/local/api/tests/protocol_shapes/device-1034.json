@@ -1,0 +1,415 @@
+{
+  "areas_request": {
+    "Device": {
+      "command": {
+        "op": "areas"
+      }
+    }
+  },
+  "wifi_status_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "status"
+      }
+    }
+  },
+  "wifi_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "set_enabled",
+        "enabled": true
+      }
+    }
+  },
+  "wifi_scan_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "scan"
+      }
+    }
+  },
+  "wifi_connect_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "connect",
+        "ssid": "Home"
+      }
+    }
+  },
+  "wifi_connect_password_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "connect",
+        "ssid": "Neighbour",
+        "password": "fake-wifi-password"
+      }
+    }
+  },
+  "wifi_forget_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "forget",
+        "ssid": "Home"
+      }
+    }
+  },
+  "bluetooth_status_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "status"
+      }
+    }
+  },
+  "bluetooth_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "set_enabled",
+        "enabled": false
+      }
+    }
+  },
+  "bluetooth_set_discovering_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "set_discovering",
+        "on": true
+      }
+    }
+  },
+  "bluetooth_pair_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "pair",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_connect_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "connect",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_disconnect_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "disconnect",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_forget_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "forget",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "mobile_status_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "status"
+      }
+    }
+  },
+  "mobile_set_data_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "set_data_enabled",
+        "on": true
+      }
+    }
+  },
+  "mobile_set_data_roaming_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "set_data_roaming",
+        "allowed": false
+      }
+    }
+  },
+  "mobile_unlock_sim_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "unlock_sim",
+        "pin": "0000"
+      }
+    }
+  },
+  "areas": {
+    "Device": {
+      "result": {
+        "op": "areas",
+        "areas": [
+          {
+            "area": "network",
+            "availability": {
+              "state": "available",
+              "service": "NetworkManager"
+            }
+          },
+          {
+            "area": "bluetooth",
+            "availability": {
+              "state": "available",
+              "service": "BlueZ"
+            }
+          },
+          {
+            "area": "modem",
+            "availability": {
+              "state": "available",
+              "service": "ModemManager"
+            }
+          },
+          {
+            "area": "sound",
+            "availability": {
+              "state": "absent",
+              "reason": "PipeWire is not running for this kernel's user."
+            }
+          },
+          {
+            "area": "display",
+            "availability": {
+              "state": "available",
+              "service": "logind backlight ae94000.dsi.0"
+            }
+          },
+          {
+            "area": "power",
+            "availability": {
+              "state": "available",
+              "service": "UPower"
+            }
+          },
+          {
+            "area": "contacts",
+            "availability": {
+              "state": "absent",
+              "reason": "evolution-data-server is not installed for this kernel's user."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "wifi_state": {
+    "Device": {
+      "result": {
+        "op": "wifi",
+        "wifi": {
+          "enabled": true,
+          "radio_available": true,
+          "networks": [
+            {
+              "ssid": "Home",
+              "strength": 80,
+              "security": "password",
+              "connected": true,
+              "saved": true
+            },
+            {
+              "ssid": "Cafe",
+              "strength": 90,
+              "security": "open",
+              "connected": false,
+              "saved": false
+            },
+            {
+              "ssid": "Office",
+              "strength": 40,
+              "security": "enterprise",
+              "connected": false,
+              "saved": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "bluetooth_state": {
+    "Device": {
+      "result": {
+        "op": "bluetooth",
+        "bluetooth": {
+          "enabled": true,
+          "discovering": true,
+          "devices": [
+            {
+              "address": "AA:00:00:00:00:02",
+              "name": "Buds",
+              "kind": "audio",
+              "paired": true,
+              "connected": true,
+              "battery_percent": 80
+            },
+            {
+              "address": "AA:00:00:00:00:06",
+              "name": "Laptop",
+              "kind": "computer",
+              "paired": true,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:04",
+              "name": "Arc Mouse",
+              "kind": "pointer",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:07",
+              "name": "Controller",
+              "kind": "other",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:03",
+              "name": "Keyboard K380",
+              "kind": "keyboard",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:05",
+              "name": "Pixel",
+              "kind": "phone",
+              "paired": false,
+              "connected": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "mobile_state": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "ready"
+          },
+          "operator": "Example Mobile",
+          "registration": "home",
+          "access_technology": "4g",
+          "signal_percent": 72,
+          "data_enabled": true,
+          "data_connected": true,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_roaming": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "ready"
+          },
+          "operator": "Example Roaming",
+          "registration": "roaming",
+          "access_technology": "5g",
+          "signal_percent": 40,
+          "data_enabled": true,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_pin_required": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "pin_required",
+            "retries_left": 3
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_puk_required": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "puk_required",
+            "retries_left": 10
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_carrier_locked": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "carrier_locked"
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_no_sim": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "missing"
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  }
+}
