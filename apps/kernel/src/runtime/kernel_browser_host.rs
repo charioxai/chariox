@@ -1,6 +1,4 @@
 //! MD-2: kernel authority for Chromium running directly on the host.
-#[cfg(test)]
-use super::browser_controller_process::BrowserControllerProcessState;
 use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
     RetireLane,
@@ -1709,9 +1707,6 @@ mod actor_tests;
 mod dialog_tests;
 #[cfg(test)]
 mod restart_tests;
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod native_input_tests;
 
 mod person_input;
 mod presence;

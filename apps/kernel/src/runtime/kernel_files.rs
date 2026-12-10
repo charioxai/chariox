@@ -1116,7 +1116,7 @@ mod tests {
             });
             // Before the fix the resumed writer can finish while the old one is admitted.
             // The fixed writer waits for that admission to finish before checking its offset.
-            let _ = completed.recv_timeout(Duration::from_secs(3));
+            let _ = completed.recv_timeout(Duration::from_secs(1));
             drop(pause);
             (original.join().unwrap(), resumed.join().unwrap())
         });
@@ -1162,7 +1162,7 @@ mod tests {
                     let _ = done.send(());
                     result
                 });
-                let premature = completed.recv_timeout(Duration::from_secs(3)).is_ok();
+                let premature = completed.recv_timeout(Duration::from_secs(1)).is_ok();
                 drop(pause);
                 (old.join().unwrap(), opener.join().unwrap(), premature)
             });

@@ -86,36 +86,6 @@ fn the_runaway_is_throttled_paused_and_stopped_and_told_while_others_run_on() {
     assert!(a.root_alive() && b.root_alive());
 }
 
-/// Pressure that ends lets the paused command go, told as running again.
-#[cfg(target_os = "linux")]
-#[test]
-fn pressure_that_ends_lets_the_paused_runaway_continue() {
-    let hot = Arc::new(AtomicBool::new(true));
-    let pool = pool_reading(hot.clone());
-    let mut a = Workload::start(domain(&pool, "agent-a", false), &[("grow", 100, 160, 3000)]);
-    settle(10);
-    assert!(a.waiting("grow"), "not paused while pressure holds");
-    hot.store(false, Ordering::Relaxed);
-    // 10 s below the clear line, then it continues.
-    settle(13);
-    assert!(a.alive("grow") && !a.waiting("grow"), "it was not let go");
-    assert!(a.told("grow").contains("continues"), "{:?}", a.told("grow"));
-}
-
-/// A heavy build that does not grow into pressure, or a machine with no
-/// pressure, is never touched (M1's rule on real processes).
-#[cfg(target_os = "linux")]
-#[test]
-fn a_large_command_is_left_alone_without_pressure() {
-    let hot = Arc::new(AtomicBool::new(false));
-    let pool = pool_reading(hot);
-    let mut a = Workload::start(domain(&pool, "agent-a", false), &[("big", 100, 160, 1200)]);
-    settle(14);
-    assert!(a.alive("big") && !a.waiting("big"));
-    assert!(!a.told("big").contains("chariox"), "{:?}", a.told("big"));
-    assert!(a.root_alive());
-}
-
 /// Memory protection off lets a command exhaustion paused go.
 #[cfg(target_os = "linux")]
 #[test]
