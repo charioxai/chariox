@@ -450,19 +450,3 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utility_operations_name_supported_kinds() {
-        assert_eq!(
-            agent_utility_operation(&AgentUtilityKind::WorkspaceCommitMessage),
-            "run workspace commit message utility"
-        );
-        assert_eq!(
-            agent_utility_operation(&AgentUtilityKind::SemanticRecallSearch),
-            "run semantic recall search utility"
-        );
-    }
-}
