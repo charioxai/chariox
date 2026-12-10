@@ -52,6 +52,8 @@ pub enum DeviceCommand {
     Sound(SoundCommand),
     /// Screen brightness: read from the kernel backlight, set through logind.
     Display(DisplayCommand),
+    /// Battery and charging through UPower; read only.
+    Power(PowerCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -73,6 +75,7 @@ impl DeviceCommand {
                 | Self::Mobile(MobileCommand::Status)
                 | Self::Sound(SoundCommand::Status)
                 | Self::Display(DisplayCommand::Status)
+                | Self::Power(PowerCommand::Status)
         )
     }
 
@@ -178,6 +181,13 @@ pub enum DisplayCommand {
     SetBrightness { percent: u8 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PowerCommand {
+    /// The battery's charge, whether it charges, and whether the machine is on external power.
+    Status,
+}
+
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -269,6 +279,8 @@ pub enum DeviceResult {
     Sound { sound: SoundState },
     /// The screen's state after the command.
     Display { display: DisplayState },
+    /// The battery's state.
+    Power { power: PowerState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,4 +453,42 @@ pub struct SoundDevice {
 pub struct DisplayState {
     /// The backlight's brightness in percent of its range.
     pub brightness_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerState {
+    /// The battery's charge in percent; a machine with several batteries reports them as one.
+    pub battery_percent: u8,
+    pub state: BatteryState,
+    /// Seconds until the battery is empty, while it discharges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_empty: Option<u64>,
+    /// Seconds until the battery is full, while it charges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_full: Option<u64>,
+    /// A charger or another external supply powers the machine.
+    pub on_external_power: bool,
+    pub warning: BatteryWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryState {
+    Charging,
+    Discharging,
+    Full,
+    /// On external power and holding its charge, as when a charge limit is reached.
+    NotCharging,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryWarning {
+    None,
+    Low,
+    Critical,
+    /// So low that the machine is about to shut down or hibernate by itself.
+    ShutdownImminent,
 }

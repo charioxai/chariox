@@ -27,6 +27,9 @@ mod mobile_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;
+mod power;
+#[cfg(test)]
+mod power_tests;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
@@ -201,6 +204,11 @@ impl DeviceServices {
                     .run(command, self.system(waits.call))
                     .await?;
                 Ok(DeviceResult::Display { display })
+            }
+            DeviceCommand::Power(command) => {
+                let system = self.system(waits.call).await?;
+                let power = power::Power::new(&system).run(command).await?;
+                Ok(DeviceResult::Power { power })
             }
         }
     }

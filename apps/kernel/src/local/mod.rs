@@ -338,17 +338,18 @@ pub use api::{
     BrowserImportSourceRequest, CancelBrowserImportRequest, PrepareBrowserImportRequest,
 };
 pub use api::{
+    BatteryState, BatteryWarning, BluetoothCommand, BluetoothDevice, BluetoothDeviceKind,
+    BluetoothState, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
+    DeviceResult, DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand,
+    MobileRegistration, MobileState, PowerCommand, PowerState, SimPin, SimState, SoundCommand,
+    SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiPassword, WifiSecurity,
+    WifiState, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
+};
+pub use api::{
     BindRoomEnvironmentSliceRequest, CaptureRoomEnvironmentScreenshotRequest,
     KernelTerminalRequest, ReadRoomEnvironmentScreenshotChunkRequest, RoomBrowserArtifactRequest,
     RoomEnvironmentScreenshotArtifact, RoomEnvironmentScreenshotChunk, RoomEnvironmentSliceBinding,
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
-};
-pub use api::{
-    BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState, DeviceArea,
-    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
-    DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
-    MobileState, SimPin, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand,
-    WifiNetwork, WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,

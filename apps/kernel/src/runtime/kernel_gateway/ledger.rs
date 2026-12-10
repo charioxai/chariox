@@ -1034,6 +1034,7 @@ mod tests {
             serde_json::json!({"op": "mobile", "action": "status"}),
             serde_json::json!({"op": "sound", "action": "status"}),
             serde_json::json!({"op": "display", "action": "status"}),
+            serde_json::json!({"op": "power", "action": "status"}),
         ] {
             let read = device(read);
             assert!(is_repeatable(&read), "{read:?}");
