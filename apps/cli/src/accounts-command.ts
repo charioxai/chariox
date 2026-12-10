@@ -7,7 +7,6 @@ const LIST_TIMEOUT_SECONDS = 60
 // Kernel gateway deadline for CopyProviderAccountFromKernel is 450s (300s consent + 140s peer copy).
 export const COPY_TIMEOUT_SECONDS = 450
 const USAGE = ["accounts list", "accounts offers", "accounts copy"].map(usageOf).join(" | ")
-const WAIT_KEYS = ["operation_id", "source_kernel_id", "target_kernel_id", "target_label", "expires_at_ms"]
 
 type Flags = Map<string, string | true>
 
@@ -166,7 +165,6 @@ function validateCopyWait(
     !candidate
     || typeof candidate !== "object"
     || Array.isArray(candidate)
-    || !Object.keys(candidate).every(key => WAIT_KEYS.includes(key))
     || candidate.operation_id !== operationId
     || candidate.source_kernel_id !== offer.source_kernel_id
     || candidate.target_kernel_id !== offer.target_kernel_id

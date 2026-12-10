@@ -155,7 +155,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: "accounts copy", brief: "Copy a provider account from another owner kernel",
     flags: [{ name: "--from", value: "SOURCE_KERNEL", required: true }, { name: "--to", value: "TARGET_KERNEL" }, { name: "--replace" }, { name: "--operation-id", value: "ID" }, TIMEOUT, SOCKET],
     args: ["PROVIDER", "ACCOUNT_PROFILE"],
-    summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID",
+    summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID; status waiting_for_unlock (exit 6) means the target's Vault is locked: its owner unlocks it and the copy completes",
   },
 
 ]
@@ -243,7 +243,7 @@ export const EXIT_CODES: readonly { exit: number; meaning: string; codes: readon
   { exit: 3, meaning: "refused: the user, the grant or the file permissions do not allow it", codes: [...REFUSED, "file_permission_denied", "subscription_ended"] },
   { exit: 4, meaning: "kernel unavailable", codes: KERNEL_UNAVAILABLE },
   { exit: 5, meaning: "timeout or unknown outcome", codes: TIMEOUT_OR_UNKNOWN },
-  { exit: 6, meaning: "approval pending (access request --no-wait, secret request --no-wait)", codes: [] },
+  { exit: 6, meaning: "waiting for a person: approval pending (access request --no-wait, secret request --no-wait), or accounts copy waiting for the target's Vault to be unlocked", codes: [] },
   { exit: 7, meaning: "event cursor expired: resync followed targets", codes: ["cursor_expired"] },
 ]
 

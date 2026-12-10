@@ -240,6 +240,18 @@ test("Row 764: accounts copy reports ProviderAccountCopyWaiting distinctly and r
   assert.deepEqual(waiting.wait, wait)
   assert.match(waiting.message, /unlock the Vault on Worker/i)
 
+  // A newer target kernel may say more about the wait: the binding decides, not the field list.
+  const newer = await runAccountsCopyRequest(
+    parseArguments("accounts copy", ["--from", "studio", "--operation-id", "op-wait-1", "claude", "work"]),
+    async body => {
+      if ("ListProviderAccountCopyOffers" in body) {
+        return { ProviderAccountCopyOffers: { offers: [OFFER_STUDIO_CLAUDE] } }
+      }
+      return { ProviderAccountCopyWaiting: { wait: { ...wait, unlock_hint: "Open the Vault on Worker" } } }
+    },
+  )
+  assert.equal(newer.status, "waiting_for_unlock")
+
   // Mismatched wait binding must be rejected.
   await assert.rejects(
     () => runAccountsCopyRequest(

@@ -18,6 +18,12 @@ test("sudo refusal and expiry have separate typed CLI outcomes", () => {
   assert.match(guideText(), /re-create the Room after enrollment/)
 })
 
+test("Row 764: exit 6 and the accounts copy summary say that a copy can wait for the target's Vault", () => {
+  assert.match(EXIT_CODES.find(entry => entry.exit === 6)!.meaning, /accounts copy waiting for the target's Vault/)
+  assert.match(COMMANDS.find(spec => spec.name === "accounts copy")!.summary, /waiting_for_unlock \(exit 6\)/)
+  assert.match(guideText(), /6 waiting for a person/)
+})
+
 test("the guide mentions exactly the commands and flags the parser knows", () => {
   const guide = guideText()
   // A command is named by one to three words (`agent settings set`): the longest prefix the table knows.
