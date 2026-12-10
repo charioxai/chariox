@@ -4,24 +4,21 @@ use super::*;
 use crate::config::PersistedCloudRelayProfile;
 
 #[tokio::test(flavor = "current_thread")]
-async fn expired_consumed_owner_context_retires_before_unique_context_reissuance() {
+async fn r2_owner_authorization_recovers_or_stays_terminal_by_binding_state() {
     crate::test_support::isolated_env_test!();
     let _lock = crate::env_lock::lock();
-    assert_owner_authorization_recovery(true, false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn r2_initial_owner_lookup_outage_recovers_same_context_after_reopen() {
-    crate::test_support::isolated_env_test!();
-    let _lock = crate::env_lock::lock();
-    assert_owner_authorization_recovery(false, false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn r2_legacy_consumed_binding_without_marker_stays_terminal() {
-    crate::test_support::isolated_env_test!();
-    let _lock = crate::env_lock::lock();
-    assert_owner_authorization_recovery(true, true).await;
+    {
+        // Expired consumed owner context retires before unique context reissuance.
+        assert_owner_authorization_recovery(true, false).await;
+    }
+    {
+        // R2 initial owner lookup outage recovers same context after reopen.
+        assert_owner_authorization_recovery(false, false).await;
+    }
+    {
+        // R2 legacy consumed binding without marker stays terminal.
+        assert_owner_authorization_recovery(true, true).await;
+    }
 }
 
 async fn assert_owner_authorization_recovery(consumed: bool, legacy: bool) {

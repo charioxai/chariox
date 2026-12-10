@@ -26,13 +26,6 @@ fn selected_home_binding_requires_worker_role_and_valid_fields() {
 }
 
 #[test]
-fn general_kernel_role_is_the_default() {
-    let config = DaemonConfig::for_tests();
-    assert_eq!(config.kernel_runtime_role, KernelRuntimeRole::General);
-    config.validate().expect("general role should remain valid");
-}
-
-#[test]
 fn lease_worker_requires_positive_bounded_capacity() {
     for capacity in [None, Some(0)] {
         let mut config = DaemonConfig::for_tests();

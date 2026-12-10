@@ -655,107 +655,75 @@ mod tests {
     }
 
     #[test]
-    fn unfenced_workspace_live_sync_rejects_native_bash_into_protected_root() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "bash",
-            Some("printf x > /tmp/chariox-workspace/src/main.rs"),
-            None,
-            &[],
-        );
-
-        assert!(request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn unfenced_workspace_live_sync_allows_native_bash_outside_protected_root() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "bash",
-            Some("printf x > /tmp/outside-repo/file.txt"),
-            Some("/tmp/outside-repo"),
-            &["/tmp/outside-repo/*"],
-        );
-
-        assert!(!request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn unfenced_workspace_live_sync_allows_explicit_outside_bash_from_protected_cwd() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "bash",
-            Some("printf x > /tmp/outside-repo/file.txt"),
-            Some("/tmp/chariox-workspace"),
-            &[],
-        );
-
-        assert!(!request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn unfenced_workspace_live_sync_rejects_relative_bash_write_from_protected_cwd() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "bash",
-            Some("printf x > src/main.rs"),
-            Some("/tmp/chariox-workspace"),
-            &[],
-        );
-
-        assert!(request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn unfenced_workspace_live_sync_rejects_relative_edit_pattern_from_protected_cwd() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "edit",
-            None,
-            Some("/tmp/chariox-workspace"),
-            &["src/main.rs"],
-        );
-
-        assert!(request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn unfenced_workspace_live_sync_does_not_match_sibling_prefix() {
-        let run = run("/tmp/chariox-workspace", false);
-        let request = request(
-            "bash",
-            Some("printf x > /tmp/chariox-workspace-copy/file.txt"),
-            None,
-            &["/tmp/chariox-workspace-copy/*"],
-        );
-
-        assert!(!request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
-    }
-
-    #[test]
-    fn fenced_workspace_live_sync_defers_native_bash_policy_to_platform_fence() {
-        let run = run("/tmp/chariox-workspace", true);
-        let request = request(
-            "bash",
-            Some("printf x > /tmp/chariox-workspace/src/main.rs"),
-            None,
-            &[],
-        );
-
-        assert!(!request_touches_unfenced_workspace_live_sync_root(
-            &run, &request
-        ));
+    fn workspace_live_sync_rejects_only_unfenced_writes_into_the_protected_root() {
+        // (fenced, tool, command, cwd, patterns, touches the protected root)
+        let cases: [(bool, &str, Option<&str>, Option<&str>, &[&str], bool); 7] = [
+            (
+                false,
+                "bash",
+                Some("printf x > /tmp/chariox-workspace/src/main.rs"),
+                None,
+                &[],
+                true,
+            ),
+            (
+                false,
+                "bash",
+                Some("printf x > /tmp/outside-repo/file.txt"),
+                Some("/tmp/outside-repo"),
+                &["/tmp/outside-repo/*"],
+                false,
+            ),
+            (
+                false,
+                "bash",
+                Some("printf x > /tmp/outside-repo/file.txt"),
+                Some("/tmp/chariox-workspace"),
+                &[],
+                false,
+            ),
+            (
+                false,
+                "bash",
+                Some("printf x > src/main.rs"),
+                Some("/tmp/chariox-workspace"),
+                &[],
+                true,
+            ),
+            (
+                false,
+                "edit",
+                None,
+                Some("/tmp/chariox-workspace"),
+                &["src/main.rs"],
+                true,
+            ),
+            (
+                false,
+                "bash",
+                Some("printf x > /tmp/chariox-workspace-copy/file.txt"),
+                None,
+                &["/tmp/chariox-workspace-copy/*"],
+                false,
+            ),
+            // A fenced workspace leaves native bash to the platform fence.
+            (
+                true,
+                "bash",
+                Some("printf x > /tmp/chariox-workspace/src/main.rs"),
+                None,
+                &[],
+                false,
+            ),
+        ];
+        for (fenced, tool, command, cwd, patterns, touches) in cases {
+            let run = run("/tmp/chariox-workspace", fenced);
+            let request = request(tool, command, cwd, patterns);
+            assert_eq!(
+                request_touches_unfenced_workspace_live_sync_root(&run, &request),
+                touches,
+                "{tool} {command:?} from {cwd:?} with {patterns:?}, fenced {fenced}"
+            );
+        }
     }
 }

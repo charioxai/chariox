@@ -190,28 +190,27 @@ fn assert_compaction_during_injection(
 }
 
 #[test]
-fn compaction_before_injection_ack_restores_the_base_before_successor() {
-    assert_compaction_during_injection("owned-thread", false, None);
-}
-
-#[test]
-fn foreign_compaction_before_injection_ack_keeps_the_suffix() {
-    assert_compaction_during_injection("other-thread", false, None);
-}
-
-#[test]
-fn rejected_base_repair_does_not_start_the_successor() {
-    assert_compaction_during_injection("owned-thread", true, None);
-}
-
-#[test]
-fn compaction_before_repair_ack_does_not_start_the_successor() {
-    assert_compaction_during_injection("owned-thread", false, Some("owned-thread"));
-}
-
-#[test]
-fn foreign_compaction_before_repair_ack_keeps_the_repaired_base() {
-    assert_compaction_during_injection("owned-thread", false, Some("other-thread"));
+fn compaction_during_injection_or_repair_ack_settles_by_thread() {
+    {
+        // Compaction before injection ack restores the base before successor.
+        assert_compaction_during_injection("owned-thread", false, None);
+    }
+    {
+        // Foreign compaction before injection ack keeps the suffix.
+        assert_compaction_during_injection("other-thread", false, None);
+    }
+    {
+        // Rejected base repair does not start the successor.
+        assert_compaction_during_injection("owned-thread", true, None);
+    }
+    {
+        // Compaction before repair ack does not start the successor.
+        assert_compaction_during_injection("owned-thread", false, Some("owned-thread"));
+    }
+    {
+        // Foreign compaction before repair ack keeps the repaired base.
+        assert_compaction_during_injection("owned-thread", false, Some("other-thread"));
+    }
 }
 
 fn assert_compaction_during_full_injection(compacted_thread: &str) {
@@ -300,11 +299,13 @@ fn assert_compaction_during_full_injection(compacted_thread: &str) {
 }
 
 #[test]
-fn compaction_before_full_injection_ack_does_not_start_the_turn() {
-    assert_compaction_during_full_injection("owned-thread");
-}
-
-#[test]
-fn foreign_compaction_before_full_injection_ack_keeps_the_base() {
-    assert_compaction_during_full_injection("other-thread");
+fn compaction_before_full_injection_ack_settles_by_thread() {
+    {
+        // Compaction before full injection ack does not start the turn.
+        assert_compaction_during_full_injection("owned-thread");
+    }
+    {
+        // Foreign compaction before full injection ack keeps the base.
+        assert_compaction_during_full_injection("other-thread");
+    }
 }

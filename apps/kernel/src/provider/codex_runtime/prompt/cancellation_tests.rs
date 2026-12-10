@@ -23,25 +23,25 @@ impl Drop for CloseFixtureSocket {
 }
 
 #[test]
-fn cancelled_codex_turn_preserves_thread_when_hidden_context_changes() {
-    cancelled_codex_turn_continuity(false, "context after cancellation", false);
-}
-
-#[test]
-fn kernel_cancel_active_prompt_preserves_codex_thread_for_follow_up() {
-    cancelled_codex_turn_continuity(true, "context after cancellation", false);
-}
-
-// Existing Codex threads receive hidden context as injected developer items
-// (release F). An empty context injects nothing; the thread is still kept.
-#[test]
-fn cancelled_codex_turn_without_hidden_context_keeps_thread_and_injects_nothing() {
-    cancelled_codex_turn_continuity(false, "", false);
-}
-
-#[test]
-fn cancelled_codex_turn_idle_cleanup_discards_pending_tool_snapshot() {
-    cancelled_codex_turn_continuity(false, "", true);
+fn cancelled_codex_turn_keeps_its_thread_across_context_and_cleanup_cases() {
+    {
+        // Cancelled codex turn preserves thread when hidden context changes.
+        cancelled_codex_turn_continuity(false, "context after cancellation", false);
+    }
+    {
+        // Kernel cancel active prompt preserves codex thread for follow up.
+        cancelled_codex_turn_continuity(true, "context after cancellation", false);
+    }
+    {
+        // Existing Codex threads receive hidden context as injected developer items
+        // (release F). An empty context injects nothing; the thread is still kept.
+        // Cancelled codex turn without hidden context keeps thread and injects nothing.
+        cancelled_codex_turn_continuity(false, "", false);
+    }
+    {
+        // Cancelled codex turn idle cleanup discards pending tool snapshot.
+        cancelled_codex_turn_continuity(false, "", true);
+    }
 }
 
 async fn await_fixture_acknowledgement(
