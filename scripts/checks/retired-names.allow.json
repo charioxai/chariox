@@ -101,7 +101,6 @@
  {"path":"apps/cli/scripts/live-remote-agent-runtime-matrix-drill.mjs","count":1,"why":"written before the name was retired; rename when touching the file"},
  {"path":"apps/cli/scripts/live-remote-machine-runtime-drill.mjs","count":5,"why":"written before the name was retired; rename when touching the file"},
  {"path":"apps/cli/scripts/live-room-drill-c-setup.mjs","count":4,"why":"written before the name was retired; rename when touching the file"},
- {"path":"apps/cli/scripts/live-room-drill-c-setup.test.mjs","count":1,"why":"written before the name was retired; rename when touching the file"},
  {"path":"apps/cli/scripts/live-runtime-resilience-chaos-matrix-drill.mjs","count":1,"why":"written before the name was retired; rename when touching the file"},
  {"path":"apps/cli/scripts/live-self-host-terminal-pairing-drill.mjs","count":1,"why":"written before the name was retired; rename when touching the file"},
  {"path":"apps/cli/scripts/live-slice-lifecycle-drill.mjs","count":15,"why":"written before the name was retired; rename when touching the file"},

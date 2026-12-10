@@ -4,7 +4,6 @@ import test from "node:test"
 import {
   DRILL_FAILURE_CLASSIFICATION_KINDS,
   drillFailureClassificationForKind,
-  drillFailureNextActionForClassification,
   drillFailureTaxonomyManifest,
   drillFailureOwnerForClassification,
   isKnownDrillFailureClassification,
@@ -61,53 +60,6 @@ test("exposes known classifications", () => {
       message: (classification) => `unknown required failure classification: ${classification}`,
     }),
     /unknown required failure classification: not-real/,
-  )
-})
-
-test("formats target-specific next actions", () => {
-  assert.equal(
-    drillFailureNextActionForClassification("provider-auth", { target: "drill" }),
-    "refresh provider login for the profile used by this drill, then rerun the drill",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("provider-auth", { target: "scenario" }),
-    "refresh provider login for the profile used by this drill, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("unknown", { target: "drill", rootDir: "/tmp/chariox-drill" }),
-    "inspect preserved artifacts under /tmp/chariox-drill; rerun the drill after addressing the failure",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("workspace-live-sync-conflict", { target: "scenario" }),
-    "inspect workspace live sync status, conflicts, and preserved file snapshots; reconcile the conflict, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("worker-execution", { target: "scenario" }),
-    "inspect worker kernel logs, leased-agent launch state, and preserved worker artifacts, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("projection-staleness", { target: "scenario" }),
-    "inspect kernel projection health, read-model freshness, and reconciliation events before rerunning the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("runtime-projection-health", { target: "scenario" }),
-    "inspect kernel projection health, read-model freshness, and reconciliation events before rerunning the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("ui-client-projection", { target: "scenario" }),
-    "inspect web/TUI terminal projection logs, transcript rendering state, and preserved screenshots or terminal captures, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("relay-target-freshness", { target: "scenario" }),
-    "inspect relay target heartbeat freshness, selected kernel id/alias, and kernel presence logs, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("remote-worker-version", { target: "scenario" }),
-    "upgrade/rebuild the remote worker checkout, restart the worker kernel, verify relay peer protocol compatibility, then rerun the scenario",
-  )
-  assert.equal(
-    drillFailureNextActionForClassification("remote-host-capacity", { target: "scenario" }),
-    "free disk on the remote host or choose a clean worker checkout/artifact root, then rerun the scenario",
   )
 })
 

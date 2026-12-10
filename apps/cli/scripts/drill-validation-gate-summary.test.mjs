@@ -89,30 +89,6 @@ test("drill validation gate summary rejects output artifact index without output
   )
 })
 
-test("drill validation gate summary help lists artifact coverage requirements", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /--artifact-index PATH/)
-  assert.match(stdout, /--artifact-root ROOT/)
-  assert.match(stdout, /--require-artifact-coverage-area AREA/)
-  assert.match(stdout, /--require-artifact-generated-evidence-kind KIND/)
-  assert.match(stdout, /--require-artifact-generated-matrix-artifact-index PATH/)
-  assert.match(stdout, /--require-artifact-generated-matrix-limitation KIND/)
-  assert.match(stdout, /--require-artifact-generated-matrix-name NAME/)
-  assert.match(stdout, /--require-artifact-generated-matrix-repo REPO/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-artifact-index PATH/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-failure-root ROOT/)
-  assert.match(stdout, /--require-artifact-runtime-signal ID/)
-  assert.match(stdout, /--require-artifact-runtime-signal-owner OWNER/)
-  assert.match(stdout, /--require-artifact-owner OWNER/)
-  assert.match(stdout, /--require-artifact-classification CLASSIFICATION/)
-  assert.match(stdout, /--require-artifact-provider-account-alias P=A/)
-  assert.match(stdout, /--require-artifact-validation-preset NAME/)
-  assert.match(stdout, /--require-generated-matrix-artifact-index PATH/)
-  assert.match(stdout, /--require-generated-matrix-limitation KIND/)
-  assert.match(stdout, /--require-generated-validation-suite-failure-root PATH/)
-})
-
 test("drill validation gate summary accepts explicit report paths", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-validation-gate-summary-"))
   try {

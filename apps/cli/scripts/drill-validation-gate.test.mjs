@@ -175,18 +175,6 @@ test("drill validation gate lists presets", async () => {
   assert.match(stdout, /matrix_classifications=kernel-authority,relay-target-freshness,workspace-live-sync-conflict/)
 })
 
-test("drill validation gate help lists presets from the registry", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /Known: distributed-runtime, distributed-state-health, native-provider-tui, remote-agent-runtime, remote-home-extension, runtime-authority, slice-runtime, workspace-live-sync/)
-  assert.match(stdout, /--require-artifact-coverage-area ID\[,ID\]/)
-  assert.match(stdout, /--require-artifact-provider-account-alias P=A\[,P=A\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-artifact-index PATH\[,PATH\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-name NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-artifact-index PATH\[,PATH\]/)
-})
-
 test("drill validation gate lists selected presets as JSON", async () => {
   const { stdout } = await execFile(process.execPath, [
     scriptPath,

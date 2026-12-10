@@ -297,8 +297,9 @@ for (const ended of [false, true]) test(`exec real socket loss preserves resume 
   })
   const sink = () => new Writable({ write(_chunk, _encoding, done) { done() } })
   try {
+    // A short command deadline bounds the read recovery; the default 30 s only made the test slow.
     await assert.rejects(withKernel({ socket: kernel.path, timeoutSeconds: 5 }, send => runExec(
-      { session: "room", command: ["cat"] }, send,
+      { session: "room", command: ["cat"], timeoutSeconds: 3 }, send,
       { stdin: new Readable({ read() {} }), stdout: sink(), stderr: sink() },
     )), (error: unknown) => {
       assert.ok(error instanceof CommandFailure)
