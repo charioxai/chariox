@@ -5851,6 +5851,43 @@ relay error codes `dictation_model_missing`, `dictation_audio_invalid`,
 `dictation_603_snapshot`). Older kernels refuse the request; clients require603 for the expanded contract. See
 `docs/DICTATION.md`.
 
+Allocated 1034 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
+system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
+always show the same state. `Device { command }` names the area in `op` and the step in `action`;
+the reply is `Device { result }` with the state after the command. `areas` lists `network`,
+`bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
+`service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
+Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
+`connect { ssid, password? }` and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
+one network per name with `strength`, `security` (`open`, `password`, `enterprise`), `connected`
+and `saved`. `connect` answers once the network is joined or refused (at most 30 s); a `password`
+for a saved network replaces the saved one, and a first join that fails saves nothing.
+`bluetooth` (BlueZ): `status`, `set_enabled { enabled }`, `set_discovering { on }` (a scan ends by
+itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each with the device's
+`address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
+`paired`, `connected` and, when it reports one, `battery_percent`. `mobile` (ModemManager and
+NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }` and
+`unlock_sim { pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
+data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
+`pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
+The Wi-Fi `password` and the SIM `pin` exist only in the request: the kernel hands them to
+NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
+fingerprints. The four reads (`areas` and each `status`) run again on a retry and are neither cached
+nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
+a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
+errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
+`device_permission_denied`, `device_unsupported`; `wifi_absent`, `wifi_off`,
+`wifi_network_not_in_range`, `wifi_network_not_saved`, `wifi_password_required`,
+`wifi_password_wrong`, `wifi_password_not_needed`, `wifi_security_unsupported`, `wifi_join_failed`,
+`wifi_join_timeout`, `wifi_refused`, `wifi_unavailable`; `bluetooth_absent`, `bluetooth_off`,
+`bluetooth_blocked`, `bluetooth_device_unknown`, `bluetooth_device_unreachable`,
+`bluetooth_pairing_failed`, `bluetooth_pairing_timeout`, `bluetooth_refused`,
+`bluetooth_unavailable`; `mobile_absent`, `mobile_data_unavailable`, `mobile_refused`,
+`mobile_unavailable`, `sim_missing`, `sim_pin_required`, `sim_pin_invalid`, `sim_pin_wrong`,
+`sim_puk_required` and `sim_carrier_locked`. `device-1034.json` pins the shape (Rust hash test
+`device_1034_snapshot`). Older kernels refuse the request; clients feature-detect 1034. Agents
+send it through `chariox.kernel_request` (guide `device/phone-settings`).
+
 MP-08 / MP-10 / MP-11: allocated 596/202 makes two changes for clients that draw a Room from its first reply.
 `GetSessionState` (and the `state` of `AttachSessionView`) reads `agent_activity_revision` before it reads
 the session, so a state is never older than its revision; `session_snapshot` already labelled its

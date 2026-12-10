@@ -37,6 +37,7 @@ mod core;
 mod credential_enrollment;
 mod credential_env;
 mod daemon_health;
+mod device;
 mod dictation;
 mod display_resumption;
 mod event_publication;

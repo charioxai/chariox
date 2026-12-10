@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1025,
+  "local_protocol": 1034,
   "peer_protocol": 461,
   "subscription_scope": "room_terminal",
   "attachment_id": ["term-1a2b", "term-1a2b@agent-w"],

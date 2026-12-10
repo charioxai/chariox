@@ -753,4 +753,6 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1034 (rows 1005-1008): the `Device` request and reply, a phone's Wi-Fi, Bluetooth and
+/// mobile data controls on the Linux services its shell uses.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1034;
