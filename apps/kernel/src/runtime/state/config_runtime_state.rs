@@ -10,7 +10,10 @@ impl KernelRuntimeState {
             .with_app_side_effect(move |app| app.mark_cloud_kernel_removal(&profile, removal))
             .await?;
         if applied && removal == crate::config::CloudKernelRemoval::Permanent {
-            self.purge_kernel_browser_profiles().await;
+            self.purge_kernel_browser_profiles(
+                crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE,
+            )
+            .await?;
         }
         Ok(())
     }

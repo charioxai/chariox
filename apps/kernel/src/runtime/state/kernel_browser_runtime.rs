@@ -196,9 +196,28 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.profile_root(user)
     }
 
-    pub(crate) async fn purge_kernel_browser_profiles(&self) {
+    /// Row 61: stop the kernel's browsers and remove their profiles once `done` (what already
+    /// happened, for example the unlink) is final. A failure leaves `done` in place and tells the
+    /// caller which browser data is still on disk.
+    pub(crate) async fn purge_kernel_browser_profiles(
+        &self,
+        done: &str,
+    ) -> Result<(), DaemonError> {
         let host = self.owned.kernel_browser_host.clone();
-        let _ = tokio::task::spawn_blocking(move || host.purge_profiles()).await;
+        let purged = tokio::task::spawn_blocking(move || host.purge_profiles())
+            .await
+            .unwrap_or_else(|error| {
+                Err(format!("Row 61: browser profile removal stopped: {error}"))
+            });
+        purged.map_err(|error| {
+            tracing::error!(%error, "Row 61: kernel browser profiles were not fully removed");
+            DaemonError::LocalTransport {
+                operation: "remove kernel browser profiles",
+                message: format!(
+                    "{done} Its browser data was not fully removed ({error}); delete that directory by hand."
+                ),
+            }
+        })
     }
 
     pub(crate) async fn kernel_browser_terminal_request(

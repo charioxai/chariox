@@ -36,16 +36,33 @@ struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
     retire_lanes: BTreeMap<String, RetireLane>,
     stopped: bool,
+    /// Row 61: profile purges in progress. No controller is admitted until they finish.
+    purges: usize,
     /// Users whose browser a `stop` ended: only an explicit start brings it back.
     stopped_by_request: BTreeSet<String>,
     mutation_lanes: BTreeMap<String, Arc<Mutex<()>>>,
     display_gates: BTreeMap<String, Arc<super::kernel_browser_display_gate::DisplayGate>>,
     #[cfg(test)]
     after_controller_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    purge_paused: Option<Arc<dyn Fn() + Send + Sync>>,
     presence: BTreeMap<(String, String), presence::AgentPresence>,
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
+}
+impl HostState {
+    fn check_open(&self) -> Result<(), String> {
+        if self.stopped {
+            return Err("MD integration: browser host is shut down".into());
+        }
+        if self.purges > 0 {
+            return Err(
+                "Row 61: the browser profile is being removed; retry the browser operation".into(),
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -298,9 +315,7 @@ impl KernelBrowserHost {
             .inner
             .lock()
             .map_err(|_| "MD-2: browser host lock poisoned")?;
-        if state.stopped {
-            return Err("MD integration: browser host is shut down".into());
-        }
+        state.check_open()?;
         if !state.browsers.contains_key(user) {
             if state.browsers.len() >= 16 {
                 return Err("MD-2: browser user limit reached".into());
@@ -353,16 +368,10 @@ impl KernelBrowserHost {
             .insert(user.into(), Arc::new(Mutex::new(backend)));
     }
     fn require_running(&self) -> Result<(), String> {
-        if self
-            .inner
+        self.inner
             .lock()
             .map_err(|_| "MD-2: browser host lock poisoned")?
-            .stopped
-        {
-            Err("MD integration: browser host is shut down".into())
-        } else {
-            Ok(())
-        }
+            .check_open()
     }
     #[cfg(test)]
     pub(crate) fn protected_request(

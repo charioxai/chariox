@@ -37,6 +37,7 @@ impl KernelBrowserHost {
                 presence.fence.request_cancel();
                 gates.push(presence.gate);
             }
+            state.purges += 1;
             let mut roots = BTreeSet::new();
             for user in state.browsers.keys().chain(state.actors.keys()) {
                 roots.insert(self.profile_root(user));
@@ -48,16 +49,28 @@ impl KernelBrowserHost {
             state.download_sessions.clear();
             (std::mem::take(&mut state.browsers), roots)
         };
+        // Admission stays closed until every old controller is retired and its files are gone:
+        // a controller admitted in between would reopen the profile being removed.
+        let _fence = PurgeFence(&self.inner);
         for gate in gates {
             drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let mut first_error = None;
+        // Each controller lock drains the operation holding it; one that took the controller
+        // earlier and locks it later finds it retired and cannot restart it on this profile.
         for (_, browser) in browsers {
             let mut backend = browser
                 .lock()
                 .map_err(|_| "MD-2: browser operation lock poisoned")?;
-            if let Err(error) = backend.stop() {
+            if let Err(error) = backend.retire() {
                 first_error.get_or_insert(error);
+            }
+        }
+        #[cfg(test)]
+        {
+            let paused = self.inner.lock().unwrap().purge_paused.take();
+            if let Some(paused) = paused {
+                paused();
             }
         }
         if let Ok(keys) = self.profile_keys() {
@@ -65,17 +78,33 @@ impl KernelBrowserHost {
                 profile_roots.insert(self.root.join(key));
             }
         }
-        if let Ok(entries) = std::fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Err(error) = remove_tree_nofollow(&path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        first_error.get_or_insert(format!(
-                            "Row 61: failed to remove browser profile {}: {error}",
-                            path.display()
-                        ));
+        match std::fs::read_dir(&self.root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let removed = entry.and_then(|entry| {
+                        let path = entry.path();
+                        remove_tree_nofollow(&path).map_err(|error| {
+                            std::io::Error::new(
+                                error.kind(),
+                                format!("{}: {error}", path.display()),
+                            )
+                        })
+                    });
+                    if let Err(error) = removed {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            first_error.get_or_insert(format!(
+                                "Row 61: failed to remove browser profile {error}"
+                            ));
+                        }
                     }
                 }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                first_error.get_or_insert(format!(
+                    "Row 61: failed to read browser profiles in {}: {error}",
+                    self.root.display()
+                ));
             }
         }
         let _ = std::fs::remove_dir(&self.root);
@@ -93,6 +122,15 @@ impl KernelBrowserHost {
         #[cfg(not(unix))]
         let _ = (linux_base, owner_uid, profile_roots);
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+/// Reopens browser admission when a purge ends, whichever way it ends.
+struct PurgeFence<'a>(&'a Mutex<HostState>);
+
+impl Drop for PurgeFence<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).purges -= 1;
     }
 }
 
@@ -425,6 +463,84 @@ done
         )
         .unwrap();
         host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn purge_fences_browser_starts_until_the_old_profile_is_gone() {
+        crate::test_support::isolated_env_test!();
+        let dir = TestTempDir::new("row61-purge-fence");
+        let state_root = dir.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let controller = dir.join("controller.sh");
+        std::fs::write(&controller, CONTROLLER).unwrap();
+        // The host starts `<node> <script> stdio <profile root> <app storage>`: this controller
+        // writes into the profile it is given, as Chrome would.
+        let script = dir.join("host.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "mkdir -p \"$2\"\nexec /bin/sh '{}' \"$2\"\n",
+                controller.display()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("CHARIOX_KERNEL_BROWSER_SCRIPT", &script);
+        std::env::set_var("CHARIOX_BROWSER_CONTROLLER_NODE", "/bin/sh");
+        let host = KernelBrowserHost::new(state_root);
+        let start = |host: &KernelBrowserHost| {
+            host.protected_request(
+                "alice",
+                None,
+                "host.browser",
+                serde_json::json!({"op": "start"}),
+                serde_json::json!({"values":[],"targets":[],"unknown":false}),
+            )
+        };
+        start(&host).unwrap();
+        let profile_root = host.profile_root("alice");
+        assert!(profile_root.join("boots").exists());
+        // An operation that took the controller before the purge and locks it only afterwards.
+        let earlier = host.backend("alice").unwrap();
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        host.inner.lock().unwrap().purge_paused = Some(Arc::new(move || {
+            paused_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }));
+        let purging = {
+            let host = host.clone();
+            std::thread::spawn(move || host.purge_profiles_with_linux_base(None, 0))
+        };
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("purge pauses between stopping controllers and deleting profiles");
+        let raced = start(&host);
+        release_tx.send(()).unwrap();
+        let purged = purging.join().unwrap();
+        let replacement_left = host.inner.lock().unwrap().browsers.contains_key("alice");
+        let restarted_earlier = earlier.lock().unwrap().start().is_ok();
+        let profile_left = profile_root.exists();
+        drop(earlier);
+        let reopened = start(&host);
+        let fresh_profile = profile_root.join("boots").exists();
+        host.shutdown().unwrap();
+
+        purged.unwrap();
+        let refusal = raced.expect_err("a start during the purge must be refused");
+        assert!(refusal.contains("being removed"), "{refusal}");
+        assert!(
+            !replacement_left,
+            "no controller may be admitted on the purged profile"
+        );
+        assert!(
+            !restarted_earlier,
+            "a controller taken before the purge must not restart on the purged profile"
+        );
+        assert!(!profile_left, "the purged profile must be gone");
+        reopened.expect("admission reopens once the purge has finished");
+        assert!(fresh_profile, "a new start opens a fresh profile");
     }
 
     #[test]

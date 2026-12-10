@@ -281,6 +281,8 @@ pub(crate) struct BrowserControllerProcessStdioBackend {
     action_cancellation: Option<Arc<cancellation::CancellationSignal>>,
     retire_lane: RetireLane,
     protected_values: BTreeMap<String, Vec<zeroize::Zeroizing<String>>>,
+    /// Row 61: a controller whose profile was purged never starts again; the host admits a new one.
+    retired: bool,
 }
 
 impl BrowserControllerProcessStdioBackend {
@@ -295,7 +297,15 @@ impl BrowserControllerProcessStdioBackend {
             action_cancellation: None,
             retire_lane: RetireLane::default(),
             protected_values: BTreeMap::new(),
+            retired: false,
         }
+    }
+
+    /// Row 61: stop the controller for good. An operation that took this controller before its
+    /// profile was purged cannot bring it back on that profile.
+    pub(crate) fn retire(&mut self) -> Result<(), String> {
+        self.retired = true;
+        BrowserControllerProcessBackend::stop(self)
     }
 
     pub(crate) fn retire_lane(&self) -> RetireLane {
@@ -961,6 +971,12 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
     }
 
     fn start(&mut self) -> Result<BrowserControllerProcessHealth, String> {
+        if self.retired {
+            return Err(
+                "Row 61: this browser was removed with its profile; retry the browser operation"
+                    .into(),
+            );
+        }
         if self.process.is_some() {
             self.stop()?;
         }

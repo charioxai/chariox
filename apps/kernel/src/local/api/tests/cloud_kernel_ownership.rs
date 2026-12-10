@@ -361,11 +361,13 @@ fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_n
     drop(harness);
 }
 
-#[test]
-fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-router");
+/// Row 61: a kernel linked to a Cloud fixture that acknowledges one unlink.
+fn row_61_linked_kernel(
+    root: &crate::test_temp_dir::TestTempDir,
+) -> (
+    LocalRouterTestHarness,
+    thread::JoinHandle<Vec<serde_json::Value>>,
+) {
     std::env::set_var("CHARIOX_HOME", root.path());
     let mut config = DaemonConfig::for_tests();
     config.daemon_id = "kernel-row61".into();
@@ -420,6 +422,15 @@ fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
             },
         ))
         .unwrap();
+    (harness, fixture)
+}
+
+#[test]
+fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-router");
+    let (harness, fixture) = row_61_linked_kernel(&root);
 
     let browser_profile = harness
         .runtime_state()
@@ -491,6 +502,88 @@ fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
     assert!(
         !browser_profile.exists(),
         "Permanent kernel removal must remove kernel browser profile directory"
+    );
+
+    let _ = fixture.join().unwrap();
+    drop(harness);
+}
+
+#[test]
+fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-failure");
+    let (harness, fixture) = row_61_linked_kernel(&root);
+    let browser_profile = harness
+        .runtime_state()
+        .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
+    // The profile store reached through a symlink: cleanup never follows one, so the profile
+    // cannot be removed.
+    let store = browser_profile.parent().unwrap().to_path_buf();
+    let real_store = root.join("kernel-browser-real");
+    if store.exists() {
+        fs::rename(&store, &real_store).unwrap();
+    } else {
+        fs::create_dir_all(&real_store).unwrap();
+    }
+    std::os::unix::fs::symlink(&real_store, &store).unwrap();
+    fs::create_dir_all(&browser_profile).unwrap();
+    fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
+    let persisted = harness
+        .with_app(|app| app.config().cloud_relay.clone())
+        .expect("enrolled cloud profile");
+
+    // 1. The unlink stands, and its caller learns that the browser data stayed.
+    let unlink = harness
+        .dispatch(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .expect_err("a browser profile that stayed on disk must not read as removed")
+        .to_string();
+    assert!(
+        unlink.contains("This kernel was unlinked from Cloud.")
+            && unlink.contains("browser data was not fully removed")
+            && unlink.contains(&browser_profile.display().to_string()),
+        "{unlink}"
+    );
+    assert!(browser_profile.join("tabs.json").exists());
+    assert!(
+        harness
+            .with_app(|app| app.config().cloud_relay.clone())
+            .is_none(),
+        "the unlink is not undone"
+    );
+
+    // 2. A permanent removal from Cloud reports the same failure with the removal message.
+    harness
+        .block_on(
+            harness
+                .runtime_state()
+                .persist_cloud_relay_profile(Some(persisted.clone())),
+        )
+        .unwrap();
+    let removal = harness
+        .block_on(
+            harness
+                .runtime_state()
+                .mark_cloud_kernel_removal(persisted, crate::config::CloudKernelRemoval::Permanent),
+        )
+        .expect_err("a permanent removal must report browser data it could not remove")
+        .to_string();
+    assert!(
+        removal.contains(crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE)
+            && removal.contains("browser data was not fully removed"),
+        "{removal}"
+    );
+    assert!(browser_profile.join("tabs.json").exists());
+    assert!(
+        harness
+            .with_app(|app| app.config().cloud_relay.clone())
+            .is_some_and(|profile| profile.kernel_unlinked),
+        "the permanent removal is recorded"
     );
 
     let _ = fixture.join().unwrap();
