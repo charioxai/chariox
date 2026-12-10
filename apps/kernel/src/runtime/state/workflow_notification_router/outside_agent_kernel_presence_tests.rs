@@ -522,3 +522,44 @@ async fn a_kernel_listed_as_a_new_process_is_told_restarted_once() {
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn the_wedge_watchdog_tells_degraded_once_and_recovered_once_from_its_own_thread() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let home = kernel.owned.config_projection.snapshot().daemon_id;
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let mut degraded = crate::runtime::kernel_wedge_watchdog::DegradedPresence::default();
+
+    // The watchdog's thread tells it while this runtime does not run at all: telling never
+    // waits for the runtime. The state lasts three ticks and is told once.
+    let ticks = |degraded: &mut crate::runtime::kernel_wedge_watchdog::DegradedPresence,
+                 state: bool,
+                 since_ms: u64| {
+        std::thread::scope(|watchdog| {
+            watchdog
+                .spawn(|| {
+                    (0..3)
+                        .map(|_| degraded.set(&router, state, since_ms))
+                        .collect::<Vec<_>>()
+                })
+                .join()
+                .unwrap()
+        })
+    };
+    assert_eq!(ticks(&mut degraded, true, 1_000), [true, false, false]);
+    let events = delivered(&router, &grant).await;
+    assert_eq!(told(&events), [("degraded", "this kernel")]);
+    assert_eq!(events[0].1["kernel_id"], home);
+    assert_eq!(events[0].1["since_ms"], 1_000);
+
+    assert_eq!(ticks(&mut degraded, false, 2_000), [true, false, false]);
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [("degraded", "this kernel"), ("recovered", "this kernel")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}

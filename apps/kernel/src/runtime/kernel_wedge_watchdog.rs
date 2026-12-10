@@ -234,7 +234,7 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
 /// asked only when a wedge begins and again right before an exit, never on a healthy tick.
 fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
     let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
-    let mut degraded = false;
+    let mut degraded = DegradedPresence::default();
     loop {
         std::thread::sleep(tick);
         let Some(router) = router.upgrade() else {
@@ -248,8 +248,7 @@ fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
         );
         match verdict {
             Verdict::Healthy => {
-                if degraded {
-                    degraded = false;
+                if degraded.set(&router, false, crate::session::unix_epoch_ms()) {
                     crate::logging::info_with_fields(
                         "kernel.wedge_watchdog",
                         "the operation that held the kernel finished; the kernel is no longer degraded",
@@ -257,7 +256,7 @@ fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
                     );
                 }
             }
-            Verdict::Wedged { .. } if degraded => {}
+            Verdict::Wedged { .. } if degraded.0 => {}
             Verdict::Wedged {
                 holder,
                 token_lifetime,
@@ -298,7 +297,11 @@ fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
                     ),
                     WedgeEnd::Exit(_) => unreachable!("the kernel's exit does not return"),
                     WedgeEnd::Unsupervised => {
-                        degraded = true;
+                        degraded.set(
+                            &router,
+                            true,
+                            crate::session::unix_epoch_ms().saturating_sub(reason.held_ms),
+                        );
                         crate::logging::error_with_fields(
                             "kernel.wedge_watchdog",
                             "the kernel is degraded and stays up: nothing would start it again if it exited",
@@ -312,6 +315,37 @@ fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
                 }
             }
         }
+    }
+}
+
+/// Whether the kernel stays up degraded, as its presence source tells it (row 682): entering and
+/// leaving the state are each one record, however many ticks it lasts. Telling only queues the
+/// record: the runtime that writes it may be what stopped, and this thread never waits for it.
+#[derive(Debug, Default)]
+pub(crate) struct DegradedPresence(bool);
+
+impl DegradedPresence {
+    /// True when this changed the state. `since_ms` is when the hold that degrades the kernel
+    /// began, or when it ended.
+    pub(crate) fn set(&mut self, router: &CommandRouter, degraded: bool, since_ms: u64) -> bool {
+        if self.0 == degraded {
+            return false;
+        }
+        self.0 = degraded;
+        router.kernel_presence_feed().report([
+            crate::runtime::kernel_presence::KernelPresenceChange {
+                event: if degraded {
+                    crate::runtime::kernel_presence::KernelPresenceEvent::Degraded
+                } else {
+                    crate::runtime::kernel_presence::KernelPresenceEvent::Recovered
+                },
+                kernel_id: router.relay_config_snapshot().daemon_id,
+                kernel_name: None,
+                at_ms: crate::session::unix_epoch_ms(),
+                since_ms,
+            },
+        ]);
+        true
     }
 }
 

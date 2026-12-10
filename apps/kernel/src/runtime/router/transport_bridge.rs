@@ -309,6 +309,14 @@ impl CommandRouter {
         self.remote_relay_inventory_projection.inventory()
     }
 
+    /// Where the kernel reports a presence change about itself without waiting for the runtime.
+    pub(crate) fn kernel_presence_feed(
+        &self,
+    ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
+        self.remote_relay_inventory_projection
+            .kernel_presence_feed()
+    }
+
     /// A local client follows the machine list for as long as it holds the watch.
     pub(crate) fn watch_remote_machines(&self) -> crate::runtime::projection::RemoteInventoryWatch {
         self.remote_relay_inventory_projection.watch()

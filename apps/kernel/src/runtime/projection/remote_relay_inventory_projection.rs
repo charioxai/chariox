@@ -14,7 +14,8 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     watchers: Arc<std::sync::atomic::AtomicUsize>,
     /// The renewal of the list that requests wait for.
     renewal: super::machine_list_renewal::MachineListRenewal,
-    /// Row 682: the presence changes this projection saw, for the kernel's presence source.
+    /// Row 682: the presence changes for the kernel's presence source: what this projection saw
+    /// of the other kernels and of the relay link, and what the kernel reports about itself.
     presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
 }
 
