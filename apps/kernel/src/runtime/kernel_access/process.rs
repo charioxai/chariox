@@ -858,12 +858,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ancestry_ends_below_non_dumpable_ssh_session_ancestor() {
-        use std::os::unix::fs::MetadataExt;
         let tree = NonDumpableTree::start("ssh-boundary");
         let _exe_guard = tree.ensure_unreadable_exe();
-        let uid = std::fs::metadata(format!("/proc/{}", tree.session))
+        let status = std::fs::read_to_string(format!("/proc/{}/status", tree.session)).unwrap();
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|uids| uids.split_whitespace().next())
             .unwrap()
-            .uid();
+            .parse::<u32>()
+            .unwrap();
         assert_eq!(uid, unsafe { libc::geteuid() });
         assert!(
             inspect(tree.session).is_err(),
