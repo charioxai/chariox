@@ -370,30 +370,35 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_required_policy_uses_strict_native_approval() {
+    fn codex_build_policy_follows_the_workspace_mode() {
+        // Unrestricted required policy uses strict native approval.
         let policy = codex_permission_policy(
             ProviderWriteAccessMode::Unrestricted,
             AgentExecutionMode::Build,
             AgentPermissionLevel::Required,
         );
-
         assert_eq!(policy.approval_policy, json!("untrusted"));
         assert_eq!(policy.sandbox, "workspace-write");
         assert_eq!(policy.sandbox_policy, json!({ "type": "workspaceWrite" }));
-    }
-
-    #[test]
-    fn tracked_live_sync_build_policy_does_not_sandbox_outside_repositories() {
+        // Tracked live sync build policy does not sandbox outside repositories.
         let policy = codex_permission_policy(
             ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
             AgentExecutionMode::Build,
             AgentPermissionLevel::Required,
         );
-
         assert_eq!(policy.approval_policy, json!("untrusted"));
         assert_eq!(policy.sandbox, "danger-full-access");
         assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
         assert!(policy.config_overrides.is_empty());
+        // Unrestricted yolo build policy uses full filesystem access.
+        let policy = codex_permission_policy(
+            ProviderWriteAccessMode::Unrestricted,
+            AgentExecutionMode::Build,
+            AgentPermissionLevel::Yolo,
+        );
+        assert_eq!(policy.approval_policy, json!("never"));
+        assert_eq!(policy.sandbox, "danger-full-access");
+        assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
     }
 
     #[test]
@@ -442,19 +447,6 @@ mod tests {
             policy.config_overrides.get("tui.mode"),
             Some(&json!("plan"))
         );
-    }
-
-    #[test]
-    fn unrestricted_yolo_build_policy_uses_full_filesystem_access() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Build,
-            AgentPermissionLevel::Yolo,
-        );
-
-        assert_eq!(policy.approval_policy, json!("never"));
-        assert_eq!(policy.sandbox, "danger-full-access");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
     }
 
     #[test]
@@ -569,7 +561,8 @@ mod tests {
     }
 
     #[test]
-    fn workspace_live_sync_permission_grant_removes_filesystem_write() {
+    fn workspace_live_sync_permission_grant_drops_only_protected_writes() {
+        // Workspace live sync permission grant removes filesystem write.
         let requested = json!({
             "network": {
                 "enabled": true
@@ -579,7 +572,6 @@ mod tests {
                 "write": ["/repo/main/output"]
             }
         });
-
         assert_eq!(
             workspace_live_sync_codex_permission_grant(
                 &requested,
@@ -595,16 +587,12 @@ mod tests {
                 }
             })
         );
-    }
-
-    #[test]
-    fn workspace_live_sync_permission_grant_denies_write_only_request() {
+        // Workspace live sync permission grant denies write only request.
         let requested = json!({
             "fileSystem": {
                 "write": ["/repo/main/output"]
             }
         });
-
         assert_eq!(
             workspace_live_sync_codex_permission_grant(
                 &requested,
@@ -613,10 +601,7 @@ mod tests {
             ),
             json!({})
         );
-    }
-
-    #[test]
-    fn workspace_live_sync_permission_grant_allows_writes_outside_protected_roots() {
+        // Workspace live sync permission grant allows writes outside protected roots.
         let requested = json!({
             "fileSystem": {
                 "write": [
@@ -626,7 +611,6 @@ mod tests {
                 ]
             }
         });
-
         assert_eq!(
             workspace_live_sync_codex_permission_grant(
                 &requested,

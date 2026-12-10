@@ -232,16 +232,14 @@ fn codex_token_count_is_passive_telemetry_and_does_not_settle() {
 }
 
 #[test]
-fn normalized_observed_prompt_text_collapses_whitespace_and_ignores_empty() {
+fn normalized_observed_prompt_text_drops_whitespace_empties_and_generated_markup() {
+    // Normalized observed prompt text collapses whitespace and ignores empty.
     assert_eq!(
         normalized_observed_prompt_text("  run   this\nnow\t"),
         Some("run this now".to_string())
     );
     assert_eq!(normalized_observed_prompt_text(" \n\t "), None);
-}
-
-#[test]
-fn normalized_observed_prompt_text_ignores_generated_attachment_markup() {
+    // Normalized observed prompt text ignores generated attachment markup.
     assert_eq!(
         normalized_observed_prompt_text(
             "inspect this\n<image name=[Image #1] path=\"/tmp/screenshot.png\"> </image>"
@@ -253,6 +251,11 @@ fn normalized_observed_prompt_text_ignores_generated_attachment_markup() {
             "read this <file name=\"notes.txt\" path=\"/tmp/notes.txt\"> </file> now"
         ),
         Some("read this now".to_string())
+    );
+    // Normalized observed prompt text keeps a leading file mention nobody attached.
+    assert_eq!(
+        normalized_observed_prompt_text("@/repo/lib.rs Review this"),
+        Some("@/repo/lib.rs Review this".to_string())
     );
 }
 
@@ -331,14 +334,6 @@ fn normalized_observed_prompt_text_ignores_only_the_leading_mentions_of_attached
     assert_eq!(
         normalized_observed_prompt_text_after_mentions("@agent-2 Say hello", &attached),
         Some("@agent-2 Say hello".to_string())
-    );
-}
-
-#[test]
-fn normalized_observed_prompt_text_keeps_a_leading_file_mention_nobody_attached() {
-    assert_eq!(
-        normalized_observed_prompt_text("@/repo/lib.rs Review this"),
-        Some("@/repo/lib.rs Review this".to_string())
     );
 }
 

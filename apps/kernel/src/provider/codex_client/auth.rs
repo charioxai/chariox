@@ -631,7 +631,8 @@ mod tests {
     }
 
     #[test]
-    fn keeps_scoped_credit_balances_distinct() {
+    fn scoped_credit_balances_and_limit_ids_stay_distinct() {
+        // Keeps scoped credit balances distinct.
         let snapshot = normalize_codex_usage(
             "work",
             Some(&json!({
@@ -648,7 +649,6 @@ mod tests {
             })),
             None,
         );
-
         assert_eq!(snapshot.meters.len(), 2);
         let ids = snapshot
             .meters
@@ -664,10 +664,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(labels.contains(&"Personal credits"));
         assert!(labels.contains(&"Team credits"));
-    }
-
-    #[test]
-    fn keeps_unnamed_scoped_credit_balances_distinct() {
+        // Keeps unnamed scoped credit balances distinct.
         let snapshot = normalize_codex_usage(
             "work",
             Some(&json!({
@@ -683,7 +680,6 @@ mod tests {
             })),
             None,
         );
-
         assert_eq!(snapshot.meters.len(), 2);
         let ids = snapshot
             .meters
@@ -692,10 +688,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(ids.contains(&"credits/personal"));
         assert!(ids.contains(&"credits/team"));
-    }
-
-    #[test]
-    fn keeps_numeric_scoped_limit_ids_distinct() {
+        // Keeps numeric scoped limit ids distinct.
         let snapshot = normalize_codex_usage(
             "work",
             Some(&json!({
@@ -706,7 +699,6 @@ mod tests {
             })),
             None,
         );
-
         assert_eq!(snapshot.meters.len(), 2);
         let ids = snapshot
             .meters

@@ -1894,7 +1894,8 @@ fn content_install(skill_md: &str) -> SkillCatalogAction {
     }
 }
 #[test]
-fn skills_v2_queued_chip_turned_off_after_queueing_names_the_change() {
+fn skills_v2_queued_chip_names_the_change_made_after_queueing() {
+    // Skills v2 queued chip turned off after queueing names the change.
     let f = StorageFixture::new();
     let (service, set) = service_install(&f, QUEUED_REVIEW);
     let record = set.catalogs[0].skills[0].clone();
@@ -1913,9 +1914,7 @@ fn skills_v2_queued_chip_turned_off_after_queueing_names_the_change() {
         error.contains("skill `review` was turned off after this prompt was queued; turn it back on in Skills or resend without it"),
         "{error}"
     );
-}
-#[test]
-fn skills_v2_queued_chip_removed_after_queueing_names_the_change() {
+    // Skills v2 queued chip removed after queueing names the change.
     let f = StorageFixture::new();
     let (service, set) = service_install(&f, QUEUED_REVIEW);
     let record = set.catalogs[0].skills[0].clone();
@@ -1933,9 +1932,7 @@ fn skills_v2_queued_chip_removed_after_queueing_names_the_change() {
         error.contains("skill `review` was removed after this prompt was queued; reinstall it or resend without it"),
         "{error}"
     );
-}
-#[test]
-fn skills_v2_queued_chip_replaced_after_queueing_names_the_change() {
+    // Skills v2 queued chip replaced after queueing names the change.
     let f = StorageFixture::new();
     let (service, set) = service_install(&f, QUEUED_REVIEW);
     let record = set.catalogs[0].skills[0].clone();
@@ -1960,9 +1957,7 @@ fn skills_v2_queued_chip_replaced_after_queueing_names_the_change() {
         error.contains("skill `review` was replaced after this prompt was queued; resend the prompt to use the new one"),
         "{error}"
     );
-}
-#[test]
-fn skills_v2_queued_chip_with_a_stale_digest_names_the_change() {
+    // Skills v2 queued chip with a stale digest names the change.
     let f = StorageFixture::new();
     let (service, set) = service_install(&f, QUEUED_REVIEW);
     let record = set.catalogs[0].skills[0].clone();
@@ -1985,6 +1980,7 @@ fn skills_v2_queued_chip_with_a_stale_digest_names_the_change() {
         "{error}"
     );
 }
+
 #[test]
 fn skills_v2_queued_chip_whose_package_is_missing_at_turn_start_names_it() {
     let f = StorageFixture::new();

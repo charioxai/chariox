@@ -230,7 +230,8 @@ fn is_connection_retry_status(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_tool_update_keeps_its_provider_start_and_part_completion_times() {
+    fn a_tool_update_keeps_only_the_providers_own_start_and_completion_times() {
+        // A tool update keeps its provider start and part completion times.
         let part = serde_json::from_value(serde_json::json!({
             "id": "timed-tool", "type": "tool", "tool": "bash",
             "state": {"status": "completed", "time": {"start": 1234, "end": 5678}}
@@ -244,10 +245,7 @@ mod tests {
         assert_eq!(update.started_at_ms, Some(1234));
         assert_eq!(update.finished_at_ms, Some(5678));
         assert_eq!(update.status, "completed");
-    }
-
-    #[test]
-    fn an_errored_tool_update_keeps_its_provider_start_and_completion_times() {
+        // An errored tool update keeps its provider start and completion times.
         let part = serde_json::from_value(serde_json::json!({
             "id": "failed-tool", "type": "tool", "tool": "bash",
             "state": {"status": "error", "error": "command failed",
@@ -263,10 +261,7 @@ mod tests {
         assert_eq!(update.finished_at_ms, Some(5678));
         assert_eq!(update.status, "error");
         assert_eq!(update.error.as_deref(), Some("command failed"));
-    }
-
-    #[test]
-    fn a_running_tool_does_not_invent_completion_from_a_part_level_time() {
+        // A running tool does not invent completion from a part level time.
         let part = serde_json::from_value(serde_json::json!({
             "id": "running-tool", "type": "tool", "tool": "bash",
             "state": {"status": "running", "time": {"start": 1234}},

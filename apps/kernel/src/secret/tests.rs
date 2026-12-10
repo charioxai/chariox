@@ -337,9 +337,10 @@ fn browser_secret_input_rejects_wrong_host_before_secret_read() {
 }
 
 #[test]
-fn terminal_secret_input_requires_pty_injection() {
+fn each_secret_input_resolves_under_its_own_use_and_injection() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
+    // Terminal secret input requires pty injection.
     std::env::set_var("CHARIOX_TEST_TERMINAL_PASSWORD", "terminal-secret");
     let service = RuntimeSecretService::new(vec![UserCredentialConfig {
         id: "ssh_password".to_string(),
@@ -352,7 +353,6 @@ fn terminal_secret_input_requires_pty_injection() {
         injection: UserCredentialInjectionConfig::Pty,
         metadata: None,
     }]);
-
     assert_eq!(
         service
             .terminal_secret_input("ssh_password")
@@ -360,12 +360,7 @@ fn terminal_secret_input_requires_pty_injection() {
         "terminal-secret"
     );
     std::env::remove_var("CHARIOX_TEST_TERMINAL_PASSWORD");
-}
-
-#[test]
-fn provider_secret_input_requires_provider_policy() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
+    // Provider secret input requires provider policy.
     std::env::set_var("CHARIOX_TEST_PROVIDER_TOKEN", "provider-secret");
     let service = RuntimeSecretService::new(vec![UserCredentialConfig {
         id: "claude_setup_token".to_string(),
@@ -378,7 +373,6 @@ fn provider_secret_input_requires_provider_policy() {
         injection: UserCredentialInjectionConfig::Provider,
         metadata: None,
     }]);
-
     assert_eq!(
         service
             .provider_secret_input("claude_setup_token")
@@ -387,38 +381,7 @@ fn provider_secret_input_requires_provider_policy() {
         "provider-secret"
     );
     std::env::remove_var("CHARIOX_TEST_PROVIDER_TOKEN");
-}
-
-#[test]
-fn provider_secret_input_rejects_terminal_policy_before_secret_read() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    std::env::remove_var("CHARIOX_TEST_PROVIDER_TOKEN_MISSING");
-    let service = RuntimeSecretService::new(vec![UserCredentialConfig {
-        id: "terminal_only".to_string(),
-        description: None,
-        source: UserCredentialSourceConfig::Env {
-            name: "CHARIOX_TEST_PROVIDER_TOKEN_MISSING".to_string(),
-        },
-        allowed_hosts: Vec::new(),
-        allowed_uses: vec![UserCredentialUse::Pty],
-        injection: UserCredentialInjectionConfig::Pty,
-        metadata: None,
-    }]);
-
-    let error = service
-        .provider_secret_input("terminal_only")
-        .expect_err("provider launch should require provider policy");
-    assert!(error.to_string().contains("not allowed for Provider"));
-    assert!(!error
-        .to_string()
-        .contains("CHARIOX_TEST_PROVIDER_TOKEN_MISSING"));
-}
-
-#[test]
-fn browser_secret_input_requires_browser_use() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
+    // Browser secret input requires browser use.
     std::env::set_var("CHARIOX_TEST_BROWSER_PASSWORD", "browser-secret");
     let service = RuntimeSecretService::new(vec![UserCredentialConfig {
         id: "browser_password".to_string(),
@@ -431,7 +394,6 @@ fn browser_secret_input_requires_browser_use() {
         injection: UserCredentialInjectionConfig::Browser,
         metadata: None,
     }]);
-
     assert_eq!(
         service
             .browser_secret_input("browser_password")
@@ -439,12 +401,53 @@ fn browser_secret_input_requires_browser_use() {
         "browser-secret"
     );
     std::env::remove_var("CHARIOX_TEST_BROWSER_PASSWORD");
+    // Computer secret input requires explicit computer policy.
+    std::env::set_var("CHARIOX_TEST_COMPUTER_PASSWORD", "computer-secret");
+    let service = RuntimeSecretService::new(vec![UserCredentialConfig {
+        id: "desktop_password".to_string(),
+        description: None,
+        source: UserCredentialSourceConfig::Env {
+            name: "CHARIOX_TEST_COMPUTER_PASSWORD".to_string(),
+        },
+        allowed_hosts: Vec::new(),
+        allowed_uses: vec![UserCredentialUse::Computer],
+        injection: UserCredentialInjectionConfig::Computer,
+        metadata: None,
+    }]);
+    assert_eq!(
+        service
+            .computer_secret_input("desktop_password")
+            .expect("computer secret should resolve"),
+        "computer-secret"
+    );
+    std::env::remove_var("CHARIOX_TEST_COMPUTER_PASSWORD");
 }
 
 #[test]
-fn browser_secret_input_requires_browser_injection() {
+fn secret_input_for_another_use_or_injection_is_refused_before_the_secret_is_read() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
+    // Provider secret input rejects terminal policy before secret read.
+    std::env::remove_var("CHARIOX_TEST_PROVIDER_TOKEN_MISSING");
+    let service = RuntimeSecretService::new(vec![UserCredentialConfig {
+        id: "terminal_only".to_string(),
+        description: None,
+        source: UserCredentialSourceConfig::Env {
+            name: "CHARIOX_TEST_PROVIDER_TOKEN_MISSING".to_string(),
+        },
+        allowed_hosts: Vec::new(),
+        allowed_uses: vec![UserCredentialUse::Pty],
+        injection: UserCredentialInjectionConfig::Pty,
+        metadata: None,
+    }]);
+    let error = service
+        .provider_secret_input("terminal_only")
+        .expect_err("provider launch should require provider policy");
+    assert!(error.to_string().contains("not allowed for Provider"));
+    assert!(!error
+        .to_string()
+        .contains("CHARIOX_TEST_PROVIDER_TOKEN_MISSING"));
+    // Browser secret input requires browser injection.
     std::env::set_var("CHARIOX_TEST_BROWSER_PASSWORD", "browser-secret");
     let service = RuntimeSecretService::new(vec![UserCredentialConfig {
         id: "browser_password".to_string(),
@@ -460,7 +463,6 @@ fn browser_secret_input_requires_browser_injection() {
         },
         metadata: None,
     }]);
-
     let error = service
         .browser_secret_input("browser_password")
         .expect_err("browser input should require browser injection");
@@ -468,38 +470,7 @@ fn browser_secret_input_requires_browser_injection() {
         .to_string()
         .contains("not configured for browser input"));
     std::env::remove_var("CHARIOX_TEST_BROWSER_PASSWORD");
-}
-
-#[test]
-fn computer_secret_input_requires_explicit_computer_policy() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    std::env::set_var("CHARIOX_TEST_COMPUTER_PASSWORD", "computer-secret");
-    let service = RuntimeSecretService::new(vec![UserCredentialConfig {
-        id: "desktop_password".to_string(),
-        description: None,
-        source: UserCredentialSourceConfig::Env {
-            name: "CHARIOX_TEST_COMPUTER_PASSWORD".to_string(),
-        },
-        allowed_hosts: Vec::new(),
-        allowed_uses: vec![UserCredentialUse::Computer],
-        injection: UserCredentialInjectionConfig::Computer,
-        metadata: None,
-    }]);
-
-    assert_eq!(
-        service
-            .computer_secret_input("desktop_password")
-            .expect("computer secret should resolve"),
-        "computer-secret"
-    );
-    std::env::remove_var("CHARIOX_TEST_COMPUTER_PASSWORD");
-}
-
-#[test]
-fn computer_secret_input_rejects_browser_policy_before_secret_read() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
+    // Computer secret input rejects browser policy before secret read.
     std::env::remove_var("CHARIOX_TEST_COMPUTER_SECRET_MISSING");
     let service = RuntimeSecretService::new(vec![UserCredentialConfig {
         id: "browser_only".to_string(),
@@ -512,7 +483,6 @@ fn computer_secret_input_rejects_browser_policy_before_secret_read() {
         injection: UserCredentialInjectionConfig::Browser,
         metadata: None,
     }]);
-
     let error = service
         .computer_secret_input("browser_only")
         .expect_err("computer input should require computer policy");
