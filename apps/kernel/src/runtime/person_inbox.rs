@@ -369,7 +369,7 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
         "provider_sign_in_notice_origin_kernel"
     } else if notice.is_cloud_machine() {
         cloud_machine::CARD_TYPE
-    } else if !notice.session_id.is_empty() {
+    } else if !notice.session_id.is_empty() || notice.is_usage_alert_account() {
         "notify_person_notice_origin_agent"
     } else {
         return None;
