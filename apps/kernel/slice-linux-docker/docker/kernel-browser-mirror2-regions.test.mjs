@@ -127,3 +127,78 @@ test('MP-08/MP-10/MP-11: region leases cover the resized viewport and retire whe
   assert.equal(lease.isAlive(),false);
   assert.equal(await lease.isCurrent(),false); assert.deepEqual(f.host.removed,['display']);
 });
+
+test('V1-B region lease translates crop on scroll via moveRegionCrop and updates resolveInput coordinates', async () => {
+  const f=fixture();
+  const lease=await f.regions.resolve(f.target,'owner');
+  const moves=[];
+  const display={subscription_id:'disp',observed_by:'owner',tab_id:'tab',
+    moveRegionCrop:async now=>{moves.push(now.rect);return now.rect.width===200&&now.rect.height===100;}};
+  lease.attachDisplay(display);
+  // Vertical scroll shifts box from y=20 to y=140 (same dimensions): moves crop in place without retiring.
+  f.setBoxes([{id:'n3',box:[10,140,200,100]}]);
+  assert.equal(await lease.isCurrent(),true);
+  assert.deepEqual(moves,[{x:10,y:140,width:200,height:100}]);
+  assert.deepEqual(f.host.removed,[]);
+  const resolved=await lease.resolveInput({sequence:5,x:15,y:25,kind:'click'},'owner');
+  assert.deepEqual(resolved.input.action,{kind:'click',node_id:'n3',x:15,y:25});
+  // Clipping shrinks height: moveRegionCrop returns false -> lease retires cleanly.
+  f.setBoxes([{id:'n3',box:[10,-40,200,100]}]);
+  assert.equal(await lease.isCurrent(),false);
+  assert.deepEqual(f.host.removed,['disp']);
+});
+
+test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {
+  const f=fixture();
+  const lease1=await f.regions.resolve(f.target,'owner');
+  const display={subscription_id:'disp',observed_by:'owner',tab_id:'tab',regionLease:lease1};
+  lease1.attachDisplay(display);
+  const lease2=await f.regions.resolve(f.target,'owner',{bindingId:lease1.binding_id});
+  assert.equal(lease2.binding_id,lease1.binding_id);
+  display.regionLease=lease2;
+  lease2.attachDisplay(display);
+  await lease1.close();
+  assert.equal(f.regions.leases.get(lease2.binding_id),lease2,'old lease close must not evict rebound lease');
+  assert.deepEqual(f.host.removed,[],'old lease close must not remove display owned by rebound lease');
+  await lease2.close();
+  assert.deepEqual(f.host.removed,['disp']);
+});
+
+test('V1-scroll: stationary sticky regions keep their direct lease across scrolls; moving/un-sticking regions end it', async () => {
+  const f=fixture();
+  const lease=await f.regions.resolve(f.target,'owner');
+  let ended=0, regionBoxReads=0;
+  f.mirror.regionBoxes=async()=>{regionBoxReads++;return f.boxes;};
+  const display={subscription_id:'disp',observed_by:'owner',tab_id:'tab',endLease(){ended++;}};
+  lease.attachDisplay(display);
+  // First scroll: un-pinned region ends direct lease up front (MP-11 safety before scrolling Chrome),
+  // then reconcileScroll sees the box stayed identical and marks it scroll-pinned + verified.
+  const watch1=f.regions.prepareScroll(f.stream);
+  assert.deepEqual(watch1,['n3']);
+  assert.equal(ended,1,'un-pinned lease ends direct lease before first scroll');
+  f.stream.movedAt=1001;
+  f.regions.reconcileScroll(f.stream,[{id:'n3',box:[10,20,200,100],clip:[10,20,200,100],distorted:false}],1001);
+  assert.equal(await lease.publishCurrent(),true);
+  assert.equal(regionBoxReads,0,'reconcileScroll refreshes publishCurrent cache without extra CDP round trip');
+
+  // Subsequent scrolls while stationary: direct lease stays alive (no keyframe storm, no stall).
+  const watch2=f.regions.prepareScroll(f.stream);
+  assert.deepEqual(watch2,['n3']);
+  assert.equal(ended,1,'pinned stationary lease keeps direct lease alive across subsequent scrolls');
+  f.stream.movedAt=1017;
+  f.regions.reconcileScroll(f.stream,[{id:'n3',box:[10,20,200,100],clip:[10,20,200,100],distorted:false}],1017);
+  assert.equal(ended,1,'stationary box keeps direct lease alive');
+  assert.equal(await lease.publishCurrent(),true);
+  assert.equal(regionBoxReads,0);
+
+  // If the sticky region un-sticks and moves on a later scroll, reconcileScroll immediately ends the direct lease.
+  const watch3=f.regions.prepareScroll(f.stream);
+  assert.deepEqual(watch3,['n3']);
+  assert.equal(ended,1);
+  f.stream.movedAt=1033;
+  f.regions.reconcileScroll(f.stream,[{id:'n3',box:[10,-12,200,100],clip:[10,0,200,88],distorted:false}],1033);
+  assert.equal(ended,2,'moving/un-sticking region immediately ends direct lease');
+  // Next prepareScroll treats it as un-pinned again.
+  f.regions.prepareScroll(f.stream);
+  assert.equal(ended,3,'un-pinned region ends direct lease before scroll again');
+});

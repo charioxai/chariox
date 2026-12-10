@@ -70,11 +70,9 @@ export class PortableEncoder {
   }
     async nativeEncode(raw,bitrate,reset,stripes,rekeyed=false){
       this.nativeRetire=raw.nativeRetire;
-      // MP-08/MP-10: dense whole-frame motion at Retina geometry encodes at
-      // the reduced geometry (owner-approved adaptive scale; exact native
-      // repair still settles every pixel at DPR2), elsewhere only under
-      // measured contention. Sparse stripes and protected frames stay native.
-      const reduced=!stripes&&!raw[displayMaskRegions]?.length&&(raw.width===2560||cpuContention.engaged());
+      // MP-08/MP-10: dense whole-frame motion reduces resolution only under
+      // measured CPU contention; native DPR2 stays sharp otherwise.
+      const reduced=!stripes&&!raw[displayMaskRegions]?.length&&cpuContention.engaged();
       const unprotected=raw[displayUnprotected]===true&&!raw[displayMaskRegions]?.length;
       this.nativeRetireState=raw.nativeRetireState;
       // L3 (AUDIT2 §4): use the worker's auto-encoded packet only after this
@@ -205,7 +203,10 @@ export class PortableEncoder {
   adoptPacket(packet){if(!packetName(packet))throw Error('MP-11: native packet bounds');this.packets.add(packet.name);}
   discard(encoded){
     const name=encoded?.packet?.name;
-    if(name&&this.packets.delete(name))try{unlinkSync(path.join(process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT,name))}catch(error){if(error.code!=='ENOENT')throw error}
+    if(name&&this.packets.delete(name)){
+      this.chainSequence=undefined;
+      try{unlinkSync(path.join(process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT,name))}catch(error){if(error.code!=='ENOENT')throw error}
+    }
   }
   // MP-11: forget the native reference chain and its delivery certificates.
   // L3: the worker may send the frames after this one itself, under the same
@@ -239,7 +240,7 @@ export { losslessRegion } from './kernel-browser-pixels.mjs';
 
 export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_000,bitrate/8*.5*.75-4096)));
 
-const LEASE_GAP_MS = 60, LEASE_STREAK = 30;
+const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
 export class DisplayStream {
   // L3 stage 2b: a lease takes Node off the frame path, but its end costs a key frame
   // (adoptLease invalidates the codec chain). It is offered only to sustained motion
@@ -473,7 +474,8 @@ export class DisplayStream {
     const video=['video','stripes'].includes(payload.kind)||Boolean(source.native_tiles);
     const unpaced=video||source.push_delivery===true;
     if(source.push_delivery===true&&!currentBinding()){
-      this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;
+      if(['video','stripes'].includes(payload.kind))this.invalidate(true,'superseded');
+      else{this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;}
       this.discardSource(source);return null;
     }
     const deadline = this.now() + (urgent||unpaced?0:Math.max(0,bytes-this.tokens)*8000/this.bitrate);

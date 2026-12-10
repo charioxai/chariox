@@ -15,7 +15,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { KernelBrowserHost, SHOWN_IDLE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -4031,23 +4031,23 @@ test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without
   assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
 }));
 
-test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving App recovery and rejected opens', () => using(async ({ host }) => {
+test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving background and rejected opens', () => using(async ({ host }) => {
   const first = await host.request({ op: 'open', url: 'https://example.com/one' });
-  // Rejected foreground open must not cancel pending recovery state.
-  const recovery = { tab_id: null, app_origin: 'https://app.todo.invalid', apps: ['https://app.todo.invalid'], until: Date.now() + 30000 };
-  host.pendingActive = recovery;
+  // Rejected foreground open must not cancel pendingActive.
+  const pending = { tab_id: 'host-tab-pending-restore', until: Date.now() + 30000 };
+  host.pendingActive = pending;
   await assert.rejects(host.request({ op: 'open', url: 'javascript:alert(1)' }));
-  assert.equal(host.pendingActive, recovery, 'failed open must leave pending recovery untouched');
-  // Valid foreground open while App recovery is pending must also keep recovery intact.
-  await host.request({ op: 'open', url: 'https://app.todo.invalid/' });
-  assert.equal(host.pendingActive, recovery, 'App rebind open must preserve pending recovery');
-  // Stale human-input pendingActive (no pending Apps or app_origin) is superseded after admitted foreground open succeeds.
-  host.pendingActive = { tab_id: first.tab_id, app_origin: null, apps: [], until: Date.now() + 5000, known: new Set() };
+  assert.equal(host.pendingActive, pending, 'failed open must leave pendingActive untouched');
+  // Background (agent) open must also leave pendingActive intact.
+  await host.request({ op: 'open', url: 'https://example.com/bg', observed_by: 'agent:a1', _agent_input: true });
+  assert.equal(host.pendingActive, pending, 'background open must leave pendingActive untouched');
+  // Stale human-input pendingActive is superseded after admitted foreground open succeeds.
+  host.pendingActive = { tab_id: first.tab_id, until: Date.now() + 5000, known: new Set() };
   let reconciles = 0;
   const origReconcile = host.reconcile.bind(host);
   host.reconcile = async (...args) => { reconciles++; return origReconcile(...args); };
   const second = await host.request({ op: 'open', url: 'https://example.com/two' });
-  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale non-recovery pendingActive');
+  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale pendingActive');
   assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
   assert.equal(second.active_tab_id, second.tab_id);
 }, { realCdp: true }));
@@ -5031,3 +5031,7 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     forward: ["https://example.test/next"],
   });
 }));
+
+test('V3: default SHOWN_IDLE_MS lingers for 120s before freezing an unwatched shown tab', () => {
+  assert.equal(SHOWN_IDLE_MS, 120_000);
+});

@@ -94,7 +94,7 @@ const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
-const NEAR_PX = 800, SETTLE_MS = 300, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 8 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
@@ -420,7 +420,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map(), reconciledScrolls: new Map() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -716,7 +716,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -741,7 +741,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
-        stream.ownScrolls.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0;
+        stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
@@ -790,7 +790,15 @@ export class Mirror2 {
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
-      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream); }
+      const scrollKey = JSON.stringify(delta.scroll);
+      if (scrollKey !== stream.pageScroll) {
+        stream.pageScroll = scrollKey;
+        const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
+        if (!(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.movedAt = Date.now();
+          this.regions?.endDirectLeases?.(stream);
+        }
+      }
       for (const op of delta.ops) {
         if (op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
         if (op.op === 'children') {
@@ -827,7 +835,8 @@ export class Mirror2 {
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
-        const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const refine = Math.min(settle > 0 && this.refinePending(stream) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -881,7 +890,7 @@ export class Mirror2 {
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-        if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
+        if (this.sheetsDue(stream)) sheets.push(...await this.dueSheets(world, stream, replaced));
         sheets = this.sheetsWithinBudget(stream, sheets);
       }
     } catch (error) {
@@ -1473,7 +1482,13 @@ export class Mirror2 {
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
-    const frame = maskPixels(decodePng(captured.data_base64, scale), protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
+    const decoded = decodePng(captured.data_base64, scale);
+    // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
+    // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
+    if (Math.abs(decoded.width - clip.width * scale) > scale || Math.abs(decoded.height - clip.height * scale) > scale) {
+      stream.tilesAt = 0; stream.tilesPending = true; return out;
+    }
+    const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
     for (const b of boxes) {
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
@@ -1507,7 +1522,9 @@ export class Mirror2 {
     // focus handler changing its aria-* must not refuse the range sent with that focus.
     const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
     for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
-    stream.inputAt = Date.now();
+    // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
+    // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = Date.now();
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
     // it only on the same live connection/document; every call still fences the
     // document, and the final guard rechecks the live target after capture.
@@ -1619,9 +1636,28 @@ export class Mirror2 {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
       const entry = frameOf(action.node_id);
       return { perform: async () => {
-        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
-        if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
-        else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
+        if (entry) {
+          stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
+          await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
+          return;
+        }
+        const watch = this.regions?.prepareScroll?.(stream) ?? [];
+        const payload = watch.length ? { node_id: action.node_id ?? null, x: action.x, y: action.y, watch } : { node_id: action.node_id ?? null, x: action.x, y: action.y };
+        stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
+        let out;
+        try { out = await call(`${m}.scrollTo(${JSON.stringify(payload)})`); }
+        finally { stream.scrollToInFlight = Math.max(0, (stream.scrollToInFlight ?? 1) - 1); }
+        const pos = Array.isArray(out) ? out : out.pos;
+        const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
+        stream.movedAt = movedAt;
+        const posKey = JSON.stringify(pos);
+        stream.ownScrolls.set(action.node_id ?? null, posKey);
+        if (!action.node_id) {
+          const recent = stream.reconciledScrolls ?? (stream.reconciledScrolls = new Map());
+          recent.set(posKey, Date.now());
+          if (recent.size > 16) recent.delete(recent.keys().next().value);
+        }
+        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt);
       } };
     }
     // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.

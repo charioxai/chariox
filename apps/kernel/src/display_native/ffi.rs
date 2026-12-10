@@ -106,6 +106,7 @@ extern "C" {
     pub(super) fn cx_inventory_read(v: *mut c_void, out: *mut i64, limit: i32) -> i32;
     pub(super) fn cx_inventory_wait(v: *mut c_void, wake: i32, timeout_ms: i32) -> i32;
     pub(super) fn cx_capture_close(c: *mut c_void);
+    pub(super) fn cx_capture_set_crop(capture: *mut c_void, left: i32, top: i32) -> i32;
     pub(super) fn cx_capture_admit(c: *mut c_void, pixels: *const u8);
     pub(super) fn cx_capture_tiles(c: *mut c_void, out: *mut i32) -> i32;
     pub(super) fn cx_capture_adjacent_tiles(c: *mut c_void, out: *mut i32) -> i32;

@@ -1568,6 +1568,20 @@ for (const distorted of [false, 'canvas']) test(`MP-08/MP-10: opaque area and st
   assert.equal(tiles.length,1); assert.equal(tiles[0].width,80); assert.equal(tiles[0].height,40);
 });
 
+test('Row 532: tiles() skips cropping a DPR-mismatched screenshot instead of assigning wrong pixels to a region', async () => {
+  const size={width:1280,height:800}, boxes=[{id:'n3',box:[40,20,100,60]},{id:'n4',box:[900,20,100,60]}];
+  const {encodePng}=await import('./kernel-browser-pixels.mjs');
+  const host={pageSize:()=>size,scales:new Map([['tab',2]]),async screenshot(_tab,clip){
+    // Simulate a DPR1 PNG returned while the tab scale is 2 (half the expected physical pixels).
+    return {data_base64:encodePng(clip.width,clip.height,Buffer.alloc(clip.width*clip.height*4,255))};
+  }};
+  const mirror=new Mirror2({host}); mirror.opaqueBoxes=async()=>boxes; mirror.evaluate=async()=>null;
+  const stream={frames:new Map()};
+  const tiles=await mirror.tiles({ref:'world'}, {tab_id:'tab'}, stream, false, true);
+  assert.equal(tiles.length, 0, 'mismatched screenshot scale must not crop wrong region pixels');
+  assert.equal(stream.tilesPending, true, 'mismatched screenshot schedules a clean retry on the next credit');
+});
+
 // browserfidelity r2: Excalidraw's full-viewport canvas was black in the viewer of a headless browser (always on macOS).
 // Its region video lease needs the browser's native window, so without one the still is all that carries the canvas.
 for (const display of [undefined, {}]) test(`MP-08/MP-10: an over-budget canvas has a still exactly when no native window can carry its video (${display ? 'headed' : 'headless'})`, async () => {
@@ -2798,4 +2812,99 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   const reconciled = obs.drain(false);
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
+});
+
+test('Row 924: scroll, scroll_to, move, and leave do not set stream.inputAt or starve sheets/images/tiles while click/key still do', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1' } };
+  const stream = {
+    id: 'sub-1', tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    issued: 5, resetAt: 1, fallback: null, world,
+    attrSequence: new Map(), identity: new Map(), ownScrolls: new Map(),
+    frameSlots: new Map(), deferredSheets: [{ op: 'css', id: 's1', css: 'body{}' }],
+    tileKeys: 'n1', tilesAt: 0, inputAt: 0, resources: new Map(),
+  };
+  const service = { require: () => stream };
+  const host = {
+    generation: 1, protection: 'none',
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  mirror.evaluate = async (_w, expr) => expr.includes('.point(') ? { x: 100, y: 100, visible: true } : [0, 240];
+
+  for (const action of [
+    { kind: 'scroll_to', x: 0, y: 240 },
+    { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 120 },
+    { kind: 'move', node_id: 'n1', x: 10, y: 10 },
+    { kind: 'leave' },
+  ]) {
+    await mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action }, 'owner');
+    assert.equal(stream.inputAt, 0, `${action.kind} must not set stream.inputAt`);
+    assert.equal(mirror.recentInput(stream), false, `${action.kind} must not trigger recentInput`);
+    assert.equal(mirror.inputBurst(stream), false, `${action.kind} must not trigger inputBurst`);
+    assert.equal(mirror.sheetsDue(stream), true, `${action.kind} must not block sheetsDue`);
+    assert.equal(mirror.tilesDue(stream), true, `${action.kind} must not block tilesDue`);
+    assert.equal(mirror.packetBytes(stream), 256 * 1024, `${action.kind} must keep full 256 KiB packet budget`);
+  }
+
+  await mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action: { kind: 'key', key: 'a' } }, 'owner');
+  assert.ok(stream.inputAt > 0, 'key input sets stream.inputAt for echo priority');
+  assert.equal(mirror.recentInput(stream), true);
+  assert.equal(mirror.inputBurst(stream), true);
+});
+
+test('Row 924: deferred stylesheets ship immediately during scroll-induced DOM mutations instead of stalling 1000 ms behind holdContinuation', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1', url: 'https://example.test/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1', url: 'https://example.test/' } };
+  const stream = {
+    id: 'sub-1', wire: 2, tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    issued: 2, resetAt: 1, acked: 2, bulkSeq: 0, fallback: null, world, layoutKey: '1280x800@1',
+    header: { snapshot_complete: 'false', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false', font_failures: '[]' },
+    sentScroll: [0, 0], attrSequence: new Map(), identity: new Map(), introduced: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:#111}' }], deferredAt: Date.now(), fullPending: 0,
+    tileKeys: '', tilesAt: 0, inputAt: 0, wheelAt: Date.now(),
+  };
+  const service = { require: () => stream, streams: new Map([['sub-1', stream]]) };
+  const host = {
+    generation: 1, protection: 'none',
+    tabs: new Map([['tab-1', tab]]),
+    scales: new Map([['tab-1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]), sessionsByTarget: new Map([['tgt-1', 's1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  stream.layoutKey = mirror.layoutKey('tab-1');
+  mirror.syncScriptFonts = async () => {};
+  mirror.regions = { record() {}, endDirectLeases() {} };
+  mirror.frames = { drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }), project: (_s, d) => d, hasPendingSheets: () => false };
+  mirror.tiles = async () => [];
+  mirror.viewerOps = (_s, ops) => ops;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      return {
+        snapshot_complete: false, scroll: [0, 120], focused: null, focus_visible: false,
+        selection: null, fragment: null, font_failures: [], loaded: 0,
+        ops: [{ op: 'attr', id: 'n5', name: 'data-scrolled', value: 'true' }], sheets: [], resources: [], changed: [],
+      };
+    }
+    return [];
+  };
+  const packet = await mirror.build(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 2 }, 'owner', undefined, Date.now(), 0);
+  assert.ok(packet.ops.some(op => op.op === 'css' && op.id === 's1'), 'deferred stylesheet ships on the very same delta even while scroll-induced DOM ops are non-empty');
+  assert.equal(stream.deferredSheets.length, 0, 'deferredSheets drains immediately so the next delta can finish DOM continuation');
+});
+
+test('Row 924: single-packet DPR2 near images (<= 256 KiB base64) stream crisp bytes immediately while scrolling instead of blurry SVG preview', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(150_000 - 8, 5)]); // ~200 KiB base64 (typical DPR2 news card)
+  const world = { connection: { send: async method => method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'f' }, resources: [{ url: 'https://x/card.png' }] } } : { base64Encoded: true, content: png.toString('base64') } }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.evaluate = async (_w, expression) => expression.includes('nearImages') ? { near: [['r1', 400, 250]], all: ['r1'] } : expression.includes('loadedCount') ? 1 : expression.includes('preview(') ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : ['r1'];
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: Date.now(), inputAt: 0, issued: 1 };
+  mirror.register(stream, { resources: [{ key: 'r1', url: 'https://x/card.png', kind: 'image' }] });
+  const got = await mirror.materialize(world, stream, null);
+  assert.deepEqual(got.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', undefined]], 'single-packet DPR2 news/feed photo delivers crisp real bytes immediately during scroll');
 });

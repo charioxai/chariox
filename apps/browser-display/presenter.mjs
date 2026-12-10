@@ -63,8 +63,8 @@ export class BrowserDisplayPresenter {
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
-    // first crop/Chrome UI draw. Full-page and desktop streams retain their sink.
-    if(videoOptions.direct&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
+    // first Chrome UI draw. Paced page crops and full-page/desktop streams stay vsync-synchronized.
+    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
     this.videoSink=new VideoSink(canvas,onTiming,videoOptions);this.prepared=new WeakMap();this.outcomes=new WeakMap();this.deferredVideo=new WeakMap();
     // Start the single module fetch while source navigation/capture is pending.
     if(warmDecoder&&!warmDecoder.closed)this.workerDecoder=warmDecoder;
@@ -166,7 +166,7 @@ export class BrowserDisplayPresenter {
         } else if (!this.decoder || frame.key) {
           if (this.decoder?.state !== 'closed') this.decoder?.close();
           this.decoder = new VideoDecoder({ output: value => (this.decoded ? this.decoded.resolve(value) : value.close()), error: error => this.decoded?.reject(error) });
-          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true });
+          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(frame.codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{}) });
           this.videoSequence = null;
         }
         if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !this.binding.tab_display && this.documentId !== frame.document_id)) throw Error('MD-DISPLAY: video base lost; subscribe afresh');
@@ -290,7 +290,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
       ...(pushMode&&transport.initialPush===true&&transport.kernelProtocolVersion>=initialPushProtocolVersion?{initial_push:true}:{}),
       ...(pushMode&&options.tabDisplay===true&&!options.target&&transport.kernelProtocolVersion>=tabDisplayMinimumProtocolVersion?{tab_display:true}:{}),
       ...(viewerStills?{viewer_density_stills:true}:{}),
-      ...(!options.target&&Array.isArray(transport.kernelCapabilities)&&transport.kernelCapabilities.includes(resizeRebindCapability)?{resize_rebind:true}:{})});}
+      ...((!options.target||options.target.kind==='region')&&Array.isArray(transport.kernelCapabilities)&&transport.kernelCapabilities.includes(resizeRebindCapability)?{resize_rebind:true}:{})});}
   catch(error){warmDecoder?.close();options.onResumeHint?.(null);throw error;}
   // The reply's generation wins: the kernel may restart its browser at the
   // viewer's device scale (protocol 491), rotating the generation.
@@ -511,7 +511,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
   };
-  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(ackableSequence,queuedAck?.lost??false)};
+  const currentAckSequence = () => options.beforeAck ? ackableSequence : presenter.sequence;
+  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(currentAckSequence(),queuedAck?.lost??false)};
   document?.addEventListener('visibilitychange',visibilityChanged);
   // MP-08/MP-10 (1.5): a lost base, decode failure or receive gap keeps the
   // canvas, asks for an independent frame and drops dependent frames until
@@ -519,7 +520,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   const independent = independentFrame;
   const recover = () => {
     recovering = true;
-    if (performance.now() - keyRequestedAt >= 1000) { keyRequestedAt = performance.now(); ack(ackableSequence, true); }
+    if (performance.now() - keyRequestedAt >= 1000) { keyRequestedAt = performance.now(); ack(currentAckSequence(), true); }
   };
   const present = frame => {
     presentationQueue.submit(frame,async () => {
@@ -595,14 +596,14 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   if(options.initialEvents)options.initialEvents.length=0;
   // A stopped stream sends no heartbeats: the kernel ACK gate stops its pump.
   // While recovering, the heartbeat repeats the independent-frame request: it also lifts a kernel pause whose resume ACK was overtaken.
-  const heartbeat = setInterval(() => { if (!paused && performance.now() - ackedAt >= heartbeatMs) ack(ackableSequence, recovering); }, heartbeatMs);
+  const heartbeat = setInterval(() => { if (!paused && performance.now() - ackedAt >= heartbeatMs) ack(currentAckSequence(), recovering); }, heartbeatMs);
   // A stream runs only while a person can see it. Unwatched, the kernel pump is told to pause (no capture, no frames, no
   // reprobe) and a sparse paused ACK keeps the delivery lease alive; no frames are kept here. Being watched again asks for one
   // independent frame, which also lifts the pause.
   let pauseTimer = null;
   const pauseKernel = () => {
     if (closed || failure) return;
-    request({ op: 'display_ack', subscription_id: binding.subscription_id, generation: binding.generation, sequence: ackableSequence, lost: false, paused: true })
+    request({ op: 'display_ack', subscription_id: binding.subscription_id, generation: binding.generation, sequence: currentAckSequence(), lost: false, paused: true })
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
@@ -611,7 +612,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
   const unwatch = options.watched?.subscribe(watched => { if (watched) { if (running) resume(); } else halt(); });
-  if (paused) halt(); else ack(ackableSequence);
+  if (paused) halt(); else ack(currentAckSequence());
   const next = async () => {
     if (failure) throw failure;
     if (!unread.length) await new Promise(resolve => { const wake = () => { clearTimeout(timer); waiters.delete(wake); resolve(); }; const timer = setTimeout(wake, idleMs); waiters.add(wake); });
@@ -625,7 +626,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     stop: async () => { running = false; halt(); await presentationQueue.tail; if (failure) throw failure; },
     get running() { return running; },
     get error() { return failure; },
-    requestKey: () => ack(ackableSequence, true),
+    requestKey: () => ack(currentAckSequence(), true),
     // P1 (protocol 720): a Tab display sends nothing while parked; the Tab's next commit unparks it in the kernel,
     // so its first frame arrives without a request. Reception keeps running.
     park: parked => binding.tab_display === true ? request({ op: 'display_park', subscription_id: binding.subscription_id, generation: binding.generation, parked }) : Promise.reject(Error('MP-08: not a Tab display')),

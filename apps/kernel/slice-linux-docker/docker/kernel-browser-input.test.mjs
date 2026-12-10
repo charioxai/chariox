@@ -737,3 +737,26 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test('Row 924: PageUp and PageDown (plain and Shift+) dispatch via native XTest keysym and CDP virtual key codes', async () => {
+  const keys = [];
+  const { browser, sent } = fixture();
+  const { connection } = await browser.resolvePageTarget();
+  const origSend = connection.send;
+  connection.send = async (m, p) => m === 'Runtime.evaluate' && p.expression === 'document.hasFocus()' ? { result: { value: true } } : origSend(m, p);
+  await inputHostTab(browser, tab, { kind: 'key', key: 'PageDown' }, { nativeKey: (ks, sh) => { keys.push([ks, sh]); return true; } });
+  await inputHostTab(browser, tab, { kind: 'key', key: 'PageUp' }, { nativeKey: (ks, sh) => { keys.push([ks, sh]); return true; } });
+  await inputHostTab(browser, tab, { kind: 'key', key: 'Shift+PageDown' }, { nativeKey: (ks, sh) => { keys.push([ks, sh]); return true; } });
+  await inputHostTab(browser, tab, { kind: 'key', key: 'Shift+PageUp' }, { nativeKey: (ks, sh) => { keys.push([ks, sh]); return true; } });
+  assert.deepEqual(keys, [[0xff56, false], [0xff55, false], [0xff56, true], [0xff55, true]]);
+
+  // CDP path (when nativeKey is unavailable) sends proper windowsVirtualKeyCode 34 / 33.
+  const cdp = fixture();
+  await inputHostTab(cdp.browser, tab, { kind: 'key', key: 'PageDown' });
+  await inputHostTab(cdp.browser, tab, { kind: 'key', key: 'PageUp' });
+  const dispatched = cdp.sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => [x.params.type, x.params.key, x.params.windowsVirtualKeyCode]);
+  assert.deepEqual(dispatched, [
+    ['keyDown', 'PageDown', 34], ['keyUp', 'PageDown', 34],
+    ['keyDown', 'PageUp', 33], ['keyUp', 'PageUp', 33],
+  ]);
+});

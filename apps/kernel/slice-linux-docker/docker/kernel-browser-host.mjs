@@ -97,7 +97,7 @@ const BACKGROUND_KEEP_MS = 1500;
 export const BACKGROUND_IDLE_MS = 30_000;
 // The shown Tab renders into the owned window at full rate whether or not anyone watches it. With no viewer stream
 // and no request for this long it is frozen (hidden: no frames, no page tasks) until the next request wakes it.
-export const SHOWN_IDLE_MS = 30_000;
+export const SHOWN_IDLE_MS = 120_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
@@ -1095,9 +1095,8 @@ export class KernelBrowserHost {
     }
     const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession });
     const tab = this.tabs.get(tabId);
-    // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
-    // supersede stale human-input pendingActive so open() can take the fast path.
-    if (!background && tab && !this.restoring && this.pendingActive && !(this.pendingActive.apps?.length) && !this.pendingActive.app_origin && !appRestoreOrigin(url)) {
+    // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
+    if (!background && tab && !this.restoring && this.pendingActive) {
       this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);

@@ -131,7 +131,8 @@ export class NativeWindowRegionCapture extends LinuxCapture {
    }else this.regions=this.protection();
    await this.regions.refresh();
    this.poolRoot=await this.createRasterPool();
-   await startNativeReadback(this,{width:region.width,height:region.height,window_region:region.window_region});
+   const windowRegion=this.surface==='page'&&region.contentRect?{...region.window_region,content_rect:region.contentRect}:region.window_region;
+   await startNativeReadback(this,{width:region.width,height:region.height,window_region:windowRegion});
    if(!await this.waitForCurrentSample())throw nativeReadbackFailure(this,'MP-08: native region readback unavailable');
    if(this.pageOverlay){
     await this.attestOverlay();
@@ -163,7 +164,31 @@ export class NativeWindowRegionCapture extends LinuxCapture {
    catch(error){this.timing(`native_overlay_attempt ${attempt} ${error.scrim?.toFixed?.(3)} ${error.inliers?.toFixed?.(3)} ${error.dx},${error.dy} ${reference.width}x${reference.height} ${raw?.width}x${raw?.height}`,performance.timeOrigin+performance.now());
     if(attempt>=3||error.scrim===undefined||!this.valid())throw error;await delay(150);}
   }
-  await assertCurrentDocument(this.connection,this.sessionId,this.tab.target_id,this.pageDocument);
+   await assertCurrentDocument(this.connection,this.sessionId,this.tab.target_id,this.pageDocument);
+ }
+ // V1-B: move a page region's physical crop origin on scroll without reopening the stream.
+ // Retires all pre-move frames BEFORE updating the worker crop, then re-projects Vault masks to the new origin.
+ async moveCrop({left,top}){
+  if(this.closed||this.surface!=='page'||!this.nativeWorker||!this.valid())return false;
+  let next;
+  try{
+   const wr=this.region.window_region;
+   next=windowRegionGeometry(this.surface,{...(wr.id===undefined?{}:{id:wr.id}),width:wr.width,height:wr.height},
+    {left,top,width:this.region.width,height:this.region.height},this.region.contentHeight,this.scale,this.region.contentRect);
+  }catch{return false;}
+  this.retireFrames();
+  const reply=await this.nativeWorker.request('crop',{left,top});
+  if(reply?.ok!==true||this.closed||!this.valid())return false;
+  // Review P1: advance regionRevision again right before swapping `this.regions` (matching
+  // `attestOverlay`) so any in-flight `publish()` started during the async `crop` RPC drops its
+  // frame instead of masking the post-crop frame at the old crop offset.
+  this.retireFrames();
+  this.region=next;
+  this.regions=regionProtection(this,next.pageLeft,next.pageTop);
+  await this.regions.refresh();
+  if(this.closed||!this.valid())return false;
+  this.wake(true);
+  return true;
  }
  point(x,y){return Number.isInteger(x)&&Number.isInteger(y)&&x>=0&&y>=0&&
   x<this.region.css_width&&y<this.region.css_height;}

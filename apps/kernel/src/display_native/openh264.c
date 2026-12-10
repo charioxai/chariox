@@ -88,7 +88,7 @@ void cx_openh264_close(void *encoder) {
     if (h) {(*h->e)->Uninitialize(h->e);destroy_encoder(h->e);free(h->previous);free(h);}
 }
 #define CX_QP_MIN 20
-#define CX_MOTION_QP_MIN 30
+#define CX_MOTION_QP_MIN 24
 #define CX_QP_MAX 51
 #define CX_IDR_FRAMES 5
 /* A refinement frame (nothing changed) lowers the QP this much while the VBV has room. */
@@ -161,15 +161,18 @@ void *cx_openh264_open(int width,int height,int bitrate,int threads,int max_qp,d
     SEncParamExt *p=&h->p;
     int quiet=WELS_LOG_QUIET; /* The worker's stderr carries no codec traces. */
     if ((*e)->SetOption(e,ENCODER_OPTION_TRACE_LEVEL,&quiet)||(*e)->GetDefaultParams(e,p)) {cx_openh264_close(h);return NULL;}
-    /* Match x264 ultrafast (no background detection, AQ, or in-loop deblocking) so 60fps canvas regions stay low-CPU on both encoder and viewer decode; exact repair certifies settled frames. */
-    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iComplexityMode=LOW_COMPLEXITY;p->bEnableBackgroundDetection=false;p->bEnableAdaptiveQuant=false;p->iLoopFilterDisableIdc=1;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
+    /* Keep low-CPU motion settings (no BGD or AQ), with in-loop deblocking enabled so scrolled motion stays free of block edges. */
+    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iComplexityMode=LOW_COMPLEXITY;p->bEnableBackgroundDetection=false;p->bEnableAdaptiveQuant=false;p->iLoopFilterDisableIdc=0;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
     p->iTemporalLayerNum=1;p->iSpatialLayerNum=1;p->uiIntraPeriod=0;p->iNumRefFrame=1;p->eSpsPpsIdStrategy=CONSTANT_ID;
     p->bPrefixNalAddingCtrl=false;p->bEnableSSEI=false;p->iEntropyCodingModeFlag=0;p->iPaddingFlag=0;
     p->bEnableFrameSkip=false;p->iMaxBitrate=UNSPECIFIED_BIT_RATE;p->bEnableSceneChangeDetect=false;p->bEnableLongTermReference=false;
     p->bEnableDenoise=false;p->iMultipleThreadIdc=(unsigned short)threads;
     SSpatialLayerConfig *layer=&p->sSpatialLayers[0];
     layer->iVideoWidth=width;layer->iVideoHeight=height;layer->fFrameRate=60;layer->iSpatialBitrate=bitrate;layer->iMaxSpatialBitrate=UNSPECIFIED_BIT_RATE;
-    layer->uiProfileIdc=PRO_BASELINE;layer->uiLevelIdc=LEVEL_5_1;layer->bFullRange=false;layer->iDLayerQp=h->qp;
+    layer->uiProfileIdc=PRO_BASELINE;layer->uiLevelIdc=LEVEL_5_1;
+    layer->bVideoSignalTypePresent=true;layer->uiVideoFormat=VF_UNDEF;layer->bFullRange=false;
+    layer->bColorDescriptionPresent=true;layer->uiColorPrimaries=CP_BT709;layer->uiTransferCharacteristics=TRC_BT709;layer->uiColorMatrix=CM_SMPTE170M;
+    layer->iDLayerQp=h->qp;
     layer->sSliceArgument.uiSliceMode=threads>1?SM_FIXEDSLCNUM_SLICE:SM_SINGLE_SLICE;layer->sSliceArgument.uiSliceNum=threads>1?(unsigned)threads:1;
     int format=videoFormatI420;
     if ((*e)->InitializeExt(e,p)||(*e)->SetOption(e,ENCODER_OPTION_DATAFORMAT,&format)||!(h->previous=malloc((size_t)width*height))) {cx_openh264_close(h);return NULL;}
@@ -219,7 +222,8 @@ int cx_openh264_encode(void *encoder,uint8_t *const planes[3],const int strides[
         /* Refining a coarse reference costs more than its activity: an inter
          * frame's QP falls by one per frame. */
         qp=intra?CX_QP_MIN:h->qp-1<qp_min?qp_min:h->qp-1;
-        while (qp<h->max_qp&&rate*busy*scale(qp)>h->fill) qp++;
+        double budget=fmax(h->fill,0.5*frame_bits(h));
+        while (qp<h->max_qp&&rate*busy*scale(qp)>budget) qp++;
         if (h->motion>4&&qp>qp_min&&qp<h->max_qp&&abs(qp-h->qp)<2) qp=h->qp;
     }
     if (qp>h->max_qp) qp=h->max_qp;

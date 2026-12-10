@@ -322,3 +322,25 @@ test('worker-direct external sink rebinds via sinkFactory on decoder replacement
   assert.deepEqual(attached,[['d1',1],['d2',2]]);
  }finally{sink.close()}
 });
+test('V4 paced page crop avoids desynchronized front-buffer tearing and commits synchronously inside rAF',async()=>{
+ const ctxOpts=[],draws=[],ticks=[];
+ const make=name=>{let context;const node={width:8,height:8,isConnected:true,style:{},dataset:{},setAttribute(){},remove(){}};
+  node.getContext=(_kind,options)=>{ctxOpts.push({name,desynchronized:options?.desynchronized===true});return context??=({clearRect(){},drawImage:img=>draws.push(img.n)});};return node;};
+ const view={getComputedStyle:()=>({position:'relative',objectFit:'fill'}),requestAnimationFrame:cb=>{ticks.push(cb);return ticks.length},cancelAnimationFrame(){}};
+ const document={hidden:false,defaultView:view,createElement:()=>make('visible')};
+ const canvas=make('overlay');canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const frame=n=>({image:{n,close(){},clone(){return {n,close(){}}}},decodedAt:n});
+ const sink=new VideoSink(canvas,()=>{},{direct:true,paced:true});
+ try{
+  sink.setup({});
+  assert.equal(ctxOpts.some(c=>c.desynchronized),false,'paced page crop must not use desynchronized 2D context');
+  const first=sink.commit(frame(1),{width:8,height:8});
+  assert.deepEqual(draws,[1]);assert.equal((await first).drawn,true);
+  let secondDone=false;
+  const second=sink.commit(frame(2),{width:8,height:8}).then(o=>{secondDone=true;return o;});
+  assert.equal(secondDone,false);
+  ticks.shift()?.();
+  assert.deepEqual(draws,[1,2],'waiting frame commits synchronously inside rAF without setTimeout(0) deferral');
+  assert.equal((await second).drawn,true);
+ }finally{sink.close()}
+});

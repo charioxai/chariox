@@ -2400,7 +2400,9 @@ test("MP-10 mirrorregion: an oversized opaque region (>60 % of the view) stays a
   assert.equal(first.fallback, undefined, "MP-10: a large region does not hand the page to video"); assert.equal(first.reset, true); assert(first.nodes.length > 3);
   const packet = await stayDom(next, 3000, "MP-10: stays DOM");
   const lease = await regionLease(ctx, packet.sequence);
-  assert.deepEqual(lease.rect, { x: 0, y: 0, width: 1280, height: 600 });
+  const expectedWidth = Math.min(1280, ctx.host.pageSize(ctx.tab_id).width);
+  assert(expectedWidth > 1200 && expectedWidth <= 1280, `unexpected page width (${expectedWidth})`);
+  assert.deepEqual(lease.rect, { x: 0, y: 0, width: expectedWidth, height: 600 });
   const stream = ctx.host.mirror.streams.get(ctx.subscription_id);
   const boxes = await ctx.host.mirror.v2.regionBoxes(stream, ctx.host.tabs.get(stream.tab_id));
   assert.equal(boxes.find(box => box.id === lease.region_id).distorted, 'canvas', 'canvas video uses the composited region path even without CSS transforms');
@@ -3190,7 +3192,11 @@ test("protocol 560/168: a protected capture is the size of the laid-out page and
     assert.deepEqual(await capture(400, 700), [400 * scale, 700 * scale], "the capture matches the mirror frame at the laid-out size");
     const wide = await subscribe({ layout_width: 1440, layout_height: 900 });
     await wide.next();
-    assert.deepEqual(await capture(1280, 800), [1280 * scale, 800 * scale], "the newest viewer asks for the canonical page");
+    // On a headed Linux desktop, canonical layout clamps to the even native window content area (kernel-browser-host.mjs:546).
+    const widePage = host.pageSize(tab_id);
+    if (host.chromium.desktop) assert(widePage.width > 1200 && widePage.width <= 1280 && widePage.height > 600 && widePage.height <= 800, `headed wide layout (${widePage.width}x${widePage.height})`);
+    else assert.deepEqual(widePage, { width: 1280, height: 800 });
+    assert.deepEqual(await capture(widePage.width, widePage.height), [widePage.width * scale, widePage.height * scale], "the newest viewer asks for the canonical page");
     const again = await subscribe({ layout_width: 400, layout_height: 700 });
     await again.next();
     assert.deepEqual(await capture(400, 700), [400 * scale, 700 * scale], "400 -> 1440 -> 400 captures at the laid-out size");
@@ -3200,13 +3206,15 @@ test("protocol 560/168: a protected capture is the size of the laid-out page and
   }));
 
 test("protocol 560/168: a layout released while its override is still in flight does not leave the Tab resized", () => mirrored(
-  "<p>page</p>", async ({ subscribe, host, evaluate }) => {
+  "<p>page</p>", async ({ subscribe, host, evaluate, tab_id }) => {
+    const wideWidth = host.chromium.desktop ? Math.min(1280, 2 * Math.floor((await host.browser.nativeViewport(host.tabs.get(tab_id).target_id)).width / 2)) : 1280;
+    assert(wideWidth > 1200 && wideWidth <= 1280, `unexpected wide canonical width (${wideWidth})`);
     for (let i = 0; i < 5; i++) {
       const [narrow, wide] = await Promise.all([subscribe({ layout_width: 400, layout_height: 700 }), subscribe({ layout_width: 1440, layout_height: 900 })]);
       await new Promise(resolve => setTimeout(resolve, 150));
-      // The wide viewer's layout is the canonical page clamped to 1280, so whichever request lands last owns a layout.
-      const owner = host.pageSize([...host.tabs.keys()][0]).width, width = await evaluate("innerWidth");
-      assert(owner === 400 || owner === 1280, `round ${i}: one of the two viewers owns the layout (${owner})`);
+      // The wide viewer's layout is the canonical page clamped to wideWidth (1280 headless, even native desktop width headed), so whichever request lands last owns a layout.
+      const owner = host.pageSize(tab_id).width, width = await evaluate("innerWidth");
+      assert(owner === 400 || owner === wideWidth, `round ${i}: one of the two viewers owns the layout (${owner})`);
       assert.equal(width, owner, `round ${i}: the page width follows the layout owner (${owner})`);
       for (const s of [narrow, wide]) await host.request({ op: "mirror_close", subscription_id: s.subscription_id, generation: (await host.request({ op: "state" })).generation });
       assert.equal(await evaluate("innerWidth"), 1280, `round ${i}: closing restores the page`);
