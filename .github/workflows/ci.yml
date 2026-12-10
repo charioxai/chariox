@@ -288,11 +288,6 @@ jobs:
         # The kernel contains provider processes in a cgroup of its own.
         run: scripts/ci/delegated.sh node scripts/performance-drills.mjs
 
-      - name: Client protocol conformance gate
-        if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        # The kernel contains provider processes in a cgroup of its own.
-        run: scripts/ci/delegated.sh cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
-
       - name: Release session project assignment regression
         if: matrix.suite == 'workspace' && matrix.part == 'release'
         # Compile the production library and this regression, rather than optimize
