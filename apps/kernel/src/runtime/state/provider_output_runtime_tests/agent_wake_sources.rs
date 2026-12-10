@@ -1846,6 +1846,138 @@ async fn agent_deadline_focus_cycle_and_snapshot_do_not_leak_focused_state() {
 }
 
 #[tokio::test]
+async fn agent_deadline_cached_list_sessions_and_list_agents_do_not_project_focused_after_layout_reapply(
+) {
+    let f = fixture("agent-deadline-cached-projection-focus", false).await;
+    f.runtime
+        .focus_agent(&f.room, &f.agent, crate::session::DEFAULT_LOCAL_USER_ID)
+        .await
+        .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.runtime
+        .set_agent_deadline(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::SetAgentDeadlineRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                deadline_ms: Some(now - 1),
+            },
+        )
+        .await
+        .unwrap();
+    f.runtime.tick_agent_deadlines(now).await.unwrap();
+    // Warm the cache so ListSessions serves from session_projection, as in live runs.
+    f.runtime
+        .owned
+        .session_projection
+        .update_list(f.runtime.list_session_snapshots());
+
+    // A sibling takes focus; destroying it hands focus back to the first visible agent, the
+    // deadline-stopped one, and re-applies Focused for it in agent_store.
+    let sibling = f
+        .runtime
+        .owned
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID)
+                .with_alias("sibling"),
+        )
+        .unwrap()
+        .id()
+        .to_string();
+    f.runtime
+        .focus_agent(&f.room, &sibling, crate::session::DEFAULT_LOCAL_USER_ID)
+        .await
+        .unwrap();
+    f.runtime
+        .destroy_agent_in_session(&f.room, &sibling, crate::session::DEFAULT_LOCAL_USER_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runtime
+            .owned
+            .agent_store
+            .get_agent(&f.agent)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Focused,
+        "precondition: focus handed back re-applies Focused in agent_store"
+    );
+    // Publish the Room as durable mutations do, through update_session_projection.
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    f.runtime
+        .owned
+        .publish_session_after_durable_mutation(session);
+
+    let cached = f
+        .runtime
+        .owned
+        .session_projection
+        .get(&f.room)
+        .expect("Room is in the session projection");
+    assert_ne!(
+        cached
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == f.agent)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Focused,
+        "session_projection must not hold Focused for a stopped-deadline agent"
+    );
+
+    let listed = crate::runtime::session_read_control::projected_list_sessions_response(
+        &f.runtime,
+        &f.runtime.owned.session_projection,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    )
+    .await
+    .unwrap();
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } = listed else {
+        panic!("ListSessions answered {listed:?}");
+    };
+    let listed_agent = sessions
+        .iter()
+        .find(|session| session.id() == f.room)
+        .unwrap()
+        .agents()
+        .iter()
+        .find(|agent| agent.id() == f.agent)
+        .unwrap()
+        .clone();
+    assert_ne!(
+        listed_agent.state(),
+        crate::agent::AgentState::Focused,
+        "cached ListSessions must not serve a stopped-deadline agent as Focused"
+    );
+
+    let request = crate::local::LocalDaemonRequest::ListAgents(crate::local::ListAgentsRequest {
+        session_id: f.room.clone(),
+    });
+    let agents = crate::runtime::session_read_control::projected_session_inspection_response(
+        &f.runtime,
+        &f.runtime.owned.session_projection,
+        &request,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        None,
+    )
+    .expect("ListAgents is served from the projection")
+    .unwrap();
+    let crate::local::LocalDaemonResponse::AgentsListed { agents } = agents else {
+        panic!("ListAgents answered {agents:?}");
+    };
+    assert_ne!(
+        agents
+            .iter()
+            .find(|agent| agent.id() == f.agent)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Focused,
+        "cached ListAgents must not serve a stopped-deadline agent as Focused"
+    );
+}
+
+#[tokio::test]
 async fn agent_deadline_refresh_advances_change_sequence_and_publishes_outside_run_state_when_session_unchanged(
 ) {
     let f = fixture("agent-deadline-unchanged-session-refresh", false).await;

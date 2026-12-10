@@ -171,7 +171,11 @@ impl KernelRuntimeOwnedState {
         // from the published Room. An ended Room has already cleared `agent_store`, so keep its
         // final agent list for slice detachment and agent-lane cleanup.
         if session.status() != crate::session::SessionStatus::Ended {
-            session.set_agents(self.agent_store.get_session_agents(session.id()));
+            // A layout re-application or restart replay can restore Focused for an agent whose
+            // deadline stopped it; the published Room must show it as stopped, like snapshots do.
+            let mut agents = self.agent_store.get_session_agents(session.id());
+            self.clear_focus_on_stopped_deadline_agents(session.id(), &mut agents);
+            session.set_agents(agents);
         }
         self.project_session_runtime_view(&mut session);
         self.publish_projected_session(&session);
