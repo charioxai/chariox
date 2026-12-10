@@ -701,6 +701,10 @@ where
     // Row 678: a self-restart is told to the owner; then the kernel watches for the next wedge.
     crate::runtime::kernel_wedge_watchdog::report_self_restart(&router);
     crate::runtime::kernel_wedge_watchdog::start(Arc::clone(&router));
+    // Row 682: the kernel's presence source tells its relay link and its owner's other kernels.
+    let _kernel_presence = router
+        .runtime_state()
+        .follow_kernel_presence(router.relay_connection_changes().await);
 
     tokio::pin!(shutdown);
 

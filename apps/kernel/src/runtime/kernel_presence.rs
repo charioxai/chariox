@@ -98,6 +98,48 @@ impl KernelPresenceChange {
     }
 }
 
+/// The changes this kernel saw that are not notification records yet. Reporting never waits: the
+/// wedge watchdog reports from its own thread while the runtime may be what stopped.
+#[derive(Clone, Default)]
+pub(crate) struct KernelPresenceFeed {
+    pending: std::sync::Arc<std::sync::Mutex<Vec<KernelPresenceChange>>>,
+    reported: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// Changes kept while nothing reads the feed (a stopped runtime, a kernel that serves no
+/// clients); the oldest go first.
+const MAX_PENDING: usize = 256;
+
+impl KernelPresenceFeed {
+    /// Adds what was seen, in order, and wakes the reader; a pass that changed nothing wakes it too.
+    pub(crate) fn report(&self, changes: impl IntoIterator<Item = KernelPresenceChange>) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.extend(changes);
+            let over = pending.len().saturating_sub(MAX_PENDING);
+            pending.drain(..over);
+        }
+        self.reported.notify_one();
+    }
+
+    pub(crate) fn take(&self) -> Vec<KernelPresenceChange> {
+        std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Returns once something was reported since the last return.
+    pub(crate) async fn reported(&self) {
+        self.reported.notified().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +178,32 @@ mod tests {
         };
         assert_eq!(own.occurrence_id(), "kernel-a:relay_link_lost:5");
         assert!(!own.message().contains("kernel_name"));
+    }
+
+    #[tokio::test]
+    async fn the_feed_keeps_the_order_wakes_its_reader_and_drops_the_oldest_when_unread() {
+        let feed = KernelPresenceFeed::default();
+        let change = |at_ms: u64| KernelPresenceChange {
+            event: KernelPresenceEvent::Degraded,
+            kernel_id: "kernel-a".into(),
+            kernel_name: None,
+            at_ms,
+            since_ms: at_ms,
+        };
+        // Reported from a thread that never waits; the reader is woken though it was not waiting yet.
+        let reporter = feed.clone();
+        std::thread::spawn(move || reporter.report([change(1), change(2)]))
+            .join()
+            .unwrap();
+        feed.reported().await;
+        assert_eq!(feed.take(), [change(1), change(2)]);
+        assert!(feed.take().is_empty());
+        // A pass that changed nothing still wakes the reader.
+        feed.report(None);
+        feed.reported().await;
+        feed.report((0..MAX_PENDING as u64 + 3).map(change));
+        let kept = feed.take();
+        assert_eq!(kept.len(), MAX_PENDING);
+        assert_eq!(kept[0], change(3));
     }
 }

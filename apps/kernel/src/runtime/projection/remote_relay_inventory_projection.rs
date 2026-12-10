@@ -14,6 +14,8 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     watchers: Arc<std::sync::atomic::AtomicUsize>,
     /// The renewal of the list that requests wait for.
     renewal: super::machine_list_renewal::MachineListRenewal,
+    /// Row 682: the presence changes this projection saw, for the kernel's presence source.
+    presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
 }
 
 /// A live pass's place among passes: its number in start order, and the removal generation it
@@ -71,6 +73,7 @@ struct RemoteRelayInventoryProjectionState {
     /// The removal generation: raised by every Remove while the registry is held, so a live pass
     /// that started before a Remove does not publish (`publish_live`).
     registry_revision: u64,
+    presence: super::kernel_presence_ledger::KernelPresenceLedger,
 }
 
 impl RemoteRelayInventoryProjectionStore {
@@ -250,6 +253,26 @@ impl RemoteRelayInventoryProjectionStore {
             return true;
         }
         false
+    }
+
+    /// Where this projection reports the presence changes it sees.
+    pub(crate) fn kernel_presence_feed(
+        &self,
+    ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
+        self.presence_feed.clone()
+    }
+
+    /// The relay link of this kernel, `kernel_id`, went up or down.
+    pub(crate) fn relay_link_changed(&self, kernel_id: &str, connected: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let change = state
+            .presence
+            .link_changed(kernel_id, connected, unix_epoch_ms());
+        // Reported under the lock, so the feed keeps the order the projection saw.
+        self.presence_feed.report(change);
     }
 
     /// The renewal of the list that requests wait for (`machine_list_renewal`).

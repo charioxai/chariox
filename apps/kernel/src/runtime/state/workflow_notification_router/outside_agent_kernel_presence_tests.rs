@@ -218,3 +218,106 @@ async fn another_kernel_neither_lists_nor_follows_this_kernels_presence_source()
     drop((router, kernel));
     cleanup(f);
 }
+
+/// A grant of the owner that follows the kernel's presence source.
+async fn following_grant(router: &crate::runtime::router::CommandRouter, f: &Fixture) -> String {
+    let grant = router
+        .runtime_state()
+        .insert_access_grant_for_test(&f.session);
+    let sources = presence_sources(router, &grant).await;
+    dispatch(
+        router,
+        &grant,
+        serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[sources[0].source_id]}}),
+    )
+    .await
+    .unwrap();
+    grant
+}
+
+/// Lets the follower's task read what just changed.
+async fn follower_runs() {
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+}
+
+/// The presence events in the grant's inbox, in order, once the router delivered what is there.
+async fn delivered(
+    router: &crate::runtime::router::CommandRouter,
+    grant: &str,
+) -> Vec<(String, serde_json::Value)> {
+    follower_runs().await;
+    router.runtime_state().owned.route_workflow_notifications();
+    let LocalDaemonResponse::EventsListed { events, .. } =
+        dispatch(router, grant, serde_json::json!({"ListEvents":{"since":0}}))
+            .await
+            .unwrap()
+    else {
+        panic!("expected events")
+    };
+    events
+        .into_iter()
+        .map(|event| match event.value {
+            OutsideEventValue::Notification { output, .. } => {
+                let message: serde_json::Value = serde_json::from_str(output.message()).unwrap();
+                (message["event"].as_str().unwrap().to_owned(), message)
+            }
+            other => panic!("expected a notification, got {other:?}"),
+        })
+        .collect()
+}
+
+fn names(events: &[(String, serde_json::Value)]) -> Vec<&str> {
+    events.iter().map(|(event, _)| event.as_str()).collect()
+}
+
+async fn set_relay_link(kernel: &KernelRuntimeState, connected: bool) {
+    let mut relay = kernel.owned.relay_state.write().await;
+    if connected {
+        let (sender, _wire, _bulk) =
+            crate::transport::relay_client::RelayOutgoingSender::channel(4);
+        relay.test_set_connected_sender(sender, "wss://relay.example.test");
+    } else {
+        relay.test_mark_disconnected();
+    }
+}
+
+#[tokio::test]
+async fn losing_the_relay_link_is_told_once_and_its_return_once() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let home = kernel.owned.config_projection.snapshot().daemon_id;
+    let grant = following_grant(&router, &f).await;
+    // The follower reads the relay client's own connection state, as the running kernel does.
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+
+    // A kernel that was never connected has lost nothing, and its first connection restores nothing.
+    set_relay_link(&kernel, false).await;
+    follower_runs().await;
+    set_relay_link(&kernel, true).await;
+    assert!(delivered(&router, &grant).await.is_empty());
+
+    // The connector marks the link down on every failed attempt: one loss is one record.
+    for _ in 0..3 {
+        set_relay_link(&kernel, false).await;
+        follower_runs().await;
+    }
+    let events = delivered(&router, &grant).await;
+    assert_eq!(names(&events), ["relay_link_lost"]);
+    assert_eq!(events[0].1["kernel_id"], home);
+    assert_eq!(events[0].1["since_ms"], events[0].1["at_ms"]);
+
+    set_relay_link(&kernel, true).await;
+    let events = delivered(&router, &grant).await;
+    assert_eq!(names(&events), ["relay_link_lost", "relay_link_restored"]);
+
+    // The next loss is a new one.
+    set_relay_link(&kernel, false).await;
+    let events = delivered(&router, &grant).await;
+    assert_eq!(
+        names(&events),
+        ["relay_link_lost", "relay_link_restored", "relay_link_lost"]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}

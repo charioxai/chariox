@@ -89,5 +89,51 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+/// Following ends when this is dropped.
+pub(crate) struct KernelPresenceFollower(tokio::task::JoinHandle<()>);
+
+impl Drop for KernelPresenceFollower {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl KernelRuntimeState {
+    /// Turns what this kernel sees into records on its presence source for as long as the
+    /// returned follower lives: its own relay link, as `relay_connection` tells it, and whatever
+    /// is reported into the projection's presence feed.
+    pub(crate) fn follow_kernel_presence(
+        &self,
+        mut relay_connection: tokio::sync::watch::Receiver<bool>,
+    ) -> KernelPresenceFollower {
+        let runtime = self.clone();
+        KernelPresenceFollower(tokio::spawn(async move {
+            let projection = runtime.owned.notification_inventory_projection.clone();
+            let feed = projection.kernel_presence_feed();
+            let kernel_id = runtime.owned.config_projection.snapshot().daemon_id;
+            // A link that is already up when following starts was up: its loss is told.
+            let connected = *relay_connection.borrow_and_update();
+            projection.relay_link_changed(&kernel_id, connected);
+            loop {
+                tokio::select! {
+                    changed = relay_connection.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let connected = *relay_connection.borrow_and_update();
+                        projection.relay_link_changed(&kernel_id, connected);
+                    }
+                    () = feed.reported() => {}
+                }
+                for change in feed.take() {
+                    if let Err(error) = runtime.owned.emit_kernel_presence(&change) {
+                        tracing::warn!(%error, occurrence = %change.occurrence_id(), "kernel presence change not recorded");
+                    }
+                }
+            }
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests;
