@@ -779,6 +779,7 @@ fn local_daemon_protocol_remote_inventory_provider_accounts_shape_is_versioned()
         local_session_count: 2,
         public_key: "public-key".to_string(),
         local_protocol: Some(1012),
+        kernel_started_at_ms: None,
     };
     let snapshot = serde_json::json!([
         LocalDaemonResponse::RemoteMachinesListed {

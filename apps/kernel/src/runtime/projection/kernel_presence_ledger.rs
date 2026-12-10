@@ -13,6 +13,8 @@ use crate::runtime::kernel_presence::{KernelPresenceChange, KernelPresenceEvent}
 struct SeenKernel {
     machine_id: String,
     name: Option<String>,
+    /// The start of its process as the relay last told it; none when the relay did not say.
+    started_at_ms: Option<u64>,
     /// The last list that held it.
     last_seen_ms: u64,
     /// False once a list came without it: it was reported offline, and is reported online when
@@ -65,24 +67,35 @@ impl KernelPresenceLedger {
         for kernel in listed {
             let name = name_of(kernel);
             // A kernel no list held before is new to this kernel, not back: it joins silently.
-            let returned = self
-                .kernels
-                .get(&kernel.kernel_id)
-                .is_some_and(|seen| !seen.online);
-            if returned {
+            let before = self.kernels.get(&kernel.kernel_id);
+            // Still listed, as another process: one restart, never an offline and an online.
+            let restarted = before
+                .filter(|seen| seen.online)
+                .and_then(|seen| seen.started_at_ms.zip(kernel.kernel_started_at_ms))
+                .filter(|(was, now)| was != now)
+                .map(|(_, started)| (KernelPresenceEvent::Restarted, started));
+            let returned = before
+                .filter(|seen| !seen.online)
+                .map(|_| (KernelPresenceEvent::Online, now_ms));
+            if let Some((event, since_ms)) = restarted.or(returned) {
                 changes.push(KernelPresenceChange {
-                    event: KernelPresenceEvent::Online,
+                    event,
                     kernel_id: kernel.kernel_id.clone(),
                     kernel_name: name.clone(),
                     at_ms: now_ms,
-                    since_ms: now_ms,
+                    since_ms,
                 });
             }
+            // A list of a relay that does not tell the start keeps the start already known.
+            let started_at_ms = kernel
+                .kernel_started_at_ms
+                .or(before.and_then(|seen| seen.started_at_ms));
             self.kernels.insert(
                 kernel.kernel_id.clone(),
                 SeenKernel {
                     machine_id: kernel.machine_id.clone(),
                     name,
+                    started_at_ms,
                     last_seen_ms: now_ms,
                     online: true,
                 },
@@ -142,6 +155,7 @@ mod tests {
             local_session_count: 0,
             public_key: "key".into(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }
     }
 
@@ -177,6 +191,42 @@ mod tests {
             [(KernelPresenceEvent::Online, "studio".to_string(), 50, 50)]
         );
         assert!(ledger.observe(&[b, c], 60).is_empty());
+    }
+
+    fn started(mut kernel: RelayKernelPresence, at_ms: u64) -> RelayKernelPresence {
+        kernel.kernel_started_at_ms = Some(at_ms);
+        kernel
+    }
+
+    #[test]
+    fn a_kernel_listed_as_a_new_process_restarted_once() {
+        let mut ledger = KernelPresenceLedger::default();
+        let (b, c) = (kernel("b", "studio"), kernel("c", "laptop"));
+        ledger.observe(&[started(b.clone(), 100), c.clone()], 10);
+        // Between two lists the kernel went away and came back as a new process: one restart,
+        // since its new start, and neither an offline nor an online.
+        assert_eq!(
+            told(ledger.observe(&[started(b.clone(), 200), c.clone()], 20)),
+            [(KernelPresenceEvent::Restarted, "studio".to_string(), 20, 200)]
+        );
+        assert!(ledger
+            .observe(&[started(b.clone(), 200), c.clone()], 30)
+            .is_empty());
+        // A relay that does not tell the start says nothing about restarts, and forgets none.
+        assert!(ledger.observe(&[b.clone(), c.clone()], 40).is_empty());
+        assert!(ledger
+            .observe(&[started(b.clone(), 200), c.clone()], 50)
+            .is_empty());
+        assert_eq!(
+            told(ledger.observe(&[started(b.clone(), 300), c.clone()], 60)),
+            [(KernelPresenceEvent::Restarted, "studio".to_string(), 60, 300)]
+        );
+        // A kernel seen offline that returns as a new process is online: its absence was told.
+        ledger.observe(&[c.clone()], 70);
+        assert_eq!(
+            told(ledger.observe(&[started(b, 400), c], 80)),
+            [(KernelPresenceEvent::Online, "studio".to_string(), 80, 80)]
+        );
     }
 
     #[test]

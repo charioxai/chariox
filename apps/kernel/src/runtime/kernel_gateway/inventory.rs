@@ -180,6 +180,7 @@ mod tests {
             local_session_count: 0,
             public_key: String::new(),
             local_protocol: Some(protocol),
+            kernel_started_at_ms: None,
         }
     }
 

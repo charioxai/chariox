@@ -337,6 +337,7 @@ fn listed_kernel(id: &str, name: &str) -> chariox_relay::protocol::RelayKernelPr
         local_session_count: 0,
         public_key: "key".into(),
         local_protocol: None,
+        kernel_started_at_ms: None,
     }
 }
 
@@ -493,6 +494,31 @@ async fn the_machine_list_is_kept_fresh_exactly_while_kernel_presence_is_followe
     projection.update(Default::default(), Vec::new());
     follower_runs().await;
     assert!(!projection.watched());
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn a_kernel_listed_as_a_new_process_is_told_restarted_once() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let studio = |started_at_ms: u64| {
+        let mut studio = listed_kernel("kernel-b", "studio");
+        studio.kernel_started_at_ms = Some(started_at_ms);
+        studio
+    };
+
+    projection.update(Default::default(), vec![studio(100)]);
+    // The next list holds the same kernel under a later start: it was replaced in between.
+    projection.update(Default::default(), vec![studio(200)]);
+    projection.update(Default::default(), vec![studio(200)]);
+    let events = delivered(&router, &grant).await;
+    assert_eq!(told(&events), [("restarted", "studio")], "{events:?}");
+    assert_eq!(events[0].1["since_ms"], 200);
     drop((follower, router, kernel));
     cleanup(f);
 }

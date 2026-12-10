@@ -772,6 +772,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: "public-key".to_string(),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             }],
         );
         let refreshed_at_ms = projection.refreshed_at_ms();
@@ -845,6 +846,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: "public-key".to_string(),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             }],
         );
         let refreshed_at_ms = projection.refreshed_at_ms();

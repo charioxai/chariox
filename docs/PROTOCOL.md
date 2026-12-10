@@ -8271,6 +8271,12 @@ again is delivered once. An outside event's `summary` is the `title`. Snapshot:
 `protocol_shapes/outside-events.json`. Focused check:
 `cargo test -p chariox-kernel --lib -- kernel_presence outside_events_snapshot`.
 
+The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
+Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,
+copied from its registration and absent when the kernel did not say. A kernel that is still listed under
+another start is told as one `restarted` (`since_ms` is the new start), never as `offline` and `online`.
+Focused check: `cargo test -p chariox-relay --lib a_listed_kernel_carries_the_start_of_its_process`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`

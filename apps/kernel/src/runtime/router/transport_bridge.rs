@@ -473,6 +473,7 @@ mod tests {
             local_session_count: 0,
             public_key: "unauthenticated-key".to_string(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         };
 
         assert!(!worker_presence_is_authenticated(&relay_state, &worker));

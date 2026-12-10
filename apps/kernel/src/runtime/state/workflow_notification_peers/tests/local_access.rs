@@ -394,6 +394,7 @@ fn a_kernel_that_appears_in_the_inventory_is_reported_once() {
         local_session_count: 0,
         public_key: String::new(),
         local_protocol: None,
+        kernel_started_at_ms: None,
     };
     projection.update(Default::default(), vec![presence("a")]);
     assert_eq!(projection.take_appeared_kernels(), vec!["a".to_string()]);

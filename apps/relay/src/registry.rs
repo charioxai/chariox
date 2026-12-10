@@ -873,6 +873,8 @@ impl RelayRegistry {
             local_session_count: registration.local_session_count,
             public_key: registration.public_key.clone(),
             local_protocol: registration.local_protocol,
+            kernel_started_at_ms: Some(registration.kernel_started_at_ms)
+                .filter(|started| *started != 0),
         }
     }
 

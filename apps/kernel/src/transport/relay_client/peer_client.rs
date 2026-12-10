@@ -1513,6 +1513,7 @@ mod relay_rtt_tests {
                             local_protocol: Some(
                                 chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
                             ),
+                            kernel_started_at_ms: None,
                         }),
                         error: None,
                     })
