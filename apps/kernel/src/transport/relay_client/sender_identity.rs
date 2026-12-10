@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn mismatched_or_expired_service_identity_is_rejected_before_dispatch() {
-        // mismatched service sender key is rejected before dispatch
+        eprintln!("case mismatched_service_sender_key_is_rejected_before_dispatch");
         {
             let identity = caller_identity(
                 RelaySubjectKind::Service,
@@ -302,7 +302,7 @@ mod tests {
             assert_eq!(error.code, "unauthorized");
             assert!(!error.retryable);
         }
-        // expired service identity is rejected before dispatch
+        eprintln!("case expired_service_identity_is_rejected_before_dispatch");
         {
             let mut identity = caller_identity(RelaySubjectKind::Service, None);
             identity.expires_at_ms = 1;

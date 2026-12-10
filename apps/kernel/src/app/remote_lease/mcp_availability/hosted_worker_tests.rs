@@ -53,12 +53,12 @@ fn assert_materialization(machine: &str, worker: &str, slice: Option<&str>, expe
 
 #[test]
 fn hosted_slice_context_mcp_materializes_only_for_its_canonical_worker() {
-    // hosted slice context mcp materializes isolated definition without room
+    eprintln!("case hosted_slice_context_mcp_materializes_isolated_definition_without_room");
     assert_materialization(MACHINE, &canonical_worker(0), Some(SLICE), true);
-    // hosted slice context mcp preserves private synthetic worker
+    eprintln!("case hosted_slice_context_mcp_preserves_private_synthetic_worker");
     assert_materialization("slice:private", "private-worker", None, true);
-    // hosted slice context mcp does not copy to ordinary worker with slice alias
+    eprintln!("case hosted_slice_context_mcp_does_not_copy_to_ordinary_worker_with_slice_alias");
     assert_materialization(MACHINE, "ordinary-worker", Some(SLICE), false);
-    // hosted slice context mcp rejects canonical worker bound to other machine
+    eprintln!("case hosted_slice_context_mcp_rejects_canonical_worker_bound_to_other_machine");
     assert_materialization("machine-other", &canonical_worker(0), Some(SLICE), false);
 }

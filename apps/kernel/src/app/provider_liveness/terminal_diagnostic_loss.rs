@@ -11,11 +11,11 @@ const SYNTHETIC_TOKEN: &str = "app-liveness-token";
 
 #[test]
 fn pty_terminal_diagnostic_survives_resize_drain_and_native_exit() {
-    // app resize liveness reconciliation preserves pty terminal diagnostic
+    eprintln!("case app_resize_liveness_reconciliation_preserves_pty_terminal_diagnostic");
     app_liveness_diagnostic_fixture(false, false);
-    // mp08 mp10 exit keeps diagnostic after output was drained
+    eprintln!("case mp08_mp10_exit_keeps_diagnostic_after_output_was_drained");
     app_liveness_diagnostic_fixture(true, false);
-    // mp08 mp11 native exit before delivery keeps cause without prompt or secret
+    eprintln!("case mp08_mp11_native_exit_before_delivery_keeps_cause_without_prompt_or_secret");
     app_liveness_diagnostic_fixture(true, true);
 }
 

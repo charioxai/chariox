@@ -6,13 +6,13 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn unknown_account_first_prompt_checks_once_and_refuses_native_logout() {
     crate::test_support::isolated_env_test!();
-    // unknown account first prompt checks once and continues
+    eprintln!("case unknown_account_first_prompt_checks_once_and_continues");
     first_prompt_account_check(ProviderAccountAuthState::Unknown, true, UsageProbe::Windows);
-    // unknown account first prompt ignores failing optional usage
+    eprintln!("case unknown_account_first_prompt_ignores_failing_optional_usage");
     for usage in [UsageProbe::ExitFailure, UsageProbe::MissingWindows] {
         first_prompt_account_check(ProviderAccountAuthState::Unknown, true, usage);
     }
-    // unknown account first prompt refuses native logout
+    eprintln!("case unknown_account_first_prompt_refuses_native_logout");
     first_prompt_account_check(
         ProviderAccountAuthState::Unknown,
         false,

@@ -718,7 +718,7 @@ mod workspace_live_sync_tests {
 
     #[test]
     fn managed_write_args_accept_text_and_opaque_content_shapes() {
-        // managed write args accept text content shape
+        eprintln!("case managed_write_args_accept_text_content_shape");
         {
             let args =
                 serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
@@ -731,7 +731,7 @@ mod workspace_live_sync_tests {
             assert_eq!(args.content_text.as_deref(), Some("hello"));
             assert_eq!(args.content_base64, None);
         }
-        // managed write args accept opaque content shape
+        eprintln!("case managed_write_args_accept_opaque_content_shape");
         {
             let args =
                 serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
@@ -788,7 +788,7 @@ mod workspace_live_sync_tests {
 
     #[test]
     fn managed_move_args_treat_empty_transform_fields_as_absent() {
-        // managed move args treat empty transform fields as absent for non text
+        eprintln!("case managed_move_args_treat_empty_transform_fields_as_absent_for_non_text");
         {
             let args =
                 serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
@@ -802,7 +802,7 @@ mod workspace_live_sync_tests {
 
             assert!(!args.has_non_text_transform_fields());
         }
-        // managed move args treat empty transform pair as absent for text
+        eprintln!("case managed_move_args_treat_empty_transform_pair_as_absent_for_text");
         {
             let args =
                 serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({

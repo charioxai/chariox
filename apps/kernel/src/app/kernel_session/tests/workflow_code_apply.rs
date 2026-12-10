@@ -520,11 +520,11 @@ fn amfix_r12_spawn_and_generated_launches_keep_the_account_namespace() {
     crate::test_support::isolated_env_test!();
     // MP-08 / MP-10 / MP-11: shared spawn and launch must agree about the
     // runtime owner's exact replica and the home default alias.
-    // amfix r12 spawn launch accepts replica only account
+    eprintln!("case amfix_r12_spawn_launch_accepts_replica_only_account");
     spawn_launch_account_namespace("replica-only");
-    // amfix r12 generated default launch keeps home namespace
+    eprintln!("case amfix_r12_generated_default_launch_keeps_home_namespace");
     spawn_launch_account_namespace("default");
-    // amfix r12 generated label launch keeps home namespace
+    eprintln!("case amfix_r12_generated_label_launch_keeps_home_namespace");
     spawn_launch_account_namespace("Home account");
 }
 

@@ -475,7 +475,7 @@ mod mirror_reply_tests {
 
     #[test]
     fn screenshot_and_inline_subscribe_replies_carry_raw_bytes() {
-        // a screenshot reply carries its picture as raw bytes
+        eprintln!("case a_screenshot_reply_carries_its_picture_as_raw_bytes");
         {
             let engine = base64::engine::general_purpose::STANDARD;
             let original = serde_json::json!({"KernelBrowser":{"result":{
@@ -493,7 +493,7 @@ mod mirror_reply_tests {
                 original
             );
         }
-        // an inline initial packet subscribe reply carries its bytes raw
+        eprintln!("case an_inline_initial_packet_subscribe_reply_carries_its_bytes_raw");
         {
             let engine = base64::engine::general_purpose::STANDARD;
             let original = serde_json::json!({"KernelBrowser":{"result":{
@@ -521,7 +521,7 @@ mod mirror_reply_tests {
 
     #[test]
     fn reply_bytes_that_cannot_be_lifted_stay_json() {
-        // a slice that is not canonical base64 stays text
+        eprintln!("case a_slice_that_is_not_canonical_base64_stays_text");
         {
             let mut response = serde_json::json!({"KernelBrowser":{"result":{
                 "wire":2,"resources":[{"data_base64":"QUJD","offset":1,"total":9},{"data_base64":"QUJDRA"}]}}});
@@ -532,7 +532,7 @@ mod mirror_reply_tests {
                 original
             );
         }
-        // a small reply that only retains a font keeps the empty field a string
+        eprintln!("case a_small_reply_that_only_retains_a_font_keeps_the_empty_field_a_string");
         {
             let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"resources":[
                 {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":""}]}}});
@@ -546,7 +546,7 @@ mod mirror_reply_tests {
         }
         // A packet whose only byte field is a retained font (its digest, no bytes) has nothing to move: it stays plain JSON
         // with the empty text, never a range into a payload that is not sent.
-        // a mirror reply whose only resource is retained is unchanged json
+        eprintln!("case a_mirror_reply_whose_only_resource_is_retained_is_unchanged_json");
         {
             let mut response = serde_json::json!({"KernelBrowser":{"result":{"wire":2,"sequence":15,"ops":[],
                 "resources":[{"key":"r1","resource_id":"r","mime_type":"font/woff2","data_base64":"","retained":true}]}}});

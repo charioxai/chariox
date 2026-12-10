@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn connected_model_validation_requires_exactly_the_connected_services() {
-        // cached openai only snapshot cannot admit a connected go account
+        eprintln!("case cached_openai_only_snapshot_cannot_admit_a_connected_go_account");
         {
             let services = [
                 service("openai", ProviderAccountAuthState::Authenticated),
@@ -88,7 +88,9 @@ mod tests {
             )
             .is_ok());
         }
-        // refresh requires exact connected service without requiring logged out services
+        eprintln!(
+            "case refresh_requires_exact_connected_service_without_requiring_logged_out_services"
+        );
         {
             let services = [
                 service("opencode-go", ProviderAccountAuthState::Authenticated),
@@ -97,7 +99,7 @@ mod tests {
             assert!(validate_connected_models(b"opencode-go-other/model\n", &services).is_err());
             assert!(validate_connected_models(b"opencode-go/gpt-6-luna\n", &services).is_ok());
         }
-        // r5 review extra custom service does not block a listed go account
+        eprintln!("case r5_review_extra_custom_service_does_not_block_a_listed_go_account");
         {
             let services = [
                 service("opencode-go", ProviderAccountAuthState::Authenticated),

@@ -468,17 +468,17 @@ mod tests {
     fn ensure_remote_account_refusals_are_not_retryable() {
         // One isolated child runs every case (the helper guards each call on its own).
         crate::test_support::isolated_env_test!();
-        // ensure remote account unverified refusal is not retryable
+        eprintln!("case ensure_remote_account_unverified_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::Unknown,
             "provider_profile_unverified",
         );
-        // ensure remote account unauthenticated refusal is not retryable
+        eprintln!("case ensure_remote_account_unauthenticated_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::NotConfigured,
             "provider_profile_unauthenticated",
         );
-        // ensure remote account usage refusal is not retryable
+        eprintln!("case ensure_remote_account_usage_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::Authenticated,
             "provider_profile_usage_exhausted",

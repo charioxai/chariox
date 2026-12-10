@@ -3,11 +3,11 @@ use super::*;
 
 #[test]
 fn context_request_failures_settle_only_their_bound_prompt() {
-    // expired native context request never starts a prompt
+    eprintln!("case expired_native_context_request_never_starts_a_prompt");
     context_failure_case(ContextFailureScenario::ExpiredNative);
-    // failed native context delivery settles only its bound prompt
+    eprintln!("case failed_native_context_delivery_settles_only_its_bound_prompt");
     context_failure_case(ContextFailureScenario::FailedNative);
-    // expired managed context request keeps a matching failure binding
+    eprintln!("case expired_managed_context_request_keeps_a_matching_failure_binding");
     context_failure_case(ContextFailureScenario::ExpiredManaged);
 }
 

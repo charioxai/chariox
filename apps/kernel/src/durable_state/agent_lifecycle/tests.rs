@@ -2034,9 +2034,9 @@ fn a02_review_delivery_receipt_classification() {
 #[test]
 fn a02_r4_inflight_after_refusal_gets_full_delivery_timeout() {
     // MP-08/MP-10/MP-11: a refusal cannot shorten a later admitted attempt.
-    // a02 r4 submitting after refusal gets full delivery timeout
+    eprintln!("case a02_r4_submitting_after_refusal_gets_full_delivery_timeout");
     a02_r4_admission_after_refusal_gets_full_delivery_timeout("submitting");
-    // a02 r4 uncertain after refusal gets full delivery timeout
+    eprintln!("case a02_r4_uncertain_after_refusal_gets_full_delivery_timeout");
     a02_r4_admission_after_refusal_gets_full_delivery_timeout("uncertain");
 }
 
@@ -2118,9 +2118,9 @@ fn a02_r4_admission_after_refusal_gets_full_delivery_timeout(receipt: &str) {
 #[test]
 fn a02_r5_late_steer_rejection_retries_idle_before_or_after_timeout() {
     // MP-08/MP-10: late busy refusals must leave an idle delivery opportunity.
-    // a02 r5 late steer rejection before timeout retries idle
+    eprintln!("case a02_r5_late_steer_rejection_before_timeout_retries_idle");
     late_steer_rejection_retries_idle(false);
-    // a02 r5 late steer rejection after timeout retries idle
+    eprintln!("case a02_r5_late_steer_rejection_after_timeout_retries_idle");
     late_steer_rejection_retries_idle(true);
 }
 
@@ -2331,9 +2331,9 @@ fn a02_r5_idle_refusal_clock_starts_at_receipt() {
 #[test]
 fn a02_r5_damaged_refusal_clock_is_quarantined_without_aborting_sweep() {
     // MP-08/MP-10: isolate damaged clocks while supervising other Rooms normally.
-    // a02 r5 text refusal clock is quarantined without aborting sweep
+    eprintln!("case a02_r5_text_refusal_clock_is_quarantined_without_aborting_sweep");
     damaged_refusal_clock_is_quarantined(rusqlite::types::Value::Text("damaged".into()));
-    // a02 r5 negative refusal clock is quarantined without aborting sweep
+    eprintln!("case a02_r5_negative_refusal_clock_is_quarantined_without_aborting_sweep");
     damaged_refusal_clock_is_quarantined(rusqlite::types::Value::Integer(-1));
 }
 

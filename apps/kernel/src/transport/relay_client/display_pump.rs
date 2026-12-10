@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn mp10_mp11_timed_ack_rtt_excludes_receiver_hold_and_never_fabricates_zero() {
         // MP-08/MP-10/MP-11: receiver-side decode/queue hold is not wire RTT.
-        // mp10 timed ack excludes receiver hold
+        eprintln!("case mp10_timed_ack_excludes_receiver_hold");
         {
             let start = Instant::now();
             let mut state = PumpState::default();
@@ -1208,7 +1208,7 @@ mod tests {
             state.acknowledge(1, false, start + Duration::from_millis(120), Some(30));
             assert_eq!(state.rtt_floor(), Duration::from_millis(90));
         }
-        // mp11 invalid receiver hold does not fabricate zero rtt
+        eprintln!("case mp11_invalid_receiver_hold_does_not_fabricate_zero_rtt");
         {
             let start = Instant::now();
             let mut state = PumpState::default();
@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn mp10_timed_ack_gate_follows_frame_interval_and_wire_jitter() {
-        // mp10 timed ack gate uses frame interval instead of fixed 100ms
+        eprintln!("case mp10_timed_ack_gate_uses_frame_interval_instead_of_fixed_100ms");
         {
             let start = Instant::now();
             let mut state = PumpState::default();
@@ -1242,7 +1242,7 @@ mod tests {
                 Gate::Closed
             );
         }
-        // mp10 timed gate allows observed wire jitter
+        eprintln!("case mp10_timed_gate_allows_observed_wire_jitter");
         {
             let start = Instant::now();
             let mut state = PumpState::default();
@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn mp10_paced_receiver_hold_never_closes_the_gate() {
-        // mp10 30fps 90ms wire rtt with receiver hold never closes the gate
+        eprintln!("case mp10_30fps_90ms_wire_rtt_with_receiver_hold_never_closes_the_gate");
         {
             let start = Instant::now();
             let mut state = PumpState::default();
@@ -1301,7 +1301,7 @@ mod tests {
             assert_eq!(closures, 0);
             assert_eq!(state.rtt_floor(), Duration::from_millis(90));
         }
-        // mp10 60fps sustained paced receiver hold never closes the gate
+        eprintln!("case mp10_60fps_sustained_paced_receiver_hold_never_closes_the_gate");
         {
             let start = Instant::now();
             let mut state = PumpState {
@@ -1335,7 +1335,7 @@ mod tests {
 
     #[test]
     fn mp10_sustained_wire_delay_closes_the_gate_on_its_wire_allowance() {
-        // mp10 unpaced 60fps lane closes gate on sustained wire delay
+        eprintln!("case mp10_unpaced_60fps_lane_closes_gate_on_sustained_wire_delay");
         {
             let start = Instant::now();
             let mut state = PumpState {
@@ -1357,7 +1357,9 @@ mod tests {
             ));
             assert_eq!(state.closes.len(), 1);
         }
-        // mp10 60fps wire congestion closure uses wire allowance not pacing allowance
+        eprintln!(
+            "case mp10_60fps_wire_congestion_closure_uses_wire_allowance_not_pacing_allowance"
+        );
         {
             let start = Instant::now();
             let mut state = PumpState {

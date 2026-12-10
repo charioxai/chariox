@@ -491,9 +491,9 @@ mod tests {
 
     #[test]
     fn app_provider_exit_marks_error_only_when_unexpected() {
-        // app unexpected provider exit marks active agent error
+        eprintln!("case app_unexpected_provider_exit_marks_active_agent_error");
         assert_app_provider_exit_state(false);
-        // app cancelled provider exit does not mark agent error
+        eprintln!("case app_cancelled_provider_exit_does_not_mark_agent_error");
         assert_app_provider_exit_state(true);
     }
 

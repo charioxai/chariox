@@ -6,7 +6,7 @@ use crate::provider::{LaunchProviderRequest, ProviderResumeState};
 
 #[test]
 fn sanitize_resume_state_keeps_resume_when_the_model_matches_or_is_unknown() {
-    // sanitize resume state keeps adapter resume when model and variant match
+    eprintln!("case sanitize_resume_state_keeps_adapter_resume_when_model_and_variant_match");
     {
         let mut agent = AgentInstance::new(
             "agent-1",
@@ -36,7 +36,7 @@ fn sanitize_resume_state_keeps_resume_when_the_model_matches_or_is_unknown() {
             resume_state
         );
     }
-    // sanitize resume state keeps codex resume when request model is unprefixed
+    eprintln!("case sanitize_resume_state_keeps_codex_resume_when_request_model_is_unprefixed");
     {
         let mut agent = AgentInstance::new(
             "agent-1",
@@ -60,7 +60,7 @@ fn sanitize_resume_state_keeps_resume_when_the_model_matches_or_is_unknown() {
             resume_state
         );
     }
-    // sanitize resume state keeps resume when agent model is unknown
+    eprintln!("case sanitize_resume_state_keeps_resume_when_agent_model_is_unknown");
     {
         let mut agent = AgentInstance::new(
             "agent-1",
@@ -87,7 +87,7 @@ fn sanitize_resume_state_keeps_resume_when_the_model_matches_or_is_unknown() {
 
 #[test]
 fn sanitize_resume_state_clears_resume_when_model_or_variant_changes() {
-    // sanitize resume state clears opencode resume when model changes
+    eprintln!("case sanitize_resume_state_clears_opencode_resume_when_model_changes");
     {
         let mut agent = AgentInstance::new(
             "agent-1",
@@ -116,7 +116,7 @@ fn sanitize_resume_state_clears_resume_when_model_or_variant_changes() {
         assert_eq!(sanitized.opencode_session_id(), None);
         assert_eq!(sanitized.codex_thread_id(), Some("thread-1"));
     }
-    // sanitize resume state clears codex resume when variant changes
+    eprintln!("case sanitize_resume_state_clears_codex_resume_when_variant_changes");
     {
         let mut agent = AgentInstance::new(
             "agent-1",

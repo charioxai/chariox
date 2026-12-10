@@ -1035,11 +1035,11 @@ fn review971c_task_and_prompt_queue_keep_session_snapshot() {
 
 #[test]
 fn review971c_task_changes_keep_the_full_session_snapshot() {
-    // review971c task and activity keep session snapshot
+    eprintln!("case review971c_task_and_activity_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| {
         current.agent_activity.get_mut("agent-a").unwrap().busy = true;
     });
-    // review971c task and provider run keep session snapshot
+    eprintln!("case review971c_task_and_provider_run_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| {
         current.provider_run = Some(RuntimeProviderRun::from_control_capability_inference(
             "run-a",
@@ -1048,7 +1048,7 @@ fn review971c_task_changes_keep_the_full_session_snapshot() {
             "codex".into(),
         ));
     });
-    // review971c task and metadata keep session snapshot
+    eprintln!("case review971c_task_and_metadata_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| current.session.set_alias(Some("renamed".into())));
 }
 
@@ -1174,7 +1174,7 @@ fn env_ux01_unrelated_transport_failures_remain_retryable() {
 
 #[test]
 fn typed_command_errors_keep_their_codes() {
-    // dictation command errors keep the speech service code
+    eprintln!("case dictation_command_errors_keep_the_speech_service_code");
     {
         for code in [
             "dictation_bad_key",
@@ -1195,7 +1195,7 @@ fn typed_command_errors_keep_their_codes() {
             assert!(!mapped.retryable);
         }
     }
-    // control plane refusals keep their typed boundary
+    eprintln!("case control_plane_refusals_keep_their_typed_boundary");
     {
         for code in [
             "control_plane_unavailable",

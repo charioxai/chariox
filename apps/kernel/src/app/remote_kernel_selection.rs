@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn remote_kernel_unavailable_message_names_the_missing_capability() {
-        // remote kernel unavailable message names disabled leases
+        eprintln!("case remote_kernel_unavailable_message_names_disabled_leases");
         {
             let message = no_remote_kernel_available_message(
                 &[kernel("kernel-1", false, &["codex"])],
@@ -200,7 +200,7 @@ mod tests {
                 "no live remote kernel on machine `machine-1` is accepting remote agents (kernel `kernel-1`); next: enable remote leases on kernel `kernel-1` or choose another worker",
             );
         }
-        // remote kernel unavailable message names missing provider clis
+        eprintln!("case remote_kernel_unavailable_message_names_missing_provider_clis");
         {
             let message = no_remote_kernel_available_message(
                 &[kernel("kernel-1", true, &[])],
@@ -213,7 +213,7 @@ mod tests {
                 "no accepting remote kernel on machine `machine-1` advertises provider CLIs (kernel `kernel-1`); next: configure provider CLIs on kernel `kernel-1` or choose another worker",
             );
         }
-        // remote kernel unavailable message names wrong provider
+        eprintln!("case remote_kernel_unavailable_message_names_wrong_provider");
         {
             let message = no_remote_kernel_available_message(
                 &[kernel("kernel-1", true, &["opencode"])],

@@ -40,12 +40,12 @@ fn subscribe(f: &Fixture) {
 
 #[test]
 fn managed_working_agents_count_only_armed_timers() {
-    // managed working agents nothing armed is not awaiting
+    eprintln!("case managed_working_agents_nothing_armed_is_not_awaiting");
     {
         let f = Fixture::new();
         assert!(awaiting(&f).is_empty());
     }
-    // managed working agents armed timer counts until cancelled
+    eprintln!("case managed_working_agents_armed_timer_counts_until_cancelled");
     {
         let f = Fixture::new();
         f.create("timer", "timer", Some(1_000_000), None);
@@ -54,7 +54,7 @@ fn managed_working_agents_count_only_armed_timers() {
         assert_eq!(f.wake("timer").state, "cancelled");
         assert!(awaiting(&f).is_empty());
     }
-    // managed working agents one shot timer stops counting once fired
+    eprintln!("case managed_working_agents_one_shot_timer_stops_counting_once_fired");
     {
         let f = Fixture::new();
         f.create("timer", "timer", Some(1_000), None);
@@ -63,7 +63,7 @@ fn managed_working_agents_count_only_armed_timers() {
         assert_eq!(f.wake("timer").state, "fired");
         assert!(awaiting(&f).is_empty());
     }
-    // managed working agents repeating timer keeps counting after it fires
+    eprintln!("case managed_working_agents_repeating_timer_keeps_counting_after_it_fires");
     {
         let f = Fixture::new();
         f.create("interval", "timer", Some(1_000), Some(60_000));
@@ -75,7 +75,7 @@ fn managed_working_agents_count_only_armed_timers() {
 
 #[test]
 fn managed_working_agents_count_a_watched_process_until_it_exits_or_is_lost() {
-    // managed working agents watched process counts until it exits
+    eprintln!("case managed_working_agents_watched_process_counts_until_it_exits");
     {
         let f = Fixture::new();
         f.create("process", "process", None, None);
@@ -95,7 +95,7 @@ fn managed_working_agents_count_a_watched_process_until_it_exits_or_is_lost() {
         assert_eq!(f.wake("process").state, "exited");
         assert!(awaiting(&f).is_empty());
     }
-    // managed working agents lost process does not count
+    eprintln!("case managed_working_agents_lost_process_does_not_count");
     {
         let f = Fixture::new();
         f.create("process", "process", None, None);

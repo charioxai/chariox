@@ -3045,7 +3045,7 @@ exit 2
 
     #[test]
     fn opencode_credentials_accept_only_valid_observed_provider_keys() {
-        // reads only valid opencode provider keys
+        eprintln!("case reads_only_valid_opencode_provider_keys");
         {
             let root = std::env::temp_dir().join(format!(
                 "chariox-opencode-go-key-{}-{}",
@@ -3076,7 +3076,7 @@ exit 2
             );
             let _ = fs::remove_dir_all(root);
         }
-        // rejects menu output as an opencode api key
+        eprintln!("case rejects_menu_output_as_an_opencode_api_key");
         {
             let root = std::env::temp_dir().join(format!(
                 "chariox-opencode-invalid-key-{}-{}",
@@ -3100,7 +3100,7 @@ exit 2
             );
             let _ = fs::remove_dir_all(root);
         }
-        // rejects unobserved and control character opencode credentials
+        eprintln!("case rejects_unobserved_and_control_character_opencode_credentials");
         {
             let root = std::env::temp_dir().join(format!(
                 "chariox-opencode-unobserved-credentials-{}-{}",

@@ -879,9 +879,9 @@ fn assert_pending_structured_output_drains_after_state_change(
 
 #[test]
 fn parked_or_ended_structured_run_drains_completed_pending_output() {
-    // parked structured run drains completed pending output
+    eprintln!("case parked_structured_run_drains_completed_pending_output");
     assert_pending_structured_output_drains_after_state_change(|run| run.mark_parked());
-    // ended structured run drains completed pending output
+    eprintln!("case ended_structured_run_drains_completed_pending_output");
     assert_pending_structured_output_drains_after_state_change(|run| run.mark_ended());
 }
 

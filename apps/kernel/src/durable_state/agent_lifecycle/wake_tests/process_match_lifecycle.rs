@@ -342,17 +342,17 @@ fn admitted_match_is_retired_on_refusal(
 
 #[test]
 fn an_admitted_match_is_retired_on_every_refusal_after_its_cancel() {
-    // admitted match busy refusal while cancelling retires it
+    eprintln!("case admitted_match_busy_refusal_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Person, "rejected", false, false);
-    // admitted match restart recovery while cancelling retires it
+    eprintln!("case admitted_match_restart_recovery_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Agent, "recovered", false, false);
-    // admitted match start failed while cancelling retires it
+    eprintln!("case admitted_match_start_failed_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Stop, "start_failed", false, false);
-    // admitted match busy refusal after cancel and history pruning retires it
+    eprintln!("case admitted_match_busy_refusal_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Person, "rejected", true, true);
-    // admitted match restart recovery after cancel and history pruning retires it
+    eprintln!("case admitted_match_restart_recovery_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Agent, "recovered", true, true);
-    // admitted match start failed after cancel and history pruning retires it
+    eprintln!("case admitted_match_start_failed_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Stop, "start_failed", true, true);
 }
 

@@ -138,7 +138,7 @@ fn create_session_generates_default_aliases_from_workspace_name() {
 
 #[test]
 fn create_session_derives_a_clean_default_alias() {
-    // create session sanitizes default alias base
+    eprintln!("case create_session_sanitizes_default_alias_base");
     {
         let mut service = SessionService::new(&test_config());
         let created = service
@@ -150,7 +150,7 @@ fn create_session_derives_a_clean_default_alias() {
 
         assert_eq!(created.alias(), Some("chariox-cloud-1"));
     }
-    // create session generates default alias for blank alias
+    eprintln!("case create_session_generates_default_alias_for_blank_alias");
     {
         let mut service = SessionService::new(&test_config());
         let created = service
@@ -397,7 +397,7 @@ fn normalizes_aliases_and_resolves_ids_and_aliases() {
 
 #[test]
 fn rejects_duplicate_alias_on_create_and_on_assignment() {
-    // rejects duplicate alias in same workspace
+    eprintln!("case rejects_duplicate_alias_in_same_workspace");
     {
         let mut service = SessionService::new(&test_config());
         let first = service
@@ -425,7 +425,7 @@ fn rejects_duplicate_alias_on_create_and_on_assignment() {
             other => panic!("unexpected error: {other}"),
         }
     }
-    // rejects duplicate session alias on assignment
+    eprintln!("case rejects_duplicate_session_alias_on_assignment");
     {
         let mut service = SessionService::new(&test_config());
         service
@@ -458,7 +458,7 @@ fn rejects_duplicate_alias_on_create_and_on_assignment() {
 
 #[test]
 fn assigns_and_normalizes_aliases_of_existing_sessions() {
-    // can assign alias to existing session
+    eprintln!("case can_assign_alias_to_existing_session");
     {
         let mut service = SessionService::new(&test_config());
         let session = service
@@ -478,7 +478,7 @@ fn assigns_and_normalizes_aliases_of_existing_sessions() {
             session.id()
         );
     }
-    // normalizes aliases when assigned
+    eprintln!("case normalizes_aliases_when_assigned");
     {
         let mut service = SessionService::new(&test_config());
         let session = service

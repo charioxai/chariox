@@ -803,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn pcp_and_natpmp_map_renew_and_release_udp_only() {
-        // pcp maps renews and releases kernel udp port only
+        eprintln!("case pcp_maps_renews_and_releases_kernel_udp_port_only");
         {
             let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let router_addr = router.local_addr().unwrap();
@@ -851,7 +851,7 @@ mod tests {
                 &[(17, 45123, 120), (17, 45123, 120), (17, 45123, 0)]
             );
         }
-        // natpmp maps renews and releases udp only
+        eprintln!("case natpmp_maps_renews_and_releases_udp_only");
         {
             let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let router_addr = router.local_addr().unwrap();

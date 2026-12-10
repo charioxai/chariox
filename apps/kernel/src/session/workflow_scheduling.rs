@@ -857,13 +857,13 @@ mod tests {
 
     #[test]
     fn cron_trigger_rejects_missing_seconds_or_invalid_timezone() {
-        // cron trigger rejects missing seconds
+        eprintln!("case cron_trigger_rejects_missing_seconds");
         {
             let trigger = WorkflowScheduleTrigger::cron("30 14 * * *", "Europe/Berlin");
 
             assert!(trigger.validate().is_err());
         }
-        // cron trigger rejects invalid timezone
+        eprintln!("case cron_trigger_rejects_invalid_timezone");
         {
             let trigger = WorkflowScheduleTrigger::cron("0 30 14 * * *", "Berlin");
 
@@ -873,7 +873,7 @@ mod tests {
 
     #[test]
     fn cron_keeps_wall_clock_time_across_spring_and_autumn_dst() {
-        // cron keeps new york wall clock time across spring dst
+        eprintln!("case cron_keeps_new_york_wall_clock_time_across_spring_dst");
         {
             let trigger = WorkflowScheduleTrigger::cron("0 0 9 * * *", "America/New_York");
             let start = Utc
@@ -897,7 +897,7 @@ mod tests {
             assert_eq!(local[1].hour(), 9);
             assert_eq!(runs[1] - runs[0], 23 * 60 * 60 * 1_000);
         }
-        // cron keeps helsinki wall clock time across autumn dst
+        eprintln!("case cron_keeps_helsinki_wall_clock_time_across_autumn_dst");
         {
             let trigger = WorkflowScheduleTrigger::cron("0 0 9 * * *", "Europe/Helsinki");
             let start = Utc

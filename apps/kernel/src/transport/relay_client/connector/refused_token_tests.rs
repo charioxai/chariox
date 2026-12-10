@@ -80,9 +80,9 @@ fn expired_kernel_token(issuer: &str, issuer_secret: &str) -> String {
 
 #[tokio::test]
 async fn expired_or_invalid_relay_token_is_not_presented_again() {
-    // expired relay token is not presented again
+    eprintln!("case expired_relay_token_is_not_presented_again");
     refused_relay_token_is_not_reused(false).await;
-    // invalid relay token is not presented again
+    eprintln!("case invalid_relay_token_is_not_presented_again");
     refused_relay_token_is_not_reused(true).await;
 }
 

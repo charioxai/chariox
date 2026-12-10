@@ -228,7 +228,7 @@ fn a_captured_image_above_the_reply_ceiling_is_sent() {
 fn browser_and_computer_screenshots_above_the_reply_ceiling_are_sent() {
     // The kernel browser's own screenshot command has no offset or size control and its host
     // returns up to 4 MiB of image data, so a valid answer between 1 and 24 MiB must not be refused.
-    // a kernel browser screenshot above the reply ceiling is sent
+    eprintln!("case a_kernel_browser_screenshot_above_the_reply_ceiling_is_sent");
     {
         let request = LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
             command: crate::local::KernelBrowserCommand::Screenshot {
@@ -270,7 +270,7 @@ fn browser_and_computer_screenshots_above_the_reply_ceiling_are_sent() {
     }
     // The owned desktop's screenshot is the same kind of answer as the kernel browser's: one image
     // the caller cannot page, so a valid answer between 1 and 24 MiB must not be refused either.
-    // a kernel computer screenshot above the reply ceiling is sent
+    eprintln!("case a_kernel_computer_screenshot_above_the_reply_ceiling_is_sent");
     {
         let request = LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
             command: crate::local::KernelBrowserCommand::Computer {

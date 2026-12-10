@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn opencode_poisoning_failures_retire_only_the_failed_resume_session() {
-        // opencode network error retires only the failed resume session
+        eprintln!("case opencode_network_error_retires_only_the_failed_resume_session");
         {
             let run = opencode_run_with_resume_state();
 
@@ -498,7 +498,7 @@ mod tests {
 
             assert_eq!(replacement.opencode_session_id(), None);
         }
-        // opencode empty idle assistant retires only the failed resume session
+        eprintln!("case opencode_empty_idle_assistant_retires_only_the_failed_resume_session");
         {
             let run = opencode_run_with_resume_state();
 
@@ -510,7 +510,7 @@ mod tests {
 
             assert_eq!(replacement.opencode_session_id(), None);
         }
-        // opencode unavailable upstream retires only the failed resume session
+        eprintln!("case opencode_unavailable_upstream_retires_only_the_failed_resume_session");
         {
             let run = opencode_run_with_resume_state();
 

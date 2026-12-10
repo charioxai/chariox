@@ -3292,15 +3292,15 @@ mod tests {
 
     #[tokio::test]
     async fn mp11_forwarded_requests_reject_an_unrelated_verified_peer() {
-        // mp11 forwarded capability rejects unrelated verified peer
+        eprintln!("case mp11_forwarded_capability_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("capability").await;
-        // mp11 forwarded credential rejects unrelated verified peer
+        eprintln!("case mp11_forwarded_credential_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("credential").await;
-        // forwarded vault capture rejects unrelated verified peer
+        eprintln!("case forwarded_vault_capture_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("vault-capture").await;
-        // mp11 forwarded meta rejects unrelated verified peer
+        eprintln!("case mp11_forwarded_meta_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("meta").await;
-        // mp11 forwarded live sync rejects unrelated verified peer
+        eprintln!("case mp11_forwarded_live_sync_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("live-sync").await;
     }
 

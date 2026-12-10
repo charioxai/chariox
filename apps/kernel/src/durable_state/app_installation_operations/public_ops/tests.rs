@@ -806,7 +806,7 @@ mod deployment_consent {
 
     #[test]
     fn consent_answers_ask_the_owner_or_approve_within_their_window() {
-        // a declined consent asks the owner
+        eprintln!("case a_declined_consent_asks_the_owner");
         {
             let f = Fixture::new();
             approve_interactively(&f);
@@ -829,7 +829,7 @@ mod deployment_consent {
                 .is_err());
             assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
         }
-        // an expired consent takes no answer and asks the owner
+        eprintln!("case an_expired_consent_takes_no_answer_and_asks_the_owner");
         {
             let f = Fixture::new();
             approve_interactively(&f);
@@ -850,7 +850,7 @@ mod deployment_consent {
                 .is_err());
             assert!(prompts(arm_copy(&f, "copy", "app_deploy_1")));
         }
-        // an approval approves installs only within its window
+        eprintln!("case an_approval_approves_installs_only_within_its_window");
         {
             let f = Fixture::new();
             approve_interactively(&f);

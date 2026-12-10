@@ -841,9 +841,9 @@ fn notification_prompt_header_is_reserved_before_source_persistence_and_target_a
 #[test]
 fn disabled_binding_reactivation_respects_fanout_and_subscription_limits() {
     // MP-08 / MP-10 / MP-11: reactivation adds an active subscriber at both ceilings.
-    // disabled binding reactivation respects source fanout limit
+    eprintln!("case disabled_binding_reactivation_respects_source_fanout_limit");
     reactivation_limit_drill(false);
-    // disabled binding reactivation respects owner subscription limit
+    eprintln!("case disabled_binding_reactivation_respects_owner_subscription_limit");
     reactivation_limit_drill(true);
 }
 

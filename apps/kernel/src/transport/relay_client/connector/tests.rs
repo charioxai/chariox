@@ -137,7 +137,7 @@ async fn token_rollover_during_registration_authenticates_snapshot_without_disco
 
 #[tokio::test]
 async fn refresh_and_pump_gates_skip_a_running_task() {
-    // cloud token refresh gate skips running task
+    eprintln!("case cloud_token_refresh_gate_skips_running_task");
     {
         let (_tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -148,7 +148,7 @@ async fn refresh_and_pump_gates_skip_a_running_task() {
 
         task.abort();
     }
-    // leased projection pump gate skips running task
+    eprintln!("case leased_projection_pump_gate_skips_running_task");
     {
         let (_tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -163,7 +163,7 @@ async fn refresh_and_pump_gates_skip_a_running_task() {
 
 #[tokio::test]
 async fn refresh_and_pump_gates_allow_a_finished_or_missing_task() {
-    // cloud token refresh gate allows finished or missing task
+    eprintln!("case cloud_token_refresh_gate_allows_finished_or_missing_task");
     {
         let task = tokio::spawn(async {});
         while !task.is_finished() {
@@ -173,7 +173,7 @@ async fn refresh_and_pump_gates_allow_a_finished_or_missing_task() {
         assert!(should_start_cloud_token_refresh(None));
         assert!(should_start_cloud_token_refresh(Some(&task)));
     }
-    // leased projection pump gate allows finished or missing task
+    eprintln!("case leased_projection_pump_gate_allows_finished_or_missing_task");
     {
         let task = tokio::spawn(async {});
         while !task.is_finished() {
@@ -353,7 +353,7 @@ async fn bounded_cloud_relay_refresh_times_out() {
 
 #[tokio::test]
 async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
-    // post connect hook confirms through owner handler and clears worker pending
+    eprintln!("case post_connect_hook_confirms_through_owner_handler_and_clears_worker_pending");
     {
         let (owner_confirmed, worker_pending, attempts) =
             exercise_post_connect_confirmation(true, false, false).await;
@@ -361,7 +361,7 @@ async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
         assert!(!worker_pending);
         assert_eq!(attempts, 1);
     }
-    // post connect hook clears worker pending after terminal owner rejection
+    eprintln!("case post_connect_hook_clears_worker_pending_after_terminal_owner_rejection");
     {
         let (owner_confirmed, worker_pending, attempts) =
             exercise_post_connect_confirmation(false, false, false).await;
@@ -369,7 +369,7 @@ async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
         assert!(!worker_pending);
         assert_eq!(attempts, 1);
     }
-    // post connect hook retries retryable rejection on same connection
+    eprintln!("case post_connect_hook_retries_retryable_rejection_on_same_connection");
     {
         let (owner_confirmed, worker_pending, attempts) =
             exercise_post_connect_confirmation(true, true, false).await;
@@ -377,7 +377,7 @@ async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
         assert!(!worker_pending);
         assert_eq!(attempts, 2);
     }
-    // mp08 mp10 mp11 retained socket confirms install after registration heartbeat
+    eprintln!("case mp08_mp10_mp11_retained_socket_confirms_install_after_registration_heartbeat");
     {
         let (owner_confirmed, worker_pending, attempts) =
             exercise_post_connect_confirmation(true, false, true).await;

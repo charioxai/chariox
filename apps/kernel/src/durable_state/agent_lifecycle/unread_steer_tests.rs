@@ -81,7 +81,7 @@ fn read(store: &DurableKernelStateStore, sequence: u64) {
 
 #[test]
 fn only_a_steered_row_never_read_returns_to_pending() {
-    // a steered row never read returns to pending when the prompt completes
+    eprintln!("case a_steered_row_never_read_returns_to_pending_when_the_prompt_completes");
     {
         let f = Fixture::new();
         f.begin("p");
@@ -100,7 +100,7 @@ fn only_a_steered_row_never_read_returns_to_pending() {
         settle(&f.store, "p");
         assert_eq!(row(&f.store, r.sequence).state, "pending");
     }
-    // a steered row the turn read is not reverted
+    eprintln!("case a_steered_row_the_turn_read_is_not_reverted");
     {
         let f = Fixture::new();
         f.begin("p");
@@ -110,7 +110,7 @@ fn only_a_steered_row_never_read_returns_to_pending() {
         settle(&f.store, "p");
         assert_eq!(row(&f.store, r.sequence).state, "accepted");
     }
-    // a settled row is not reverted
+    eprintln!("case a_settled_row_is_not_reverted");
     {
         let f = Fixture::new();
         f.begin("p");
@@ -128,7 +128,7 @@ fn only_a_steered_row_never_read_returns_to_pending() {
         settle(&f.store, "p");
         assert_eq!(row(&f.store, r.sequence).state, "acknowledged");
     }
-    // a row steered into another prompt is not reverted
+    eprintln!("case a_row_steered_into_another_prompt_is_not_reverted");
     {
         let f = Fixture::new();
         f.begin("p");

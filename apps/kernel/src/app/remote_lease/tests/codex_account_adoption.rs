@@ -12,11 +12,11 @@ enum ReceivingAccount {
 async fn leased_codex_copy_admission_follows_the_receiving_profile() {
     // One isolated child runs every case (the helper guards each call on its own).
     crate::test_support::isolated_env_test!();
-    // leased prompt profile change does not reseed the old home thread
+    eprintln!("case leased_prompt_profile_change_does_not_reseed_the_old_home_thread");
     assert_codex_copy_admission(ReceivingAccount::NewCopy).await;
-    // leased codex copy keeps the current physical profile session
+    eprintln!("case leased_codex_copy_keeps_the_current_physical_profile_session");
     assert_codex_copy_admission(ReceivingAccount::CurrentPhysicalCopy).await;
-    // leased codex copy requires an authenticated receiving profile
+    eprintln!("case leased_codex_copy_requires_an_authenticated_receiving_profile");
     assert_codex_copy_admission(ReceivingAccount::UnverifiedCopy).await;
 }
 

@@ -82,7 +82,7 @@ fn run(f: &mut Fixture, workflow: &str, id: &str) {
 
 #[test]
 fn an_older_subscribe_or_unsubscribe_is_ignored_after_a_newer_one_also_across_a_restart() {
-    // an older unsubscribe is ignored after a newer subscribe also across a restart
+    eprintln!("case an_older_unsubscribe_is_ignored_after_a_newer_subscribe_also_across_a_restart");
     {
         let mut f = Fixture::new();
         let (a, sub) = remote_follow(&mut f);
@@ -99,7 +99,7 @@ fn an_older_subscribe_or_unsubscribe_is_ignored_after_a_newer_one_also_across_a_
         assert_eq!(f.store.receipts(), 1, "the occurrence has no receipt");
         cleanup(f);
     }
-    // an older subscribe is ignored after a newer unsubscribe also across a restart
+    eprintln!("case an_older_subscribe_is_ignored_after_a_newer_unsubscribe_also_across_a_restart");
     {
         let mut f = Fixture::new();
         let (a, sub) = remote_follow(&mut f);
