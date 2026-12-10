@@ -704,13 +704,22 @@ const UNAVAILABLE: &str = "PipeWire does not answer. Check that PipeWire and Wir
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipewire_that_cannot_be_reached_says_so_in_plain_words() {
+    let log = crate::logging::capture::start();
     let phone = phone(Setup::default());
     phone.now("pipewire-stopped");
 
     let refused = phone.sound(SoundCommand::Status).await.unwrap_err();
 
-    // What pw-dump itself said ("can't connect: Host is down") goes to the log.
     assert_eq!(code(refused), refusal("sound_unavailable", UNAVAILABLE));
+    assert!(
+        logged(
+            &log,
+            "a PipeWire tool could not read the sound state",
+            "can't connect: Host is down"
+        ),
+        "{:?}",
+        log.records()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -742,6 +751,7 @@ async fn a_device_whose_volume_cannot_be_read_fails_the_status() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_wireplumber_refuses_is_reported_without_its_raw_words() {
+    let log = crate::logging::capture::start();
     let phone = phone(Setup::default());
     phone.now("refuses");
 
@@ -760,6 +770,15 @@ async fn a_change_wireplumber_refuses_is_reported_without_its_raw_words() {
             "sound_refused",
             "WirePlumber refused that; its reason is in the kernel's log. Try again."
         )
+    );
+    assert!(
+        logged(
+            &log,
+            "wpctl refused a sound change",
+            &format!("Object '{SPEAKER}' not found")
+        ),
+        "{:?}",
+        log.records()
     );
     assert_eq!(
         after.outputs,

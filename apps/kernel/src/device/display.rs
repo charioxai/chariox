@@ -2,7 +2,7 @@
 //! shell sets it, so it needs no special permission. logind changes a backlight only for the
 //! session in the foreground of a seat, and the kernel runs outside that session, so it names
 //! the foreground session of its own user.
-use super::{refusal_name, timed_out, uncached, vanished};
+use super::{log_warn, refusal_name, timed_out, uncached, vanished};
 use crate::error::DaemonError;
 use crate::local::{DisplayCommand, DisplayState};
 use std::future::Future;
@@ -67,7 +67,10 @@ impl Panel {
         let read = std::fs::read_to_string(&path);
         let number = read.as_ref().ok().and_then(|text| text.trim().parse().ok());
         number.ok_or_else(|| {
-            tracing::warn!(path = %path.display(), ?read, "the backlight file holds no number");
+            log_warn(
+                "the backlight file holds no number",
+                serde_json::json!({"path": path.display().to_string(), "read": format!("{read:?}")}),
+            );
             unreadable()
         })
     }
@@ -76,7 +79,10 @@ impl Panel {
     fn max(&self) -> Result<u32, DaemonError> {
         match self.number("max_brightness")? {
             0 => {
-                tracing::warn!(panel = %self.name, "the backlight has no brightness range");
+                log_warn(
+                    "the backlight has no brightness range",
+                    serde_json::json!({"panel": self.name}),
+                );
                 Err(unreadable())
             }
             max => Ok(max),
@@ -209,14 +215,20 @@ fn refused(error: zbus::Error) -> DaemonError {
                     | "org.freedesktop.DBus.Error.NoReply"
             ) =>
         {
-            tracing::warn!(%error, "logind refused a brightness change");
+            log_warn(
+                "logind refused a brightness change",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "display_refused",
                 "logind refused that; its reason is in the kernel's log. Try again.",
             )
         }
         _ => {
-            tracing::warn!(%error, "logind does not answer a brightness change");
+            log_warn(
+                "logind does not answer a brightness change",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "display_unavailable",
                 "logind does not answer. Check that it runs on this machine, then try again.",
