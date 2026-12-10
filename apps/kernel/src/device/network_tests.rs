@@ -514,6 +514,10 @@ async fn joins_that_cannot_work_say_why_and_change_nothing() {
         "{message_2}"
     );
     assert_eq!(code_3, "wifi_network_not_in_range");
+    assert_eq!(
+        message_3,
+        "No network named Airport is in range. Scan again or move closer."
+    );
     assert!(phone.calls().added.is_empty() && phone.calls().activated.is_empty());
 }
 
