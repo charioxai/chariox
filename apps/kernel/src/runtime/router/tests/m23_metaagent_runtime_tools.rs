@@ -430,6 +430,9 @@ mod room_workflow_archive;
 mod room_workflow_queued_start;
 mod room_workflow_turn;
 mod self_settings;
+// The stand-in shell runs on a private D-Bus, which only Linux device services use.
+#[cfg(target_os = "linux")]
+mod shell_notifications;
 mod subtree;
 
 mod card_state;

@@ -1,6 +1,7 @@
 //! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
 //! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
 //! data switch and this one are the same switch.
+use super::events::{Place, Watched};
 use super::{log_warn, refusal_name, timed_out};
 use crate::error::DaemonError;
 use crate::local::{
@@ -10,6 +11,7 @@ use std::collections::HashMap;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
+const MODEM_MANAGER: &str = "/org/freedesktop/ModemManager1";
 const MODEM: &str = "org.freedesktop.ModemManager1.Modem";
 const MODEM_3GPP: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
 const MODEM_MANAGER_ERROR: &str = "org.freedesktop.ModemManager1.Error.";
@@ -307,6 +309,30 @@ fn new_data_connection(
     ])
 }
 
+/// The modem says each change of its SIM, its lock and its registration; a modem that restarts
+/// leaves ModemManager's objects and comes back to them.
+pub(super) const WATCHED: Watched = Watched {
+    service: super::MODEM,
+    objects: Place::Under(MODEM_MANAGER),
+    properties: &[
+        (
+            MODEM,
+            &["Sim", "State", "StateFailedReason", "UnlockRequired"],
+        ),
+        (MODEM_3GPP, &["RegistrationState"]),
+    ],
+    object_manager: Some(MODEM_MANAGER),
+};
+
+/// The SIM and its network as the device's events see them.
+pub(super) struct Sim {
+    pub(super) missing: bool,
+    pub(super) pin_required: bool,
+    pub(super) ready: bool,
+    /// Registered on a mobile network, the SIM's own carrier's or another's.
+    pub(super) on_network: bool,
+}
+
 pub(super) struct Mobile<'a> {
     bus: &'a Connection,
 }
@@ -323,6 +349,20 @@ impl<'a> Mobile<'a> {
             MobileCommand::SetDataRoaming { allowed } => self.set_data_roaming(allowed).await,
             MobileCommand::UnlockSim { pin } => self.unlock_sim(&pin).await,
         }
+    }
+
+    /// The SIM now; `None` on a machine without a modem and while ModemManager does not answer.
+    pub(super) async fn sim(&self) -> Option<Sim> {
+        let modem = self.modem().await.ok()?;
+        Some(Sim {
+            missing: matches!(modem.sim, SimState::Missing),
+            pin_required: matches!(modem.sim, SimState::PinRequired { .. }),
+            ready: matches!(modem.sim, SimState::Ready),
+            on_network: matches!(
+                modem.registration,
+                MobileRegistration::Home | MobileRegistration::Roaming
+            ),
+        })
     }
 
     async fn status(&self) -> Result<MobileState, DaemonError> {

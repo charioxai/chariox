@@ -1,0 +1,208 @@
+//! Row 1012: what the device services report reaches the notification centre: events as
+//! occurrences of the machine's `device` source for the agents that follow it, and the two
+//! conditions only the person can end as Inbox notices.
+use super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;
+use super::*;
+use crate::config::DaemonConfig;
+use crate::device::{DeviceCondition, DeviceEvent, DeviceSignal};
+use crate::local::{
+    LocalDaemonResponse, PersonInboxCardBody, PersonInboxNotice, PersonInboxNoticeOrigin,
+    PersonInboxPriority,
+};
+use serde_json::json;
+
+struct Rig {
+    _root: crate::test_support::TestWorktree,
+    runtime: KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+}
+
+async fn rig() -> Rig {
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (root, runtime, session_id, agent_id, _, _, _) =
+        runtime_with_active_prompt_and_config(config, &[]).await;
+    Rig {
+        _root: root,
+        runtime,
+        session_id,
+        agent_id,
+    }
+}
+
+impl Rig {
+    async fn tool(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        self.runtime
+            .dispatch_meta_runtime_tool_call_for_agent(
+                &self.session_id,
+                &self.agent_id,
+                name,
+                arguments,
+            )
+            .await
+            .unwrap()
+            .payload
+    }
+
+    /// The machine's device source as the agent's own source list shows it.
+    async fn device_source(&self) -> Option<serde_json::Value> {
+        let sources = self.tool("chariox.notification_sources", json!({})).await;
+        sources["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["display_name"] == "Device events")
+            .cloned()
+    }
+
+    fn report(&self, event: DeviceEvent) {
+        self.runtime
+            .take_device_signal(DeviceSignal::Event(event))
+            .unwrap();
+    }
+
+    async fn deliver(&self) {
+        for _ in 0..2 {
+            self.runtime.owned.route_workflow_notifications();
+            self.runtime.route_agent_notifications().await;
+        }
+    }
+
+    fn queued_prompts(&self) -> Vec<String> {
+        let session = self
+            .runtime
+            .owned
+            .session_snapshot(&self.session_id)
+            .unwrap();
+        let (_, queued) = self
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &self.agent_id);
+        queued.iter().map(|p| p.prompt().to_owned()).collect()
+    }
+
+    /// The owner's Inbox notices the kernel raised about its own machine.
+    fn device_notices(&self) -> Vec<PersonInboxNotice> {
+        let inbox = crate::runtime::person_inbox::execute_person_inbox_request(
+            &self.runtime,
+            &crate::runtime::command::KernelCaller::default(),
+        )
+        .unwrap();
+        let LocalDaemonResponse::PersonInbox { cards, .. } = inbox else {
+            panic!("expected the Inbox, got {inbox:?}");
+        };
+        cards
+            .into_iter()
+            .filter(|card| card.card_id.starts_with("device:"))
+            .map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice,
+                other => panic!("expected a notice, got {other:?}"),
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_machine_whose_device_services_never_reported_has_no_device_source() {
+    let rig = rig().await;
+
+    assert_eq!(rig.device_source().await, None);
+}
+
+#[tokio::test]
+async fn an_agent_follows_the_events_it_picked_of_the_machines_device_source() {
+    let rig = rig().await;
+    rig.runtime
+        .take_device_signal(DeviceSignal::Present)
+        .unwrap();
+
+    let source = rig.device_source().await.expect("the source is listed");
+    assert_eq!(
+        source["options"],
+        json!([{"name": "event", "label": "Event", "type": "text", "field": "event"}])
+    );
+    assert_eq!(source["available"], true);
+    rig.tool(
+        "chariox.notification_subscribe",
+        json!({
+            "source": source["source"],
+            "prompt": "Miguel asked: tell me when the phone needs its charger.",
+            "options": [{"name": "event", "value": "battery_low"}],
+        }),
+    )
+    .await;
+
+    rig.report(DeviceEvent::ConnectivityLost);
+    rig.report(DeviceEvent::BatteryLow { percent: 14 });
+    rig.deliver().await;
+
+    let prompts = rig.queued_prompts();
+    let about = |text: &str| prompts.iter().filter(|p| p.contains(text)).count();
+    assert_eq!(about("The battery is low: 14%."), 1, "{prompts:?}");
+    assert_eq!(
+        about("The internet connection is lost."),
+        0,
+        "an event the agent did not pick wakes nobody: {prompts:?}"
+    );
+
+    // The source is the same one after the services are seen again, as after a kernel start.
+    rig.runtime
+        .take_device_signal(DeviceSignal::Present)
+        .unwrap();
+    assert_eq!(
+        rig.device_source().await.unwrap()["source"],
+        source["source"]
+    );
+}
+
+#[tokio::test]
+async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_last() {
+    let rig = rig().await;
+    let says = |condition, holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition { condition, holds })
+            .unwrap();
+    };
+    says(DeviceCondition::BatteryLow, false);
+    assert_eq!(rig.device_notices(), vec![]);
+
+    let inbox = rig.runtime.person_inbox_change_sequence();
+    says(DeviceCondition::BatteryLow, true);
+    says(DeviceCondition::SimPinRequired, true);
+
+    assert!(rig.runtime.person_inbox_change_sequence() > inbox);
+    let notices = rig.device_notices();
+    let mut titles: Vec<_> = notices.iter().map(|n| n.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Battery is low", "The SIM card needs its PIN"]);
+    for notice in &notices {
+        assert_eq!(notice.origin, PersonInboxNoticeOrigin::Kernel);
+        assert_eq!(notice.priority, PersonInboxPriority::High);
+        assert_eq!(notice.card_type, "notify_person_notice_origin_agent");
+        assert!(notice.body.as_deref().is_some_and(|body| !body.is_empty()));
+        assert!(!notice.read);
+    }
+
+    // Said again while it lasts, as after a kernel start: the card that is there stays as it is.
+    let created: Vec<_> = notices.iter().map(|n| n.created_at_ms).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    says(DeviceCondition::BatteryLow, true);
+    let again: Vec<_> = rig
+        .device_notices()
+        .iter()
+        .map(|n| n.created_at_ms)
+        .collect();
+    assert_eq!(again, created);
+
+    says(DeviceCondition::BatteryLow, false);
+    let left: Vec<_> = rig
+        .device_notices()
+        .into_iter()
+        .map(|notice| notice.title)
+        .collect();
+    assert_eq!(left, ["The SIM card needs its PIN"]);
+    says(DeviceCondition::SimPinRequired, false);
+    assert_eq!(rig.device_notices(), vec![]);
+}

@@ -1,6 +1,9 @@
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
-use super::{log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment};
+use super::events::{Place, Watched};
+use super::{
+    error_name, log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment,
+};
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
 use std::collections::HashMap;
@@ -43,6 +46,41 @@ trait Device {
     fn disconnect(&self) -> zbus::Result<()>;
     #[zbus(property)]
     fn set_trusted(&self, trusted: bool) -> zbus::Result<()>;
+}
+
+/// Each device says when it connects and disconnects; BlueZ adds a device when it is first seen
+/// and removes one that is forgotten.
+pub(super) const WATCHED: Watched = Watched {
+    service: super::BLUETOOTH,
+    objects: Place::Under("/org/bluez"),
+    properties: &[(DEVICE, &["Connected"])],
+    object_manager: Some("/"),
+};
+
+/// The connected devices now, each as its address and its name; `None` on a machine without an
+/// adapter and while BlueZ does not answer.
+pub(super) async fn connected(bus: &Connection) -> Option<Vec<(String, String)>> {
+    let managed = ObjectManagerProxy::new(bus)
+        .await
+        .ok()?
+        .get_managed_objects()
+        .await
+        .map_err(|error| {
+            log_debug(
+                "BlueZ does not say what is connected",
+                serde_json::json!({"error": error_name(&error)}),
+            );
+        })
+        .ok()?;
+    let objects = Objects::read(managed).ok()?;
+    Some(
+        objects
+            .devices
+            .into_iter()
+            .filter(|known| known.device.connected)
+            .map(|known| (known.device.address, known.device.name))
+            .collect(),
+    )
 }
 
 /// This kernel's scan. BlueZ runs one scan per bus client and ends it when that client leaves the
