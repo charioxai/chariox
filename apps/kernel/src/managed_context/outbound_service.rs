@@ -58,7 +58,7 @@ const OUTBOUND_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 const MAX_OUTBOUND_ARTIFACT_STATE_BYTES: u64 = 128 * 1024;
 const MAX_OUTBOUND_OPERATIONS: usize = 256;
 /// Transfers share these slots. A setup that carries only logins and settings takes one, so a
-/// burst of newly rented machines sets up side by side.
+/// burst of newly acquired machines sets up side by side.
 const OUTBOUND_TRANSFER_SLOTS: u32 = 8;
 /// A copy of this kernel or of source projects packages far more: two of those run at once.
 const BULK_TRANSFER_SLOTS: u32 = OUTBOUND_TRANSFER_SLOTS / 2;

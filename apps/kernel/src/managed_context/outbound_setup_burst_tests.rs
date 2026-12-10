@@ -1,9 +1,9 @@
-//! Row 980: a burst of newly rented machines sets up side by side, and packages left by copies
+//! Row 980: a burst of newly acquired machines sets up side by side, and packages left by copies
 //! that stopped never stand in the way of a new setup.
 use super::tests::{persisted_test_ticket, write_persisted_test_artifact};
 use super::*;
 
-// Row 980: a burst of rented machines sets up side by side.
+// Row 980: a burst of acquired machines sets up side by side.
 #[test]
 fn a_burst_of_login_setups_starts_side_by_side() {
     let store = ManagedContextOutboundOperationStore::default();
