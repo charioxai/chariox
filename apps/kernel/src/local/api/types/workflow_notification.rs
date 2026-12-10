@@ -180,4 +180,6 @@ pub enum NotificationSourceKind {
     AppEvent,
     /// An event a watcher's script reported.
     Watcher,
+    /// What the machine's own device services report: battery, SIM, network, Bluetooth.
+    Device,
 }

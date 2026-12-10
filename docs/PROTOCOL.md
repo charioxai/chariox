@@ -5919,6 +5919,33 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `device_1034_snapshot`). Older kernels refuse the request; clients feature-detect 1034. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
 
+1034 also adds the notification source kind `device` (row 1012): on a machine whose system bus
+runs UPower, ModemManager, NetworkManager or BlueZ, the kernel registers one source per owner,
+"Device events" (`workflow_id` `device`, `exit_node_id` `event`, no `session_id`: it belongs to
+the machine's owner, not to a Room), and lists it wherever sources are listed
+(`NotificationSources`, `chariox.notification.sources`). The kernel follows the services' own
+change signals and asks nothing on a timer; a change is an occurrence once it has held for five
+seconds, so a connection that drops for a moment says nothing, and what is so when the kernel
+starts is not an occurrence. An occurrence's `message` is one sentence and its `data` is
+`{ event }`, the value of the source's one option `event` (text), so a subscriber picks one of
+`battery_low`, `battery_full`, `sim_missing`, `sim_pin_required`, `sim_ready`,
+`mobile_network_lost`, `mobile_network_regained`, `connectivity_lost`, `connectivity_regained`,
+`bluetooth_connected`, `bluetooth_disconnected`, or hears all of them. A low battery and a SIM
+that waits for its PIN are also Inbox notices of origin `kernel` (card type
+`notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
+as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
+
+The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
+shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the
+phone the shell's), every unsnoozed needs-you card and every unread notice is a notification
+there from the app `Chariox` (hint `desktop-entry` `chariox`), with the card's own title and
+text, cut to 200 and 1000 characters and stripped of secret-shaped text. A card whose text
+changes replaces its notification; a card that is answered, read, snoozed or removed closes it.
+The card is stored first, and each call to the shell ends within five seconds, so a missing or
+stuck shell delays nothing. A kernel that starts under a running shell shows only what arrives
+after; a shell that starts later is shown everything that waits. The notification carries no
+action: tapping it brings the Chariox app forward by its desktop entry and opens nothing in it.
+
 MP-08 / MP-10 / MP-11: allocated 596/202 makes two changes for clients that draw a Room from its first reply.
 `GetSessionState` (and the `state` of `AttachSessionView`) reads `agent_activity_revision` before it reads
 the session, so a state is never older than its revision; `session_snapshot` already labelled its

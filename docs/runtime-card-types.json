@@ -206,7 +206,11 @@
       "machine_hard_stop_title": "{name} was stopped at its time limit",
       "machine_hard_stop_body": "Chariox stopped {name} at the limit set when it was acquired. Open Machines to start it again.",
       "machine_failed_title": "{name} failed",
-      "machine_failed_body": "{name} is not usable. Open Machines to see why, try again or delete it."
+      "machine_failed_body": "{name} is not usable. Open Machines to see why, try again or delete it.",
+      "device_battery_low_title": "Battery is low",
+      "device_battery_low_body": "Plug this machine in before it runs out of power.",
+      "device_sim_pin_required_title": "The SIM card needs its PIN",
+      "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings."
     }
   },
   {

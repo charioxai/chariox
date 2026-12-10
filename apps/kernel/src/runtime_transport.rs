@@ -858,6 +858,9 @@ where
     let machine_notice_state = router.runtime_state();
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
+    let device_events_state = router.runtime_state();
+    let device_events_task =
+        tokio::spawn(async move { device_events_state.run_device_events().await });
     let shell_state = router.runtime_state();
     let shell_notifications_task =
         tokio::spawn(async move { shell_state.run_shell_notifications().await });
@@ -878,6 +881,7 @@ where
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
                 machine_notice_task.abort();
+                device_events_task.abort();
                 shell_notifications_task.abort();
                 created_peer_release_task.abort();
                 pump_task.abort();

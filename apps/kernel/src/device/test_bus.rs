@@ -51,6 +51,7 @@ impl PrivateBus {
                 bluetooth_unblock: wait,
                 bluetooth_scan: Duration::from_secs(120),
                 shell_notify: wait,
+                event_hold: Duration::from_secs(5),
             },
         }
     }
