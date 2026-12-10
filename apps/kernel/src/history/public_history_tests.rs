@@ -1206,12 +1206,10 @@ fn public_history_nonmatching_stream_growth_still_restarts_cursor() {
 }
 
 #[test]
-fn public_history_upgrade_retires_internal_turns_without_losing_public_answers() {
+fn public_history_upgrades_from_versions_four_and_five_retire_internal_turns() {
+    // Public history upgrade retires internal turns without losing public answers.
     upgrade_retires_internal_turns_from_version(4);
-}
-
-#[test]
-fn public_history_version_five_upgrade_retires_owner_resume_echoes() {
+    // Public history version five upgrade retires owner resume echoes.
     upgrade_retires_internal_turns_from_version(5);
 }
 

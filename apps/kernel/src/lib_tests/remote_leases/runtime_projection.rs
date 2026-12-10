@@ -22,12 +22,10 @@ fn bind_projection_test_worker(app: &DaemonApp, agent_id: &str, run: &str) {
 }
 
 #[test]
-fn stale_worker_snapshot_cannot_restore_profile_after_remote_substitution() {
+fn stale_worker_snapshot_cannot_restore_profile_before_or_after_substitution() {
+    // Stale worker snapshot cannot restore profile after remote substitution.
     assert_stale_worker_snapshot_preserves_selected_profile(Some("current-worker-run"));
-}
-
-#[test]
-fn stale_worker_snapshot_cannot_restore_profile_before_successor_dispatch() {
+    // Stale worker snapshot cannot restore profile before successor dispatch.
     assert_stale_worker_snapshot_preserves_selected_profile(None);
 }
 
@@ -887,12 +885,10 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
 }
 
 #[test]
-fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
+fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage_per_provider() {
+    // MP-08 MP-10 MP-11 leased completion persists home bound usage.
     assert_leased_usage_model("managed-dev-stub", "default", "provider-resolved-model");
-}
-
-#[test]
-fn leased_claude_accounting_model_does_not_change_second_turn_profile() {
+    // Leased claude accounting model does not change second turn profile.
     assert_leased_usage_model("claude", "claude-sonnet-4-6", "claude/claude-sonnet-4-6");
 }
 

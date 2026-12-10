@@ -281,23 +281,6 @@ mod tests {
     };
 
     #[test]
-    fn resolves_override_path_for_tests() {
-        let _guard = crate::env_lock::lock();
-        let path = std::env::temp_dir().join(format!(
-            "chariox-antigravity-resolve-test-{}",
-            std::process::id()
-        ));
-        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("fixture should exist");
-        std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &path);
-
-        let resolved = resolve_antigravity_executable().expect("override path should resolve");
-
-        std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
-        let _ = fs::remove_file(&path);
-        assert_eq!(resolved, path);
-    }
-
-    #[test]
     fn plans_antigravity_acp_launch_with_profile_isolation_and_yolo_flag() {
         let _guard = crate::env_lock::lock();
         let path = std::env::temp_dir().join(format!(

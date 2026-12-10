@@ -2519,39 +2519,25 @@ mod tests {
     }
 
     #[test]
-    fn mp08_mp11_source_vault_seals_compound_shell_assignments_in_overlay() {
+    fn mp08_mp11_source_vault_seals_inline_shell_credentials_in_overlay_and_history() {
         crate::test_support::isolated_env_test!();
         let _lock = crate::env_lock::lock();
+        // MP-08 MP-11 source vault seals compound shell assignments in overlay.
         assert_source_vault_seals_inline_shell(
             "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
             false,
         );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_basic_auth_in_overlay() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
+        // MP-08 MP-11 source vault seals basic auth in overlay.
         assert_source_vault_seals_inline_shell(
             "curl --user owner:synthetic-canary https://example.test\n",
             false,
         );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_compound_shell_assignments_in_history() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
+        // MP-08 MP-11 source vault seals compound shell assignments in history.
         assert_source_vault_seals_inline_shell(
             "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
             true,
         );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_basic_auth_in_history() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
+        // MP-08 MP-11 source vault seals basic auth in history.
         assert_source_vault_seals_inline_shell(
             "curl --user owner:synthetic-canary https://example.test\n",
             true,
@@ -2814,12 +2800,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kernel_only_profile_requests_authoritative_transfer_ticket() {
+    async fn mp08_mp11_transfer_ticket_authority_with_and_without_an_environment() {
+        // Kernel only profile requests authoritative transfer ticket.
         assert_kernel_ticket_authority(false).await;
-    }
-
-    #[tokio::test]
-    async fn mp08_mp11_owner_transfer_reauthorizes_without_an_environment() {
+        // MP-08 MP-11 owner transfer reauthorizes without an environment.
         assert_kernel_ticket_authority(true).await;
     }
 

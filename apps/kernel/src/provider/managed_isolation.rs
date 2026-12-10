@@ -4236,15 +4236,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn managed_collector_apply_protects_runtime_home_ancestor() {
+    fn managed_collector_apply_protects_runtime_home_and_config_ancestors() {
         crate::test_support::isolated_env_test!();
+        // Managed collector apply protects runtime home ancestor.
         run_managed_runtime_home_ancestor_launch_probe("home");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn managed_collector_apply_protects_runtime_config_ancestor() {
-        crate::test_support::isolated_env_test!();
+        // Managed collector apply protects runtime config ancestor.
         run_managed_runtime_home_ancestor_launch_probe("config");
     }
 

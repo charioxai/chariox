@@ -5,12 +5,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[test]
-fn late_abort_error_does_not_fail_follow_up_with_old_snapshot_error() {
+fn a_session_error_fails_only_its_own_prompt() {
+    // Late abort error does not fail follow up with old snapshot error.
     check_session_error(false);
-}
-
-#[test]
-fn reused_session_still_reports_a_correlated_current_prompt_error() {
+    // Reused session still reports a correlated current prompt error.
     check_session_error(true);
 }
 
@@ -88,17 +86,12 @@ fn check_session_error(current_error: bool) {
 }
 
 #[test]
-fn reused_session_settles_an_idle_follow_up_error_before_assistant_creation() {
+fn an_error_without_an_assistant_settles_only_the_correlated_idle_prompt() {
+    // Reused session settles an idle follow up error before assistant creation.
     check_error_without_assistant("user-next", "idle", true);
-}
-
-#[test]
-fn uncorrelated_error_does_not_fail_a_busy_follow_up_after_the_grace_period() {
+    // Uncorrelated error does not fail a busy follow up after the grace period.
     check_error_without_assistant("user-next", "busy", false);
-}
-
-#[test]
-fn uncorrelated_error_requires_the_current_user_in_the_idle_snapshot() {
+    // Uncorrelated error requires the current user in the idle snapshot.
     check_error_without_assistant("user-cancelled", "idle", false);
 }
 

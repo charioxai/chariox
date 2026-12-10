@@ -403,42 +403,25 @@ mod prompt_tests {
     use tokio_tungstenite::tungstenite::{accept, Message};
 
     #[test]
-    fn managed_codex_sends_stable_base_once_and_turn_context_each_time() {
+    fn codex_hidden_context_reaches_each_turn_without_losing_the_conversation() {
+        // Managed codex sends stable base once and turn context each time.
         assert_codex_hidden_context_continuity(true, false, false, false, true);
-    }
-
-    #[test]
-    fn attached_codex_sends_stable_base_once_and_turn_context_each_time() {
+        // Attached codex sends stable base once and turn context each time.
         assert_codex_hidden_context_continuity(false, false, false, false, true);
-    }
-
-    // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
-    #[test]
-    fn native_codex_turns_keep_hidden_context_out_of_user_input() {
+        // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
+        // Native codex turns keep hidden context out of user input.
         assert_codex_hidden_context_continuity(false, false, false, false, false);
-    }
-
-    // MP-08/MP-10: managed initialization and resume must keep the first
-    // conversation when a later prompt refreshes hidden runtime context.
-    #[test]
-    fn managed_codex_hidden_context_refresh_preserves_conversation() {
+        // MP-08/MP-10: managed initialization and resume must keep the first
+        // conversation when a later prompt refreshes hidden runtime context.
+        // Managed codex hidden context refresh preserves conversation.
         assert_codex_hidden_context_continuity(true, false, false, false, false);
-    }
-
-    #[test]
-    fn resumed_codex_hidden_context_refresh_preserves_conversation() {
+        // Resumed codex hidden context refresh preserves conversation.
         assert_codex_hidden_context_continuity(true, true, false, false, false);
-    }
-
-    // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
-    #[test]
-    fn skill_codex_context_failure_is_not_a_successful_delivery() {
+        // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
+        // Skill codex context failure is not a successful delivery.
         assert_codex_hidden_context_continuity(false, false, true, false, false);
         assert_codex_hidden_context_continuity(true, true, true, false, false);
-    }
-
-    #[test]
-    fn leased_skill_existing_hidden_context_failure_is_not_a_delivery() {
+        // Leased skill existing hidden context failure is not a delivery.
         assert_codex_hidden_context_continuity(false, false, true, true, false);
         assert_codex_hidden_context_continuity(true, true, true, true, false);
     }

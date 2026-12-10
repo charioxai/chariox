@@ -547,26 +547,35 @@ impl InlineShellFixture {
 }
 
 #[test]
-fn mp08_mp11_target_refuses_compound_shell_assignments_in_overlay() {
+fn mp08_mp11_target_refuses_inline_shell_credentials_in_overlay_and_history() {
     crate::test_support::isolated_env_test!();
     let _lock = crate::env_lock::lock();
+    // MP-08 MP-11 target refuses compound shell assignments in overlay.
     InlineShellFixture::new(
         "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
         false,
     )
     .assert_target_refuses();
-}
-
-#[test]
-fn mp08_mp11_target_refuses_basic_auth_in_overlay() {
-    crate::test_support::isolated_env_test!();
-    let _lock = crate::env_lock::lock();
+    // MP-08 MP-11 target refuses basic auth in overlay.
     InlineShellFixture::new(
         "curl --user owner:synthetic-canary https://example.test\n",
         false,
     )
     .assert_target_refuses();
+    // MP-08 MP-11 target refuses compound shell assignments in history.
+    InlineShellFixture::new(
+        "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
+        true,
+    )
+    .assert_target_refuses();
+    // MP-08 MP-11 target refuses basic auth in history.
+    InlineShellFixture::new(
+        "curl --user owner:synthetic-canary https://example.test\n",
+        true,
+    )
+    .assert_target_refuses();
 }
+
 fn guard_text_cases() -> Vec<(&'static str, &'static [u8], bool)> {
     let mut cases = [
         (".env", b"canary-value".as_slice()),
@@ -672,28 +681,6 @@ fn mp08_mp11_owner_package_refuses_credentials_in_git_history() {
         .file_name()
         .to_string_lossy()
         .starts_with(".owner-context-scan-")));
-}
-
-#[test]
-fn mp08_mp11_target_refuses_compound_shell_assignments_in_history() {
-    crate::test_support::isolated_env_test!();
-    let _lock = crate::env_lock::lock();
-    InlineShellFixture::new(
-        "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
-        true,
-    )
-    .assert_target_refuses();
-}
-
-#[test]
-fn mp08_mp11_target_refuses_basic_auth_in_history() {
-    crate::test_support::isolated_env_test!();
-    let _lock = crate::env_lock::lock();
-    InlineShellFixture::new(
-        "curl --user owner:synthetic-canary https://example.test\n",
-        true,
-    )
-    .assert_target_refuses();
 }
 
 #[test]

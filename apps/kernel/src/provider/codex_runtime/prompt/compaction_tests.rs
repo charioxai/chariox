@@ -223,41 +223,21 @@ fn assert_compaction_followup(path: CompactionPath, compacted_thread: &str) {
 }
 
 #[test]
-fn standalone_compaction_reinjects_the_base_on_the_same_thread() {
+fn compaction_followup_reinjects_the_base_only_for_the_compacted_thread() {
+    // Standalone compaction reinjects the base on the same thread.
     assert_compaction_followup(CompactionPath::Drain, "owned-thread");
-}
-
-#[test]
-fn accepted_stop_applies_buffered_compaction_before_reusing_the_thread() {
+    // Accepted stop applies buffered compaction before reusing the thread.
     assert_compaction_followup(CompactionPath::Stop, "owned-thread");
-}
-
-#[test]
-fn another_threads_compaction_does_not_resend_the_base_after_drain() {
+    // Another threads compaction does not resend the base after drain.
     assert_compaction_followup(CompactionPath::Drain, "other-thread");
-}
-
-#[test]
-fn another_threads_compaction_does_not_resend_the_base_after_stop() {
+    // Another threads compaction does not resend the base after stop.
     assert_compaction_followup(CompactionPath::Stop, "other-thread");
-}
-
-#[test]
-fn completion_backfill_compaction_reinjects_the_base_for_the_successor() {
+    // Completion backfill compaction reinjects the base for the successor.
     assert_compaction_followup(CompactionPath::Backfill, "owned-thread");
-}
-
-#[test]
-fn completion_backfill_from_another_thread_keeps_the_delivered_base() {
+    // Completion backfill from another thread keeps the delivered base.
     assert_compaction_followup(CompactionPath::Backfill, "other-thread");
-}
-
-#[test]
-fn idle_stop_applies_compaction_buffered_during_terminal_cleanup() {
+    // Idle stop applies compaction buffered during terminal cleanup.
     assert_compaction_followup(CompactionPath::IdleStop, "owned-thread");
-}
-
-#[test]
-fn idle_stop_ignores_compaction_from_another_thread() {
+    // Idle stop ignores compaction from another thread.
     assert_compaction_followup(CompactionPath::IdleStop, "other-thread");
 }

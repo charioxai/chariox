@@ -240,12 +240,10 @@ fn http_call_reaches_a_late_a_answer_when_the_aaaa_path_is_dead() {
 }
 
 #[test]
-fn http_connect_keeps_a_shorter_agent_deadline() {
+fn http_connect_keeps_a_shorter_agent_or_request_deadline() {
+    // Http connect keeps a shorter agent deadline.
     assert_short_deadline(false);
-}
-
-#[test]
-fn http_connect_keeps_a_shorter_request_deadline() {
+    // Http connect keeps a shorter request deadline.
     assert_short_deadline(true);
 }
 

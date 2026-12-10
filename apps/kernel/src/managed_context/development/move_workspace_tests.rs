@@ -360,12 +360,10 @@ fn directory_glob_inclusion_roundtrips(pattern: &str) {
 }
 
 #[test]
-fn mk02_directory_globstar_inclusion_below_ignored_directory() {
+fn mk02_directory_glob_inclusions_below_ignored_directory() {
+    // MK-02 directory globstar inclusion below ignored directory.
     directory_glob_inclusion_roundtrips("**/needed.txt");
-}
-
-#[test]
-fn mk02_directory_partial_component_inclusion_below_ignored_directory() {
+    // MK-02 directory partial component inclusion below ignored directory.
     directory_glob_inclusion_roundtrips("private*/needed.txt");
 }
 

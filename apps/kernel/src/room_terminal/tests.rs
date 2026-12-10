@@ -990,12 +990,10 @@ async fn who_owns_a_job_in_a_shell_without_marks(first: &TerminalActor, second: 
 }
 
 #[tokio::test]
-async fn an_agents_job_stays_the_agents_when_a_person_submits_next_in_a_shell_without_marks() {
+async fn a_jobs_owner_stays_who_started_it_in_a_shell_without_marks() {
+    // An agents job stays the agents when a person submits next in a shell without marks.
     who_owns_a_job_in_a_shell_without_marks(&agent("a"), &TerminalActor::User).await;
-}
-
-#[tokio::test]
-async fn a_persons_job_stays_the_persons_when_an_agent_submits_next_in_a_shell_without_marks() {
+    // A persons job stays the persons when an agent submits next in a shell without marks.
     who_owns_a_job_in_a_shell_without_marks(&TerminalActor::User, &agent("a")).await;
 }
 
@@ -3310,12 +3308,10 @@ async fn an_open_waits_for_its_commit_without_holding_the_terminal_registry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paused_parser_does_not_delay_another_terminals_echo() {
+async fn a_paused_parser_or_renderer_does_not_delay_another_terminals_echo() {
+    // A paused parser does not delay another terminals echo.
     unrelated_echo_while_screen_paused(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paused_renderer_does_not_delay_another_terminals_echo() {
+    // A paused renderer does not delay another terminals echo.
     unrelated_echo_while_screen_paused(true).await;
 }
 

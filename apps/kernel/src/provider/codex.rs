@@ -208,22 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_override_path_for_tests() {
-        crate::test_support::isolated_env_test!();
-        let _guard = env_guard();
-        let path =
-            std::env::temp_dir().join(format!("chariox-codex-resolve-test-{}", std::process::id()));
-        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("fixture should exist");
-        std::env::set_var("CHARIOX_CODEX_BIN", &path);
-
-        let resolved = resolve_codex_executable().expect("override path should resolve");
-
-        std::env::remove_var("CHARIOX_CODEX_BIN");
-        let _ = fs::remove_file(&path);
-        assert_eq!(resolved, path);
-    }
-
-    #[test]
     fn plans_codex_app_server_launch() {
         crate::test_support::isolated_env_test!();
         let _guard = env_guard();
