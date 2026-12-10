@@ -449,4 +449,3 @@ fn current_unix_ms() -> u64 {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
-
