@@ -343,7 +343,8 @@ mod tests {
         }
     }
     #[test]
-    fn offload_job_snapshot_ignores_runtime_state_and_includes_declared_artifact() {
+    fn offload_job_snapshot_ignores_runtime_state_but_includes_declared_outputs() {
+        // Offload job snapshot ignores runtime state and includes declared artifact.
         let tree = crate::test_support::TestWorktree::new("job-snapshot");
         let root = tree.path();
         std::fs::create_dir_all(root.join("target/release")).unwrap();
@@ -358,9 +359,7 @@ mod tests {
         let artifacts = workspace.snapshot(&["target/release/*".into()]).unwrap();
         assert!(artifacts.contains_key("target/release/build-output"));
         assert!(!artifacts.contains_key(".env"));
-    }
-    #[test]
-    fn offload_job_snapshot_enters_nested_ignored_folders_below_a_recursive_output_pattern() {
+        // Offload job snapshot enters nested ignored folders below a recursive output pattern.
         let tree = crate::test_support::TestWorktree::new("job-snapshot-recursive");
         let root = tree.path();
         std::fs::create_dir_all(root.join("target/release/deps")).unwrap();
@@ -373,6 +372,7 @@ mod tests {
         assert!(artifacts.contains_key("target/release/app"));
         assert!(artifacts.contains_key("target/release/deps/lib.rlib"));
     }
+
     #[test]
     fn offload_job_return_preserves_local_edit_and_records_remote_conflict() {
         let tree = crate::test_support::TestWorktree::new("job-conflict");

@@ -51,14 +51,13 @@ fn a_dead_a_lookup_delays_a_lone_aaaa_answer_by_one_address_attempt_at_most() {
     assert_eq!(addresses, vec![SocketAddr::new(V6.into(), 443)]);
 }
 
-// An AAAA answer can name an unreachable path while the A answer that works
-// is still on its way; the dial must get both.
 #[test]
-fn a_lone_aaaa_answer_waits_for_an_a_answer_on_its_way() {
+fn a_second_family_answer_inside_the_stagger_is_used() {
+    // An AAAA answer can name an unreachable path while the A answer that works
+    // is still on its way; the dial must get both.
+    // A lone aaaa answer waits for an a answer on its way.
     let resolver = Resolver::new(answers(Duration::from_millis(150), Duration::ZERO));
-
     let addresses = resolver.resolve("cloud.example:443").unwrap();
-
     assert_eq!(
         addresses,
         vec![
@@ -66,14 +65,9 @@ fn a_lone_aaaa_answer_waits_for_an_a_answer_on_its_way() {
             SocketAddr::new(V4.into(), 443)
         ]
     );
-}
-
-#[test]
-fn a_second_family_inside_the_stagger_is_used_with_the_first() {
+    // A second family inside the stagger is used with the first.
     let resolver = Resolver::new(answers(Duration::ZERO, Duration::from_millis(15)));
-
     let addresses = resolver.resolve("cloud.example:443").unwrap();
-
     assert_eq!(
         addresses,
         vec![

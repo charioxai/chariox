@@ -392,11 +392,16 @@ Traceback (most recent call last):
 }
 
 #[test]
-fn spoken_code_only_returns_concise_cue_with_truncated_true() {
+fn spoken_text_cues_code_only_replies_and_keeps_identifiers() {
+    // Spoken code only returns concise cue with truncated true.
     let raw = "```rust\nfn main() { println!(\"hi\"); }\n```\n";
     let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
     assert_eq!(summary.text, "Done. I updated the code.");
     assert!(summary.truncated);
+    // Spoken preserves underscores inside identifiers.
+    let raw = "Selected `en_US` voice with _clean_ emphasis.";
+    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+    assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
 }
 
 #[test]
@@ -409,13 +414,6 @@ fn spoken_truncates_cleanly_at_sentence_boundary_preserving_decimals() {
         "Version 3.14 built cleanly. All forty tests passed!"
     );
     assert!(summary.text.chars().count() <= 60);
-}
-
-#[test]
-fn spoken_preserves_underscores_inside_identifiers() {
-    let raw = "Selected `en_US` voice with _clean_ emphasis.";
-    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
-    assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
 }
 
 // ---------------------------------------------------------------------------

@@ -454,7 +454,8 @@ fn empty_package_round_trips_as_explicit_empty_context() {
 }
 
 #[test]
-fn provider_account_package_reader_recovers_a_retained_schema_two_package() {
+fn package_readers_recover_retained_older_schema_packages() {
+    // Provider account package reader recovers a retained schema two package.
     let fixture = PackageFixture::new("schema-two");
     let exported =
         export_managed_context_package(fixture.export_request(ManagedContextPackageKernel::Empty))
@@ -472,10 +473,7 @@ fn provider_account_package_reader_recovers_a_retained_schema_two_package() {
     ));
     drop(extracted);
     fixture.cleanup();
-}
-
-#[test]
-fn git_credential_package_reader_recovers_a_retained_schema_three_package() {
+    // Git credential package reader recovers a retained schema three package.
     let fixture = PackageFixture::new("schema-three");
     let exported =
         export_managed_context_package(fixture.export_request(ManagedContextPackageKernel::Empty))

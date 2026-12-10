@@ -76,19 +76,19 @@ fn skills_v2_package_repair_refuses_a_symlink_destination() {
     );
 }
 #[test]
-fn skills_v2_package_duplicate_paths_are_rejected() {
+fn skills_v2_package_rejects_duplicate_paths_and_bounds_file_count() {
+    // Skills v2 package duplicate paths are rejected.
     let f = Fixture::new();
     let mut p = package::package_skill_directory(&f.0.join("source")).unwrap();
     p.files.push(p.files[0].clone());
     assert!(package::materialize_skill_package_for_id(&f.0.join("out"), "skill-1", &p).is_err());
-}
-#[test]
-fn skills_v2_package_receiver_file_count_is_bounded() {
+    // Skills v2 package receiver file count is bounded.
     let f = Fixture::new();
     let mut p = package::package_skill_directory(&f.0.join("source")).unwrap();
     p.files = vec![p.files[0].clone(); 513];
     assert!(package::materialize_skill_package_for_id(&f.0.join("out"), "skill-1", &p).is_err());
 }
+
 #[cfg(unix)]
 #[test]
 fn skills_v2_package_executable_modes_are_in_complete_digest() {
@@ -114,14 +114,12 @@ fn skills_v2_package_executable_modes_are_in_complete_digest() {
 }
 #[cfg(unix)]
 #[test]
-fn skills_v2_package_nonportable_source_paths_are_rejected() {
+fn skills_v2_package_rejects_nonportable_paths_and_escaping_symlinks() {
+    // Skills v2 package nonportable source paths are rejected.
     let f = Fixture::new();
     std::fs::write(f.0.join("source/a\\b"), "asset").unwrap();
     assert!(package::package_skill_directory(&f.0.join("source")).is_err());
-}
-#[cfg(unix)]
-#[test]
-fn skills_v2_package_escaping_symlinks_are_rejected() {
+    // Skills v2 package escaping symlinks are rejected.
     let f = Fixture::new();
     std::fs::write(f.0.join("outside"), "not an asset").unwrap();
     std::os::unix::fs::symlink(f.0.join("outside"), f.0.join("source/link")).unwrap();

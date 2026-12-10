@@ -52,9 +52,10 @@ fn a_refusal_keeps_its_words_and_loses_only_secret_shaped_text() {
     assert!(!error.message.contains(CANARY), "{}", error.message);
 }
 
-// A late or losing answer to a decision tells the holder that it closed, not "withheld".
 #[test]
-fn a_closed_decision_keeps_its_public_code() {
+fn refusals_keep_their_public_code_and_words() {
+    // A late or losing answer to a decision tells the holder that it closed, not "withheld".
+    // A closed decision keeps its public code.
     let said = crate::error::external_request_failure_message("interaction_closed");
     let error = project_error(
         &serde_json::json!({"code":"interaction_closed","message":said,"retryable":false}),
@@ -62,6 +63,18 @@ fn a_closed_decision_keeps_its_public_code() {
     assert_eq!(error.code, "interaction_closed");
     assert!(
         error.message.contains("no longer open"),
+        "{}",
+        error.message
+    );
+    // A locked receiving vault refusal keeps its words at public error boundary.
+    let said = crate::error::external_request_failure_message("target_vault_locked");
+    let error = project_error(
+        &serde_json::json!({"code":"target_vault_locked","message":said,"retryable":true}),
+    );
+    assert_eq!(error.code, "target_vault_locked");
+    assert!(error.retryable);
+    assert!(
+        error.message.contains("Vault is locked") && error.message.contains("repeat"),
         "{}",
         error.message
     );
@@ -463,21 +476,6 @@ fn account_copy_refusals_keep_their_words_at_public_error_boundary() {
         assert_eq!(error.message, said);
         assert!(error.retryable);
     }
-}
-
-#[test]
-fn a_locked_receiving_vault_refusal_keeps_its_words_at_public_error_boundary() {
-    let said = crate::error::external_request_failure_message("target_vault_locked");
-    let error = project_error(
-        &serde_json::json!({"code":"target_vault_locked","message":said,"retryable":true}),
-    );
-    assert_eq!(error.code, "target_vault_locked");
-    assert!(error.retryable);
-    assert!(
-        error.message.contains("Vault is locked") && error.message.contains("repeat"),
-        "{}",
-        error.message
-    );
 }
 
 #[test]

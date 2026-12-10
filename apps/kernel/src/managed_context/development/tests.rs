@@ -1706,7 +1706,8 @@ fn import_rejects_git_administrative_overlay_paths() {
 }
 
 #[test]
-fn export_fails_on_nonportable_git_admin_aliases() {
+fn export_refuses_nonportable_git_aliases_and_expanding_attributes() {
+    // Export fails on nonportable git admin aliases.
     let root = test_root("export-git-admin-alias");
     let repository = root.join("repository");
     init_repository(&repository, "tracked.txt", "base\n");
@@ -1717,10 +1718,7 @@ fn export_fails_on_nonportable_git_admin_aliases() {
         .expect_err("nonportable dirty Git alias must fail export");
     assert!(error.to_string().contains("unsafe repository path"));
     fs::remove_dir_all(root).expect("remove test root");
-}
-
-#[test]
-fn export_rejects_checkout_expanding_attributes() {
+    // Export rejects checkout expanding attributes.
     let root = test_root("checkout-attributes");
     let repository = root.join("repository");
     init_repository(&repository, "tracked.txt", "$Id$\n");
@@ -2649,7 +2647,8 @@ fn noise_import_request(
 }
 
 #[test]
-fn development_import_rechecks_checkout_room_after_staging_and_cloning() {
+fn development_import_checks_checkout_room_before_and_after_cloning() {
+    // Development import rechecks checkout room after staging and cloning.
     use crate::managed_context::limits::{with_volume, DISK_RESERVE_BYTES};
     const FILE_BYTES: usize = 2 << 20;
     let (root, request, destination) = noise_import_request("checkout-after-staging", FILE_BYTES);
@@ -2664,12 +2663,7 @@ fn development_import_rechecks_checkout_room_after_staging_and_cloning() {
     assert!(!destination.exists());
     assert_no_import_temporaries(&root.join("managed"));
     fs::remove_dir_all(root).expect("remove test root");
-}
-
-#[test]
-fn development_import_refuses_a_clone_that_does_not_fit_before_launching_git() {
-    use crate::managed_context::limits::{with_volume, DISK_RESERVE_BYTES};
-    const FILE_BYTES: usize = 2 << 20;
+    // Development import refuses a clone that does not fit before launching git.
     let (root, request, destination) = noise_import_request("clone-without-room", FILE_BYTES);
     // Room for the archive snapshot and extracted artifacts, not for Git to duplicate the pack.
     let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 11 / 4;

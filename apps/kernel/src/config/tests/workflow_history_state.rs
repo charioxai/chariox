@@ -202,26 +202,20 @@ fn default_user_config_rejects_test_persistence_paths() {
 }
 
 #[test]
-fn operational_history_path_expands_home() {
+fn operational_history_and_durable_state_paths_expand_home() {
     crate::test_support::isolated_env_test!();
     let _environment = crate::env_lock::lock();
+    // Operational history path expands home.
     std::env::remove_var("CHARIOX_HOME");
     let mut config = DaemonConfig::new("daemon", "machine", "tester");
     config.user_config.history.operational.path = Some("~/.chariox/custom/history.db".to_string());
-
     assert!(config
         .operational_history_path()
         .ends_with(".chariox/custom/history.db"));
-}
-
-#[test]
-fn durable_state_path_expands_home() {
-    crate::test_support::isolated_env_test!();
-    let _environment = crate::env_lock::lock();
+    // Durable state path expands home.
     std::env::remove_var("CHARIOX_HOME");
     let mut config = DaemonConfig::new("daemon", "machine", "tester");
     config.user_config.state.path = Some("~/.chariox/custom/state.db".to_string());
-
     assert!(config
         .durable_state_path()
         .ends_with(".chariox/custom/state.db"));

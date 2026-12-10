@@ -638,7 +638,8 @@ mod tests {
     }
 
     #[test]
-    fn mp11_f4_legacy_path_only_journal_preserves_user_entries() {
+    fn mp11_f4_legacy_journal_and_changed_destination_replay_preserve_user_data() {
+        // Mp11 f4 legacy path only journal preserves user entries.
         let (root, context, home) = fixture("legacy");
         fs::write(
             context.join(PUBLISHED_ENTRIES_NAME),
@@ -651,10 +652,7 @@ mod tests {
             b"imported"
         );
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn mp11_f4_publication_replay_rejects_changed_destination_and_preserves_staging() {
+        // Mp11 f4 publication replay rejects changed destination and preserves staging.
         let (root, context, home) = fixture("replay");
         fs::write(home.join("skills/imported/new"), b"user addition").unwrap();
         assert!(publish_ordinary_entries(&context, &home).is_err());

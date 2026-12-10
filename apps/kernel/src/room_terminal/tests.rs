@@ -854,7 +854,8 @@ async fn a_command_belongs_to_whoever_pressed_enter_when_the_text_came_in_separa
 }
 
 #[tokio::test]
-async fn every_job_one_line_starts_belongs_to_that_lines_submitter() {
+async fn every_job_a_line_starts_including_a_background_pipeline_belongs_to_its_submitter() {
+    // Every job one line starts belongs to that lines submitter.
     let a = agent("a");
     let line = "sleep 120 & echo $! > '{dir}/one'; sleep 121 & echo $! > '{dir}/two'\r";
     let shells = TempDir::new();
@@ -873,10 +874,7 @@ async fn every_job_one_line_starts_belongs_to_that_lines_submitter() {
             "{shell:?}: the person's later line took a job the agent's line started"
         );
     }
-}
-
-#[tokio::test]
-async fn a_pipeline_in_the_background_belongs_to_its_line_in_every_member() {
+    // A pipeline in the background belongs to its line in every member.
     let a = agent("a");
     let line = "sh -c 'echo $$ > {dir}/head; exec sleep 120' | sh -c 'echo $$ > {dir}/tail; exec sleep 121' &\r";
     let shells = TempDir::new();
