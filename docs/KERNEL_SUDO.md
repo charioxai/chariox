@@ -229,10 +229,16 @@ default and at most 240 s, after which it is stopped.
   the entry is the person-held part. It returns `{status, exit_code, stdout, stderr, machine, ran_as,
   truncated}` with the password read `[vault:<credential_id>]`; sudo's own refusals come back as
   `wrong_password`, `not_in_sudoers`, `command_not_allowed`, `needs_terminal`, `kernel_cannot_elevate`,
-  `sudo_missing`, `timeout_missing` (no `timeout`, or `gtimeout` of Homebrew coreutils, found before the password is read), `machine_unknown` or `entry_wrong_machine`, each with the next step. The owner runs the
+  `sudo_missing`, `timeout_missing` (no `timeout`, or `gtimeout` of Homebrew coreutils, found before the password is read), `machine_unknown`, `entry_wrong_machine` or `entry_not_in_home_vault`, each with the next step. The owner runs the
   same command with `OwnerVault` `run_privileged {id, argv, machine?, timeout_seconds?}`
   (`chariox request`). A program that runs as root can still read the kernel's own memory: the
   guarantee is that no Chariox surface shows the password to the model.
+  A leased agent runs the command on its worker machine, and its Vault is its home kernel's: the
+  entry is one the owner makes in the home Vault with the worker's origin, read through the home
+  for each run. The worker's own Vault is never searched for a leased agent. An entry the home
+  Vault lacks is refused with `entry_not_in_home_vault` before sudo starts: it names the home
+  kernel, the origin for that entry and, when the worker homes Rooms, a Room homed there, whose
+  agents use the worker's own Vault. It does not say what the worker's Vault holds.
 
 The same operation is available from an agent shell or the owner's CLI:
 

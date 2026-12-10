@@ -80,26 +80,7 @@ impl KernelRuntimeState {
         references: impl IntoIterator<Item = &'a str>,
         exclude: Option<&str>,
     ) -> Result<Vec<String>, DaemonError> {
-        let mut entries = match home {
-            Some(home) => {
-                let listed = self
-                    .forward_vault_tool_to_home(
-                        home.clone(),
-                        crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL,
-                        serde_json::json!({}),
-                    )
-                    .await?;
-                entries_from_listing(&listed.payload)
-            }
-            None => crate::credential::CharioxCredentialRegistry::user()?
-                .list()?
-                .into_iter()
-                .map(|entry| EntryName {
-                    id: entry.id,
-                    description: entry.description,
-                })
-                .collect(),
-        };
+        let mut entries = self.vault_entry_names(home).await?;
         if let Some(id) = exclude {
             entries = without(&entries, id);
         }
@@ -107,6 +88,32 @@ impl KernelRuntimeState {
             .into_iter()
             .map(|reference| resolve_entry_ref(&entries, reference))
             .collect()
+    }
+
+    /// The entries of the Vault a run uses: this kernel's, or for a leased run its home
+    /// kernel's, which lists them itself.
+    pub(super) async fn vault_entry_names(
+        &self,
+        home: Option<&crate::transport::relay_peer::RemoteExtensionInvocationContext>,
+    ) -> Result<Vec<EntryName>, DaemonError> {
+        let Some(home) = home else {
+            return Ok(crate::credential::CharioxCredentialRegistry::user()?
+                .list()?
+                .into_iter()
+                .map(|entry| EntryName {
+                    id: entry.id,
+                    description: entry.description,
+                })
+                .collect());
+        };
+        let listed = self
+            .forward_vault_tool_to_home(
+                home.clone(),
+                crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL,
+                serde_json::json!({}),
+            )
+            .await?;
+        Ok(entries_from_listing(&listed.payload))
     }
 }
 
