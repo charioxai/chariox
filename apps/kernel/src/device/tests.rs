@@ -38,10 +38,10 @@ async fn areas_report_the_services_this_phone_runs() {
     let _pipewire = std::os::unix::net::UnixListener::bind(runtime.join("pipewire-0")).unwrap();
 
     let services = DeviceServices::new(DeviceEnvironment {
-        system_bus: BusAddress::At(system.address.clone()),
         session_bus: BusAddress::At(session.address.clone()),
         backlight_dir: backlight,
         runtime_dir: Some(runtime),
+        ..system.environment(temp.path())
     });
 
     assert_eq!(
@@ -68,10 +68,8 @@ async fn a_server_without_phone_services_says_what_is_missing() {
     let session = PrivateBus::start(temp.path(), "session");
     let _logind = system.serve("org.freedesktop.login1").await;
     let services = DeviceServices::new(DeviceEnvironment {
-        system_bus: BusAddress::At(system.address.clone()),
         session_bus: BusAddress::At(session.address.clone()),
-        backlight_dir: temp.path().join("no-backlight"),
-        runtime_dir: None,
+        ..system.environment(temp.path())
     });
 
     let areas = availability(services.handle(DeviceCommand::Areas).await.unwrap());
@@ -115,24 +113,19 @@ async fn a_server_without_phone_services_says_what_is_missing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_without_a_bus_names_the_missing_bus() {
     let temp = TestTempDir::new("device-areas-no-bus");
-    let missing = format!("unix:path={}", temp.path().join("absent").display());
-    let services = DeviceServices::new(DeviceEnvironment {
-        system_bus: BusAddress::At(missing.clone()),
-        session_bus: BusAddress::At(missing),
-        backlight_dir: temp.path().join("no-backlight"),
-        runtime_dir: None,
-    });
+    let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
 
     for (area, availability) in availability(services.handle(DeviceCommand::Areas).await.unwrap()) {
         let DeviceAvailability::Absent { reason } = availability else {
             panic!("{area:?} must be absent without a bus");
         };
+        // Plain words only: what the bus library said goes to the log.
         let expected = match area {
-            DeviceArea::Sound => "PipeWire is not running",
-            DeviceArea::Display => "no screen backlight",
-            DeviceArea::Contacts => "This machine has no D-Bus session bus",
-            _ => "This machine has no D-Bus system bus",
+            DeviceArea::Sound => "PipeWire is not running for this kernel's user.",
+            DeviceArea::Display => "This machine has no screen backlight.",
+            DeviceArea::Contacts => "This machine has no D-Bus session bus.",
+            _ => "This machine has no D-Bus system bus.",
         };
-        assert!(reason.contains(expected), "{area:?}: {reason}");
+        assert_eq!(reason, expected, "{area:?}");
     }
 }

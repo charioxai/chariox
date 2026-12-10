@@ -32,6 +32,25 @@ impl PrivateBus {
         Self { child, address }
     }
 
+    /// A machine whose system and session bus are both this bus and which has no device files.
+    /// Its waits are long enough for a busy test machine; a test of a wait shortens that one.
+    pub(super) fn environment(&self, dir: &std::path::Path) -> super::DeviceEnvironment {
+        let wait = Duration::from_secs(10);
+        super::DeviceEnvironment {
+            system_bus: super::BusAddress::At(self.address.clone()),
+            session_bus: super::BusAddress::At(self.address.clone()),
+            backlight_dir: dir.join("no-backlight"),
+            runtime_dir: None,
+            rfkill: dir.join("no-rfkill"),
+            waits: super::DeviceWaits {
+                call: wait,
+                wifi_join: wait,
+                bluetooth_link: wait,
+                bluetooth_scan: Duration::from_secs(120),
+            },
+        }
+    }
+
     /// Owns `name` on this bus for as long as the returned connection lives, like the real service.
     pub(super) async fn serve(&self, name: &str) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())

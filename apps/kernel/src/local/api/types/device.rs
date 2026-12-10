@@ -1,6 +1,7 @@
 //! Phone and machine device services: the Linux services a phone's system controls run on.
 use super::*;
 use std::fmt;
+use std::time::Duration;
 use zeroize::Zeroize as _;
 
 /// One system-control area. Each is backed by the standard Linux service named in
@@ -49,6 +50,39 @@ pub enum DeviceCommand {
     Mobile(MobileCommand),
 }
 
+/// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
+/// after NetworkManager was asked.
+pub const WIFI_JOIN_WAIT: Duration = Duration::from_secs(30);
+
+/// BlueZ answers a pairing or a connection only when the device has answered and, for a pairing,
+/// the person has confirmed it: BlueZ gives the person 60 seconds, and the device may answer last.
+pub const BLUETOOTH_LINK_WAIT: Duration = Duration::from_secs(75);
+
+impl DeviceCommand {
+    /// A read changes nothing on the machine, so it may simply run again.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Areas
+                | Self::Wifi(WifiCommand::Status)
+                | Self::Bluetooth(BluetoothCommand::Status)
+                | Self::Mobile(MobileCommand::Status)
+        )
+    }
+
+    /// How long the command may wait for a network or another device before it answers; zero
+    /// for a command that answers as soon as the machine's own service has.
+    pub fn outside_wait(&self) -> Duration {
+        match self {
+            Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT,
+            Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
+                BLUETOOTH_LINK_WAIT
+            }
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WifiCommand {
@@ -58,7 +92,9 @@ pub enum WifiCommand {
     SetEnabled { enabled: bool },
     /// Asks the radio to look for networks; new ones appear in a later status within seconds.
     Scan,
-    /// Joins a network: a saved one with its saved settings, a new secured one with `password`.
+    /// Joins a network and answers once it is joined or refused: a saved one with its saved
+    /// settings, a new secured one with `password`. A `password` for a saved network replaces
+    /// the saved one.
     Connect {
         ssid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,8 +111,9 @@ pub enum BluetoothCommand {
     Status,
     /// Turns Bluetooth on or off.
     SetEnabled { enabled: bool },
-    /// Starts or stops looking for devices; the phone shell scans while its Bluetooth panel is
-    /// open, and devices found appear in a later status within seconds.
+    /// Starts or stops looking for devices; devices found appear in a later status within
+    /// seconds. A scan ends by itself after two minutes, as the phone shell's does when its
+    /// Bluetooth panel closes.
     SetDiscovering { on: bool },
     /// Pairs with a device and trusts it, so it connects again by itself.
     Pair { address: String },
@@ -230,7 +267,8 @@ pub struct BluetoothState {
     pub enabled: bool,
     /// The adapter is looking for devices, for this kernel or another client such as the shell.
     pub discovering: bool,
-    /// Connected devices first, then paired ones, then by name; never reordered by signal.
+    /// Paired devices and the named devices in range: connected first, then paired, then by
+    /// name; never reordered by signal.
     pub devices: Vec<BluetoothDevice>,
 }
 
@@ -239,7 +277,8 @@ pub struct BluetoothState {
 pub struct BluetoothDevice {
     /// The device's address (`AA:BB:CC:DD:EE:FF`); commands name a device by it.
     pub address: String,
-    /// The name the person sees: the device's alias, or its address when it has none.
+    /// The name the person sees: the device's alias, or its address for a paired device that
+    /// never told its name.
     pub name: String,
     pub kind: BluetoothDeviceKind,
     pub paired: bool,

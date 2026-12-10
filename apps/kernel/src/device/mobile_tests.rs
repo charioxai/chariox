@@ -48,6 +48,8 @@ struct World {
     sim_present: bool,
     registration: u32,
     wwan_enabled: bool,
+    /// The bus policy refuses the kernel's user.
+    bus_denies: bool,
     connections: Vec<(OwnedObjectPath, SettingsMap)>,
     device_state: u32,
     active: OwnedObjectPath,
@@ -212,8 +214,15 @@ impl Manager {
         self.0.get().wwan_enabled
     }
     #[zbus(property)]
-    fn set_wwan_enabled(&mut self, enabled: bool) {
-        self.0.get().wwan_enabled = enabled;
+    fn set_wwan_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {
+        let mut world = self.0.get();
+        if world.bus_denies {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Rejected send message, 2 matched rules".into(),
+            ));
+        }
+        world.wwan_enabled = enabled;
+        Ok(())
     }
 }
 
@@ -428,6 +437,7 @@ async fn phone(setup: Setup) -> Phone {
         sim_present: setup.card != Card::Missing,
         registration: if registered { setup.registration } else { 0 },
         wwan_enabled: setup.wwan_enabled,
+        bus_denies: false,
         connections,
         device_state,
         active,
@@ -476,12 +486,7 @@ async fn phone(setup: Setup) -> Phone {
         server.at(settings_path(index), saved).await.unwrap();
     }
 
-    let services = DeviceServices::new(DeviceEnvironment {
-        system_bus: BusAddress::At(bus.address.clone()),
-        session_bus: BusAddress::At(bus.address.clone()),
-        backlight_dir: temp.path().join("no-backlight"),
-        runtime_dir: None,
-    });
+    let services = DeviceServices::new(bus.environment(temp.path()));
     Phone {
         _temp: temp,
         _bus: bus,
@@ -855,6 +860,26 @@ async fn a_puk_locked_sim_sends_the_person_to_their_carrier() {
     assert_eq!(data, "sim_puk_required");
     assert!(phone.world().pins_sent.is_empty());
     assert!(phone.world().added_and_activated.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_permission_says_how_to_grant_it() {
+    let phone = phone(Setup {
+        wwan_enabled: false,
+        ..Setup::default()
+    })
+    .await;
+    phone.world().bus_denies = true;
+
+    let refusal = code(phone.data(true).await.unwrap_err());
+
+    assert_eq!(
+        refusal,
+        (
+            "device_permission_denied".to_owned(),
+            "This machine does not let Chariox change mobile data or the SIM. Allow the kernel's user to manage ModemManager and NetworkManager (polkit).".to_owned()
+        )
+    );
 }
 
 #[test]

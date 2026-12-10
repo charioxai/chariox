@@ -3,8 +3,15 @@
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
 //! request (`LocalDaemonRequest::Device`).
 use crate::error::DaemonError;
-use crate::local::{DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceResult};
+use crate::local::{
+    BluetoothCommand, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand,
+    DeviceResult, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
+};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
 mod bluetooth;
@@ -21,7 +28,8 @@ mod test_bus;
 #[cfg(test)]
 mod tests;
 
-/// Where this machine's buses and device files are. Tests point it at private buses.
+/// Where this machine's buses and device files are, and how long its services may take. Tests
+/// point it at private buses and shorten the waits.
 #[derive(Debug, Clone)]
 pub struct DeviceEnvironment {
     pub system_bus: BusAddress,
@@ -30,6 +38,35 @@ pub struct DeviceEnvironment {
     pub backlight_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
     pub runtime_dir: Option<PathBuf>,
+    /// `/dev/rfkill` on Linux: the radio switches the phone shell flips.
+    pub rfkill: PathBuf,
+    pub waits: DeviceWaits,
+}
+
+/// How long device services wait for what is outside the kernel, so no request hangs on a stuck
+/// service or a device that never answers.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceWaits {
+    /// One D-Bus call to a system service: the 25 seconds D-Bus clients customarily give a call.
+    pub call: Duration,
+    /// A Wi-Fi join, from asking NetworkManager until the network has accepted or refused the phone.
+    pub wifi_join: Duration,
+    /// One Bluetooth pairing or connection call, which BlueZ answers only when the device has.
+    pub bluetooth_link: Duration,
+    /// A Bluetooth scan ends by itself after this long: scanning takes radio time from the
+    /// devices already connected, and the phone shell also scans only while its panel is open.
+    pub bluetooth_scan: Duration,
+}
+
+impl Default for DeviceWaits {
+    fn default() -> Self {
+        Self {
+            call: Duration::from_secs(25),
+            wifi_join: WIFI_JOIN_WAIT,
+            bluetooth_link: BLUETOOTH_LINK_WAIT,
+            bluetooth_scan: Duration::from_secs(120),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +84,24 @@ impl DeviceEnvironment {
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            rfkill: PathBuf::from("/dev/rfkill"),
+            waits: DeviceWaits::default(),
+        }
+    }
+
+    /// A machine whose buses and device files would be in `dir` and are not there: every area
+    /// is absent. A kernel under test gets this, so it never reaches the test machine's own
+    /// NetworkManager or BlueZ.
+    #[cfg(test)]
+    pub fn without_buses(dir: &std::path::Path) -> Self {
+        let absent = |name: &str| BusAddress::At(format!("unix:path={}", dir.join(name).display()));
+        Self {
+            system_bus: absent("no-system-bus"),
+            session_bus: absent("no-session-bus"),
+            backlight_dir: dir.join("no-backlight"),
+            runtime_dir: None,
+            rfkill: dir.join("no-rfkill"),
+            waits: DeviceWaits::default(),
         }
     }
 }
@@ -76,38 +131,52 @@ const ADDRESS_BOOK: (&str, &str) = (
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
+            bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             environment,
-            bluetooth_scan: bluetooth::Scan::default(),
         }
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        let waits = self.environment.waits;
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
                 areas: self.areas().await,
             }),
             DeviceCommand::Wifi(command) => {
-                let system = self.system().await?;
-                let wifi = network::Wifi::new(&system).run(command).await?;
+                let system = self.system(waits.call).await?;
+                let wifi = network::Wifi::new(&system, waits.wifi_join)
+                    .run(command)
+                    .await?;
                 Ok(DeviceResult::Wifi { wifi })
             }
             DeviceCommand::Bluetooth(command) => {
-                let system = self.system().await?;
-                let bluetooth = bluetooth::Bluetooth::new(&system, &self.bluetooth_scan)
-                    .run(command)
-                    .await?;
+                let call = match command {
+                    BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. } => {
+                        waits.bluetooth_link
+                    }
+                    _ => waits.call,
+                };
+                let system = self.system(call).await?;
+                let bluetooth = bluetooth::Bluetooth::new(
+                    &system,
+                    &self.bluetooth_scan,
+                    &self.environment.rfkill,
+                )
+                .run(command)
+                .await?;
                 Ok(DeviceResult::Bluetooth { bluetooth })
             }
             DeviceCommand::Mobile(command) => {
-                let system = self.system().await?;
+                let system = self.system(waits.call).await?;
                 let mobile = mobile::Mobile::new(&system).run(command).await?;
                 Ok(DeviceResult::Mobile { mobile })
             }
         }
     }
 
-    async fn system(&self) -> Result<Connection, DaemonError> {
-        self.connect(Bus::System)
+    /// The system bus for one request; every call made on it ends within `call`.
+    async fn system(&self, call: Duration) -> Result<Connection, DaemonError> {
+        self.connect(Bus::System, call)
             .await
             .map_err(|message| DaemonError::MachineRequest {
                 code: "device_bus_unavailable".into(),
@@ -168,30 +237,92 @@ impl DeviceServices {
             Bus::System => "system",
             Bus::Session => "session",
         };
-        let connection = self.connect(bus).await?;
-        DBusProxy::new(&connection)
-            .await
-            .map_err(|error| format!("The D-Bus {label} bus does not answer ({error})."))
+        let connection = self.connect(bus, self.environment.waits.call).await?;
+        DBusProxy::new(&connection).await.map_err(|error| {
+            tracing::debug!(%error, bus = label, "the D-Bus bus does not answer");
+            format!("The D-Bus {label} bus does not answer. Try again.")
+        })
     }
 
-    async fn connect(&self, bus: Bus) -> Result<Connection, String> {
+    /// A connection whose every method call ends within `call`; zbus itself waits without end.
+    async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
+        use zbus::connection::Builder;
         let (address, label) = match bus {
             Bus::System => (&self.environment.system_bus, "system"),
             Bus::Session => (&self.environment.session_bus, "session"),
         };
-        let connection = match (address, bus) {
-            (BusAddress::Default, Bus::System) => Connection::system().await,
-            (BusAddress::Default, Bus::Session) => Connection::session().await,
-            (BusAddress::At(address), _) => {
-                match zbus::connection::Builder::address(address.as_str()) {
-                    Ok(builder) => builder.build().await,
-                    Err(error) => Err(error),
-                }
+        let builder = match (address, bus) {
+            (BusAddress::Default, Bus::System) => Builder::system(),
+            (BusAddress::Default, Bus::Session) => Builder::session(),
+            (BusAddress::At(address), _) => Builder::address(address.as_str()),
+        };
+        let connecting = async { builder?.method_timeout(call).build().await };
+        match tokio::time::timeout(call, connecting).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, bus = label, "no D-Bus bus to connect to");
+                Err(format!("This machine has no D-Bus {label} bus."))
             }
+            Err(_) => Err(format!("The D-Bus {label} bus does not answer. Try again.")),
         }
-        .map_err(|error| format!("This machine has no D-Bus {label} bus ({error})."))?;
-        Ok(connection)
     }
+}
+
+#[zbus::proxy(interface = "org.freedesktop.DBus.Properties")]
+trait Properties {
+    fn get_all(&self, interface_name: &str) -> zbus::Result<HashMap<String, OwnedValue>>;
+}
+
+/// Every property of one interface of an object, in one call.
+async fn properties(
+    bus: &Connection,
+    service: &'static str,
+    path: &OwnedObjectPath,
+    interface: &str,
+) -> zbus::Result<HashMap<String, OwnedValue>> {
+    PropertiesProxy::builder(bus)
+        .destination(service)?
+        .path(path.clone())?
+        .build()
+        .await?
+        .get_all(interface)
+        .await
+}
+
+/// A proxy that asks the service for each property it reads. These proxies live for one
+/// request, where zbus's property cache would cost a signal subscription and a `GetAll` each.
+async fn uncached<'a, T: From<zbus::Proxy<'a>>>(
+    builder: zbus::proxy::Builder<'a, T>,
+) -> zbus::Result<T> {
+    builder.cache_properties(CacheProperties::No).build().await
+}
+
+/// Whether a service's refusal is zbus giving up on a call after the connection's time limit.
+fn timed_out(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// The D-Bus error name of a service's refusal.
+fn refusal_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        // zbus turns the standard D-Bus errors of a property read or write into its own type.
+        zbus::Error::FDO(error) => Some(zbus::DBusError::name(error.as_ref()).to_string()),
+        _ => None,
+    }
+}
+
+/// A call on an object the service removed since listing it: a network that left range, a saved
+/// connection just deleted.
+fn vanished(error: &zbus::Error) -> bool {
+    matches!(
+        refusal_name(error).as_deref(),
+        Some(
+            "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        )
+    )
 }
 
 fn absent(reason: impl Into<String>) -> DeviceAvailability {
@@ -214,10 +345,15 @@ async fn running(
             service: service.into(),
         },
         Ok(false) => absent(format!("{service} is not running on this machine.")),
-        Err(error) => absent(format!(
-            "Could not ask D-Bus whether {service} runs ({error})."
-        )),
+        Err(error) => could_not_ask(service, &error),
     }
+}
+
+fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability {
+    tracing::debug!(%error, service, "D-Bus did not say whether the service is there");
+    absent(format!(
+        "D-Bus did not say whether {service} is there. Try again."
+    ))
 }
 
 /// A session service started on demand counts once it is installed, running or not.
@@ -229,8 +365,6 @@ async fn installed(
         Ok(bus) => bus,
         Err(reason) => return absent(reason.clone()),
     };
-    let could_not_ask =
-        |error: zbus::fdo::Error| absent(format!("Could not ask D-Bus for {service} ({error})."));
     match bus.name_has_owner(bus_name(name)).await {
         Ok(true) => {
             return DeviceAvailability::Available {
@@ -238,7 +372,7 @@ async fn installed(
             }
         }
         Ok(false) => {}
-        Err(error) => return could_not_ask(error),
+        Err(error) => return could_not_ask(service, &error),
     }
     match bus.list_activatable_names().await {
         Ok(names) if names.iter().any(|candidate| candidate.as_str() == name) => {
@@ -249,7 +383,7 @@ async fn installed(
         Ok(_) => absent(format!(
             "{service} is not installed for this kernel's user."
         )),
-        Err(error) => could_not_ask(error),
+        Err(error) => could_not_ask(service, &error),
     }
 }
 
