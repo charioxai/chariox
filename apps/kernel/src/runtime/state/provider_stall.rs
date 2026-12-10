@@ -20,6 +20,13 @@ pub(super) fn is_provider_stall_decision_id(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// A stalled turn's decision shows in its agent's pane, not as a card, but it is the owner's
+/// decision like a card's: the owner's agents find it where they find cards (the owner's list,
+/// the events of a Room they follow) and answer it there (row 931).
+pub(super) fn listed_with_cards(interaction: &RuntimeInteraction) -> bool {
+    interaction.is_card() || is_provider_stall_decision(interaction)
+}
+
 #[derive(Clone)]
 pub(super) struct PublishedStall {
     notice: StallNotice,

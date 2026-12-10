@@ -4541,6 +4541,11 @@ Workflow trigger and deployment direction:
   `interaction.answered` records `answered_for_owner_by`.
   CLI: `chariox interaction list`, `chariox interaction answer ID CHOICE [--reply TEXT]`
   (both take `--kernel NAME`).
+  A stalled turn's decision (**Agent stalled**: Resume, Cancel, Start fresh; id
+  `provider-stall-…`) shows in its agent's pane instead of as a card and is marked critical for
+  its severity only. It is listed and answered like a card: it is in `OwnerInteractionsListed`
+  with no `person_only`, and outside events carry it as a question, so an agent acting for the
+  owner recovers a stalled turn with `chariox interaction answer` (row 931).
 
   Kernel user config settings are live runtime policy. Set/unset is supported;
   unset restores the default. An extension popup is raised at the notice

@@ -60,7 +60,7 @@ impl KernelRuntimeState {
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
-                if !interaction.is_card() {
+                if !crate::runtime::state::provider_stall::listed_with_cards(&interaction) {
                     return None;
                 }
                 let reply_choice = interaction.custom_choice().filter(|custom| {
