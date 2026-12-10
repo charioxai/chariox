@@ -2534,6 +2534,135 @@ mod tests {
         assert!(!operation_ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    async fn admitted_credential_release(
+        runtime: &KernelRuntimeState,
+        session: &str,
+        agent: &str,
+        binding: &RemoteAgentBinding,
+    ) -> KernelRuntimeState {
+        let request = crate::transport::relay_peer::RelayPeerRequest::ResolveHomeCredentialSecret {
+            context: crate::transport::relay_peer::RemoteExtensionInvocationContext {
+                home_kernel_id: runtime.owned.config_projection.snapshot().daemon_id,
+                home_session_id: session.into(),
+                home_agent_id: agent.into(),
+                leased_agent_id: binding.leased_agent_id.clone(),
+                worker_kernel_id: Some(binding.worker_kernel_id.clone()),
+                worker_machine_id: Some(binding.worker_machine_id.clone()),
+                worker_provider_run_id: "worker-run-1".into(),
+            },
+            credential_id: "synthetic".into(),
+            injection: crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty,
+        };
+        runtime
+            .with_relay_peer_authority(crate::runtime::relay_peer_authority::test_peer_authority(
+                "worker-kernel-1",
+            ))
+            .prepare_forwarded_peer_request(&request)
+            .await
+            .unwrap()
+    }
+
+    /// Runs a forwarded operation on its own thread and holds it open until `release` is sent.
+    fn stalled_forwarded_operation(
+        admitted: KernelRuntimeState,
+    ) -> (
+        std::thread::JoinHandle<Result<&'static str, DaemonError>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let operation = std::thread::spawn(move || {
+            admitted.with_forwarded_binding_operation(|| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok("released")
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the forwarded operation should start");
+        (operation, release_tx)
+    }
+
+    // Row 963: a forwarded operation can run for as long as a connector adapter's own timeout.
+    // It kept the session and agent stores and the prompt owner locked meanwhile, so one
+    // waiting writer stopped every reader of the session store, and the kernel with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row963_a_stalled_forwarded_operation_does_not_hold_the_runtime_stores() {
+        let (runtime, session, agent, _, binding) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        let admitted = admitted_credential_release(&runtime, &session, &agent, &binding).await;
+        let (operation, release) = stalled_forwarded_operation(admitted);
+
+        let (stores_free_tx, stores_free_rx) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn({
+            let runtime = runtime.clone();
+            move || {
+                // A writer first: readers queue behind a waiting writer of a std RwLock.
+                let stores = &runtime.owned;
+                stores
+                    .session_store
+                    .note_session_activity(&session, 1)
+                    .unwrap();
+                let current = stores.session_store.get_session(&session).unwrap();
+                stores
+                    .agent_store
+                    .bind_remote_execution(&agent, binding)
+                    .unwrap();
+                assert!(stores
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&current, &agent)
+                    .is_none());
+                stores_free_tx.send(()).unwrap();
+            }
+        });
+        let stores_free = stores_free_rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        contender.join().unwrap();
+
+        assert_eq!(operation.join().unwrap().unwrap(), "released");
+        assert!(
+            stores_free.is_ok(),
+            "the runtime stores stayed locked while a forwarded operation ran"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row963_a_lease_revoked_during_a_stalled_forwarded_operation_withholds_its_result() {
+        let (runtime, session, agent, _, binding) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        let admitted = admitted_credential_release(&runtime, &session, &agent, &binding).await;
+        let (operation, release) = stalled_forwarded_operation(admitted);
+
+        let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+        let revocation = std::thread::spawn({
+            let runtime = runtime.clone();
+            move || {
+                let mut replacement = binding;
+                replacement.execution_lease_id = "revoked-lease".into();
+                runtime
+                    .owned
+                    .agent_store
+                    .bind_remote_execution(&agent, replacement)
+                    .unwrap();
+                revoked_tx.send(()).unwrap();
+            }
+        });
+        let revoked = revoked_rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        revocation.join().unwrap();
+
+        let error = operation
+            .join()
+            .unwrap()
+            .expect_err("a result computed for a revoked lease must not be released");
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(
+            revoked.is_ok(),
+            "revoking the lease waited for the forwarded operation"
+        );
+    }
+
     #[tokio::test]
     async fn mp11_project_environment_reauthorizes_after_app_mutex_wait() {
         let (runtime, session, agent, attachment, _) =

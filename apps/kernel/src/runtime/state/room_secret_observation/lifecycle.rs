@@ -324,7 +324,6 @@ impl KernelRuntimeState {
                 }
                 Ok(result)
             })?;
-            // The register reads the session and agent stores, which a forwarded operation holds.
             self.record_vault_resource(&resource_metadata)?;
             Ok(result)
         })
