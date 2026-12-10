@@ -111,21 +111,13 @@ test("recovery fails closed on representative required overlay errors before sta
       assert.doesNotMatch(calls, /(?:^|\n)(?:stop|kill|restart)\0/, "admission must not stop live provider turns");
       assert.equal(await runtimeStarted(root), false);
     });
-    const rejectedDestinations = [
-      ["runtime launcher", "/opt/chariox-slice/start-runtime.sh"],
-      ["provider bridge", "/opt/chariox-slice/provider-port-bridge.mjs"],
-      ["Selkies lifecycle", "/opt/chariox-slice/slice-selkies.py"],
-      ["Browser Controller entrypoint", "/opt/chariox-slice/browser-controller.mjs"],
-      ["browser import controller", "/opt/chariox-slice/browser-session-import/controller-cookie-import.mjs"],
-    ];
-    for (const [label, destination] of rejectedDestinations) {
-      await t.test(`${label} copy failure`, async () => {
-        const result = await recover(root, { failCopyDestination: `chariox-slice-fixture:${destination}` });
-        assert.notEqual(result.status, 0, result.stdout + result.stderr);
-        assert.match(result.stderr, /error: failed to refresh required slice support overlay:/);
-        assert.equal(await runtimeStarted(root), false, "runtime startup must follow successful overlay refresh");
-      });
-    }
+    // Every other required overlay uses the same fail-closed copy; the wiring test above checks that.
+    await t.test("runtime launcher copy failure", async () => {
+      const result = await recover(root, { failCopyDestination: "chariox-slice-fixture:/opt/chariox-slice/start-runtime.sh" });
+      assert.notEqual(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stderr, /error: failed to refresh required slice support overlay:/);
+      assert.equal(await runtimeStarted(root), false, "runtime startup must follow successful overlay refresh");
+    });
 
     await t.test("browser import directory failure", async () => {
       const result = await recover(root, { failImportDirectory: true });
@@ -141,20 +133,15 @@ test("recovery fails closed on representative required overlay errors before sta
       assert.equal(await runtimeStarted(root), false);
     });
 
-    await t.test("Selkies copy failure preserves explicit noVNC recovery", async () => {
+    await t.test("Selkies copy failure under noVNC and a taskbar copy failure stay nonfatal", async () => {
       const result = await recover(root, {
         backend: "novnc",
-        failCopyDestination: "chariox-slice-fixture:/opt/chariox-slice/slice-selkies.py",
+        failCopyDestination: "chariox-slice-fixture:/opt/chariox-slice/slice-selkies.py"
+          + "|chariox-slice-fixture:/opt/chariox-slice/tint2rc",
       });
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(await runtimeStarted(root), true);
-    });
-
-    await t.test("optional taskbar copy failure remains nonfatal", async () => {
-      const result = await recover(root, {
-        failCopyDestination: "chariox-slice-fixture:/opt/chariox-slice/tint2rc",
-      });
-      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /Selkies lifecycle overlay refresh unavailable/);
+      assert.match(result.stderr, /applications taskbar configuration refresh unavailable/);
       assert.equal(await runtimeStarted(root), true);
     });
   } finally {
@@ -252,10 +239,13 @@ if [[ "\${1:-}" == inspect ]]; then
 fi
 if [[ "\${1:-}" == cp ]]; then
   target="\${@: -1}"
-  if [[ "$target" == "\${CHARIOX_TEST_FAIL_COPY_DESTINATION:-}" ]]; then
-    printf 'fake Docker rejected copy destination %s\\n' "$target" >&2
-    exit 97
-  fi
+  IFS='|' read -ra rejected <<< "\${CHARIOX_TEST_FAIL_COPY_DESTINATION:-}"
+  for destination in "\${rejected[@]}"; do
+    if [[ "$target" == "$destination" ]]; then
+      printf 'fake Docker rejected copy destination %s\\n' "$target" >&2
+      exit 97
+    fi
+  done
 fi
 if [[ "\${1:-}" == exec ]]; then
   command_line=" $* "

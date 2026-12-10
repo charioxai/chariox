@@ -9,13 +9,16 @@ import { fileURLToPath } from "node:url";
 const provisioner = fileURLToPath(new URL("./provision-linux-docker-slice.sh", import.meta.url));
 const prefix = "CHARIOX_ROOM_ENVIRONMENT_";
 
-test("runtime startup passes the supplied Room binding across docker exec without inventing one", async () => {
+// The first run also checks that a reused slice starts its runtime with the
+// current disk reserve and is never recreated.
+test("runtime startup passes the supplied Room binding and the current disk reserve across docker exec without inventing a binding", async () => {
   const root = await mkdtemp(join(tmpdir(), "chariox-room-binding-"));
   try {
     // Docker is the external boundary. The production provisioner runs intact.
     await writeFile(join(root, "docker"), `#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
+if (args[0] === "create") { appendFileSync(process.env.CHARIOX_TEST_DOCKER_LOG, JSON.stringify(args) + "\\n"); process.exit(0); }
 if (args[0] === "info") { console.log("engine-fixture"); process.exit(0); }
 if (args[0] === "container") process.exit(0);
 if (args[0] === "inspect" && !args.includes("--format") && !args.includes("-f")) {
@@ -62,7 +65,7 @@ process.exit(0);
       {},
       { SESSION_ID: "" },
     ];
-    for (const binding of bindings) {
+    for (const [index, binding] of bindings.entries()) {
       const result = spawnSync("bash", [provisioner, "start-runtime"], {
         encoding: "utf8", timeout: 300_000,
         env: { ...environment, PATH: `${root}:${environment.PATH}`,
@@ -71,13 +74,15 @@ process.exit(0);
           CHARIOX_SLICE_ID: "slice-fixture",
           CHARIOX_SLICE_OWNER_KERNEL_ID: "kernel-fixture",
           CHARIOX_SLICE_OWNER_MACHINE_ID: "machine-fixture",
+          ...(index === 0 ? { CHARIOX_SLICE_MIN_FREE_MB: "777" } : {}),
           ...Object.fromEntries(Object.entries(binding).map(([key, value]) => [prefix + key, value])),
         },
       });
       assert.equal(result.status, 0, result.stderr);
     }
     const calls = (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse);
-    assert.equal(calls.length, bindings.length);
+    assert.equal(calls.length, bindings.length, "a reused slice must start its runtime and never be recreated");
+    assert.ok(calls[0].includes("CHARIOX_SLICE_MIN_FREE_MB=777"), `runtime reserve missing from ${calls[0].join(" ")}`);
     for (const [index, args] of calls.entries()) {
       const received = args.filter(value => value.startsWith(prefix));
       assert.deepEqual(received.sort(), Object.entries(bindings[index])
