@@ -48,7 +48,8 @@ fn turn_history_error(message: &str) -> DaemonError {
 }
 
 #[test]
-fn unsupported_paginated_history_does_not_reload_the_entire_thread() {
+fn history_errors_neither_reload_the_whole_thread_nor_mask_other_errors() {
+    // Unsupported paginated history does not reload the entire thread.
     let error = turn_history_error("list_turns is not supported yet");
     assert!(matches!(
         error,
@@ -57,10 +58,7 @@ fn unsupported_paginated_history_does_not_reload_the_entire_thread() {
             ..
         }
     ));
-}
-
-#[test]
-fn turn_history_does_not_mask_unrelated_provider_errors() {
+    // Turn history does not mask unrelated provider errors.
     let error = turn_history_error("thread not found");
     assert!(matches!(
         error,

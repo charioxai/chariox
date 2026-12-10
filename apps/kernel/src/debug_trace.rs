@@ -144,8 +144,9 @@ mod tests {
     }
 
     #[test]
-    fn terminal_turn_trace_is_disabled_by_default() {
+    fn terminal_turn_trace_writes_only_when_enabled() {
         crate::test_support::isolated_env_test!();
+        // Terminal turn trace is disabled by default.
         let _guard = env_lock();
         let dir = std::env::temp_dir().join(format!(
             "chariox-terminal-turn-trace-disabled-{}",
@@ -155,20 +156,14 @@ mod tests {
         std::env::remove_var("CHARIOX_DISABLE_TERMINAL_TURN_TRACE");
         std::env::remove_var("CHARIOX_TERMINAL_TURN_TRACE");
         std::env::set_var("CHARIOX_TERMINAL_TURN_TRACE_DIR", &dir);
-
         record_terminal_turn("session-1", "test", serde_json::json!({"ok": true}));
-
         assert!(
             !dir.exists(),
             "terminal turn traces should not be created unless explicitly enabled"
         );
         std::env::remove_var("CHARIOX_TERMINAL_TURN_TRACE_DIR");
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn terminal_turn_trace_writes_when_enabled() {
-        crate::test_support::isolated_env_test!();
+        // Terminal turn trace writes when enabled.
         let _guard = env_lock();
         let dir = std::env::temp_dir().join(format!(
             "chariox-terminal-turn-trace-enabled-{}",
@@ -178,9 +173,7 @@ mod tests {
         std::env::remove_var("CHARIOX_DISABLE_TERMINAL_TURN_TRACE");
         std::env::set_var("CHARIOX_TERMINAL_TURN_TRACE", "1");
         std::env::set_var("CHARIOX_TERMINAL_TURN_TRACE_DIR", &dir);
-
         record_terminal_turn("session-1", "test", serde_json::json!({"ok": true}));
-
         assert!(
             dir.join("session-1.jsonl").exists(),
             "enabled terminal turn tracing should write a session trace"

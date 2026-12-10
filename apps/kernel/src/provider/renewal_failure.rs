@@ -75,7 +75,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mp08_mp10_mp11_opencode_generic_refresh_failure_requires_profile_gate() {
+    fn mp08_mp10_mp11_renewal_failure_codes_profile_gate_and_negative_cases() {
+        // Mp08 mp10 mp11 opencode generic refresh failure requires profile gate.
         assert!(renewal_failed("opencode", "Token refresh failed"));
         assert!(renewal_failed(
             "opencode",
@@ -94,10 +95,7 @@ mod tests {
             "opencode",
             "workspace service: Token refresh failed"
         ));
-    }
-
-    #[test]
-    fn mp08_mp10_mp11_renewal_failure_codes_and_negative_cases() {
+        // Mp08 mp10 mp11 renewal failure codes and negative cases.
         for provider in ["codex", "claude", "opencode"] {
             assert!(renewal_failed(provider, "refresh_token_reused"));
             assert!(renewal_failed(provider, "HTTP 401 Unauthorized"));

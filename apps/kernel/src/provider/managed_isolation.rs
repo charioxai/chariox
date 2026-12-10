@@ -6047,10 +6047,10 @@ printf 'managed account environment probe passed\n'
     }
 
     #[test]
-    fn managed_launch_keeps_the_workspace_as_the_provider_protocol_cwd() {
+    fn managed_launch_keeps_the_workspace_cwd_and_starts_from_the_real_profile_home() {
+        // Managed launch keeps the workspace as the provider protocol cwd.
         let request =
             LaunchProviderRequest::new("session-1", "codex", "codex", "default", "gpt-5.6-luna");
-
         assert_eq!(
             managed_launch_working_directory(
                 &request,
@@ -6059,10 +6059,7 @@ printf 'managed account environment probe passed\n'
             ),
             PathBuf::from("/home/chariox/workspaces/repo"),
         );
-    }
-
-    #[test]
-    fn managed_provider_account_launch_starts_from_the_real_profile_home() {
+        // Managed provider account launch starts from the real profile home.
         let request = LaunchProviderRequest::new(
             "provider-account",
             "managed-utility",
@@ -6070,7 +6067,6 @@ printf 'managed account environment probe passed\n'
             "default",
             "default",
         );
-
         assert_eq!(
             managed_launch_working_directory(
                 &request,

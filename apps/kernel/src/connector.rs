@@ -919,7 +919,8 @@ command: any-adapter-command
     }
 
     #[test]
-    fn connector_credential_target_rejects_unlisted_host() {
+    fn connector_credential_target_rejects_unlisted_or_partially_allowed_hosts() {
+        // Connector credential target rejects unlisted host.
         let credential = test_connector_credential(vec!["api.example.com".to_string()]);
         let error = enforce_connector_credential_targets(
             &credential,
@@ -930,10 +931,7 @@ command: any-adapter-command
         )
         .expect_err("unlisted host should be rejected");
         assert!(format!("{error}").contains("is not allowed for adapter-declared target"));
-    }
-
-    #[test]
-    fn connector_credential_target_rejects_partially_allowed_targets() {
+        // Connector credential target rejects partially allowed targets.
         let credential = test_connector_credential(vec!["api.example.com".to_string()]);
         let error = enforce_connector_credential_targets(
             &credential,

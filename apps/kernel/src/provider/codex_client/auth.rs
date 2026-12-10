@@ -710,7 +710,8 @@ mod tests {
     }
 
     #[test]
-    fn dedupes_the_same_scoped_limit_across_usage_surfaces() {
+    fn one_meter_per_scoped_limit_and_window_across_usage_surfaces() {
+        // Dedupes the same scoped limit across usage surfaces.
         let snapshot = normalize_codex_usage(
             "work",
             Some(&json!({
@@ -724,13 +725,9 @@ mod tests {
                 }
             })),
         );
-
         assert_eq!(snapshot.meters.len(), 1);
         assert_eq!(snapshot.meters[0].meter_id, "rolling/300/codex");
-    }
-
-    #[test]
-    fn keeps_one_meter_per_window_across_usage_surfaces() {
+        // Keeps one meter per window across usage surfaces.
         let snapshot = normalize_codex_usage(
             "work",
             Some(&json!({
@@ -744,7 +741,6 @@ mod tests {
                 }
             })),
         );
-
         assert_eq!(snapshot.meters.len(), 1);
         assert_eq!(snapshot.meters[0].meter_id, "rolling/300");
         assert!(

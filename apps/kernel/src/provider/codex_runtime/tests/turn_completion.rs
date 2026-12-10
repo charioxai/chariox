@@ -167,7 +167,8 @@ fn delayed_previous_turn_start_cannot_arm_the_next_prompt_before_submission() {
 }
 
 #[test]
-fn terminal_signal_is_discarded_after_backfill_clears_the_active_turn() {
+fn a_stale_or_discarded_terminal_signal_never_completes_a_turn() {
+    // Terminal signal is discarded after backfill clears the active turn.
     let mut active_turn_id = Some("turn-1".to_string());
     let mut turn_tracker = CodexTurnTracker::default();
     turn_tracker.note_terminal(CodexTerminalSignal {
@@ -177,7 +178,6 @@ fn terminal_signal_is_discarded_after_backfill_clears_the_active_turn() {
     });
     let settled_turn_id = active_turn_id.take();
     assert_eq!(settled_turn_id.as_deref(), Some("turn-1"));
-
     let mut completions = Vec::new();
     let mut notices = Vec::new();
     let mut prompt_completed = false;
@@ -190,17 +190,13 @@ fn terminal_signal_is_discarded_after_backfill_clears_the_active_turn() {
         &mut prompt_completed,
         &mut terminal_failure,
     );
-
     assert_eq!(active_turn_id, None);
     assert!(!turn_tracker.has_pending_terminal());
     assert!(!prompt_completed);
     assert!(completions.is_empty());
     assert!(notices.is_empty());
     assert_eq!(terminal_failure, None);
-}
-
-#[test]
-fn stale_terminal_signal_cannot_complete_a_newer_active_turn() {
+    // Stale terminal signal cannot complete a newer active turn.
     let mut active_turn_id = Some("turn-2".to_string());
     let mut turn_tracker = CodexTurnTracker::default();
     turn_tracker.note_terminal(CodexTerminalSignal {
@@ -208,7 +204,6 @@ fn stale_terminal_signal_cannot_complete_a_newer_active_turn() {
         status: "completed".to_string(),
         error_message: None,
     });
-
     let mut completions = Vec::new();
     let mut notices = Vec::new();
     let mut prompt_completed = false;
@@ -221,7 +216,6 @@ fn stale_terminal_signal_cannot_complete_a_newer_active_turn() {
         &mut prompt_completed,
         &mut terminal_failure,
     );
-
     assert_eq!(active_turn_id.as_deref(), Some("turn-2"));
     assert!(!turn_tracker.has_pending_terminal());
     assert!(!prompt_completed);
@@ -1608,9 +1602,9 @@ fn long_healthy_active_turn_has_bounded_authoritative_reconciliation() {
 }
 
 #[test]
-fn long_healthy_external_turn_has_bounded_authoritative_reconciliation() {
+fn long_healthy_turns_have_bounded_authoritative_reconciliation() {
+    // Long healthy external turn has bounded authoritative reconciliation.
     use std::time::{Duration, Instant};
-
     let tracker = CodexTurnTracker::default();
     let mut full_thread_requests = 0;
     let mut gate = CodexAuthoritativeBackfillGate::default();
@@ -1627,19 +1621,12 @@ fn long_healthy_external_turn_has_bounded_authoritative_reconciliation() {
         }
         now += Duration::from_millis(500);
     }
-
     assert_eq!(full_thread_requests, 1);
-}
-
-#[test]
-fn completed_tool_evidence_has_finite_authoritative_reconciliation_during_silent_model_work() {
-    use std::time::{Duration, Instant};
-
+    // Completed tool evidence has finite authoritative reconciliation during silent model work.
     let mut tracker = CodexTurnTracker::default();
     tracker.note_tool_started("tool-1");
     tracker.note_tool_completed("tool-1");
     tracker.force_assistant_evidence_quiet_for_tests(Duration::from_millis(250));
-
     let mut full_thread_requests = 0;
     let mut gate = CodexAuthoritativeBackfillGate::default();
     let mut now = Instant::now();
@@ -1655,7 +1642,6 @@ fn completed_tool_evidence_has_finite_authoritative_reconciliation_during_silent
         }
         now += Duration::from_millis(500);
     }
-
     assert_eq!(full_thread_requests, 14);
 }
 

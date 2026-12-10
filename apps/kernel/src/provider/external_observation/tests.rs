@@ -105,34 +105,28 @@ fn completion_statuses_are_scoped_to_provider_policy() {
 }
 
 #[test]
-fn status_prefix_markers_require_boundaries() {
+fn status_markers_need_boundaries_and_provider_policy_tolerates_casing() {
+    // Status prefix markers require boundaries.
     let codex = ExternalProviderObservationPolicy::for_provider("codex");
     assert!(codex.status_settles("codex task_complete\n{}"));
     assert!(!codex.status_settles("codex task_completed\n{}"));
     assert!(codex.status_is_passive_telemetry("codex token_count\n{}"));
     assert!(!codex.status_is_passive_telemetry("codex token_count_extra\n{}"));
-
     let claude = ExternalProviderObservationPolicy::for_provider("claude");
     assert!(claude.status_settles("claude message completed {}"));
     assert!(!claude.status_settles("claude message completedness {}"));
     assert!(claude.status_is_passive_telemetry("claude ai-title {}"));
     assert!(!claude.status_is_passive_telemetry("claude ai-title-extra {}"));
-
     let opencode = ExternalProviderObservationPolicy::for_provider("opencode");
     assert!(opencode.status_settles("opencode message completed {}"));
     assert!(!opencode.status_settles("opencode message completedness {}"));
-}
-
-#[test]
-fn provider_policy_tolerates_legacy_provider_casing_and_whitespace() {
+    // Provider policy tolerates legacy provider casing and whitespace.
     let codex = ExternalProviderObservationPolicy::for_provider(" Codex ");
     assert!(codex.status_settles(" Codex task_complete\n{}"));
     assert!(codex.status_is_passive_telemetry(" CODEX token_count\n{}"));
-
     let claude = ExternalProviderObservationPolicy::for_provider(" CLAUDE ");
     assert!(claude.status_settles(" Claude message completed\n{}"));
     assert!(claude.status_is_passive_telemetry(" CLAUDE last-prompt {\"lastPrompt\":\"prompt\"}"));
-
     let opencode = ExternalProviderObservationPolicy::for_provider(" OpenCode ");
     assert!(opencode.status_settles(" OpenCode message completed\n{}"));
 }

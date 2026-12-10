@@ -425,13 +425,13 @@ mod tests {
     }
 
     #[test]
-    fn tracked_live_sync_plan_policy_remains_read_only() {
+    fn plan_policy_remains_read_only_in_every_workspace_mode() {
+        // Tracked live sync plan policy remains read only.
         let policy = codex_permission_policy(
             ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
             AgentExecutionMode::Plan,
             AgentPermissionLevel::Yolo,
         );
-
         assert_eq!(policy.approval_policy, json!("never"));
         assert_eq!(policy.sandbox, "read-only");
         assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
@@ -447,16 +447,12 @@ mod tests {
             policy.config_overrides.get("tui.mode"),
             Some(&json!("plan"))
         );
-    }
-
-    #[test]
-    fn unrestricted_yolo_plan_policy_remains_read_only() {
+        // Unrestricted yolo plan policy remains read only.
         let policy = codex_permission_policy(
             ProviderWriteAccessMode::Unrestricted,
             AgentExecutionMode::Plan,
             AgentPermissionLevel::Yolo,
         );
-
         assert_eq!(policy.approval_policy, json!("never"));
         assert_eq!(policy.sandbox, "read-only");
         assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
@@ -475,7 +471,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_turn_start_omits_session_scoped_hidden_context() {
+    fn codex_turn_start_omits_session_context_and_spark_reasoning_summary() {
+        // Codex turn start omits session scoped hidden context.
         let params = CodexClient::turn_start_params(
             "thread-1",
             vec![json!({"type": "text", "text": "visible"})],
@@ -487,7 +484,6 @@ mod tests {
             AgentPermissionLevel::Yolo,
             Some("hidden system context"),
         );
-
         assert_eq!(params.get("threadId"), Some(&json!("thread-1")));
         assert_eq!(
             params.get("sandboxPolicy"),
@@ -496,10 +492,7 @@ mod tests {
         assert_eq!(params.get("developerInstructions"), None);
         assert_eq!(params.get("collaborationMode"), None);
         assert_eq!(params.get("summary"), Some(&json!("detailed")));
-    }
-
-    #[test]
-    fn codex_turn_start_omits_reasoning_summary_for_spark_models() {
+        // Codex turn start omits reasoning summary for spark models.
         let params = CodexClient::turn_start_params(
             "thread-1",
             vec![json!({"type": "text", "text": "visible"})],
@@ -511,7 +504,6 @@ mod tests {
             AgentPermissionLevel::Yolo,
             None,
         );
-
         assert_eq!(params.get("model"), Some(&json!("gpt-5.3-codex-spark")));
         assert_eq!(params.get("summary"), None);
     }
@@ -788,7 +780,8 @@ mod tests {
     }
 
     #[test]
-    fn thread_config_overrides_include_provider_config_overrides() {
+    fn thread_config_overrides_carry_provider_overrides_but_not_run_marks() {
+        // Thread config overrides include provider config overrides.
         let mut provider_overrides = std::collections::BTreeMap::new();
         provider_overrides.insert("features.multi_agent".to_string(), json!(false));
         let client = CodexClient::new("run-1", "ws://127.0.0.1:43123")
@@ -799,15 +792,10 @@ mod tests {
             AgentExecutionMode::Plan,
             AgentPermissionLevel::Yolo,
         );
-
         let overrides = client.thread_config_overrides(&policy).unwrap();
-
         assert_eq!(overrides.get("tui.mode"), Some(&json!("plan")));
         assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
-    }
-
-    #[test]
-    fn thread_config_overrides_leave_out_the_marks_chariox_keeps_on_a_run() {
+        // Thread config overrides leave out the marks chariox keeps on a run.
         let mut provider_overrides = std::collections::BTreeMap::new();
         provider_overrides.insert("chariox.sub_agent".to_string(), json!(true));
         provider_overrides.insert("features.multi_agent".to_string(), json!(false));
@@ -819,9 +807,7 @@ mod tests {
             AgentExecutionMode::Plan,
             AgentPermissionLevel::Yolo,
         );
-
         let overrides = client.thread_config_overrides(&policy).unwrap();
-
         assert!(overrides.keys().all(|key| !key.starts_with("chariox.")));
         assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
     }

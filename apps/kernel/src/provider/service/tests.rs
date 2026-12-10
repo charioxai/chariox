@@ -174,7 +174,8 @@ fn active_provider_run_lookup_prefers_new_starting_run_over_parked_fallback() {
 }
 
 #[test]
-fn claude_native_tui_runs_use_pty_output_pumping() {
+fn claude_native_and_headless_runs_use_pty_output_pumping() {
+    // Claude native tui runs use pty output pumping.
     let providers = ProviderProcessService::new();
     let request = LaunchProviderRequest::new("session-1", "claude", "default", "sonnet", "low")
         .with_client_interface(ProviderClientInterface::NativeTui);
@@ -193,12 +194,8 @@ fn claude_native_tui_runs_use_pty_output_pumping() {
             structured_endpoint: None,
         },
     );
-
     assert!(!providers.run_uses_structured_prompt_io(&run));
-}
-
-#[test]
-fn claude_headless_runs_use_pty_output_pumping() {
+    // Claude headless runs use pty output pumping.
     let providers = ProviderProcessService::new();
     let request = LaunchProviderRequest::new(
         "session-1",
@@ -222,7 +219,6 @@ fn claude_headless_runs_use_pty_output_pumping() {
             structured_endpoint: None,
         },
     );
-
     assert!(!providers.run_uses_structured_prompt_io(&run));
 }
 

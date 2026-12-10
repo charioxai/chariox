@@ -94,15 +94,13 @@ mod tests {
     }
 
     #[test]
-    fn byom_mp07_mp08_mp11_self_ticket_flag_is_admitted() {
+    fn byom_mp07_mp08_mp11_enroll_stdin_flags_are_admitted() {
+        // Byom mp07 mp08 mp11 self ticket flag is admitted.
         assert!(matches!(
             parse(vec!["--owner-managed-self-enroll-stdin".into()]),
             Ok(Command::OwnerManagedSelfEnroll)
         ));
-    }
-
-    #[test]
-    fn byom_mp07_mp08_mp11_device_flag_is_admitted() {
+        // Byom mp07 mp08 mp11 device flag is admitted.
         assert!(matches!(
             parse(vec!["--owner-managed-device-enroll-stdin".into()]),
             Ok(Command::OwnerManagedDeviceEnroll)

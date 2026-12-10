@@ -221,7 +221,8 @@ fn ea2_75_thread_preparation_errors_keep_their_provider_code() {
 }
 
 #[test]
-fn resume_transport_failure_is_returned_before_polling_a_broken_socket() {
+fn resume_failures_are_returned_before_polling_a_broken_socket() {
+    // Resume transport failure is returned before polling a broken socket.
     let (endpoint, server) = codex_server("thread/resume", None);
     let (socket, _) = connect(&endpoint).unwrap();
     let mut state = CodexRuntimeState::pending(endpoint, Some("thread".into()), socket, 1);
@@ -230,10 +231,7 @@ fn resume_transport_failure_is_returned_before_polling_a_broken_socket() {
     drop(state);
     server.join().unwrap();
     assert!(result.is_err(), "failed resume must settle dispatch without depending on another read from the broken connection");
-}
-
-#[test]
-fn resume_context_failure_is_returned_before_polling_a_broken_socket() {
+    // Resume context failure is returned before polling a broken socket.
     let (endpoint, server) = codex_server("thread/inject_items", None);
     let (socket, _) = connect(&endpoint).unwrap();
     let mut state = CodexRuntimeState::new(endpoint, "thread".into(), socket, 1);
