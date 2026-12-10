@@ -1033,6 +1033,7 @@ mod tests {
             serde_json::json!({"op": "bluetooth", "action": "status"}),
             serde_json::json!({"op": "mobile", "action": "status"}),
             serde_json::json!({"op": "sound", "action": "status"}),
+            serde_json::json!({"op": "display", "action": "status"}),
         ] {
             let read = device(read);
             assert!(is_repeatable(&read), "{read:?}");
@@ -1056,6 +1057,7 @@ mod tests {
             serde_json::json!({"op": "sound", "action": "set_volume", "target": "output", "percent": 40}),
             serde_json::json!({"op": "sound", "action": "set_muted", "target": "input", "muted": true}),
             serde_json::json!({"op": "sound", "action": "set_default", "target": "output", "id": 46}),
+            serde_json::json!({"op": "display", "action": "set_brightness", "percent": 40}),
         ] {
             let change = device(change);
             assert!(!is_repeatable(&change), "{change:?}");

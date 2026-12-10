@@ -50,6 +50,8 @@ pub enum DeviceCommand {
     Mobile(MobileCommand),
     /// Volume, mute and the default output and input through PipeWire and WirePlumber.
     Sound(SoundCommand),
+    /// Screen brightness: read from the kernel backlight, set through logind.
+    Display(DisplayCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -70,6 +72,7 @@ impl DeviceCommand {
                 | Self::Bluetooth(BluetoothCommand::Status)
                 | Self::Mobile(MobileCommand::Status)
                 | Self::Sound(SoundCommand::Status)
+                | Self::Display(DisplayCommand::Status)
         )
     }
 
@@ -165,6 +168,16 @@ pub enum SoundTarget {
     Input,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DisplayCommand {
+    /// The brightness of the machine's own screen.
+    Status,
+    /// Sets the screen's brightness, 1 to 100 percent. Never 0: a black screen strands the
+    /// person in front of it.
+    SetBrightness { percent: u8 },
+}
+
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -254,6 +267,8 @@ pub enum DeviceResult {
     Mobile { mobile: MobileState },
     /// The sound state after the command.
     Sound { sound: SoundState },
+    /// The screen's state after the command.
+    Display { display: DisplayState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,4 +434,11 @@ pub struct SoundDevice {
     /// Volume in percent; 100 also for a volume boosted above it.
     pub volume_percent: u8,
     pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayState {
+    /// The backlight's brightness in percent of its range.
+    pub brightness_percent: u8,
 }

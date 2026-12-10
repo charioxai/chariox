@@ -18,6 +18,9 @@ use zbus::{fdo::DBusProxy, names::BusName, Connection};
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
+mod display;
+#[cfg(test)]
+mod display_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
@@ -193,6 +196,12 @@ impl DeviceServices {
                     .await?;
                 Ok(DeviceResult::Sound { sound })
             }
+            DeviceCommand::Display(command) => {
+                let display = display::Display::new(&self.environment.backlight_dir)
+                    .run(command, self.system(waits.call))
+                    .await?;
+                Ok(DeviceResult::Display { display })
+            }
         }
     }
 
@@ -231,15 +240,12 @@ impl DeviceServices {
     }
 
     async fn display(&self, system: &Result<DBusProxy<'static>, String>) -> DeviceAvailability {
-        let panel = std::fs::read_dir(&self.environment.backlight_dir)
-            .ok()
-            .and_then(|entries| entries.flatten().map(|entry| entry.file_name()).min());
-        let Some(panel) = panel else {
+        let Some(panel) = display::Panel::find(&self.environment.backlight_dir) else {
             return absent("This machine has no screen backlight.");
         };
         match running(system, (LOGIND, "logind")).await {
             DeviceAvailability::Available { .. } => DeviceAvailability::Available {
-                service: format!("logind backlight {}", panel.to_string_lossy()),
+                service: format!("logind backlight {}", panel.name),
             },
             missing => missing,
         }
