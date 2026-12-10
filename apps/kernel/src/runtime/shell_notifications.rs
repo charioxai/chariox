@@ -1,0 +1,354 @@
+//! The machine's shell shows the owner's Inbox: on a machine whose session bus has a notification
+//! service (a phone shell, a desktop), every card of the kernel owner's Inbox that waits for them
+//! is also a notification there, with no Chariox client open. This is one more view of the Inbox,
+//! fed by the changes a client's Inbox follows, so every producer of a card reaches the shell and
+//! none knows about it. The card is stored before the shell is asked: a missing, slow or failing
+//! shell changes nothing in the Inbox.
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use crate::device::Shell;
+use crate::local::{LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody};
+use crate::runtime::command::{KernelCaller, KernelCommandSource};
+use crate::runtime::state::KernelRuntimeState;
+use crate::session::unix_epoch_ms;
+
+/// The component of the shell's view of the Inbox in the kernel's log. A card's words are the
+/// person's and are never written there: a record tells ids and the code of a failure.
+const LOG_COMPONENT: &str = "daemon.shell_notifications";
+/// A burst of changes (a card raised while its turn streams) is read once.
+const SETTLE: Duration = Duration::from_millis(500);
+const SUMMARY_MAX_CHARS: usize = 200;
+const BODY_MAX_CHARS: usize = 1000;
+
+/// What a card says on the shell: its own words as plain text, cut to size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellText {
+    summary: String,
+    body: String,
+}
+
+/// What the shell shows of one card: its notification id there, when the shell took it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    id: Option<u32>,
+    text: ShellText,
+}
+
+/// What one read of the Inbox asks of the shell.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// A card the shell does not show yet, or shows with other text.
+    Show {
+        card_id: String,
+        replaces: Option<u32>,
+        text: ShellText,
+    },
+    /// A card that left the Inbox, was read or was snoozed.
+    Close { card_id: String, id: Option<u32> },
+}
+
+/// The steps from what the shell shows to `waiting`, the cards that wait for the person now.
+fn steps(shown: &BTreeMap<String, Shown>, waiting: &[(String, ShellText)]) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for (card_id, text) in waiting {
+        match shown.get(card_id) {
+            Some(card) if card.text == *text => {}
+            card => steps.push(Step::Show {
+                card_id: card_id.clone(),
+                replaces: card.and_then(|card| card.id),
+                text: text.clone(),
+            }),
+        }
+    }
+    for (card_id, card) in shown {
+        if !waiting.iter().any(|(waiting_id, _)| waiting_id == card_id) {
+            steps.push(Step::Close {
+                card_id: card_id.clone(),
+                id: card.id,
+            });
+        }
+    }
+    steps
+}
+
+/// One line of at most `max_chars`, secret-shaped text removed: a shell keeps and shows what it
+/// is given outside the kernel, on a lock screen too.
+fn bounded(text: &str, max_chars: usize) -> String {
+    let clean = crate::secret_redaction::redact_secrets(text.trim());
+    if clean.chars().count() <= max_chars {
+        return clean.into_owned();
+    }
+    let mut cut: String = clean.chars().take(max_chars).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
+/// The card's own words for the person: a notice's title and body, a decision's title and
+/// message. A decision without a title is named by the first line of its message.
+fn shell_text(card: &PersonInboxCard) -> ShellText {
+    let (summary, body) = match &card.body {
+        PersonInboxCardBody::Notice(notice) => (
+            notice.title.as_str(),
+            notice.body.as_deref().unwrap_or_default(),
+        ),
+        PersonInboxCardBody::NeedsYou { interaction } => match interaction.title() {
+            Some(title) => (title, interaction.message()),
+            None => {
+                let message = interaction.message().trim();
+                message.split_once('\n').unwrap_or((message, ""))
+            }
+        },
+    };
+    ShellText {
+        summary: bounded(&summary.replace('\n', " "), SUMMARY_MAX_CHARS),
+        body: bounded(body, BODY_MAX_CHARS),
+    }
+}
+
+/// The cards that wait for the person: every decision, every unread notice, none that is snoozed.
+fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText)> {
+    cards
+        .iter()
+        .filter(|card| card.snoozed_until_ms.is_none())
+        .filter(|card| match &card.body {
+            PersonInboxCardBody::NeedsYou { .. } => true,
+            PersonInboxCardBody::Notice(notice) => !notice.read,
+        })
+        .map(|card| (card.card_id.clone(), shell_text(card)))
+        .collect()
+}
+
+/// Brings what `shell` shows to `waiting`.
+async fn show_waiting(
+    shell: &mut Shell,
+    shown: &mut BTreeMap<String, Shown>,
+    waiting: Vec<(String, ShellText)>,
+) {
+    for step in steps(shown, &waiting) {
+        match step {
+            Step::Show {
+                card_id,
+                replaces,
+                text,
+            } => {
+                // A card the shell did not take is not offered again: the Inbox has it,
+                // and a shell that does not answer would be asked forever.
+                let id = shell.show(replaces, &text.summary, &text.body).await;
+                shown.insert(card_id, Shown { id, text });
+            }
+            Step::Close { card_id, id } => {
+                if let Some(id) = id {
+                    shell.close(id).await;
+                }
+                shown.remove(&card_id);
+            }
+        }
+    }
+}
+
+/// A shell and what it shows of the owner's Inbox.
+pub(crate) struct InboxOnShell {
+    shell: Shell,
+    shown: BTreeMap<String, Shown>,
+}
+
+impl KernelRuntimeState {
+    /// Runs for as long as the kernel does on a machine with a session bus, and ends at once on
+    /// a machine without one.
+    pub(crate) async fn run_shell_notifications(&self) {
+        match self.device_services().shell().await {
+            Some(shell) => self.keep_showing(self.inbox_on_shell(shell)).await,
+            None => crate::logging::debug_with_fields(
+                LOG_COMPONENT,
+                "no session bus: the Inbox is not shown by a shell",
+                serde_json::json!({}),
+            ),
+        }
+    }
+
+    /// A kernel that starts under a running shell shows what arrives from now on: the shell may
+    /// still show the cards the kernel before it sent, so the cards that wait now count as
+    /// shown. A shell that starts later has nothing, and is shown everything that waits then.
+    pub(crate) fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
+        let shown = if shell.present() {
+            waiting(&self.owner_inbox_cards().unwrap_or_default())
+                .into_iter()
+                .map(|(card_id, text)| (card_id, Shown { id: None, text }))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        InboxOnShell { shell, shown }
+    }
+
+    /// Keeps the shell showing the owner's waiting cards until the session bus is gone.
+    pub(crate) async fn keep_showing(&self, view: InboxOnShell) {
+        let InboxOnShell {
+            mut shell,
+            mut shown,
+        } = view;
+        loop {
+            if !shell.present() {
+                // Nothing is read for a shell that is not there.
+                if shell.presence_changed().await.is_none() {
+                    return;
+                }
+                shown.clear();
+                continue;
+            }
+            let inbox_seen = self.person_inbox_change_sequence();
+            let sessions_seen = self.session_projection_change_sequence();
+            // A read that failed leaves the shell as it is; the next change reads again.
+            let cards = self.owner_inbox_cards();
+            if let Some(cards) = &cards {
+                show_waiting(&mut shell, &mut shown, waiting(cards)).await;
+            }
+            let snooze_ends = cards
+                .iter()
+                .flatten()
+                .filter_map(|card| card.snoozed_until_ms)
+                .min()
+                .map(|until_ms| Duration::from_millis(until_ms.saturating_sub(unix_epoch_ms())));
+            tokio::select! {
+                () = self.wait_for_person_inbox_change_after(inbox_seen) => {}
+                () = self.wait_for_session_projection_change_after(sessions_seen) => {}
+                () = async {
+                    match snooze_ends {
+                        Some(left) => tokio::time::sleep(left).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                presence = shell.presence_changed() => {
+                    if presence.is_none() {
+                        return;
+                    }
+                    shown.clear();
+                    continue;
+                }
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    }
+
+    /// The Inbox of the kernel's owner, as their own client reads it; `None` when the read
+    /// failed, which is logged.
+    fn owner_inbox_cards(&self) -> Option<Vec<PersonInboxCard>> {
+        let caller = KernelCaller {
+            user_id: Some(self.kernel_owner_user_id()),
+            ..KernelCaller::for_source(&KernelCommandSource::DaemonBackground)
+        };
+        match crate::runtime::person_inbox::execute_person_inbox_request(self, &caller) {
+            Ok(LocalDaemonResponse::PersonInbox { cards, .. }) => Some(cards),
+            Ok(_) => None,
+            Err(error) => {
+                // The failure's code only: its text could quote a card.
+                let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                crate::logging::warn_with_fields(
+                    LOG_COMPONENT,
+                    "the owner's Inbox could not be read for the shell",
+                    serde_json::json!({"error": code}),
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(summary: &str) -> ShellText {
+        ShellText {
+            summary: summary.into(),
+            body: String::new(),
+        }
+    }
+
+    fn shown(cards: &[(&str, Option<u32>, &str)]) -> BTreeMap<String, Shown> {
+        cards
+            .iter()
+            .map(|(card_id, id, summary)| {
+                let text = text(summary);
+                ((*card_id).to_owned(), Shown { id: *id, text })
+            })
+            .collect()
+    }
+
+    fn waiting(cards: &[(&str, &str)]) -> Vec<(String, ShellText)> {
+        cards
+            .iter()
+            .map(|(card_id, summary)| ((*card_id).to_owned(), text(summary)))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_card_is_shown_and_an_unchanged_one_is_left_alone() {
+        let steps = steps(
+            &shown(&[("old", Some(4), "Old")]),
+            &waiting(&[("old", "Old"), ("new", "New")]),
+        );
+
+        assert_eq!(
+            steps,
+            vec![Step::Show {
+                card_id: "new".into(),
+                replaces: None,
+                text: text("New"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_card_whose_text_changed_replaces_its_own_notification() {
+        let steps = steps(
+            &shown(&[("noisy", Some(9), "Build failed")]),
+            &waiting(&[("noisy", "Reviewer sent 3 more notifications")]),
+        );
+
+        assert_eq!(
+            steps,
+            vec![Step::Show {
+                card_id: "noisy".into(),
+                replaces: Some(9),
+                text: text("Reviewer sent 3 more notifications"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_card_that_no_longer_waits_is_closed_and_one_the_shell_never_took_is_only_forgotten() {
+        let steps = steps(
+            &shown(&[("answered", Some(2), "Allow?"), ("baseline", None, "Old")]),
+            &[],
+        );
+
+        assert_eq!(
+            steps,
+            vec![
+                Step::Close {
+                    card_id: "answered".into(),
+                    id: Some(2),
+                },
+                Step::Close {
+                    card_id: "baseline".into(),
+                    id: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn text_for_the_shell_is_cut_and_carries_no_secret_shaped_text() {
+        let long = "x".repeat(SUMMARY_MAX_CHARS + 50);
+        let cut = bounded(&long, SUMMARY_MAX_CHARS);
+        assert_eq!(cut.chars().count(), SUMMARY_MAX_CHARS + 1);
+        assert!(cut.ends_with('\u{2026}'));
+
+        let key = format!("sk-ant-api03-{}", "a".repeat(80));
+        let told = bounded(&format!("Deploy failed with key {key}"), BODY_MAX_CHARS);
+        assert!(!told.contains(&key), "{told}");
+        assert!(told.starts_with("Deploy failed with key "));
+    }
+}
