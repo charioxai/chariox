@@ -1,19 +1,35 @@
 //! Wi-Fi through NetworkManager, the service the phone shell's own Wi-Fi panel uses: the same radio
 //! switch, the same networks in range and the same saved networks.
+use super::{properties, refusal_name, timed_out, uncached, vanished};
 use crate::error::DaemonError;
 use crate::local::{WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState};
+use futures_util::StreamExt as _;
 use std::collections::HashMap;
+use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
 const SERVICE: &str = "org.freedesktop.NetworkManager";
+const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const SCAN_NOT_ALLOWED: &str = "org.freedesktop.NetworkManager.Device.NotAllowed";
+const SECURITY: &str = "802-11-wireless-security";
 const DEVICE_TYPE_WIFI: u32 = 2;
+// NMDeviceState.
+const DEVICE_NEED_AUTH: u32 = 60;
+const DEVICE_ACTIVATED: u32 = 100;
+const DEVICE_FAILED: u32 = 120;
+// NMDeviceStateReason.
+const REASON_NO_SECRETS: u32 = 7;
+const REASON_SUPPLICANT_DISCONNECT: u32 = 8;
+const REASON_SSID_NOT_FOUND: u32 = 53;
 // NM80211ApFlags / NM80211ApSecurityFlags.
 const AP_PRIVACY: u32 = 0x1;
 const KEY_MGMT_PSK: u32 = 0x100;
 const KEY_MGMT_802_1X: u32 = 0x200;
 const KEY_MGMT_SAE: u32 = 0x400;
 const KEY_MGMT_OWE: u32 = 0x800;
+
+type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager",
@@ -34,6 +50,7 @@ trait NetworkManager {
         device: &ObjectPath<'_>,
         specific_object: &ObjectPath<'_>,
     ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
+    fn deactivate_connection(&self, active_connection: &ObjectPath<'_>) -> zbus::Result<()>;
     #[zbus(property)]
     fn wireless_enabled(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -47,8 +64,16 @@ trait NetworkManager {
     default_service = "org.freedesktop.NetworkManager"
 )]
 trait Device {
+    // Named apart from the change notification zbus generates for the `State` property.
+    #[zbus(signal, name = "StateChanged")]
+    fn device_state_changed(&self, new_state: u32, old_state: u32, reason: u32)
+        -> zbus::Result<()>;
     #[zbus(property)]
     fn device_type(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[zbus::proxy(
@@ -60,23 +85,6 @@ trait Wireless {
     fn request_scan(&self, options: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
     #[zbus(property)]
     fn active_access_point(&self) -> zbus::Result<OwnedObjectPath>;
-}
-
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.AccessPoint",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait AccessPoint {
-    #[zbus(property)]
-    fn ssid(&self) -> zbus::Result<Vec<u8>>;
-    #[zbus(property)]
-    fn strength(&self) -> zbus::Result<u8>;
-    #[zbus(property)]
-    fn flags(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn wpa_flags(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn rsn_flags(&self) -> zbus::Result<u32>;
 }
 
 #[zbus::proxy(
@@ -93,7 +101,8 @@ trait Settings {
     default_service = "org.freedesktop.NetworkManager"
 )]
 trait SavedConnection {
-    fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedValue>>>;
+    fn get_settings(&self) -> zbus::Result<SettingsMap>;
+    fn update(&self, properties: &SettingsMap) -> zbus::Result<()>;
     fn delete(&self) -> zbus::Result<()>;
 }
 
@@ -133,6 +142,61 @@ impl KeyManagement {
             Self::Enterprise => WifiSecurity::Enterprise,
         }
     }
+
+    /// What a join writes about this network's security: nothing for an open network, or why
+    /// the network cannot be joined this way.
+    fn join_security<'p>(
+        self,
+        ssid: &str,
+        password: Option<&'p WifiPassword>,
+    ) -> Result<Option<Security<'p>>, DaemonError> {
+        let key_mgmt = match (self, password) {
+            (Self::Wep, _) => {
+                return Err(failure(
+                    "wifi_security_unsupported",
+                    format!("{ssid} uses WEP, which no longer protects a network. Join another network."),
+                ))
+            }
+            (Self::Enterprise, _) => {
+                return Err(failure(
+                    "wifi_security_unsupported",
+                    format!("{ssid} is an enterprise (802.1X) network. Join it from the phone's own Wi-Fi settings for now."),
+                ))
+            }
+            (Self::Open | Self::Owe, Some(_)) => {
+                return Err(failure(
+                    "wifi_password_not_needed",
+                    format!("{ssid} is an open network and takes no password. Join it without one."),
+                ))
+            }
+            (Self::Psk | Self::Sae, None) => {
+                return Err(failure(
+                    "wifi_password_required",
+                    format!("{ssid} needs its password."),
+                ))
+            }
+            (Self::Open, None) => return Ok(None),
+            (Self::Owe, None) => "owe",
+            (Self::Psk, Some(_)) => "wpa-psk",
+            (Self::Sae, Some(_)) => "sae",
+        };
+        Ok(Some(Security { key_mgmt, password }))
+    }
+}
+
+/// The `802-11-wireless-security` section of a profile, as a join writes it.
+struct Security<'p> {
+    key_mgmt: &'static str,
+    password: Option<&'p WifiPassword>,
+}
+
+impl Security<'_> {
+    fn entries(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let password = self
+            .password
+            .map(|password| ("psk", password.expose_secret()));
+        std::iter::once(("key-mgmt", self.key_mgmt)).chain(password)
+    }
 }
 
 struct InRange {
@@ -142,13 +206,81 @@ struct InRange {
     key_management: KeyManagement,
 }
 
+/// One access point per network name: the strongest, which is the one a join uses, so its
+/// security is the network's. The first listed wins among equals.
+fn strongest(found: Vec<InRange>) -> Vec<InRange> {
+    let mut networks: Vec<InRange> = Vec::new();
+    for ap in found {
+        match networks.iter_mut().find(|network| network.ssid == ap.ssid) {
+            Some(network) if ap.strength > network.strength => *network = ap,
+            Some(_) => {}
+            None => networks.push(ap),
+        }
+    }
+    networks
+}
+
+/// A saved network the phone joins as a client. A hotspot the phone itself makes is saved under
+/// a network name too, and is not one of these.
+struct Saved {
+    path: OwnedObjectPath,
+    ssid: String,
+    /// When the phone last joined it, in seconds since 1970; zero if it never has.
+    last_used: u64,
+    settings: SettingsMap,
+}
+
+impl Saved {
+    fn read(path: OwnedObjectPath, settings: SettingsMap) -> Option<Self> {
+        let text = |section: &str, key: &str| {
+            settings
+                .get(section)
+                .and_then(|values| values.get(key))
+                .and_then(|value| value.downcast_ref::<&str>().ok())
+        };
+        if text("connection", "type") != Some("802-11-wireless") {
+            return None;
+        }
+        // A profile without a mode is an infrastructure one.
+        if !matches!(
+            text("802-11-wireless", "mode"),
+            None | Some("infrastructure")
+        ) {
+            return None;
+        }
+        let ssid = settings
+            .get("802-11-wireless")
+            .and_then(|wifi| wifi.get("ssid"))
+            .and_then(|ssid| Vec::<u8>::try_from(ssid.clone()).ok())?;
+        let last_used = settings
+            .get("connection")
+            .and_then(|connection| connection.get("timestamp"))
+            .and_then(|timestamp| timestamp.downcast_ref::<u64>().ok())
+            .unwrap_or(0);
+        Some(Self {
+            path,
+            ssid: String::from_utf8_lossy(&ssid).into_owned(),
+            last_used,
+            settings,
+        })
+    }
+}
+
+/// A join NetworkManager has started.
+struct Join {
+    active: OwnedObjectPath,
+    /// The profile this join created, for a network that was not saved.
+    created: Option<OwnedObjectPath>,
+}
+
 pub(super) struct Wifi<'a> {
     bus: &'a Connection,
+    join_wait: Duration,
 }
 
 impl<'a> Wifi<'a> {
-    pub(super) fn new(bus: &'a Connection) -> Self {
-        Self { bus }
+    pub(super) fn new(bus: &'a Connection, join_wait: Duration) -> Self {
+        Self { bus, join_wait }
     }
 
     pub(super) async fn run(&self, command: WifiCommand) -> Result<WifiState, DaemonError> {
@@ -167,25 +299,28 @@ impl<'a> Wifi<'a> {
         let radio_available = manager.wireless_hardware_enabled().await.map_err(refused)?;
         let device = self.device(&manager).await?;
         let wireless = self.wireless(&device).await?;
-        let active = wireless.active_access_point().await.map_err(refused)?;
+        // NetworkManager names the access point as soon as a join starts; the network is joined
+        // only once the device is activated.
+        let joined = if device.state().await.map_err(refused)? == DEVICE_ACTIVATED {
+            Some(wireless.active_access_point().await.map_err(refused)?)
+        } else {
+            None
+        };
         let saved = self.saved().await?;
-        let mut networks: Vec<WifiNetwork> = Vec::new();
-        for ap in self.in_range(&wireless).await? {
-            let connected = ap.path == active;
-            match networks.iter_mut().find(|network| network.ssid == ap.ssid) {
-                Some(network) => {
-                    network.strength = network.strength.max(ap.strength);
-                    network.connected |= connected;
-                }
-                None => networks.push(WifiNetwork {
-                    saved: saved.iter().any(|(_, ssid)| *ssid == ap.ssid),
-                    ssid: ap.ssid,
-                    strength: ap.strength,
-                    security: ap.key_management.security(),
-                    connected,
-                }),
-            }
-        }
+        let in_range = self.in_range(&wireless).await?;
+        let joined = joined
+            .and_then(|joined| in_range.iter().find(|ap| ap.path == joined))
+            .map(|ap| ap.ssid.clone());
+        let mut networks: Vec<WifiNetwork> = strongest(in_range)
+            .into_iter()
+            .map(|ap| WifiNetwork {
+                saved: saved.iter().any(|profile| profile.ssid == ap.ssid),
+                connected: joined.as_deref() == Some(ap.ssid.as_str()),
+                strength: ap.strength,
+                security: ap.key_management.security(),
+                ssid: ap.ssid,
+            })
+            .collect();
         networks.sort_by(|a, b| {
             b.connected
                 .cmp(&a.connected)
@@ -210,12 +345,25 @@ impl<'a> Wifi<'a> {
 
     async fn scan(&self) -> Result<WifiState, DaemonError> {
         let manager = self.manager().await?;
+        if !manager.wireless_enabled().await.map_err(refused)? {
+            return Err(failure(
+                "wifi_off",
+                "Wi-Fi is off. Turn it on, then scan.".to_owned(),
+            ));
+        }
         let device = self.device(&manager).await?;
-        self.wireless(&device)
+        let scan = self
+            .wireless(&device)
             .await?
             .request_scan(HashMap::new())
-            .await
-            .map_err(refused)?;
+            .await;
+        match scan {
+            Ok(()) => {}
+            // NetworkManager refuses a scan while one runs or just ran: the networks that scan
+            // found are the answer.
+            Err(error) if refusal_name(&error).as_deref() == Some(SCAN_NOT_ALLOWED) => {}
+            Err(error) => return Err(refused(error)),
+        }
         self.status().await
     }
 
@@ -226,69 +374,172 @@ impl<'a> Wifi<'a> {
     ) -> Result<WifiState, DaemonError> {
         let manager = self.manager().await?;
         let device = self.device(&manager).await?;
-        let root = ObjectPath::from_static_str_unchecked("/");
-        if let Some((saved, _)) = self
+        let wireless = self.wireless(&device).await?;
+        let in_range = strongest(self.in_range(&wireless).await?)
+            .into_iter()
+            .find(|ap| ap.ssid == ssid);
+        let saved = self
             .saved()
             .await?
             .into_iter()
-            .find(|(_, name)| name == ssid)
-        {
-            manager
-                .activate_connection(&saved, device.inner().path(), &root)
-                .await
-                .map_err(refused)?;
-            return self.status().await;
-        }
-        let wireless = self.wireless(&device).await?;
-        let ap = self
-            .in_range(&wireless)
-            .await?
-            .into_iter()
-            .filter(|ap| ap.ssid == ssid)
-            .max_by_key(|ap| ap.strength)
-            .ok_or_else(|| {
-                failure(
-                    "wifi_network_not_in_range",
-                    format!("No network named {ssid} is in range. Scan again or move closer."),
-                )
-            })?;
-        let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
-        let key_management = match (ap.key_management, password) {
-            (KeyManagement::Open, _) => None,
-            (KeyManagement::Owe, _) => Some("owe"),
-            (KeyManagement::Psk, Some(_)) => Some("wpa-psk"),
-            (KeyManagement::Sae, Some(_)) => Some("sae"),
-            (KeyManagement::Psk | KeyManagement::Sae, None) => {
-                return Err(failure(
-                    "wifi_password_required",
-                    format!("{ssid} needs its password."),
-                ))
+            .filter(|profile| profile.ssid == ssid)
+            .max_by_key(|profile| profile.last_used);
+        let root = ObjectPath::from_static_str_unchecked("/");
+        let (join, mut changes) = match saved {
+            Some(profile) => {
+                // A password is for a network in range, whose security says how it is used.
+                let security = match password {
+                    Some(_) => in_range
+                        .ok_or_else(|| not_in_range(ssid))?
+                        .key_management
+                        .join_security(ssid, password)?,
+                    None => None,
+                };
+                let changes = self.changes(&device).await?;
+                if let Some(security) = security {
+                    self.set_security(&profile, &security).await?;
+                }
+                let active = manager
+                    .activate_connection(&profile.path, device.inner().path(), &root)
+                    .await
+                    .map_err(refused)?;
+                let join = Join {
+                    active,
+                    created: None,
+                };
+                (join, changes)
             }
-            (KeyManagement::Wep, _) => {
-                return Err(failure(
-                    "wifi_security_unsupported",
-                    format!("{ssid} uses WEP, which no longer protects a network. Join another network."),
-                ))
-            }
-            (KeyManagement::Enterprise, _) => {
-                return Err(failure(
-                    "wifi_security_unsupported",
-                    format!("{ssid} is an enterprise (802.1X) network. Join it from the phone's own Wi-Fi settings for now."),
-                ))
+            None => {
+                let ap = in_range.ok_or_else(|| not_in_range(ssid))?;
+                let security = ap.key_management.join_security(ssid, password)?;
+                let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+                if let Some(security) = &security {
+                    let section = security
+                        .entries()
+                        .map(|(key, value)| (key, Value::from(value)))
+                        .collect();
+                    settings.insert(SECURITY, section);
+                }
+                let changes = self.changes(&device).await?;
+                let (created, active) = manager
+                    .add_and_activate_connection(settings, device.inner().path(), &ap.path)
+                    .await
+                    .map_err(refused)?;
+                let join = Join {
+                    active,
+                    created: Some(created),
+                };
+                (join, changes)
             }
         };
-        if let Some(key_management) = key_management {
-            let mut security = HashMap::from([("key-mgmt", Value::from(key_management))]);
-            if let Some(password) = password.filter(|_| key_management != "owe") {
-                security.insert("psk", Value::from(password.expose_secret()));
-            }
-            settings.insert("802-11-wireless-security", security);
+        if let Err(not_joined) = self.joined(&device, &mut changes, &join.active, ssid).await {
+            self.end_attempt(&manager, join).await;
+            return Err(not_joined);
         }
-        manager
-            .add_and_activate_connection(settings, device.inner().path(), &ap.path)
-            .await
-            .map_err(refused)?;
         self.status().await
+    }
+
+    /// The device's state changes from now on. A join subscribes before it starts, so no step
+    /// of it is missed, and the reason a failed join ends with is still there to read.
+    async fn changes(&self, device: &DeviceProxy<'a>) -> Result<StateChangedStream, DaemonError> {
+        device.receive_device_state_changed().await.map_err(refused)
+    }
+
+    /// Waits until the device is on the network through `active`, or says why it is not.
+    async fn joined(
+        &self,
+        device: &DeviceProxy<'a>,
+        changes: &mut StateChangedStream,
+        active: &OwnedObjectPath,
+        ssid: &str,
+    ) -> Result<(), DaemonError> {
+        let deadline = tokio::time::Instant::now() + self.join_wait;
+        loop {
+            let change = match tokio::time::timeout_at(deadline, changes.next()).await {
+                Ok(Some(change)) => change,
+                Ok(None) => {
+                    return Err(failure(
+                        "wifi_unavailable",
+                        "NetworkManager stopped answering while joining. Try again.".to_owned(),
+                    ))
+                }
+                Err(_) => {
+                    return Err(failure(
+                        "wifi_join_timeout",
+                        format!(
+                            "{ssid} did not let the phone join in time. Move closer and try again."
+                        ),
+                    ))
+                }
+            };
+            let change = change.args().map_err(refused)?;
+            match (change.new_state, change.reason) {
+                (DEVICE_ACTIVATED, _) => {
+                    if device.active_connection().await.map_err(refused)? == *active {
+                        return Ok(());
+                    }
+                }
+                // NetworkManager is asking for another password, or found nobody to ask.
+                (DEVICE_NEED_AUTH, REASON_SUPPLICANT_DISCONNECT)
+                | (DEVICE_FAILED, REASON_NO_SECRETS) => {
+                    return Err(failure(
+                        "wifi_password_wrong",
+                        format!("The password for {ssid} is wrong. Type it again."),
+                    ))
+                }
+                (DEVICE_FAILED, REASON_SSID_NOT_FOUND) => return Err(not_in_range(ssid)),
+                (DEVICE_FAILED, reason) => {
+                    tracing::warn!(reason, "NetworkManager could not join the Wi-Fi network");
+                    return Err(failure(
+                        "wifi_join_failed",
+                        format!("The phone could not join {ssid}. Move closer and try again."),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends a join that did not work, so nothing of it stays behind. As `nmcli` does, a first
+    /// join leaves no saved network; deleting its profile also ends the attempt. For a saved
+    /// network the attempt itself is ended: NetworkManager may still be asking the phone shell
+    /// for a password.
+    async fn end_attempt(&self, manager: &NetworkManagerProxy<'a>, join: Join) {
+        match join.created {
+            Some(created) => {
+                let deleted = async { self.profile(created).await?.delete().await };
+                if let Err(error) = deleted.await {
+                    tracing::warn!(%error, "the profile of a failed Wi-Fi join stays saved");
+                }
+            }
+            None => {
+                if let Err(error) = manager.deactivate_connection(&join.active).await {
+                    // NetworkManager ends a failed attempt itself; only a waiting one is left.
+                    tracing::debug!(%error, "the failed Wi-Fi join was already over");
+                }
+            }
+        }
+    }
+
+    /// Replaces the password of a saved network. `GetSettings` leaves secrets out, so the
+    /// update carries the profile as saved plus the new password.
+    async fn set_security(
+        &self,
+        profile: &Saved,
+        security: &Security<'_>,
+    ) -> Result<(), DaemonError> {
+        let mut settings = profile.settings.clone();
+        let section = settings.entry(SECURITY.to_owned()).or_default();
+        for (key, value) in security.entries() {
+            let value =
+                OwnedValue::try_from(Value::from(value)).expect("text is always a D-Bus value");
+            section.insert(key.to_owned(), value);
+        }
+        self.saved_connection(profile.path.clone())
+            .await?
+            .update(&settings)
+            .await
+            .map_err(refused)
     }
 
     async fn forget(&self, ssid: &str) -> Result<WifiState, DaemonError> {
@@ -296,7 +547,7 @@ impl<'a> Wifi<'a> {
             .saved()
             .await?
             .into_iter()
-            .filter(|(_, name)| name == ssid)
+            .filter(|profile| profile.ssid == ssid)
             .collect();
         if saved.is_empty() {
             return Err(failure(
@@ -304,18 +555,21 @@ impl<'a> Wifi<'a> {
                 format!("{ssid} is not a saved network."),
             ));
         }
-        for (path, _) in saved {
-            self.saved_connection(path)
-                .await?
-                .delete()
-                .await
-                .map_err(refused)?;
+        for profile in saved {
+            match self.saved_connection(profile.path).await?.delete().await {
+                Ok(()) => {}
+                // Already deleted since it was listed.
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(refused(error)),
+            }
         }
         self.status().await
     }
 
     async fn manager(&self) -> Result<NetworkManagerProxy<'a>, DaemonError> {
-        NetworkManagerProxy::new(self.bus).await.map_err(refused)
+        uncached(NetworkManagerProxy::builder(self.bus))
+            .await
+            .map_err(refused)
     }
 
     async fn device(
@@ -323,14 +577,15 @@ impl<'a> Wifi<'a> {
         manager: &NetworkManagerProxy<'a>,
     ) -> Result<DeviceProxy<'a>, DaemonError> {
         for path in manager.get_devices().await.map_err(refused)? {
-            let device = DeviceProxy::builder(self.bus)
-                .path(path)
-                .map_err(refused)?
-                .build()
+            let device = uncached(DeviceProxy::builder(self.bus).path(path).map_err(refused)?)
                 .await
                 .map_err(refused)?;
-            if device.device_type().await.map_err(refused)? == DEVICE_TYPE_WIFI {
-                return Ok(device);
+            match device.device_type().await {
+                Ok(DEVICE_TYPE_WIFI) => return Ok(device),
+                Ok(_) => {}
+                // Unplugged since NetworkManager listed it.
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(refused(error)),
             }
         }
         Err(failure(
@@ -340,35 +595,50 @@ impl<'a> Wifi<'a> {
     }
 
     async fn wireless(&self, device: &DeviceProxy<'a>) -> Result<WirelessProxy<'a>, DaemonError> {
-        WirelessProxy::builder(self.bus)
-            .path(device.inner().path().to_owned())
-            .map_err(refused)?
-            .build()
-            .await
-            .map_err(refused)
+        let path = device.inner().path().to_owned();
+        uncached(
+            WirelessProxy::builder(self.bus)
+                .path(path)
+                .map_err(refused)?,
+        )
+        .await
+        .map_err(refused)
     }
 
+    /// The named access points in range, each read in one call.
     async fn in_range(&self, wireless: &WirelessProxy<'a>) -> Result<Vec<InRange>, DaemonError> {
         let mut found = Vec::new();
         for path in wireless.get_all_access_points().await.map_err(refused)? {
-            let ap = AccessPointProxy::builder(self.bus)
-                .path(path.clone())
-                .map_err(refused)?
-                .build()
-                .await
-                .map_err(refused)?;
-            let ssid = String::from_utf8_lossy(&ap.ssid().await.map_err(refused)?).into_owned();
+            let ap = match properties(self.bus, SERVICE, &path, ACCESS_POINT).await {
+                Ok(ap) => ap,
+                // Out of range since NetworkManager listed it.
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(refused(error)),
+            };
+            let ssid = ap
+                .get("Ssid")
+                .and_then(|ssid| Vec::<u8>::try_from(ssid.clone()).ok())
+                .map(|ssid| String::from_utf8_lossy(&ssid).into_owned())
+                .unwrap_or_default();
             // Hidden networks have no name to show or join by.
             if ssid.is_empty() {
                 continue;
             }
+            let flags = |name: &str| {
+                ap.get(name)
+                    .and_then(|flags| flags.downcast_ref::<u32>().ok())
+                    .unwrap_or(0)
+            };
             found.push(InRange {
                 key_management: KeyManagement::of(
-                    ap.flags().await.map_err(refused)?,
-                    ap.wpa_flags().await.map_err(refused)?,
-                    ap.rsn_flags().await.map_err(refused)?,
+                    flags("Flags"),
+                    flags("WpaFlags"),
+                    flags("RsnFlags"),
                 ),
-                strength: ap.strength().await.map_err(refused)?,
+                strength: ap
+                    .get("Strength")
+                    .and_then(|strength| strength.downcast_ref::<u8>().ok())
+                    .unwrap_or(0),
                 ssid,
                 path,
             });
@@ -376,28 +646,22 @@ impl<'a> Wifi<'a> {
         Ok(found)
     }
 
-    /// Saved Wi-Fi connections by network name.
-    async fn saved(&self) -> Result<Vec<(OwnedObjectPath, String)>, DaemonError> {
-        let settings = SettingsProxy::new(self.bus).await.map_err(refused)?;
+    async fn saved(&self) -> Result<Vec<Saved>, DaemonError> {
+        let settings = uncached(SettingsProxy::builder(self.bus))
+            .await
+            .map_err(refused)?;
         let mut saved = Vec::new();
         for path in settings.list_connections().await.map_err(refused)? {
-            let values = self
+            match self
                 .saved_connection(path.clone())
                 .await?
                 .get_settings()
                 .await
-                .map_err(refused)?;
-            let is_wifi = values
-                .get("connection")
-                .and_then(|connection| connection.get("type"))
-                .and_then(|kind| String::try_from(kind.clone()).ok())
-                .is_some_and(|kind| kind == "802-11-wireless");
-            let ssid = values
-                .get("802-11-wireless")
-                .and_then(|wifi| wifi.get("ssid"))
-                .and_then(|ssid| Vec::<u8>::try_from(ssid.clone()).ok());
-            if let (true, Some(ssid)) = (is_wifi, ssid) {
-                saved.push((path, String::from_utf8_lossy(&ssid).into_owned()));
+            {
+                Ok(settings) => saved.extend(Saved::read(path, settings)),
+                // Deleted since NetworkManager listed it.
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(refused(error)),
             }
         }
         Ok(saved)
@@ -407,12 +671,11 @@ impl<'a> Wifi<'a> {
         &self,
         path: OwnedObjectPath,
     ) -> Result<SavedConnectionProxy<'a>, DaemonError> {
-        SavedConnectionProxy::builder(self.bus)
-            .path(path)
-            .map_err(refused)?
-            .build()
-            .await
-            .map_err(refused)
+        self.profile(path).await.map_err(refused)
+    }
+
+    async fn profile(&self, path: OwnedObjectPath) -> zbus::Result<SavedConnectionProxy<'a>> {
+        uncached(SavedConnectionProxy::builder(self.bus).path(path)?).await
     }
 }
 
@@ -423,25 +686,46 @@ fn failure(code: &str, message: String) -> DaemonError {
     }
 }
 
-/// NetworkManager's own refusal, named for the person; a permission refusal says how to grant it.
+fn not_in_range(ssid: &str) -> DaemonError {
+    failure(
+        "wifi_network_not_in_range",
+        format!("No network named {ssid} is in range. Scan again or move closer."),
+    )
+}
+
+/// NetworkManager's refusal in plain words: a permission refusal says how to grant it, and what
+/// NetworkManager itself said goes to the log.
 fn refused(error: zbus::Error) -> DaemonError {
-    match &error {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.NetworkManager.PermissionDenied" =>
-        {
+    if timed_out(&error) {
+        return failure(
+            "wifi_unavailable",
+            "NetworkManager did not answer in time. Try again.".to_owned(),
+        );
+    }
+    match refusal_name(&error).as_deref() {
+        Some(
+            "org.freedesktop.NetworkManager.PermissionDenied"
+            | "org.freedesktop.NetworkManager.Settings.PermissionDenied"
+            | "org.freedesktop.DBus.Error.AccessDenied",
+        ) => failure(
+            "device_permission_denied",
+            "This machine does not let Chariox change Wi-Fi. Allow the kernel's user to manage NetworkManager (polkit).".to_owned(),
+        ),
+        Some(name) if name.starts_with(SERVICE) => {
+            tracing::warn!(%error, "NetworkManager refused a Wi-Fi request");
             failure(
-                "device_permission_denied",
-                "This machine does not let Chariox change Wi-Fi. Install the Chariox device permission rule for the kernel's user (/etc/polkit-1/rules.d/50-chariox-device.rules).".to_owned(),
+                "wifi_refused",
+                "NetworkManager refused that; its reason is in the kernel's log. Try again."
+                    .to_owned(),
             )
         }
-        zbus::Error::MethodError(name, Some(detail), _)
-            if name.as_str().starts_with(SERVICE) =>
-        {
-            failure("wifi_refused", format!("NetworkManager refused: {detail}"))
+        _ => {
+            tracing::warn!(%error, "NetworkManager does not answer a Wi-Fi request");
+            failure(
+                "wifi_unavailable",
+                "NetworkManager does not answer. Check that it runs on this machine, then try again."
+                    .to_owned(),
+            )
         }
-        _ => failure(
-            "wifi_unavailable",
-            format!("NetworkManager does not answer ({error})."),
-        ),
     }
 }

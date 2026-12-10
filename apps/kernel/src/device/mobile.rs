@@ -1,6 +1,7 @@
 //! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
 //! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
 //! data switch and this one are the same switch.
+use super::{refusal_name, timed_out};
 use crate::error::DaemonError;
 use crate::local::{
     MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
@@ -485,7 +486,7 @@ impl<'a> Mobile<'a> {
             .map_err(modem_refused)?;
         match sim.send_pin(digits).await {
             Ok(()) => self.status().await,
-            Err(error) => match modem_error(&error) {
+            Err(error) => match modem_error(&error).as_deref() {
                 Some("MobileEquipment.IncorrectPassword") => match self.modem().await?.sim {
                     SimState::PinRequired { retries_left } => Err(wrong_pin(retries_left)),
                     SimState::PukRequired { .. } => Err(puk_required()),
@@ -640,63 +641,59 @@ fn puk_required() -> DaemonError {
 fn permission_denied() -> DaemonError {
     failure(
         "device_permission_denied",
-        "This machine does not let Chariox change mobile data or the SIM. Install the Chariox device permission rule for the kernel's user (/etc/polkit-1/rules.d/50-chariox-device.rules).".to_owned(),
+        "This machine does not let Chariox change mobile data or the SIM. Allow the kernel's user to manage ModemManager and NetworkManager (polkit).".to_owned(),
     )
 }
 
-fn modem_error(error: &zbus::Error) -> Option<&str> {
-    match error {
-        zbus::Error::MethodError(name, _, _) => name.as_str().strip_prefix(MODEM_MANAGER_ERROR),
-        _ => None,
-    }
+/// The name of a ModemManager refusal without its `org.freedesktop.ModemManager1.Error.` prefix.
+fn modem_error(error: &zbus::Error) -> Option<String> {
+    Some(
+        refusal_name(error)?
+            .strip_prefix(MODEM_MANAGER_ERROR)?
+            .to_owned(),
+    )
 }
 
-/// ModemManager's own refusal, named for the person; a permission refusal says how to grant it.
-fn modem_refused(error: zbus::Error) -> DaemonError {
-    match &error {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied" =>
-        {
-            permission_denied()
-        }
-        zbus::Error::MethodError(..) if modem_error(&error) == Some("Core.Unauthorized") => {
-            permission_denied()
-        }
-        zbus::Error::MethodError(name, detail, _) if modem_error(&error).is_some() => failure(
-            "mobile_refused",
-            format!(
-                "ModemManager refused: {}",
-                detail.as_deref().unwrap_or(name.as_str())
-            ),
-        ),
-        _ => failure(
+/// A service's refusal in plain words: a permission refusal says how to grant it, and what the
+/// service itself said goes to the log.
+fn service_refused(error: zbus::Error, service: &str, own_errors: &str) -> DaemonError {
+    if timed_out(&error) {
+        return failure(
             "mobile_unavailable",
-            format!("ModemManager does not answer ({error})."),
-        ),
+            format!("{service} did not answer in time. Try again."),
+        );
     }
-}
-
-/// NetworkManager's own refusal, named for the person; a permission refusal says how to grant it.
-fn network_refused(error: zbus::Error) -> DaemonError {
-    match &error {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str().starts_with(NETWORK_MANAGER)
-                && name.as_str().ends_with(".PermissionDenied") =>
+    match refusal_name(&error).as_deref() {
+        Some(name)
+            if name == "org.freedesktop.DBus.Error.AccessDenied"
+                || name == "org.freedesktop.ModemManager1.Error.Core.Unauthorized"
+                || (name.starts_with(NETWORK_MANAGER) && name.ends_with(".PermissionDenied")) =>
         {
             permission_denied()
         }
-        zbus::Error::MethodError(name, detail, _) if name.as_str().starts_with(NETWORK_MANAGER) => {
+        Some(name) if name.starts_with(own_errors) => {
+            tracing::warn!(%error, service, "the service refused a mobile request");
             failure(
                 "mobile_refused",
+                format!("{service} refused that; its reason is in the kernel's log. Try again."),
+            )
+        }
+        _ => {
+            tracing::warn!(%error, service, "the service does not answer a mobile request");
+            failure(
+                "mobile_unavailable",
                 format!(
-                    "NetworkManager refused: {}",
-                    detail.as_deref().unwrap_or(name.as_str())
+                    "{service} does not answer. Check that it runs on this machine, then try again."
                 ),
             )
         }
-        _ => failure(
-            "mobile_unavailable",
-            format!("NetworkManager does not answer ({error})."),
-        ),
     }
+}
+
+fn modem_refused(error: zbus::Error) -> DaemonError {
+    service_refused(error, "ModemManager", MODEM_MANAGER_ERROR)
+}
+
+fn network_refused(error: zbus::Error) -> DaemonError {
+    service_refused(error, "NetworkManager", NETWORK_MANAGER)
 }
