@@ -2,7 +2,7 @@
 //! kernel's owner, not to a Room: the kernels this one sees are the owner's, so nobody else has it.
 use super::*;
 use crate::durable_state::workflow_notifications::NotificationOperation;
-use crate::runtime::kernel_presence::KernelPresenceChange;
+use crate::runtime::kernel_presence::{KernelPresenceSeen, MAX_PENDING};
 
 /// The source's place in the rows a Room's sources are keyed by.
 const KERNEL_PRESENCE: &str = "kernel_presence";
@@ -88,23 +88,25 @@ impl KernelRuntimeOwnedState {
         Ok(registered)
     }
 
-    /// One change becomes one occurrence on each presence source of this kernel.
-    pub(crate) fn emit_kernel_presence(
+    /// Compares one thing this kernel saw with what its presence source last told. Each change
+    /// becomes one occurrence on each presence source of this kernel, written together with
+    /// what is told from now on: after a write that failed, or a kernel that stopped before it,
+    /// the same change is found again against what was told.
+    pub(crate) fn record_kernel_presence(
         &self,
-        change: &KernelPresenceChange,
+        seen: &KernelPresenceSeen,
     ) -> Result<(), DaemonError> {
-        for (source, _) in self.kernel_presence_sources()? {
-            self.durable_state_store
-                .notify(NotificationOperation::EmitKernelPresence {
-                    source_id: source.source_id,
-                    occurrence_id: change.occurrence_id(),
-                    output: crate::session::WorkflowOutputPayload::new(
-                        change.message(),
-                        Vec::new(),
-                    ),
-                    at: change.at_ms,
-                })?;
-        }
+        let source_ids = self
+            .kernel_presence_sources()?
+            .into_iter()
+            .map(|(source, _)| source.source_id)
+            .collect();
+        self.durable_state_store
+            .notify(NotificationOperation::RecordKernelPresence {
+                kernel_id: self.config_projection.snapshot().daemon_id,
+                seen: seen.clone(),
+                source_ids,
+            })?;
         Ok(())
     }
 
@@ -144,38 +146,63 @@ impl Drop for KernelPresenceFollower {
 impl KernelRuntimeState {
     /// Turns what this kernel sees into records on its presence source for as long as the
     /// returned follower lives: its own relay link, as `relay_connection` tells it, and whatever
-    /// is reported into the projection's presence feed (the other kernels of each list).
+    /// is reported into the projection's presence feed (the lists of the other kernels, a wedge
+    /// of this one).
     pub(crate) fn follow_kernel_presence(
         &self,
         mut relay_connection: tokio::sync::watch::Receiver<bool>,
     ) -> KernelPresenceFollower {
         let runtime = self.clone();
         KernelPresenceFollower(tokio::spawn(async move {
-            let projection = runtime.owned.notification_inventory_projection.clone();
-            let feed = projection.kernel_presence_feed();
-            let kernel_id = runtime.owned.config_projection.snapshot().daemon_id;
-            // A link that is already up when following starts was up: its loss is told.
-            let connected = *relay_connection.borrow_and_update();
-            projection.relay_link_changed(&kernel_id, connected);
-            // Follows that survived a restart keep the machine list fresh from the start.
-            runtime.owned.sync_kernel_presence_watch();
+            let feed = runtime
+                .owned
+                .notification_inventory_projection
+                .kernel_presence_feed();
+            // A process that just started is not degraded: a kernel that was told degraded and
+            // then started again has recovered.
+            let started_at_ms = crate::session::unix_epoch_ms();
+            let mut seen = vec![KernelPresenceSeen::Degraded {
+                degraded: false,
+                since_ms: started_at_ms,
+                at_ms: started_at_ms,
+            }];
+            // The link as it was last compared. A link that was never up in this process lost
+            // nothing: before its first connection a kernel that just started is not told to
+            // have lost its link.
+            let mut link = None;
             loop {
+                let connected = *relay_connection.borrow_and_update();
+                if link != Some(connected) && (connected || link.is_some()) {
+                    link = Some(connected);
+                    seen.push(KernelPresenceSeen::RelayLink {
+                        connected,
+                        at_ms: crate::session::unix_epoch_ms(),
+                    });
+                }
+                seen.extend(feed.take());
+                // In order. What could not be recorded stays, ahead of what comes next, and is
+                // recorded at the next change: nothing that was seen is lost to a failed write.
+                let recorded = seen
+                    .iter()
+                    .take_while(|next| match runtime.owned.record_kernel_presence(next) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%error, ?next, "kernel presence not recorded yet");
+                            false
+                        }
+                    })
+                    .count();
+                seen.drain(..recorded);
+                seen.drain(..seen.len().saturating_sub(MAX_PENDING));
+                runtime.owned.sync_kernel_presence_watch();
                 tokio::select! {
                     changed = relay_connection.changed() => {
                         if changed.is_err() {
                             return;
                         }
-                        let connected = *relay_connection.borrow_and_update();
-                        projection.relay_link_changed(&kernel_id, connected);
                     }
                     () = feed.reported() => {}
                 }
-                for change in feed.take() {
-                    if let Err(error) = runtime.owned.emit_kernel_presence(&change) {
-                        tracing::warn!(%error, occurrence = %change.occurrence_id(), "kernel presence change not recorded");
-                    }
-                }
-                runtime.owned.sync_kernel_presence_watch();
             }
         }))
     }

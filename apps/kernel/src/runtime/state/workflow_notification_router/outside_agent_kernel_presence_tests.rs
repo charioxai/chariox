@@ -4,15 +4,21 @@ use super::outside_agent_tests::{dispatch, refusal, wait};
 use super::tests::router;
 use super::*;
 use crate::durable_state::workflow_notifications::tests::{cleanup, Fixture};
-use crate::runtime::kernel_presence::{KernelPresenceChange, KernelPresenceEvent};
+use crate::runtime::kernel_presence::{KernelPresenceSeen, ListedKernel};
 
-fn change(event: KernelPresenceEvent, since_ms: u64) -> KernelPresenceChange {
-    KernelPresenceChange {
-        event,
-        kernel_id: "kernel-b".into(),
-        kernel_name: Some("studio".into()),
-        at_ms: crate::session::unix_epoch_ms(),
-        since_ms,
+/// A list of the owner's other kernels, with "studio" in it or not.
+fn seen_list(studio: bool, at_ms: u64) -> KernelPresenceSeen {
+    KernelPresenceSeen::List {
+        kernels: studio
+            .then(|| ListedKernel {
+                kernel_id: "kernel-b".into(),
+                machine_id: "machine-b".into(),
+                name: Some("studio".into()),
+                started_at_ms: None,
+            })
+            .into_iter()
+            .collect(),
+        at_ms,
     }
 }
 
@@ -67,17 +73,22 @@ async fn the_owners_grant_follows_kernel_presence_and_reads_each_change_once() {
     );
     assert!(subscription.sources[0].available);
 
-    // The same state seen twice is one occurrence; the next state is another.
-    let offline = change(KernelPresenceEvent::Offline, 10);
-    let online = change(KernelPresenceEvent::Online, 20);
-    for seen in [&offline, &offline, &online] {
-        kernel.owned.emit_kernel_presence(seen).unwrap();
+    // The same state seen twice is one occurrence; the next state is another. Seen after the
+    // follow began.
+    let t = crate::session::unix_epoch_ms();
+    for seen in [
+        seen_list(true, t + 10),
+        seen_list(false, t + 20),
+        seen_list(false, t + 30),
+        seen_list(true, t + 40),
+    ] {
+        kernel.owned.record_kernel_presence(&seen).unwrap();
     }
     kernel.owned.route_workflow_notifications();
     let events = wait(&router, &grant, 0).await;
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0].summary, "studio went offline");
-    assert_eq!(events[0].at_ms, offline.at_ms);
+    assert_eq!(events[0].at_ms, t + 20);
     assert_eq!(events[1].summary, "studio is back online");
     let OutsideEventValue::Notification {
         source_id,
@@ -91,7 +102,7 @@ async fn the_owners_grant_follows_kernel_presence_and_reads_each_change_once() {
     };
     assert_eq!(source_id, &sources[0].source_id);
     assert_eq!(*source_kind, NotificationSourceKind::KernelPresence);
-    assert_eq!(occurrence_id, "kernel-b:offline:10");
+    assert_eq!(occurrence_id, &format!("kernel-b:offline:{}", t + 10));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(output.message()).unwrap(),
         serde_json::json!({
@@ -99,13 +110,16 @@ async fn the_owners_grant_follows_kernel_presence_and_reads_each_change_once() {
             "event": "offline",
             "kernel_id": "kernel-b",
             "kernel_name": "studio",
-            "at_ms": offline.at_ms,
-            "since_ms": 10,
+            "at_ms": t + 20,
+            "since_ms": t + 10,
         })
     );
 
     // Delivery is once per occurrence: seeing it again and another pass append nothing.
-    kernel.owned.emit_kernel_presence(&offline).unwrap();
+    kernel
+        .owned
+        .record_kernel_presence(&seen_list(true, t + 50))
+        .unwrap();
     kernel.owned.route_workflow_notifications();
     let LocalDaemonResponse::EventsListed { events: again, .. } = dispatch(
         &router,
@@ -169,10 +183,10 @@ async fn another_owners_grant_neither_lists_nor_receives_kernel_presence() {
     )
     .await
     .unwrap();
-    kernel
-        .owned
-        .emit_kernel_presence(&change(KernelPresenceEvent::Offline, 10))
-        .unwrap();
+    let t = crate::session::unix_epoch_ms();
+    for seen in [seen_list(true, t + 10), seen_list(false, t + 20)] {
+        kernel.owned.record_kernel_presence(&seen).unwrap();
+    }
     kernel.owned.route_workflow_notifications();
     assert_eq!(wait(&router, &owner, 0).await.len(), 1);
     // The stranger's inbox, if it has one, holds nothing.
@@ -396,6 +410,78 @@ async fn a_kernel_that_leaves_the_owners_list_is_told_offline_and_online_when_it
 }
 
 #[tokio::test]
+async fn a_kernel_that_returns_after_this_kernel_restarted_is_told_online() {
+    let mut f = Fixture::new();
+    let (studio, laptop) = (
+        listed_kernel("kernel-b", "studio"),
+        listed_kernel("kernel-c", "laptop"),
+    );
+    let list = |router: &crate::runtime::router::CommandRouter,
+                kernels: &[&chariox_relay::protocol::RelayKernelPresence]| {
+        router
+            .runtime_state()
+            .owned
+            .notification_inventory_projection
+            .update(
+                Default::default(),
+                kernels.iter().map(|kernel| (*kernel).clone()).collect(),
+            )
+    };
+    {
+        let router = router(&mut f);
+        let kernel = router.runtime_state();
+        let grant = following_grant(&router, &f).await;
+        let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+        list(&router, &[&studio, &laptop]);
+        list(&router, &[&laptop]);
+        assert_eq!(
+            told(&delivered(&router, &grant).await),
+            [("offline", "studio")]
+        );
+        drop((follower, router, kernel));
+    }
+    // This kernel starts again on the same state; its first list is compared with what was told.
+    let router = super::tests::restarted_router(&mut f).await;
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    list(&router, &[&studio, &laptop]);
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [("online", "studio")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn a_change_whose_write_failed_is_recorded_at_the_next_change() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    set_relay_link(&kernel, true).await;
+    follower_runs().await;
+    let store = kernel.owned.durable_state_store.clone();
+    store.set_writer_fatal_for_test(true);
+    set_relay_link(&kernel, false).await;
+    follower_runs().await;
+    store.set_writer_fatal_for_test(false);
+    // The next thing seen, here a list, finds the loss still untold.
+    kernel.owned.notification_inventory_projection.update(
+        Default::default(),
+        vec![listed_kernel("kernel-b", "studio")],
+    );
+    assert_eq!(
+        told(&delivered(&router, &grant).await),
+        [("relay_link_lost", "this kernel")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
 async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kernel_offline() {
     let mut f = Fixture::new();
     let router = router(&mut f);
@@ -411,12 +497,11 @@ async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kern
     follower_runs().await;
     projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
 
-    // The link drops: the connector shows the remembered machines, with no live kernel, and
-    // even a list read meanwhile over another socket is not compared.
+    // The link drops: the connector shows the remembered machines, with no live kernel; that
+    // is no list, so no kernel is told offline.
     set_relay_link(&kernel, false).await;
     follower_runs().await;
     projection.retain_remembered(Default::default());
-    projection.update(Default::default(), Vec::new());
     assert_eq!(
         told(&delivered(&router, &grant).await),
         [("relay_link_lost", "this kernel")]

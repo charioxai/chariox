@@ -333,16 +333,10 @@ impl DegradedPresence {
         }
         self.0 = degraded;
         router.kernel_presence_feed().report([
-            crate::runtime::kernel_presence::KernelPresenceChange {
-                event: if degraded {
-                    crate::runtime::kernel_presence::KernelPresenceEvent::Degraded
-                } else {
-                    crate::runtime::kernel_presence::KernelPresenceEvent::Recovered
-                },
-                kernel_id: router.relay_config_snapshot().daemon_id,
-                kernel_name: None,
-                at_ms: crate::session::unix_epoch_ms(),
+            crate::runtime::kernel_presence::KernelPresenceSeen::Degraded {
+                degraded,
                 since_ms,
+                at_ms: crate::session::unix_epoch_ms(),
             },
         ]);
         true

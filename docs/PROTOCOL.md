@@ -8272,15 +8272,21 @@ again is delivered once. An outside event's `summary` is the `title`. Snapshot:
 `cargo test -p chariox-kernel --lib -- kernel_presence outside_events_snapshot`.
 
 `relay_link_lost` and `relay_link_restored` follow the relay client's own connection state: one record
-per loss and one when the link is back; a kernel that never connected has lost nothing. While its link is
-down a kernel compares no list, so it tells no other kernel `offline`; the first list after the link is
-back is compared with the last one before the loss. `degraded` and `recovered` are told by the kernel's
+per loss and one when the link is back; a kernel that has not connected since it started is not told to
+have lost its link. While its link is down a kernel has no list of the others (no live list is published
+after the link dropped), so it tells no other kernel `offline`; the first list after the link is back is
+compared with the last one before the loss. `degraded` and `recovered` are told by the kernel's
 wedge watchdog when it enters and leaves the state in which one operation holds the kernel and nothing
 would start it again (`since_ms` of `degraded` is when that operation began); to the other kernels such
 a kernel is only `offline` once it leaves the relay's list. The changes about other kernels come from
 refreshes of the machine list, at that list's own cadence: the kernel keeps the list fresh exactly while
-the source has a follower. The first list after a kernel starts is its baseline and tells nothing, and a
-kernel no earlier list held joins silently.
+the source has a follower. What the source last told (each kernel listed and whether it was told
+offline, its own link lost, itself degraded) is kept durably and written in the same transaction as the
+records it leads to, so a change is never lost to a failed write or a stop between seeing and recording
+it, and the first list after this kernel starts again is compared with what was told before: a kernel told
+`offline` that is listed again is told `online`, a lost link that is back is told `relay_link_restored`, and
+a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
+silently.
 
 The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
 Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,

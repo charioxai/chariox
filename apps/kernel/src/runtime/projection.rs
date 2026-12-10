@@ -5,7 +5,6 @@ mod agent_liveness;
 mod agent_runtime_projection;
 mod config_projection;
 mod daemon_health_model;
-mod kernel_presence_ledger;
 pub(crate) mod machine_list_renewal;
 mod provider_projection;
 mod queued_prompt_controls;

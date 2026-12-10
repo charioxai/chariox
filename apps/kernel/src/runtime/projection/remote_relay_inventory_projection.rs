@@ -14,8 +14,8 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     watchers: Arc<std::sync::atomic::AtomicUsize>,
     /// The renewal of the list that requests wait for.
     renewal: super::machine_list_renewal::MachineListRenewal,
-    /// Row 682: the presence changes for the kernel's presence source: what this projection saw
-    /// of the other kernels and of the relay link, and what the kernel reports about itself.
+    /// Row 682: what the kernel's presence source compares with what it last told: the lists
+    /// this projection publishes, and what the kernel reports about itself.
     presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
 }
 
@@ -74,7 +74,6 @@ struct RemoteRelayInventoryProjectionState {
     /// The removal generation: raised by every Remove while the registry is held, so a live pass
     /// that started before a Remove does not publish (`publish_live`).
     registry_revision: u64,
-    presence: super::kernel_presence_ledger::KernelPresenceLedger,
 }
 
 impl RemoteRelayInventoryProjectionStore {
@@ -256,24 +255,11 @@ impl RemoteRelayInventoryProjectionStore {
         false
     }
 
-    /// Where this projection reports the presence changes it sees.
+    /// Where this projection reports the lists it publishes.
     pub(crate) fn kernel_presence_feed(
         &self,
     ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
         self.presence_feed.clone()
-    }
-
-    /// The relay link of this kernel, `kernel_id`, went up or down.
-    pub(crate) fn relay_link_changed(&self, kernel_id: &str, connected: bool) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let change = state
-            .presence
-            .link_changed(kernel_id, connected, unix_epoch_ms());
-        // Reported under the lock, so the feed keeps the order the projection saw.
-        self.presence_feed.report(change);
     }
 
     /// The renewal of the list that requests wait for (`machine_list_renewal`).
@@ -375,14 +361,13 @@ impl RemoteRelayInventoryProjectionStore {
         state.appeared_kernels.extend(appeared);
         state.refreshed_at_ms = unix_epoch_ms();
         state.refresh_requested_at_ms = state.refreshed_at_ms;
-        // Row 682: what this list changed for the owner's other kernels. Reported under the lock,
-        // so the feed keeps the order of the lists; a list that changed nothing is reported too,
-        // it tells the reader that a pass ran.
-        let state = &mut *state;
-        let changes = state
-            .presence
-            .observe(&state.remote_kernels, state.refreshed_at_ms);
-        self.presence_feed.report(changes);
+        // Row 682: the owner's other kernels as this list holds them. Reported under the lock, so
+        // the feed keeps the order of the lists.
+        self.presence_feed
+            .report([crate::runtime::kernel_presence::KernelPresenceSeen::List {
+                kernels: state.remote_kernels.iter().map(Into::into).collect(),
+                at_ms: state.refreshed_at_ms,
+            }]);
         LivePassVerdict::Publish
     }
 
@@ -437,6 +422,11 @@ impl RemoteRelayInventoryProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registry_revision += 1;
         state.remove_machine(machine_id);
+        self.presence_feed.report([
+            crate::runtime::kernel_presence::KernelPresenceSeen::MachineRemoved {
+                machine_id: machine_id.into(),
+            },
+        ]);
     }
 
     /// Holds the projection so a test can stop a writer just before its write.
@@ -483,7 +473,6 @@ impl RemoteRelayInventoryProjectionState {
     }
 
     fn remove_machine(&mut self, machine_id: &str) {
-        self.presence.forget_machine(machine_id);
         self.remote_machines
             .retain(|machine| machine.machine_id != machine_id);
         self.offline_machines

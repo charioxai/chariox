@@ -714,6 +714,21 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
     pub(super) fn router(f: &mut Fixture) -> CommandRouter {
+        let app = DaemonApp::bootstrap(router_config(f)).unwrap();
+        router_on(f, app)
+    }
+
+    /// The fixture's kernel started again on the state the dropped one left.
+    pub(super) async fn restarted_router(f: &mut Fixture) -> CommandRouter {
+        // The fixture lets go of the dropped kernel's store, so the new kernel can own it.
+        f.store =
+            crate::durable_state::DurableKernelStateStore::open_owned(f.root.join("kernel.sqlite"))
+                .unwrap();
+        let app = crate::test_support::bootstrap_after_test_owner_exit(router_config(f)).await;
+        router_on(f, app)
+    }
+
+    fn router_config(f: &Fixture) -> DaemonConfig {
         // Bootstrap only local kernel services with every mutable root owned by this fixture.
         let mut config = DaemonConfig::for_tests();
         config.user_config.state.path = Some(f.root.join("runtime/state.db").display().to_string());
@@ -725,7 +740,10 @@ mod tests {
             Some(f.root.join("artifacts").display().to_string());
         config.user_config.artifacts.operational.index_path =
             Some(f.root.join("artifacts/index.db").display().to_string());
-        let app = DaemonApp::bootstrap(config).unwrap();
+        config
+    }
+
+    fn router_on(f: &mut Fixture, app: DaemonApp) -> CommandRouter {
         let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
         let runtime = router.runtime_state();
         f.store = runtime.owned.durable_state_store.clone();

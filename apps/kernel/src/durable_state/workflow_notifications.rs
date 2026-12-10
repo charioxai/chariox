@@ -200,6 +200,8 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
       PRIMARY KEY(source_id,occurrence_id));
     CREATE INDEX IF NOT EXISTS workflow_notification_diagnostics
       ON workflow_notification_occurrences((diagnostic IS NOT NULL)) WHERE diagnostic IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS workflow_notification_kernel_presence (
+      id INTEGER PRIMARY KEY CHECK (id=1), ledger_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_notification_source_cache (
       owner_id TEXT NOT NULL,kernel_id TEXT NOT NULL,payload_json TEXT NOT NULL,
       PRIMARY KEY(owner_id,kernel_id));
@@ -246,12 +248,14 @@ pub(crate) enum NotificationOperation {
         output: crate::session::WorkflowOutputPayload,
         at: u64,
     },
-    /// One presence change on the kernel's own presence source; a repeated occurrence adds nothing.
-    EmitKernelPresence {
-        source_id: String,
-        occurrence_id: String,
-        output: crate::session::WorkflowOutputPayload,
-        at: u64,
+    /// Compares what kernel `kernel_id` saw with what its presence sources last told, and
+    /// records each change on each of `source_ids` together with what is told from now on: in
+    /// one transaction, so a change is recorded exactly when the state it leads to is, and two
+    /// callers never compare with the same told state. A repeated occurrence adds nothing.
+    RecordKernelPresence {
+        kernel_id: String,
+        seen: crate::runtime::kernel_presence::KernelPresenceSeen,
+        source_ids: Vec<String>,
     },
     Attach {
         subscription: WorkflowNotificationSubscription,
@@ -556,6 +560,19 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         Ok((sources, subscriptions, diagnostics))
     }
+    /// What the kernel's presence source last told (`RecordKernelPresence`); none before it
+    /// told anything.
+    #[cfg(test)]
+    pub(crate) fn kernel_presence_ledger(&self) -> Result<Option<String>, DaemonError> {
+        let db = self.lock_connection("workflow.notifications.kernel_presence")?;
+        db.query_row(
+            "SELECT ledger_json FROM workflow_notification_kernel_presence",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)
+    }
     pub(crate) fn notification_has_pending(&self) -> Result<bool, DaemonError> {
         let db = self.lock_connection("workflow.notifications.backlog")?;
         db.query_row(
@@ -695,17 +712,48 @@ fn apply(
             }
             emit_once(tx, source, &occurrence_id, output, at)
         }
-        NotificationOperation::EmitKernelPresence {
-            source_id,
-            occurrence_id,
-            output,
-            at,
+        NotificationOperation::RecordKernelPresence {
+            kernel_id,
+            seen,
+            source_ids,
         } => {
-            let source = load_source(tx, &source_id)?;
-            if source.kind != crate::local::NotificationSourceKind::KernelPresence {
-                return Err(error("not a kernel presence source"));
+            use crate::runtime::kernel_presence::KernelPresenceLedger;
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT ledger_json FROM workflow_notification_kernel_presence",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            let told = KernelPresenceLedger::from_stored(stored.as_deref());
+            let mut ledger = told.clone();
+            let changes = ledger.apply(&kernel_id, &seen);
+            if ledger == told {
+                return Ok(NotificationOutcome::Swept);
             }
-            emit_once(tx, source, &occurrence_id, output, at)
+            for source_id in source_ids {
+                let source = load_source(tx, &source_id)?;
+                if source.kind != crate::local::NotificationSourceKind::KernelPresence {
+                    return Err(error("not a kernel presence source"));
+                }
+                for change in &changes {
+                    emit_once(
+                        tx,
+                        source.clone(),
+                        &change.occurrence_id(),
+                        crate::session::WorkflowOutputPayload::new(change.message(), Vec::new()),
+                        change.at_ms,
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO workflow_notification_kernel_presence VALUES (1,?1)
+                 ON CONFLICT(id) DO UPDATE SET ledger_json=excluded.ledger_json",
+                [ledger.stored()],
+            )
+            .map_err(sql)?;
+            Ok(NotificationOutcome::Swept)
         }
         NotificationOperation::Register(admission) => {
             let mut source = admission.source;

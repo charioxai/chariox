@@ -5,6 +5,10 @@
 //! while it still can. Cloud produces none of it.
 use serde::Serialize;
 
+mod ledger;
+
+pub(crate) use ledger::KernelPresenceLedger;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum KernelPresenceEvent {
@@ -98,34 +102,81 @@ impl KernelPresenceChange {
     }
 }
 
-/// The changes this kernel saw that are not notification records yet. Reporting never waits: the
+/// A kernel as a live list of the owner's kernels holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedKernel {
+    pub(crate) kernel_id: String,
+    pub(crate) machine_id: String,
+    pub(crate) name: Option<String>,
+    /// The start of its process as the relay tells it; none when the relay does not say.
+    pub(crate) started_at_ms: Option<u64>,
+}
+
+impl From<&chariox_relay::protocol::RelayKernelPresence> for ListedKernel {
+    fn from(kernel: &chariox_relay::protocol::RelayKernelPresence) -> Self {
+        Self {
+            kernel_id: kernel.kernel_id.clone(),
+            machine_id: kernel.machine_id.clone(),
+            name: kernel
+                .relay_alias
+                .clone()
+                .or_else(|| kernel.kernel_alias.clone()),
+            started_at_ms: kernel.kernel_started_at_ms,
+        }
+    }
+}
+
+/// One thing this kernel saw of its owner's kernels or of itself. Whether it is a change is
+/// decided against what the presence source last told (`KernelPresenceLedger`), not where it
+/// was seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KernelPresenceSeen {
+    /// A live list of the owner's other kernels replaced the one before it.
+    List {
+        kernels: Vec<ListedKernel>,
+        at_ms: u64,
+    },
+    /// The owner removed this machine: its kernels' absence from the next list is no news.
+    MachineRemoved { machine_id: String },
+    /// This kernel's relay link is up, or down after it was up.
+    RelayLink { connected: bool, at_ms: u64 },
+    /// One operation holds this kernel and nothing would start it again, or that ended.
+    /// `since_ms` is when the hold began, or when it ended.
+    Degraded {
+        degraded: bool,
+        since_ms: u64,
+        at_ms: u64,
+    },
+}
+
+/// What this kernel saw that its presence source has not compared yet. Reporting never waits: the
 /// wedge watchdog reports from its own thread while the runtime may be what stopped.
 #[derive(Clone, Default)]
 pub(crate) struct KernelPresenceFeed {
-    pending: std::sync::Arc<std::sync::Mutex<Vec<KernelPresenceChange>>>,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<KernelPresenceSeen>>>,
     reported: std::sync::Arc<tokio::sync::Notify>,
 }
 
-/// Changes kept while nothing reads the feed (a stopped runtime, a kernel that serves no
+/// What is kept while nothing reads the feed (a stopped runtime, a kernel that serves no
 /// clients); the oldest go first.
-const MAX_PENDING: usize = 256;
+pub(crate) const MAX_PENDING: usize = 256;
 
 impl KernelPresenceFeed {
-    /// Adds what was seen, in order, and wakes the reader; a pass that changed nothing wakes it too.
-    pub(crate) fn report(&self, changes: impl IntoIterator<Item = KernelPresenceChange>) {
+    /// Adds what was seen, in order, and wakes the reader.
+    pub(crate) fn report(&self, seen: impl IntoIterator<Item = KernelPresenceSeen>) {
         {
             let mut pending = self
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.extend(changes);
+            pending.extend(seen);
             let over = pending.len().saturating_sub(MAX_PENDING);
             pending.drain(..over);
         }
         self.reported.notify_one();
     }
 
-    pub(crate) fn take(&self) -> Vec<KernelPresenceChange> {
+    pub(crate) fn take(&self) -> Vec<KernelPresenceSeen> {
         std::mem::take(
             &mut *self
                 .pending
@@ -183,27 +234,22 @@ mod tests {
     #[tokio::test]
     async fn the_feed_keeps_the_order_wakes_its_reader_and_drops_the_oldest_when_unread() {
         let feed = KernelPresenceFeed::default();
-        let change = |at_ms: u64| KernelPresenceChange {
-            event: KernelPresenceEvent::Degraded,
-            kernel_id: "kernel-a".into(),
-            kernel_name: None,
-            at_ms,
+        let seen = |at_ms: u64| KernelPresenceSeen::Degraded {
+            degraded: true,
             since_ms: at_ms,
+            at_ms,
         };
         // Reported from a thread that never waits; the reader is woken though it was not waiting yet.
         let reporter = feed.clone();
-        std::thread::spawn(move || reporter.report([change(1), change(2)]))
+        std::thread::spawn(move || reporter.report([seen(1), seen(2)]))
             .join()
             .unwrap();
         feed.reported().await;
-        assert_eq!(feed.take(), [change(1), change(2)]);
+        assert_eq!(feed.take(), [seen(1), seen(2)]);
         assert!(feed.take().is_empty());
-        // A pass that changed nothing still wakes the reader.
-        feed.report(None);
-        feed.reported().await;
-        feed.report((0..MAX_PENDING as u64 + 3).map(change));
+        feed.report((0..MAX_PENDING as u64 + 3).map(seen));
         let kept = feed.take();
         assert_eq!(kept.len(), MAX_PENDING);
-        assert_eq!(kept[0], change(3));
+        assert_eq!(kept[0], seen(3));
     }
 }

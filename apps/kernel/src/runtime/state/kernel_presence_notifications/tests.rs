@@ -3,7 +3,6 @@
 use super::super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;
 use super::*;
 use crate::config::DaemonConfig;
-use crate::runtime::kernel_presence::KernelPresenceEvent;
 use serde_json::json;
 
 struct Rig {
@@ -81,13 +80,19 @@ impl Rig {
     }
 }
 
-fn offline(since_ms: u64) -> KernelPresenceChange {
-    KernelPresenceChange {
-        event: KernelPresenceEvent::Offline,
-        kernel_id: "kernel-b".into(),
-        kernel_name: Some("studio".into()),
-        at_ms: crate::session::unix_epoch_ms(),
-        since_ms,
+/// A list of the owner's other kernels, with "studio" in it or not.
+fn list(studio: bool, at_ms: u64) -> KernelPresenceSeen {
+    KernelPresenceSeen::List {
+        kernels: studio
+            .then(|| crate::runtime::kernel_presence::ListedKernel {
+                kernel_id: "kernel-b".into(),
+                machine_id: "machine-b".into(),
+                name: Some("studio".into()),
+                started_at_ms: None,
+            })
+            .into_iter()
+            .collect(),
+        at_ms,
     }
 }
 
@@ -109,9 +114,10 @@ async fn the_owners_agent_subscribes_to_kernel_presence_and_is_told_each_change_
         .await;
     assert_eq!(subscribed["enabled"], true, "{subscribed}");
 
-    let change = offline(10);
-    for _ in 0..2 {
-        rig.runtime.owned.emit_kernel_presence(&change).unwrap();
+    // Listed, then twice not: gone since the list that held it, told once.
+    let t = crate::session::unix_epoch_ms();
+    for seen in [list(true, t + 10), list(false, t + 20), list(false, t + 30)] {
+        rig.runtime.owned.record_kernel_presence(&seen).unwrap();
     }
     rig.deliver().await;
     assert_eq!(rig.told("studio went offline"), 1);
@@ -129,18 +135,21 @@ async fn the_owners_agent_subscribes_to_kernel_presence_and_is_told_each_change_
     assert!(
         serde_json::to_string(&inbox[0])
             .unwrap()
-            .contains("kernel-b:offline:10"),
+            .contains(&format!("kernel-b:offline:{}", t + 10)),
         "{inbox:?}"
     );
 
     // Seeing the same state again tells nobody again.
-    rig.runtime.owned.emit_kernel_presence(&change).unwrap();
+    rig.runtime
+        .owned
+        .record_kernel_presence(&list(false, t + 40))
+        .unwrap();
     rig.deliver().await;
     assert_eq!(rig.told("studio went offline"), 1);
 }
 
 #[test]
-fn only_a_kernel_presence_source_takes_a_presence_change() {
+fn only_a_kernel_presence_source_takes_a_presence_record_and_what_is_told_with_it() {
     use crate::durable_state::workflow_notifications::tests::{cleanup, Fixture};
     let f = Fixture::new();
     let presence = kernel_presence_source("kernel-a", "local");
@@ -157,18 +166,25 @@ fn only_a_kernel_presence_source_takes_a_presence_change() {
             ))
             .unwrap();
     }
-    let emit = |source_id: &str| {
-        f.store.notify(NotificationOperation::EmitKernelPresence {
-            source_id: source_id.into(),
-            occurrence_id: "kernel-b:offline:10".into(),
-            output: crate::session::WorkflowOutputPayload::new(offline(10).message(), Vec::new()),
-            at: 10,
+    let record = |source_id: &str, studio: bool, at_ms: u64| {
+        f.store.notify(NotificationOperation::RecordKernelPresence {
+            kernel_id: "kernel-a".into(),
+            seen: list(studio, at_ms),
+            source_ids: vec![source_id.into()],
         })
     };
-    assert!(emit(&presence.source_id).is_ok());
-    assert!(emit("watcher_w")
+    let told = || f.store.kernel_presence_ledger().unwrap();
+    assert_eq!(told(), None);
+    record(&presence.source_id, true, 10).unwrap();
+    let listed = told().expect("what is told is stored");
+    // A record that is refused leaves what was told as it was: the two are one write.
+    assert!(record("watcher_w", false, 20)
         .unwrap_err()
         .to_string()
         .contains("not a kernel presence source"));
+    assert_eq!(told().as_ref(), Some(&listed));
+    // So the change it refused is found again.
+    record(&presence.source_id, false, 20).unwrap();
+    assert_ne!(told().as_ref(), Some(&listed));
     cleanup(f);
 }
