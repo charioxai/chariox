@@ -1165,7 +1165,9 @@ fn a_steady_fast_grower_stays_paused_once_and_ends_with_the_reason() {
 fn a_pool_full_by_accounting_alone_pauses_nothing_while_the_machine_has_memory() {
     let pool =
         Arc::new(pool::Pool::new(1536 * MIB, true).with_machine_pressure(Box::new(|| false)));
-    let (mut a, mut b, mut c, _pool) = pressure_in(pool, false, 300, 48, 20);
+    // The grower passes the pool's pressure line about 5 s in; 10 s is where
+    // the same fixture with machine pressure has already paused it.
+    let (mut a, mut b, mut c, _pool) = pressure_in(pool, false, 300, 48, 10);
     assert!(
         !b.waiting("grow"),
         "a command was paused with no pressure on the machine"
