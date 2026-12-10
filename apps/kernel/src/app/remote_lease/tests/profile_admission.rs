@@ -10,6 +10,9 @@ async fn leased_prompt_replaces_idle_run_on_a_different_account() {
 
 #[tokio::test]
 async fn leased_prompt_replaces_idle_run_with_a_different_provider_model_or_effort() {
+    // One isolated child runs every case; the helper's own guard would re-run the whole
+    // test once per case.
+    crate::test_support::isolated_env_test!();
     for field in ["provider", "model", "effort"] {
         assert_run_profile_reconciliation(field, None).await;
     }
@@ -17,6 +20,9 @@ async fn leased_prompt_replaces_idle_run_with_a_different_provider_model_or_effo
 
 #[tokio::test]
 async fn leased_prompt_preserves_busy_run_on_profile_mismatch() {
+    // One isolated child runs every case; the helper's own guard would re-run the whole
+    // test once per case.
+    crate::test_support::isolated_env_test!();
     for field in ["provider", "account", "model", "effort"] {
         assert_run_profile_reconciliation(field, Some(false)).await;
         assert_run_profile_reconciliation(field, Some(true)).await;

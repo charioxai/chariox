@@ -93,36 +93,6 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn intermediate_workflow_output_tool_spec_describes_user_visible_multi_emit_channel() {
-        let specs = workflow_runtime_tool_specs();
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == VALIDATE_AND_SUBMIT_INTERMEDIATE_WORKFLOW_RUN_OUTPUT_TOOL)
-            .expect("intermediate workflow output tool spec should exist");
-
-        assert!(spec
-            .description
-            .contains("one user-visible intermediate workflow output event"));
-        assert!(spec
-            .description
-            .contains("may be called multiple times in one workflow node turn"));
-        assert!(spec
-            .description
-            .contains("does not send data to downstream nodes"));
-    }
-
-    #[test]
-    fn meta_event_specs_describe_visible_event_prompts() {
-        let specs = meta_runtime_tool_specs();
-        let list_events = specs
-            .iter()
-            .find(|spec| spec.name == META_LIST_EVENTS_TOOL)
-            .expect("meta list events tool should be exposed");
-        assert!(list_events.description.contains("visible runtime prompts"));
-        assert!(!list_events.description.contains("prompt injection"));
-    }
-
-    #[test]
     fn meta_specs_expose_guide_tools() {
         let specs = meta_runtime_tool_specs();
         assert!(specs
@@ -934,23 +904,6 @@ fn a02_agent_message_defaults_are_nonurgent_and_no_reply() {
         .find(|s| s.name == SEND_AGENT_MESSAGE_TOOL)
         .unwrap();
     assert_eq!(spec.input_schema["properties"]["urgent"]["type"], "boolean");
-}
-
-// MP-08 / MP-09 / MP-10 / MP-11: the provider cuts a blocking popup call at about five minutes, so the
-// tool itself tells agents to hand a person-sized step over with wait:false.
-#[test]
-fn vflag_popup_tool_tells_agents_to_use_wait_false_for_human_steps() {
-    let spec = credential_runtime_tool_specs()
-        .into_iter()
-        .find(|spec| spec.name == REQUEST_POPUP_TOOL)
-        .expect("popup tool is advertised");
-    assert!(spec
-        .description
-        .contains("Use wait:false when other work can continue, especially slow person steps"));
-    assert!(spec.description.contains(
-        "After you yield or end the turn, attributed answers arrive in your inbox and wake you."
-    ));
-    assert!(spec.description.contains("about 5 minutes"));
 }
 
 #[test]

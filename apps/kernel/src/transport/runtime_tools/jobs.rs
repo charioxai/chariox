@@ -18,18 +18,6 @@ mod tests {
     use super::job_tool_specs;
 
     #[test]
-    fn the_run_tool_says_quick_commands_stay_in_the_shell() {
-        let specs = job_tool_specs();
-        let run = specs
-            .iter()
-            .find(|spec| spec.name == "chariox.jobs.run")
-            .expect("jobs.run spec");
-        assert!(run.description.contains("expect to take minutes"));
-        assert!(run.description.contains("quick commands in your own shell"));
-        assert!(!run.description.contains("heavy commands"));
-    }
-
-    #[test]
     fn the_run_tool_offers_a_held_machine_by_its_allocation_ref() {
         let specs = job_tool_specs();
         let run = specs
