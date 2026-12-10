@@ -1146,19 +1146,27 @@ async fn folded_turn_finishes_at_result(signal: ProviderOwnTurnSignal) {
 
 #[tokio::test]
 async fn folded_turn_finishes_at_result_cases() {
-    eprintln!("case: a_prompt_written_into_a_pending_held_turn_finishes_only_after_its_result");
-    folded_turn_finishes_at_result(ProviderOwnTurnSignal::None).await;
-    eprintln!("case: a_delivered_prompt_folds_inside_the_held_notification_until_its_result");
-    folded_turn_finishes_at_result(ProviderOwnTurnSignal::Running).await;
+    {
+        eprintln!("case: a_prompt_written_into_a_pending_held_turn_finishes_only_after_its_result");
+        folded_turn_finishes_at_result(ProviderOwnTurnSignal::None).await;
+    }
+    {
+        eprintln!("case: a_delivered_prompt_folds_inside_the_held_notification_until_its_result");
+        folded_turn_finishes_at_result(ProviderOwnTurnSignal::Running).await;
+    }
 }
 
 #[tokio::test]
 async fn separate_queued_answer_cases() {
     // Review 5975524512: the adapter ends the notification before the queued prompt's result.
-    eprintln!("case: a_folded_held_answer_excludes_the_separate_queued_prompt_reply_and_calls");
-    separate_queued_answer(false).await;
-    eprintln!("case: a_prompt_written_before_the_notification_keeps_its_separate_answer");
-    separate_queued_answer(true).await;
+    {
+        eprintln!("case: a_folded_held_answer_excludes_the_separate_queued_prompt_reply_and_calls");
+        separate_queued_answer(false).await;
+    }
+    {
+        eprintln!("case: a_prompt_written_before_the_notification_keeps_its_separate_answer");
+        separate_queued_answer(true).await;
+    }
 }
 
 async fn separate_queued_answer(written_before_notification: bool) {
@@ -1897,14 +1905,26 @@ async fn restart_recovers_a_merged_notification_receipt(
 
 #[tokio::test]
 async fn restart_recovers_a_merged_notification_receipt_cases() {
-    eprintln!("case: restart_keeps_the_completed_answer_turn_receipt_without_an_in_memory_hold");
-    restart_recovers_a_merged_notification_receipt(false, false).await;
-    eprintln!("case: restart_keeps_the_cancelled_answer_turn_receipt_without_reporting_success");
-    restart_recovers_a_merged_notification_receipt(true, false).await;
-    eprintln!("case: restart_recovers_the_receipt_after_the_held_task_completes");
-    restart_recovers_a_merged_notification_receipt(false, true).await;
-    eprintln!("case: restart_recovers_the_receipt_after_the_held_task_is_cancelled");
-    restart_recovers_a_merged_notification_receipt(true, true).await;
+    {
+        eprintln!(
+            "case: restart_keeps_the_completed_answer_turn_receipt_without_an_in_memory_hold"
+        );
+        restart_recovers_a_merged_notification_receipt(false, false).await;
+    }
+    {
+        eprintln!(
+            "case: restart_keeps_the_cancelled_answer_turn_receipt_without_reporting_success"
+        );
+        restart_recovers_a_merged_notification_receipt(true, false).await;
+    }
+    {
+        eprintln!("case: restart_recovers_the_receipt_after_the_held_task_completes");
+        restart_recovers_a_merged_notification_receipt(false, true).await;
+    }
+    {
+        eprintln!("case: restart_recovers_the_receipt_after_the_held_task_is_cancelled");
+        restart_recovers_a_merged_notification_receipt(true, true).await;
+    }
 }
 
 /// The child's timer ran out and told it so in a wake turn; the turn never acknowledged the event.

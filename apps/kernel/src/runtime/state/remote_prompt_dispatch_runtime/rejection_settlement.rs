@@ -15,17 +15,23 @@ fn rejection() -> DaemonError {
 async fn restarted_home_finishes_the_rejection_cases() {
     // The home stops right after the write that removed the refused prompt: the restarted home
     // records the failed turn once and blocks its task once, before its queued successor starts.
-    eprintln!("case: a_home_stopped_after_committing_a_dispatch_rejection_blocks_its_task_once_after_restart");
-    restarted_home_finishes_the_rejection(false, false).await;
-    // The home stops after the refusal's history: the restart blocks the task without a second
-    // error row or failed turn.
-    eprintln!("case: a_home_stopped_after_a_rejections_history_blocks_its_task_without_a_second_failed_turn");
-    restarted_home_finishes_the_rejection(false, true).await;
-    // The same stop for a workflow node's turn: its node fails once with the refusal.
-    eprintln!(
+    {
+        eprintln!("case: a_home_stopped_after_committing_a_dispatch_rejection_blocks_its_task_once_after_restart");
+        restarted_home_finishes_the_rejection(false, false).await;
+        // The home stops after the refusal's history: the restart blocks the task without a second
+        // error row or failed turn.
+    }
+    {
+        eprintln!("case: a_home_stopped_after_a_rejections_history_blocks_its_task_without_a_second_failed_turn");
+        restarted_home_finishes_the_rejection(false, true).await;
+        // The same stop for a workflow node's turn: its node fails once with the refusal.
+    }
+    {
+        eprintln!(
         "case: a_workflow_turn_whose_home_stopped_after_its_rejection_fails_its_node_after_restart"
     );
-    restarted_home_finishes_the_rejection(true, false).await;
+        restarted_home_finishes_the_rejection(true, false).await;
+    }
 }
 
 // The refusal's own run fails to block the task after the commit: the receipt retry of the same

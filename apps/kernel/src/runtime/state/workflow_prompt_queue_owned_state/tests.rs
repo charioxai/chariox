@@ -144,12 +144,16 @@ async fn invoke_append_failure_rolls_back_before_snapshot_and_retries_once() {
 
 #[test]
 fn scheduled_watchdog_append_failure_scenario_cases() {
-    eprintln!(
-        "case: scheduled_watchdog_append_failure_rolls_back_before_snapshot_and_retries_once"
-    );
-    scheduled_watchdog_append_failure_scenario(false);
-    eprintln!("case: mp11_busy_schedule_append_failure_rolls_back_owner_and_queue");
-    scheduled_watchdog_append_failure_scenario(true);
+    {
+        eprintln!(
+            "case: scheduled_watchdog_append_failure_rolls_back_before_snapshot_and_retries_once"
+        );
+        scheduled_watchdog_append_failure_scenario(false);
+    }
+    {
+        eprintln!("case: mp11_busy_schedule_append_failure_rolls_back_owner_and_queue");
+        scheduled_watchdog_append_failure_scenario(true);
+    }
 }
 
 fn scheduled_watchdog_append_failure_scenario(entry_busy: bool) {
@@ -340,10 +344,14 @@ fn scheduled_watchdog_append_failure_scenario(entry_busy: bool) {
 
 #[test]
 fn workflow_queue_promotion_append_failure_is_retryable_cases() {
-    eprintln!("case: requested_queue_promotion_append_failure_rolls_back_and_retries_once");
-    assert_workflow_queue_promotion_append_failure_is_retryable(true);
-    eprintln!("case: automatic_queue_promotion_append_failure_rolls_back_and_retries_once");
-    assert_workflow_queue_promotion_append_failure_is_retryable(false);
+    {
+        eprintln!("case: requested_queue_promotion_append_failure_rolls_back_and_retries_once");
+        assert_workflow_queue_promotion_append_failure_is_retryable(true);
+    }
+    {
+        eprintln!("case: automatic_queue_promotion_append_failure_rolls_back_and_retries_once");
+        assert_workflow_queue_promotion_append_failure_is_retryable(false);
+    }
 }
 
 fn assert_workflow_queue_promotion_append_failure_is_retryable(requested: bool) {
@@ -2205,11 +2213,15 @@ fn workflow_queue_admission_wakes_a_provider_that_became_ready() {
 
 #[tokio::test]
 async fn gated_manual_entry_waits_for_worker_decision_cases() {
-    eprintln!("case: gated_manual_entry_has_no_queue_or_run_before_worker_decision");
-    // The entry belongs to the endpoint owner `local`, not the Room owner.
-    gated_manual_entry_waits_for_worker_decision("alice").await;
-    eprintln!("case: gated_manual_entry_of_the_room_owner_waits_for_worker_decision");
-    gated_manual_entry_waits_for_worker_decision(crate::session::DEFAULT_LOCAL_USER_ID).await;
+    {
+        eprintln!("case: gated_manual_entry_has_no_queue_or_run_before_worker_decision");
+        // The entry belongs to the endpoint owner `local`, not the Room owner.
+        gated_manual_entry_waits_for_worker_decision("alice").await;
+    }
+    {
+        eprintln!("case: gated_manual_entry_of_the_room_owner_waits_for_worker_decision");
+        gated_manual_entry_waits_for_worker_decision(crate::session::DEFAULT_LOCAL_USER_ID).await;
+    }
 }
 
 async fn gated_manual_entry_waits_for_worker_decision(room_owner: &str) {

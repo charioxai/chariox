@@ -266,14 +266,18 @@ fn assert_queued_prompt_runs_on_replacement(
 
 #[test]
 fn declined_dispatch_with_queued_successor_cases() {
-    eprintln!(
+    {
+        eprintln!(
         "case: a_trust_question_declined_during_dispatch_starts_the_queued_prompt_on_a_fresh_run"
     );
-    declined_dispatch_with_queued_successor(false);
-    eprintln!(
+        declined_dispatch_with_queued_successor(false);
+    }
+    {
+        eprintln!(
         "case: a_declined_trust_question_starts_a_queued_workflow_node_on_a_workflow_capable_run"
     );
-    declined_dispatch_with_queued_successor(true);
+        declined_dispatch_with_queued_successor(true);
+    }
 }
 
 fn declined_dispatch_with_queued_successor(workflow_successor: bool) {

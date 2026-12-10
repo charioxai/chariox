@@ -2,13 +2,16 @@
 use super::relay_native_provider_launch_tests::runtime_state_from_app;
 use super::*;
 
+// MP-08 / MP-10 / MP-11: native provisioning must not stall relay heartbeats.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cold_remote_model_refresh_responsive_cases() {
-    // MP-08 / MP-10 / MP-11: native provisioning must not stall relay heartbeats.
-    eprintln!("case: cold_remote_model_refresh_leaves_kernel_app_responsive");
+async fn cold_remote_model_refresh_leaves_kernel_app_responsive() {
     assert_cold_remote_model_refresh_responsive(false).await;
-    eprintln!("case: cold_remote_model_refresh_never_acknowledges_a_removed_lease");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_remote_model_refresh_never_acknowledges_a_removed_lease() {
     assert_cold_remote_model_refresh_responsive(true).await;
 }
 

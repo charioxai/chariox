@@ -615,10 +615,14 @@ mod tests {
         // dispatch error after the user's workflow interrupt already committed.
         // MP-08/MP-10/MP-11: delayed settlement belongs to the cancelled invocation,
         // even when the user has resumed the same workflow node in the meantime.
-        eprintln!("case: resumed_workflow_survives_previous_prompt_cancellation");
-        assert_resumed_workflow_survives_previous_cancellation(false).await;
-        eprintln!("case: queued_resumed_workflow_survives_previous_prompt_cancellation");
-        assert_resumed_workflow_survives_previous_cancellation(true).await;
+        {
+            eprintln!("case: resumed_workflow_survives_previous_prompt_cancellation");
+            assert_resumed_workflow_survives_previous_cancellation(false).await;
+        }
+        {
+            eprintln!("case: queued_resumed_workflow_survives_previous_prompt_cancellation");
+            assert_resumed_workflow_survives_previous_cancellation(true).await;
+        }
     }
 
     async fn assert_resumed_workflow_survives_previous_cancellation(queued: bool) {
@@ -3016,10 +3020,14 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_workflow_survives_dispatch_failure_cases() {
-        eprintln!("case: paused_workflow_survives_late_provider_dispatch_failure");
-        assert_interrupted_workflow_survives_dispatch_failure(true).await;
-        eprintln!("case: stopped_workflow_survives_late_provider_dispatch_failure");
-        assert_interrupted_workflow_survives_dispatch_failure(false).await;
+        {
+            eprintln!("case: paused_workflow_survives_late_provider_dispatch_failure");
+            assert_interrupted_workflow_survives_dispatch_failure(true).await;
+        }
+        {
+            eprintln!("case: stopped_workflow_survives_late_provider_dispatch_failure");
+            assert_interrupted_workflow_survives_dispatch_failure(false).await;
+        }
     }
 
     async fn assert_interrupted_workflow_survives_dispatch_failure(pause: bool) {

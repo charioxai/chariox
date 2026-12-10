@@ -1535,16 +1535,30 @@ pub(super) mod tests {
     #[tokio::test]
     async fn hold_recovery_dispatches_remaining_user_prompt_once_cases() {
         // MP-08/MP-10/MP-11: clearing a hold must wake ordinary queued work.
-        eprintln!("case: live_hold_recovery_dispatches_remaining_user_prompt_once");
-        hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::Live).await;
-        eprintln!("case: restart_hold_recovery_dispatches_remaining_user_prompt_once");
-        hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::Restart).await;
-        eprintln!("case: restart_after_live_hold_removal_dispatches_remaining_user_prompt_once");
-        hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::LiveThenRestart)
+        {
+            eprintln!("case: live_hold_recovery_dispatches_remaining_user_prompt_once");
+            hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::Live).await;
+        }
+        {
+            eprintln!("case: restart_hold_recovery_dispatches_remaining_user_prompt_once");
+            hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::Restart).await;
+        }
+        {
+            eprintln!(
+                "case: restart_after_live_hold_removal_dispatches_remaining_user_prompt_once"
+            );
+            hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::LiveThenRestart)
+                .await;
+        }
+        {
+            eprintln!(
+                "case: second_restart_after_hold_removal_dispatches_remaining_user_prompt_once"
+            );
+            hold_recovery_dispatches_remaining_user_prompt_once(
+                HoldRecoveryPath::RestartThenRestart,
+            )
             .await;
-        eprintln!("case: second_restart_after_hold_removal_dispatches_remaining_user_prompt_once");
-        hold_recovery_dispatches_remaining_user_prompt_once(HoldRecoveryPath::RestartThenRestart)
-            .await;
+        }
     }
 
     async fn hold_recovery_dispatches_remaining_user_prompt_once(path: HoldRecoveryPath) {
@@ -1809,10 +1823,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn settlement_failure_retains_held_firing_cases() {
         // MP-08/MP-10/MP-11: failed appends must preserve the replay barrier.
-        eprintln!("case: live_settlement_failure_retains_held_firing");
-        settlement_failure_retains_held_firing(false).await;
-        eprintln!("case: restart_settlement_failure_retains_held_firing");
-        settlement_failure_retains_held_firing(true).await;
+        {
+            eprintln!("case: live_settlement_failure_retains_held_firing");
+            settlement_failure_retains_held_firing(false).await;
+        }
+        {
+            eprintln!("case: restart_settlement_failure_retains_held_firing");
+            settlement_failure_retains_held_firing(true).await;
+        }
     }
 
     fn assert_restart_cannot_refire(runtime: &KernelRuntimeState, agent_id: &str, at: &str) {
@@ -1916,10 +1934,14 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn recurring_resend_recovery_preserves_schedule_cases() {
-        eprintln!("case: recurring_resend_recovery_preserves_schedule_after_restart");
-        recurring_resend_recovery_preserves_schedule(true).await;
-        eprintln!("case: recurring_resend_recovery_preserves_schedule_after_append_failure");
-        recurring_resend_recovery_preserves_schedule(false).await;
+        {
+            eprintln!("case: recurring_resend_recovery_preserves_schedule_after_restart");
+            recurring_resend_recovery_preserves_schedule(true).await;
+        }
+        {
+            eprintln!("case: recurring_resend_recovery_preserves_schedule_after_append_failure");
+            recurring_resend_recovery_preserves_schedule(false).await;
+        }
     }
 
     // MP-08/MP-10/MP-11: a resend is another delivery, not another scheduled occurrence.
@@ -2035,10 +2057,14 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn recurring_steer_settlement_is_idempotent_cases() {
-        eprintln!("case: recurring_steer_settlement_is_idempotent_after_restart");
-        recurring_steer_settlement_is_idempotent(false).await;
-        eprintln!("case: confirmed_recurring_steer_settlement_is_idempotent_after_restart");
-        recurring_steer_settlement_is_idempotent(true).await;
+        {
+            eprintln!("case: recurring_steer_settlement_is_idempotent_after_restart");
+            recurring_steer_settlement_is_idempotent(false).await;
+        }
+        {
+            eprintln!("case: confirmed_recurring_steer_settlement_is_idempotent_after_restart");
+            recurring_steer_settlement_is_idempotent(true).await;
+        }
     }
 
     async fn recurring_steer_settlement_is_idempotent(confirmed: bool) {

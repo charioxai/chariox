@@ -135,10 +135,14 @@ async fn the_turn_goes_on_in_a_new_process_when_the_model_changes() {
 
 #[tokio::test]
 async fn deferred_provider_change_cases() {
-    eprintln!("case: a_provider_change_that_waits_for_turn_end_survives_the_old_runs_output");
-    assert_deferred_provider_change(false).await;
-    eprintln!("case: a_deferred_provider_change_takes_effect_after_cancellation");
-    assert_deferred_provider_change(true).await;
+    {
+        eprintln!("case: a_provider_change_that_waits_for_turn_end_survives_the_old_runs_output");
+        assert_deferred_provider_change(false).await;
+    }
+    {
+        eprintln!("case: a_deferred_provider_change_takes_effect_after_cancellation");
+        assert_deferred_provider_change(true).await;
+    }
 }
 
 async fn assert_deferred_provider_change(cancelled: bool) {
@@ -1158,18 +1162,18 @@ async fn clear_effort_at_turn_end(
     .expect("an at-turn-end change answers at once")
 }
 
+// Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
+// its model's list prefers. With no list held yet the change is refused until there is one, not
+// recorded without that variant: what the clear settles on never depends on the list being held.
 #[tokio::test]
-async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list_cases() {
-    // Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
-    // its model's list prefers. With no list held yet the change is refused until there is one, not
-    // recorded without that variant: what the clear settles on never depends on the list being held.
-    eprintln!(
-        "case: clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list"
-    );
+async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
     crate::test_support::isolated_env_test!();
     clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(None).await;
     // A blank effort is a clear, so it waits for a held list like `--clear-effort`.
-    eprintln!("case: a_blank_effort_at_turn_end_resolves_like_clearing_it");
+}
+
+#[tokio::test]
+async fn a_blank_effort_at_turn_end_resolves_like_clearing_it() {
     crate::test_support::isolated_env_test!();
     clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(Some("  ".into())).await;
 }

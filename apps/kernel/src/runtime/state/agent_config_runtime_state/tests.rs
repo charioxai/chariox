@@ -409,14 +409,24 @@ async fn a_profile_request_the_relay_never_accepts_fails_instead_of_hanging() {
 
 #[tokio::test]
 async fn remote_agent_profile_response_cases() {
-    eprintln!("case: remote_agent_config_update_uses_connected_relay_without_metadata_socket");
-    assert_remote_agent_profile_response(None, false, ProfileChange::Direct).await;
-    eprintln!("case: remote_profile_transition_queues_arriving_prompt_until_worker_acknowledges");
-    assert_remote_agent_profile_response(None, true, ProfileChange::Direct).await;
-    eprintln!("case: rejected_remote_profile_transition_releases_the_waiting_prompt");
-    assert_remote_agent_profile_response(Some("provider"), true, ProfileChange::Direct).await;
-    eprintln!("case: account_removed_during_remote_confirmation_cannot_be_committed");
-    assert_remote_agent_profile_response(None, true, ProfileChange::DirectAccountRemoved).await;
+    {
+        eprintln!("case: remote_agent_config_update_uses_connected_relay_without_metadata_socket");
+        assert_remote_agent_profile_response(None, false, ProfileChange::Direct).await;
+    }
+    {
+        eprintln!(
+            "case: remote_profile_transition_queues_arriving_prompt_until_worker_acknowledges"
+        );
+        assert_remote_agent_profile_response(None, true, ProfileChange::Direct).await;
+    }
+    {
+        eprintln!("case: rejected_remote_profile_transition_releases_the_waiting_prompt");
+        assert_remote_agent_profile_response(Some("provider"), true, ProfileChange::Direct).await;
+    }
+    {
+        eprintln!("case: account_removed_during_remote_confirmation_cannot_be_committed");
+        assert_remote_agent_profile_response(None, true, ProfileChange::DirectAccountRemoved).await;
+    }
 }
 
 #[tokio::test]

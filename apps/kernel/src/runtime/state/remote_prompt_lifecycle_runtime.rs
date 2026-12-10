@@ -1435,28 +1435,34 @@ mod tests {
 
     #[test]
     fn binding_cases() {
-        eprintln!("case: remote_completion_waits_when_binding_has_no_active_worker_run");
-        let attempted = binding("leased-agent-old", None);
+        {
+            eprintln!("case: remote_completion_waits_when_binding_has_no_active_worker_run");
+            let attempted = binding("leased-agent-old", None);
 
-        assert!(remote_prompt_completion_should_wait_for_binding_repair(
-            Some(&attempted),
-            &attempted,
-        ));
-        eprintln!("case: remote_completion_waits_when_binding_already_changed");
-        let attempted = binding("leased-agent-old", Some("worker-run-old"));
-        let current = binding("leased-agent-new", Some("worker-run-new"));
+            assert!(remote_prompt_completion_should_wait_for_binding_repair(
+                Some(&attempted),
+                &attempted,
+            ));
+        }
+        {
+            eprintln!("case: remote_completion_waits_when_binding_already_changed");
+            let attempted = binding("leased-agent-old", Some("worker-run-old"));
+            let current = binding("leased-agent-new", Some("worker-run-new"));
 
-        assert!(remote_prompt_completion_should_wait_for_binding_repair(
-            Some(&current),
-            &attempted,
-        ));
-        eprintln!("case: remote_completion_does_not_wait_when_submitted_binding_matches");
-        let attempted = binding("leased-agent-old", Some("worker-run-old"));
+            assert!(remote_prompt_completion_should_wait_for_binding_repair(
+                Some(&current),
+                &attempted,
+            ));
+        }
+        {
+            eprintln!("case: remote_completion_does_not_wait_when_submitted_binding_matches");
+            let attempted = binding("leased-agent-old", Some("worker-run-old"));
 
-        assert!(!remote_prompt_completion_should_wait_for_binding_repair(
-            Some(&attempted),
-            &attempted,
-        ));
+            assert!(!remote_prompt_completion_should_wait_for_binding_repair(
+                Some(&attempted),
+                &attempted,
+            ));
+        }
     }
 
     // MP-08 / MP-09 / MP-10 / MP-11 A10/G03: a cancelled lost lease

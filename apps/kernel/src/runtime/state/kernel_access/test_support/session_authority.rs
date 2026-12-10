@@ -108,18 +108,26 @@ async fn kernel_access_destroy_refuses_another_same_owner_session_agent() {
 
 #[tokio::test]
 async fn revoked_remote_operation_cases() {
-    eprintln!("case: kernel_access_remote_destroy_rechecks_after_app_lock_wait");
-    revoked_remote_operation(false, false).await;
-    eprintln!("case: kernel_access_remote_spawn_rechecks_after_app_lock_wait");
-    revoked_remote_operation(true, false).await;
+    {
+        eprintln!("case: kernel_access_remote_destroy_rechecks_after_app_lock_wait");
+        revoked_remote_operation(false, false).await;
+    }
+    {
+        eprintln!("case: kernel_access_remote_spawn_rechecks_after_app_lock_wait");
+        revoked_remote_operation(true, false).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoked_remote_operation_discovery_cases() {
-    eprintln!("case: kernel_access_remote_destroy_rechecks_after_discovery_wait");
-    revoked_remote_operation(false, true).await;
-    eprintln!("case: kernel_access_remote_spawn_rechecks_after_discovery_wait");
-    revoked_remote_operation(true, true).await;
+    {
+        eprintln!("case: kernel_access_remote_destroy_rechecks_after_discovery_wait");
+        revoked_remote_operation(false, true).await;
+    }
+    {
+        eprintln!("case: kernel_access_remote_spawn_rechecks_after_discovery_wait");
+        revoked_remote_operation(true, true).await;
+    }
 }
 
 async fn revoked_remote_operation(spawn: bool, discovery_wait: bool) {

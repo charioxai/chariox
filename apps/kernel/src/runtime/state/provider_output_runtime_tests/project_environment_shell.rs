@@ -48,12 +48,14 @@ async fn a_locked_vault_leaves_secrets_out_of_a_shell_and_a_terminal_but_keeps_t
     assert!(!terminal.contains_key("NOTION_TOKEN"));
 }
 
+// MP-08 / MP-09 / MP-10 / MP-11: each new checkout retains the source Project, not the first Git sibling.
 #[tokio::test]
-async fn placed_project_environment_cases() {
-    // MP-08 / MP-09 / MP-10 / MP-11: each new checkout retains the source Project, not the first Git sibling.
-    eprintln!("case: local_worktree_placement_keeps_the_source_project_environment");
+async fn local_worktree_placement_keeps_the_source_project_environment() {
     assert_placed_project_environment(false).await;
-    eprintln!("case: leased_worktree_placement_keeps_the_source_project_environment");
+}
+
+#[tokio::test]
+async fn leased_worktree_placement_keeps_the_source_project_environment() {
     assert_placed_project_environment(true).await;
 }
 

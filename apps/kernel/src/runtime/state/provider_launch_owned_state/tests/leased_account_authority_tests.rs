@@ -548,16 +548,21 @@ async fn mp11_amfix_exact_profile_launch_matches_admission_and_home_alias() {
     );
 }
 
+// A leased helper retains the source Project in its hidden session, so every process and
+// Environment tool uses that Project even in a newly created checkout.
 #[tokio::test]
-async fn leased_project_inputs_cases() {
-    // A leased helper retains the source Project in its hidden session, so every process and
-    // Environment tool uses that Project even in a newly created checkout.
-    eprintln!("case: leased_agent_launch_takes_the_inputs_of_the_project_holding_its_folder");
+async fn leased_agent_launch_takes_the_inputs_of_the_project_holding_its_folder() {
     leased_project_inputs(false, false).await;
     // MP-08/MP-10/MP-11: create the linked checkout through the leased-agent entry point.
-    eprintln!("case: leased_linked_worktree_launch_takes_project_inputs");
+}
+
+#[tokio::test]
+async fn leased_linked_worktree_launch_takes_project_inputs() {
     leased_project_inputs(true, false).await;
-    eprintln!("case: leased_linked_worktree_copies_listed_ignored_environment_files");
+}
+
+#[tokio::test]
+async fn leased_linked_worktree_copies_listed_ignored_environment_files() {
     leased_project_inputs(true, true).await;
 }
 

@@ -89,8 +89,12 @@ async fn focus_local_after_leased_run(projected: bool) {
 
 #[tokio::test]
 async fn focus_local_after_leased_run_cases() {
-    eprintln!("case: mp10_a10_local_focus_after_leased_projection_is_lost");
-    focus_local_after_leased_run(false).await;
-    eprintln!("case: mp10_a10_local_focus_does_not_park_worker_owned_run");
-    focus_local_after_leased_run(true).await;
+    {
+        eprintln!("case: mp10_a10_local_focus_after_leased_projection_is_lost");
+        focus_local_after_leased_run(false).await;
+    }
+    {
+        eprintln!("case: mp10_a10_local_focus_does_not_park_worker_owned_run");
+        focus_local_after_leased_run(true).await;
+    }
 }

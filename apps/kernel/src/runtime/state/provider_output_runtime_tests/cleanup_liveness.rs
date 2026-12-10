@@ -2,10 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn stopped_workflow_cancellation_acknowledgement_cases() {
-    eprintln!("case: cancellation_acknowledgement_does_not_fail_an_already_stopped_workflow");
-    assert_stopped_workflow_cancellation_acknowledgement(false).await;
-    eprintln!("case: cancellation_acknowledgement_preserves_existing_workflow_failures");
-    assert_stopped_workflow_cancellation_acknowledgement(true).await;
+    {
+        eprintln!("case: cancellation_acknowledgement_does_not_fail_an_already_stopped_workflow");
+        assert_stopped_workflow_cancellation_acknowledgement(false).await;
+    }
+    {
+        eprintln!("case: cancellation_acknowledgement_preserves_existing_workflow_failures");
+        assert_stopped_workflow_cancellation_acknowledgement(true).await;
+    }
 }
 
 async fn assert_stopped_workflow_cancellation_acknowledgement(existing_failure: bool) {
@@ -99,10 +103,14 @@ async fn assert_stopped_workflow_cancellation_acknowledgement(existing_failure: 
 
 #[tokio::test]
 async fn owned_provider_exit_state_cases() {
-    eprintln!("case: unexpected_owned_provider_exit_marks_active_agent_error");
-    assert_owned_provider_exit_state(false).await;
-    eprintln!("case: cancelled_owned_provider_exit_does_not_mark_agent_error");
-    assert_owned_provider_exit_state(true).await;
+    {
+        eprintln!("case: unexpected_owned_provider_exit_marks_active_agent_error");
+        assert_owned_provider_exit_state(false).await;
+    }
+    {
+        eprintln!("case: cancelled_owned_provider_exit_does_not_mark_agent_error");
+        assert_owned_provider_exit_state(true).await;
+    }
 }
 
 #[tokio::test]
@@ -1654,14 +1662,22 @@ async fn owned_destroy_agent_clears_stale_prompt_runtime_state_for_ended_provide
 #[tokio::test]
 async fn structured_abort_receipt_ownership_cases() {
     // MP-08/MP-10/MP-11: an old abort receipt must not stop a resumed invocation.
-    eprintln!("case: stale_structured_abort_ack_preserves_running_workflow_prompt");
-    assert_structured_abort_receipt_ownership(false, true, false).await;
-    eprintln!("case: stale_structured_abort_ack_preserves_new_cancelling_prompt");
-    assert_structured_abort_receipt_ownership(true, true, false).await;
-    eprintln!("case: current_structured_abort_ack_settles_its_cancelling_prompt");
-    assert_structured_abort_receipt_ownership(true, false, false).await;
-    eprintln!("case: stale_structured_abort_ack_error_preserves_new_cancelling_prompt");
-    assert_structured_abort_receipt_ownership(true, true, true).await;
+    {
+        eprintln!("case: stale_structured_abort_ack_preserves_running_workflow_prompt");
+        assert_structured_abort_receipt_ownership(false, true, false).await;
+    }
+    {
+        eprintln!("case: stale_structured_abort_ack_preserves_new_cancelling_prompt");
+        assert_structured_abort_receipt_ownership(true, true, false).await;
+    }
+    {
+        eprintln!("case: current_structured_abort_ack_settles_its_cancelling_prompt");
+        assert_structured_abort_receipt_ownership(true, false, false).await;
+    }
+    {
+        eprintln!("case: stale_structured_abort_ack_error_preserves_new_cancelling_prompt");
+        assert_structured_abort_receipt_ownership(true, true, true).await;
+    }
 }
 
 async fn assert_structured_abort_receipt_ownership(cancelling: bool, stale: bool, failed: bool) {

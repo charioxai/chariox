@@ -2,10 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn structured_cancellation_waits_for_abort_ack_cases() {
-    eprintln!("case: codex_cancellation_waits_for_abort_ack_before_promoting_queued_prompt");
-    assert_structured_cancellation_waits_for_abort_ack("codex").await;
-    eprintln!("case: claude_cancellation_waits_for_abort_ack_before_promoting_queued_prompt");
-    assert_structured_cancellation_waits_for_abort_ack("claude").await;
+    {
+        eprintln!("case: codex_cancellation_waits_for_abort_ack_before_promoting_queued_prompt");
+        assert_structured_cancellation_waits_for_abort_ack("codex").await;
+    }
+    {
+        eprintln!("case: claude_cancellation_waits_for_abort_ack_before_promoting_queued_prompt");
+        assert_structured_cancellation_waits_for_abort_ack("claude").await;
+    }
 }
 
 #[tokio::test]
@@ -1087,12 +1091,26 @@ async fn an_acknowledged_stop_leaves_a_queued_workflow_node_for_the_shared_promo
 #[tokio::test]
 async fn unresponsive_abort_settles_cases() {
     // MP-08/MP-10/MP-11: a provider that never answers Stop cannot hold the next turn.
-    eprintln!("case: unresponsive_structured_abort_terminates_provider_and_settles_task");
-    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, WhilePending::Nothing)
+    {
+        eprintln!("case: unresponsive_structured_abort_terminates_provider_and_settles_task");
+        assert_unresponsive_abort_settles(
+            false,
+            false,
+            AbortProviderExit::None,
+            WhilePending::Nothing,
+        )
         .await;
-    eprintln!("case: pending_provider_reap_keeps_cancellation_owned_until_retry_succeeds");
-    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, WhilePending::Nothing)
+    }
+    {
+        eprintln!("case: pending_provider_reap_keeps_cancellation_owned_until_retry_succeeds");
+        assert_unresponsive_abort_settles(
+            false,
+            true,
+            AbortProviderExit::None,
+            WhilePending::Nothing,
+        )
         .await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1334,14 +1352,24 @@ enum AbortProviderExit {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn claude_stream_json_cancellation_settles_cases() {
-    eprintln!("case: claude_stream_json_cancellation_settles_its_detached_tool_before_the_turn");
-    assert_claude_stream_json_cancellation_settles(false, false, false).await;
-    eprintln!("case: claude_stream_json_cancellation_settles_while_the_actor_holds_its_state");
-    assert_claude_stream_json_cancellation_settles(true, false, false).await;
-    eprintln!("case: claude_stream_json_cancellation_settles_a_busy_already_ended_run");
-    assert_claude_stream_json_cancellation_settles(true, true, false).await;
-    eprintln!("case: pending_claude_retirement_keeps_other_provider_runs_readable");
-    assert_claude_stream_json_cancellation_settles(false, true, true).await;
+    {
+        eprintln!(
+            "case: claude_stream_json_cancellation_settles_its_detached_tool_before_the_turn"
+        );
+        assert_claude_stream_json_cancellation_settles(false, false, false).await;
+    }
+    {
+        eprintln!("case: claude_stream_json_cancellation_settles_while_the_actor_holds_its_state");
+        assert_claude_stream_json_cancellation_settles(true, false, false).await;
+    }
+    {
+        eprintln!("case: claude_stream_json_cancellation_settles_a_busy_already_ended_run");
+        assert_claude_stream_json_cancellation_settles(true, true, false).await;
+    }
+    {
+        eprintln!("case: pending_claude_retirement_keeps_other_provider_runs_readable");
+        assert_claude_stream_json_cancellation_settles(false, true, true).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2142,17 +2170,32 @@ async fn assert_unresponsive_abort_settles(
 
 #[tokio::test]
 async fn tool_updates_received_during_cleanup_cases() {
-    eprintln!("case: tool_updates_received_during_cancellation_cleanup_keep_their_final_status");
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Applied).await;
-    eprintln!("case: received_actor_poll_is_applied_before_cancellation_records_tool_statuses");
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Mailbox).await;
-    eprintln!("case: a_claimed_output_batch_keeps_cancellation_owned_until_history_publication");
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Claimed).await;
-    eprintln!("case: a_terminal_error_during_stop_keeps_the_turn_and_successor_until_reap");
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::TerminalFailure).await;
-    eprintln!("case: a_provider_reported_cancel_during_stop_keeps_the_physical_owner");
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::ProviderCancelled)
-        .await;
+    {
+        eprintln!(
+            "case: tool_updates_received_during_cancellation_cleanup_keep_their_final_status"
+        );
+        assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Applied).await;
+    }
+    {
+        eprintln!("case: received_actor_poll_is_applied_before_cancellation_records_tool_statuses");
+        assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Mailbox).await;
+    }
+    {
+        eprintln!(
+            "case: a_claimed_output_batch_keeps_cancellation_owned_until_history_publication"
+        );
+        assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::Claimed).await;
+    }
+    {
+        eprintln!("case: a_terminal_error_during_stop_keeps_the_turn_and_successor_until_reap");
+        assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::TerminalFailure)
+            .await;
+    }
+    {
+        eprintln!("case: a_provider_reported_cancel_during_stop_keeps_the_physical_owner");
+        assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::ProviderCancelled)
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

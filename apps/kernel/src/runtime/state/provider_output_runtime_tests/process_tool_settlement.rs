@@ -164,18 +164,30 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
 
 #[tokio::test]
 async fn process_end_settles_tools_cases() {
-    eprintln!("case: claude_memory_limit_settles_pending_tool");
-    process_end_settles_tools("claude", true, false).await;
-    eprintln!("case: claude_outside_end_settles_pending_tool");
-    process_end_settles_tools("claude", false, false).await;
-    eprintln!("case: codex_memory_limit_settles_pending_tool");
-    process_end_settles_tools("codex", true, false).await;
-    eprintln!("case: codex_outside_end_settles_pending_tool");
-    process_end_settles_tools("codex", false, false).await;
-    eprintln!("case: process_tool_settlement_keeps_live_tail_after_memory_limit");
-    process_end_settles_tools("codex", true, true).await;
-    eprintln!("case: process_tool_settlement_keeps_live_tail_after_outside_end");
-    process_end_settles_tools("claude", false, true).await;
+    {
+        eprintln!("case: claude_memory_limit_settles_pending_tool");
+        process_end_settles_tools("claude", true, false).await;
+    }
+    {
+        eprintln!("case: claude_outside_end_settles_pending_tool");
+        process_end_settles_tools("claude", false, false).await;
+    }
+    {
+        eprintln!("case: codex_memory_limit_settles_pending_tool");
+        process_end_settles_tools("codex", true, false).await;
+    }
+    {
+        eprintln!("case: codex_outside_end_settles_pending_tool");
+        process_end_settles_tools("codex", false, false).await;
+    }
+    {
+        eprintln!("case: process_tool_settlement_keeps_live_tail_after_memory_limit");
+        process_end_settles_tools("codex", true, true).await;
+    }
+    {
+        eprintln!("case: process_tool_settlement_keeps_live_tail_after_outside_end");
+        process_end_settles_tools("claude", false, true).await;
+    }
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: retirement may wait for the app while
@@ -428,10 +440,14 @@ async fn assert_stopped_from_health_read_plainly(
 
 #[tokio::test]
 async fn stopped_from_health_ends_cancelled_cases() {
-    eprintln!("case: stopped_from_health_ends_cancelled_through_the_output_pump");
-    stopped_from_health_ends_cancelled(false).await;
-    eprintln!("case: stopped_from_health_ends_cancelled_through_liveness");
-    stopped_from_health_ends_cancelled(true).await;
+    {
+        eprintln!("case: stopped_from_health_ends_cancelled_through_the_output_pump");
+        stopped_from_health_ends_cancelled(false).await;
+    }
+    {
+        eprintln!("case: stopped_from_health_ends_cancelled_through_liveness");
+        stopped_from_health_ends_cancelled(true).await;
+    }
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: the stop from Health marks the tree before the
@@ -509,8 +525,12 @@ async fn stopped_from_health_run_exit_ends_cancelled(provider_ended_first: bool)
 
 #[tokio::test]
 async fn stopped_from_health_run_exit_ends_cancelled_cases() {
-    eprintln!("case: stopped_from_health_ends_cancelled_when_the_run_was_already_ended");
-    stopped_from_health_run_exit_ends_cancelled(true).await;
-    eprintln!("case: stopped_from_health_ends_cancelled_when_liveness_reaps_the_process");
-    stopped_from_health_run_exit_ends_cancelled(false).await;
+    {
+        eprintln!("case: stopped_from_health_ends_cancelled_when_the_run_was_already_ended");
+        stopped_from_health_run_exit_ends_cancelled(true).await;
+    }
+    {
+        eprintln!("case: stopped_from_health_ends_cancelled_when_liveness_reaps_the_process");
+        stopped_from_health_run_exit_ends_cancelled(false).await;
+    }
 }

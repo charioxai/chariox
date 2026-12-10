@@ -490,8 +490,12 @@ async fn assert_app_dispatch_private_collector(prebind_like_runtime: bool) {
 }
 #[tokio::test]
 async fn app_dispatch_private_collector_cases() {
-    eprintln!("case: review1016_app_dispatch_arms_private_collector");
-    assert_app_dispatch_private_collector(true).await;
-    eprintln!("case: review1016_app_dispatch_binds_queued_task");
-    assert_app_dispatch_private_collector(false).await;
+    {
+        eprintln!("case: review1016_app_dispatch_arms_private_collector");
+        assert_app_dispatch_private_collector(true).await;
+    }
+    {
+        eprintln!("case: review1016_app_dispatch_binds_queued_task");
+        assert_app_dispatch_private_collector(false).await;
+    }
 }

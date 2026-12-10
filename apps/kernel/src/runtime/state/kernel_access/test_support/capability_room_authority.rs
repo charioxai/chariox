@@ -289,10 +289,14 @@ async fn kernel_access_room_stop_rechecks_worker_discovery() {
 
 #[tokio::test]
 async fn revoked_browser_mutation_cases() {
-    eprintln!("case: kernel_access_browser_mutation_rechecks_execution_gate");
-    revoked_browser_mutation(false).await;
-    eprintln!("case: kernel_access_browser_mutation_rechecks_action_admission");
-    revoked_browser_mutation(true).await;
+    {
+        eprintln!("case: kernel_access_browser_mutation_rechecks_execution_gate");
+        revoked_browser_mutation(false).await;
+    }
+    {
+        eprintln!("case: kernel_access_browser_mutation_rechecks_action_admission");
+        revoked_browser_mutation(true).await;
+    }
 }
 
 async fn revoked_browser_mutation(queued: bool) {

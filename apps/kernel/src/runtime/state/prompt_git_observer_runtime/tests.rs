@@ -597,14 +597,18 @@ async fn forwarded_workspace_live_sync_apply_notifies_target_session() {
 
 #[tokio::test]
 async fn pending_git_snapshot_finalizes_canonical_turn_cases() {
-    eprintln!(
+    {
+        eprintln!(
         "case: pending_git_snapshot_finalizes_completed_turn_projection_after_provider_completion"
     );
-    assert_pending_git_snapshot_finalizes_canonical_turn(false).await;
-    // MP-08/MP-10/MP-11: steering is input to the existing turn. A separate
-    // observation must not replace that turn's exact completion identity.
-    eprintln!("case: steering_git_observation_preserves_canonical_completed_prompt");
-    assert_pending_git_snapshot_finalizes_canonical_turn(true).await;
+        assert_pending_git_snapshot_finalizes_canonical_turn(false).await;
+        // MP-08/MP-10/MP-11: steering is input to the existing turn. A separate
+        // observation must not replace that turn's exact completion identity.
+    }
+    {
+        eprintln!("case: steering_git_observation_preserves_canonical_completed_prompt");
+        assert_pending_git_snapshot_finalizes_canonical_turn(true).await;
+    }
 }
 
 async fn assert_pending_git_snapshot_finalizes_canonical_turn(steering: bool) {

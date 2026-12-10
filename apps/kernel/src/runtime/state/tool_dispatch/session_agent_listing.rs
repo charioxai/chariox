@@ -237,18 +237,22 @@ mod tests {
 
     #[test]
     fn agent_listing_row_cases() {
-        eprintln!("case: a_row_reads_back_as_the_liveness_the_agent_shows_elsewhere");
-        let row = agent_listing_row(&description(json!({
-            "last_activity_at_ms": 40_000_u64, "stalled": false,
-        })));
-        let liveness: crate::runtime::projection::AgentLiveness =
-            serde_json::from_value(row["liveness"].clone()).unwrap();
-        assert_eq!(liveness.last_activity_at_ms, Some(40_000));
-        assert!(!liveness.stalled);
-        eprintln!("case: a_quiet_agent_row_has_no_liveness_key");
-        for liveness in [json!(null), json!({})] {
-            let row = agent_listing_row(&description(liveness));
-            assert!(row.get("liveness").is_none(), "{row}");
+        {
+            eprintln!("case: a_row_reads_back_as_the_liveness_the_agent_shows_elsewhere");
+            let row = agent_listing_row(&description(json!({
+                "last_activity_at_ms": 40_000_u64, "stalled": false,
+            })));
+            let liveness: crate::runtime::projection::AgentLiveness =
+                serde_json::from_value(row["liveness"].clone()).unwrap();
+            assert_eq!(liveness.last_activity_at_ms, Some(40_000));
+            assert!(!liveness.stalled);
+        }
+        {
+            eprintln!("case: a_quiet_agent_row_has_no_liveness_key");
+            for liveness in [json!(null), json!({})] {
+                let row = agent_listing_row(&description(liveness));
+                assert!(row.get("liveness").is_none(), "{row}");
+            }
         }
     }
 }

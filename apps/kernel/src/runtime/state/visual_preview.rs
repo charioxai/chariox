@@ -257,40 +257,50 @@ mod tests {
 
     #[test]
     fn found_cases() {
-        eprintln!("case: a_mac_renders_with_the_chrome_in_applications");
-        assert_eq!(
-            found("macos", Some("/Users/a"), "/usr/bin", &[MAC_CHROME]).as_deref(),
-            Some(MAC_CHROME)
-        );
-        eprintln!("case: a_mac_renders_with_a_chrome_in_the_users_applications");
-        let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
-        assert_eq!(
-            found("macos", Some("/Users/a"), "", &[user]).as_deref(),
-            Some(user)
-        );
-        eprintln!(
-            "case: a_mac_prefers_the_system_applications_and_chromium_like_the_kernel_browser"
-        );
-        let chromium = "/Applications/Chromium.app/Contents/MacOS/Chromium";
-        let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
-        assert_eq!(
-            found("macos", Some("/Users/a"), "", &[MAC_CHROME, chromium, user]).as_deref(),
-            Some(chromium)
-        );
-        assert_eq!(
-            found("macos", Some("/Users/a"), "", &[MAC_CHROME, user]).as_deref(),
-            Some(MAC_CHROME)
-        );
-        eprintln!("case: a_linux_machine_renders_with_a_chromium_on_the_path_or_the_pinned_one");
-        assert_eq!(
-            found("linux", None, "/opt/bin:/usr/bin", &["/usr/bin/chromium"]).as_deref(),
-            Some("/usr/bin/chromium")
-        );
-        let pinned = "/usr/lib/chariox/browser/chromium/155.0.8059.79/chrome-linux64/chrome";
-        assert_eq!(
-            found("linux", None, "/usr/bin", &[pinned]).as_deref(),
-            Some(pinned)
-        );
+        {
+            eprintln!("case: a_mac_renders_with_the_chrome_in_applications");
+            assert_eq!(
+                found("macos", Some("/Users/a"), "/usr/bin", &[MAC_CHROME]).as_deref(),
+                Some(MAC_CHROME)
+            );
+        }
+        {
+            eprintln!("case: a_mac_renders_with_a_chrome_in_the_users_applications");
+            let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
+            assert_eq!(
+                found("macos", Some("/Users/a"), "", &[user]).as_deref(),
+                Some(user)
+            );
+        }
+        {
+            eprintln!(
+                "case: a_mac_prefers_the_system_applications_and_chromium_like_the_kernel_browser"
+            );
+            let chromium = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+            let user = "/Users/a/Applications/Chromium.app/Contents/MacOS/Chromium";
+            assert_eq!(
+                found("macos", Some("/Users/a"), "", &[MAC_CHROME, chromium, user]).as_deref(),
+                Some(chromium)
+            );
+            assert_eq!(
+                found("macos", Some("/Users/a"), "", &[MAC_CHROME, user]).as_deref(),
+                Some(MAC_CHROME)
+            );
+        }
+        {
+            eprintln!(
+                "case: a_linux_machine_renders_with_a_chromium_on_the_path_or_the_pinned_one"
+            );
+            assert_eq!(
+                found("linux", None, "/opt/bin:/usr/bin", &["/usr/bin/chromium"]).as_deref(),
+                Some("/usr/bin/chromium")
+            );
+            let pinned = "/usr/lib/chariox/browser/chromium/155.0.8059.79/chrome-linux64/chrome";
+            assert_eq!(
+                found("linux", None, "/usr/bin", &[pinned]).as_deref(),
+                Some(pinned)
+            );
+        }
     }
 
     #[test]

@@ -90,12 +90,16 @@ async fn a03_verification_survives_one_shot_firing_before_observation() {
 async fn workflow_wait_cancellation_cases() {
     // MP-08 / MP-09 / MP-10 / MP-11 G14: native turn settlement is not
     // workflow completion while its kernel task still owns a supervised wait.
-    eprintln!("case: a03_workflow_wait_keeps_returned_run_addressable_and_cancel_settles_task");
-    workflow_wait_cancellation(false).await;
-    // MP-08 / MP-09 / MP-10 / MP-11 R1: cancelling the creator owns the
-    // canonical workflow_run and must release its waiting child's resources.
-    eprintln!("case: a03_creator_task_cancels_canonical_waiting_workflow_run");
-    workflow_wait_cancellation(true).await;
+    {
+        eprintln!("case: a03_workflow_wait_keeps_returned_run_addressable_and_cancel_settles_task");
+        workflow_wait_cancellation(false).await;
+        // MP-08 / MP-09 / MP-10 / MP-11 R1: cancelling the creator owns the
+        // canonical workflow_run and must release its waiting child's resources.
+    }
+    {
+        eprintln!("case: a03_creator_task_cancels_canonical_waiting_workflow_run");
+        workflow_wait_cancellation(true).await;
+    }
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11 A01 (accam r3): a workflow node turn settles
@@ -873,10 +877,14 @@ async fn workflow_wait_cancellation(cancel_creator: bool) {
 
 #[tokio::test]
 async fn run_interrupt_append_failure_regression_cases() {
-    eprintln!("case: pause_append_failure_preserves_interrupt_state_and_retries_once");
-    run_interrupt_append_failure_regression(true).await;
-    eprintln!("case: cancel_append_failure_preserves_interrupt_state_and_retries_once");
-    run_interrupt_append_failure_regression(false).await;
+    {
+        eprintln!("case: pause_append_failure_preserves_interrupt_state_and_retries_once");
+        run_interrupt_append_failure_regression(true).await;
+    }
+    {
+        eprintln!("case: cancel_append_failure_preserves_interrupt_state_and_retries_once");
+        run_interrupt_append_failure_regression(false).await;
+    }
 }
 
 #[tokio::test]
@@ -1057,10 +1065,14 @@ async fn cancellation_defers_workflow_head_until_provider_preparation() {
 
 #[test]
 fn interrupt_prompt_removal_survives_restart_cases() {
-    eprintln!("case: paused_interrupt_prompt_removal_survives_restart");
-    assert_interrupt_prompt_removal_survives_restart(true);
-    eprintln!("case: cancelled_interrupt_prompt_removal_survives_restart");
-    assert_interrupt_prompt_removal_survives_restart(false);
+    {
+        eprintln!("case: paused_interrupt_prompt_removal_survives_restart");
+        assert_interrupt_prompt_removal_survives_restart(true);
+    }
+    {
+        eprintln!("case: cancelled_interrupt_prompt_removal_survives_restart");
+        assert_interrupt_prompt_removal_survives_restart(false);
+    }
 }
 
 // HW-04: a run whose prompt was active when the kernel stopped has no provider run after the
@@ -2033,10 +2045,14 @@ fn runtime_state_from_app(app: DaemonApp) -> KernelRuntimeState {
 
 #[tokio::test]
 async fn revoked_workflow_interrupt_cases() {
-    eprintln!("case: kernel_access_workflow_control_pause_rechecks_provider_lane_wait");
-    revoked_workflow_interrupt(true).await;
-    eprintln!("case: kernel_access_workflow_control_cancel_rechecks_provider_lane_wait");
-    revoked_workflow_interrupt(false).await;
+    {
+        eprintln!("case: kernel_access_workflow_control_pause_rechecks_provider_lane_wait");
+        revoked_workflow_interrupt(true).await;
+    }
+    {
+        eprintln!("case: kernel_access_workflow_control_cancel_rechecks_provider_lane_wait");
+        revoked_workflow_interrupt(false).await;
+    }
 }
 
 async fn revoked_workflow_interrupt(pause: bool) {
@@ -2186,15 +2202,23 @@ async fn kernel_access_workflow_control_resume_rechecks_settlement_wait() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoked_remote_workflow_interrupt_cases() {
-    eprintln!("case: kernel_access_committed_workflow_control_remote_pause_survives_revocation_at_app_wait");
-    revoked_remote_workflow_interrupt(false, true).await;
-    eprintln!("case: kernel_access_committed_workflow_control_remote_pause_survives_revocation_at_discovery_wait");
-    revoked_remote_workflow_interrupt(true, true).await;
-    // MP-08 / MP-11: both stop dispositions acknowledge their committed settlement.
-    eprintln!("case: kernel_access_committed_workflow_control_remote_stop_survives_revocation_at_app_wait");
-    revoked_remote_workflow_interrupt(false, false).await;
-    eprintln!("case: kernel_access_committed_workflow_control_remote_stop_survives_revocation_at_discovery_wait");
-    revoked_remote_workflow_interrupt(true, false).await;
+    {
+        eprintln!("case: kernel_access_committed_workflow_control_remote_pause_survives_revocation_at_app_wait");
+        revoked_remote_workflow_interrupt(false, true).await;
+    }
+    {
+        eprintln!("case: kernel_access_committed_workflow_control_remote_pause_survives_revocation_at_discovery_wait");
+        revoked_remote_workflow_interrupt(true, true).await;
+        // MP-08 / MP-11: both stop dispositions acknowledge their committed settlement.
+    }
+    {
+        eprintln!("case: kernel_access_committed_workflow_control_remote_stop_survives_revocation_at_app_wait");
+        revoked_remote_workflow_interrupt(false, false).await;
+    }
+    {
+        eprintln!("case: kernel_access_committed_workflow_control_remote_stop_survives_revocation_at_discovery_wait");
+        revoked_remote_workflow_interrupt(true, false).await;
+    }
 }
 
 async fn revoked_remote_workflow_interrupt(discovery: bool, pause: bool) {
@@ -2520,20 +2544,28 @@ async fn mp08_workflow_resume_running_run_keeps_current_prompt() {
 async fn failed_workflow_delegate_settlement_cases() {
     // MP-08 / MP-10 / MP-11: downstream startup never admitted a child task;
     // the parent's workflow receipt was already acknowledged before it blocked.
-    eprintln!("case: a01_failed_workflow_settles_unstarted_delegate_on_blocked_parent");
-    failed_workflow_delegate_settlement(false, SharedDelegate::No).await;
-    // MP-08 / MP-10 / MP-11: one parent task may accept two invocations that share
-    // an unbound delegate; the first failure must not cancel the second's delegate.
-    eprintln!("case: a01_failed_workflow_preserves_delegate_shared_with_live_invocation");
-    failed_workflow_delegate_settlement(false, SharedDelegate::StartedNode).await;
-    // MP-08 / MP-10 / MP-11: the second invocation is still on its upstream node;
-    // the shared delegate is a downstream node that has no node run yet.
-    eprintln!("case: a01_failed_workflow_preserves_delegate_needed_by_downstream_node");
-    failed_workflow_delegate_settlement(false, SharedDelegate::DownstreamNode).await;
-    // MP-08 / MP-10 / MP-11: successful task receipts survive a later startup
-    // failure in the same invocation, including repeated lifecycle sweeps.
-    eprintln!("case: a01_failed_workflow_preserves_fully_settled_successful_task");
-    failed_workflow_delegate_settlement(true, SharedDelegate::No).await;
+    {
+        eprintln!("case: a01_failed_workflow_settles_unstarted_delegate_on_blocked_parent");
+        failed_workflow_delegate_settlement(false, SharedDelegate::No).await;
+        // MP-08 / MP-10 / MP-11: one parent task may accept two invocations that share
+        // an unbound delegate; the first failure must not cancel the second's delegate.
+    }
+    {
+        eprintln!("case: a01_failed_workflow_preserves_delegate_shared_with_live_invocation");
+        failed_workflow_delegate_settlement(false, SharedDelegate::StartedNode).await;
+        // MP-08 / MP-10 / MP-11: the second invocation is still on its upstream node;
+        // the shared delegate is a downstream node that has no node run yet.
+    }
+    {
+        eprintln!("case: a01_failed_workflow_preserves_delegate_needed_by_downstream_node");
+        failed_workflow_delegate_settlement(false, SharedDelegate::DownstreamNode).await;
+        // MP-08 / MP-10 / MP-11: successful task receipts survive a later startup
+        // failure in the same invocation, including repeated lifecycle sweeps.
+    }
+    {
+        eprintln!("case: a01_failed_workflow_preserves_fully_settled_successful_task");
+        failed_workflow_delegate_settlement(true, SharedDelegate::No).await;
+    }
 }
 
 const SECOND_INVOCATION: &str = "second-invocation-run";
@@ -3034,16 +3066,26 @@ async fn a01_cancelled_workflow_run_releases_its_queued_inbox_delivery() {
 
 #[tokio::test]
 async fn legacy_goal_orphan_reconciliation_cases() {
-    eprintln!("case: legacy_goal_offered_for_adoption_releases_orphaned_endpoint");
-    legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Offered, false).await;
-    eprintln!("case: adopted_legacy_goal_releases_orphaned_endpoint");
-    legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Adopted, false).await;
-    eprintln!("case: unrelated_workflow_without_provider_prompts_is_still_reconciled");
-    legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Unrelated, false).await;
-    eprintln!("case: legacy_goal_without_adoption_offer_releases_orphaned_endpoint");
-    legacy_goal_orphan_reconciliation(LegacyGoalRecovery::BeforeOffer, false).await;
-    eprintln!("case: legacy_goal_with_live_provider_prompt_keeps_draining");
-    legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Offered, true).await;
+    {
+        eprintln!("case: legacy_goal_offered_for_adoption_releases_orphaned_endpoint");
+        legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Offered, false).await;
+    }
+    {
+        eprintln!("case: adopted_legacy_goal_releases_orphaned_endpoint");
+        legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Adopted, false).await;
+    }
+    {
+        eprintln!("case: unrelated_workflow_without_provider_prompts_is_still_reconciled");
+        legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Unrelated, false).await;
+    }
+    {
+        eprintln!("case: legacy_goal_without_adoption_offer_releases_orphaned_endpoint");
+        legacy_goal_orphan_reconciliation(LegacyGoalRecovery::BeforeOffer, false).await;
+    }
+    {
+        eprintln!("case: legacy_goal_with_live_provider_prompt_keeps_draining");
+        legacy_goal_orphan_reconciliation(LegacyGoalRecovery::Offered, true).await;
+    }
 }
 
 #[derive(Clone, Copy)]

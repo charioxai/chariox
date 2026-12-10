@@ -305,8 +305,7 @@ async fn assert_completed_publication_output_settlement(
 }
 
 #[tokio::test]
-async fn completed_publication_output_settlement_cases() {
-    eprintln!("case: completed_publication_output_releases_workflow_workspace_claim");
+async fn completed_publication_output_releases_workflow_workspace_claim() {
     assert_completed_publication_output_settlement(
         "dev-stub",
         "codex",
@@ -314,7 +313,10 @@ async fn completed_publication_output_settlement_cases() {
         false,
     )
     .await;
-    eprintln!("case: completed_publication_output_retains_terminal_run_until_provider_settlement");
+}
+
+#[tokio::test]
+async fn completed_publication_output_retains_terminal_run_until_provider_settlement() {
     assert_completed_publication_output_settlement(
         "codex",
         "codex",
@@ -322,7 +324,10 @@ async fn completed_publication_output_settlement_cases() {
         true,
     )
     .await;
-    eprintln!("case: completed_headless_claude_publication_waits_for_stop_before_advancing_queue");
+}
+
+#[tokio::test]
+async fn completed_headless_claude_publication_waits_for_stop_before_advancing_queue() {
     assert_completed_publication_output_settlement(
         "claude",
         "claude-headless",

@@ -1288,50 +1288,58 @@ mod document_tests {
 
     #[test]
     fn browser_tool_params_cases() {
-        eprintln!(
-            "case: mcp_input_requires_an_observed_document_without_changing_terminal_protocol"
-        );
-        let input = serde_json::json!({"command":{"op":"input","tab_id":"host-tab-a","generation":1,"input":{"kind":"click","x":1,"y":2}}});
-        assert!(browser_tool_params(input.clone()).is_err());
-        let mut observed = input;
-        observed["document_id"] = serde_json::json!("observed-loader");
-        let params = browser_tool_params(observed).unwrap();
-        assert_eq!(params["document_id"], "observed-loader");
-        assert_eq!(params["focused_agent"], true);
-        assert!(browser_tool_params(serde_json::json!({"command":{"op":"state"}})).is_ok());
-        assert!(serde_json::from_value::<crate::local::KernelBrowserRequest>(serde_json::json!({"command":{"op":"input","tab_id":"host-tab-a","generation":1,"document_id":"caller-cannot-inject-private-fields","input":{"kind":"click","x":1,"y":2}}})).is_err());
-        eprintln!(
-            "case: mcp_download_cancel_uses_an_observed_download_without_a_renderer_document"
-        );
-        let params = browser_tool_params(serde_json::json!({"command":{
-            "op":"cancel_download","tab_id":"tab","generation":7,"download_id":"download-a"
-        }}))
-        .unwrap();
-        assert_eq!(params["download_id"], "download-a");
-        assert_eq!(params["focused_agent"], true);
-        assert!(params.get("document_id").is_none());
-        assert!(browser_tool_params(serde_json::json!({"command":{
-            "op":"cancel_download","tab_id":"tab","generation":7
-        }}))
-        .is_err());
-        eprintln!("case: provider_tools_cannot_open_a_live_stream");
-        // Agents read with state, snapshot and screenshot; a stream is only for a person watching.
-        for command in [
-            serde_json::json!({"op":"subscribe","tab_id":"host-tab-a","generation":1}),
-            serde_json::json!({"op":"poll","subscription_id":"stream","generation":1}),
-            serde_json::json!({"op":"unsubscribe","subscription_id":"stream","generation":1}),
-        ] {
-            assert!(
-                browser_tool_params(serde_json::json!({ "command": command })).is_err(),
-                "an agent opened a live stream: {command}"
+        {
+            eprintln!(
+                "case: mcp_input_requires_an_observed_document_without_changing_terminal_protocol"
             );
+            let input = serde_json::json!({"command":{"op":"input","tab_id":"host-tab-a","generation":1,"input":{"kind":"click","x":1,"y":2}}});
+            assert!(browser_tool_params(input.clone()).is_err());
+            let mut observed = input;
+            observed["document_id"] = serde_json::json!("observed-loader");
+            let params = browser_tool_params(observed).unwrap();
+            assert_eq!(params["document_id"], "observed-loader");
+            assert_eq!(params["focused_agent"], true);
+            assert!(browser_tool_params(serde_json::json!({"command":{"op":"state"}})).is_ok());
+            assert!(serde_json::from_value::<crate::local::KernelBrowserRequest>(serde_json::json!({"command":{"op":"input","tab_id":"host-tab-a","generation":1,"document_id":"caller-cannot-inject-private-fields","input":{"kind":"click","x":1,"y":2}}})).is_err());
         }
-        eprintln!("case: mp11_provider_tools_cannot_suspend_or_resume_human_display_leases");
-        for op in ["display_suspend", "display_resume", "display_park"] {
+        {
+            eprintln!(
+                "case: mcp_download_cancel_uses_an_observed_download_without_a_renderer_document"
+            );
+            let params = browser_tool_params(serde_json::json!({"command":{
+                "op":"cancel_download","tab_id":"tab","generation":7,"download_id":"download-a"
+            }}))
+            .unwrap();
+            assert_eq!(params["download_id"], "download-a");
+            assert_eq!(params["focused_agent"], true);
+            assert!(params.get("document_id").is_none());
             assert!(browser_tool_params(serde_json::json!({"command":{
-                "op":op,"subscription_id":"human-display","generation":7
+                "op":"cancel_download","tab_id":"tab","generation":7
             }}))
             .is_err());
+        }
+        {
+            eprintln!("case: provider_tools_cannot_open_a_live_stream");
+            // Agents read with state, snapshot and screenshot; a stream is only for a person watching.
+            for command in [
+                serde_json::json!({"op":"subscribe","tab_id":"host-tab-a","generation":1}),
+                serde_json::json!({"op":"poll","subscription_id":"stream","generation":1}),
+                serde_json::json!({"op":"unsubscribe","subscription_id":"stream","generation":1}),
+            ] {
+                assert!(
+                    browser_tool_params(serde_json::json!({ "command": command })).is_err(),
+                    "an agent opened a live stream: {command}"
+                );
+            }
+        }
+        {
+            eprintln!("case: mp11_provider_tools_cannot_suspend_or_resume_human_display_leases");
+            for op in ["display_suspend", "display_resume", "display_park"] {
+                assert!(browser_tool_params(serde_json::json!({"command":{
+                    "op":op,"subscription_id":"human-display","generation":7
+                }}))
+                .is_err());
+            }
         }
     }
 

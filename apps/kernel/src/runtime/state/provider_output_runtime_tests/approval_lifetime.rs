@@ -496,10 +496,14 @@ async fn delayed_native_approval(followup: bool) {
 
 #[tokio::test]
 async fn delayed_native_approval_cases() {
-    eprintln!("case: approval_lifetime_delayed_real_bridge_after_cancel_is_refused");
-    delayed_native_approval(false).await;
-    eprintln!("case: approval_lifetime_delayed_real_bridge_cannot_attach_to_followup");
-    delayed_native_approval(true).await;
+    {
+        eprintln!("case: approval_lifetime_delayed_real_bridge_after_cancel_is_refused");
+        delayed_native_approval(false).await;
+    }
+    {
+        eprintln!("case: approval_lifetime_delayed_real_bridge_cannot_attach_to_followup");
+        delayed_native_approval(true).await;
+    }
 }
 
 #[tokio::test]

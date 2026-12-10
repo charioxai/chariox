@@ -3,12 +3,18 @@ use super::*;
 
 #[tokio::test]
 async fn native_cancel_composer_fixture_cases() {
-    eprintln!("case: runtime_native_cancel_clears_only_its_unacknowledged_composer");
-    native_cancel_composer_fixture(false, false).await;
-    eprintln!("case: runtime_native_cancel_keeps_composer_ownership_after_settlement");
-    native_cancel_composer_fixture(true, false).await;
-    eprintln!("case: settled_native_abort_never_cancels_a_successor");
-    native_cancel_composer_fixture(true, true).await;
+    {
+        eprintln!("case: runtime_native_cancel_clears_only_its_unacknowledged_composer");
+        native_cancel_composer_fixture(false, false).await;
+    }
+    {
+        eprintln!("case: runtime_native_cancel_keeps_composer_ownership_after_settlement");
+        native_cancel_composer_fixture(true, false).await;
+    }
+    {
+        eprintln!("case: settled_native_abort_never_cancels_a_successor");
+        native_cancel_composer_fixture(true, true).await;
+    }
 }
 
 async fn native_cancel_composer_fixture(settles_before_abort: bool, successor_before_abort: bool) {
@@ -373,17 +379,22 @@ fn successor_prompt(
     }
 }
 
+// The person's next prompt arrives while the Stop is still settling: the settlement promotes it,
+// and it must then be delivered to Claude rather than stay active and undelivered.
 #[tokio::test]
-async fn queued_behind_native_stop_cases() {
-    // The person's next prompt arrives while the Stop is still settling: the settlement promotes it,
-    // and it must then be delivered to Claude rather than stay active and undelivered.
-    eprintln!("case: a_prompt_queued_behind_a_native_stop_is_delivered_when_the_stop_settles");
+async fn a_prompt_queued_behind_a_native_stop_is_delivered_when_the_stop_settles() {
     queued_behind_native_stop(None).await;
     // A workflow node that waits behind the stopped turn needs the workflow tools, so it starts on
     // the run the shared queue preparation provides, not on the stopped conversation's run.
-    eprintln!("case: a_workflow_node_queued_behind_a_native_stop_starts_on_a_workflow_capable_run");
+}
+
+#[tokio::test]
+async fn a_workflow_node_queued_behind_a_native_stop_starts_on_a_workflow_capable_run() {
     queued_behind_native_stop(Some(false)).await;
-    eprintln!("case: a_fresh_context_node_queued_behind_a_native_stop_starts_on_a_fresh_run");
+}
+
+#[tokio::test]
+async fn a_fresh_context_node_queued_behind_a_native_stop_starts_on_a_fresh_run() {
     queued_behind_native_stop(Some(true)).await;
 }
 
@@ -557,18 +568,16 @@ async fn queued_behind_native_stop(workflow_node_with_fresh_context: Option<bool
     }
 }
 
+// A dispatch that fails retires its run. A workflow node queued behind it starts on the
+// workflow-capable run the shared queue preparation provides, not on a plain replacement.
 #[tokio::test]
-async fn workflow_node_behind_failed_dispatch_cases() {
-    // A dispatch that fails retires its run. A workflow node queued behind it starts on the
-    // workflow-capable run the shared queue preparation provides, not on a plain replacement.
-    eprintln!(
-        "case: a_workflow_node_queued_behind_a_failed_dispatch_starts_on_a_workflow_capable_run"
-    );
+async fn a_workflow_node_queued_behind_a_failed_dispatch_starts_on_a_workflow_capable_run() {
     workflow_node_behind_failed_dispatch(false).await;
     // The same when the failure leaves the run alive and the queue advances onto it.
-    eprintln!(
-        "case: a_workflow_node_queued_behind_a_dispatch_failing_on_a_live_run_gets_workflow_tools"
-    );
+}
+
+#[tokio::test]
+async fn a_workflow_node_queued_behind_a_dispatch_failing_on_a_live_run_gets_workflow_tools() {
     workflow_node_behind_failed_dispatch(true).await;
 }
 

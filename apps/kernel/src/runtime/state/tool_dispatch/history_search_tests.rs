@@ -132,8 +132,12 @@ fn assert_meta_history_discovery_and_dispatch(room_tools: bool) {
 
 #[test]
 fn meta_history_discovery_and_dispatch_cases() {
-    eprintln!("case: public_history_meta_discovery_and_dispatch_with_room_tools_disabled");
-    assert_meta_history_discovery_and_dispatch(false);
-    eprintln!("case: public_history_meta_discovery_and_dispatch_with_room_tools_enabled");
-    assert_meta_history_discovery_and_dispatch(true);
+    {
+        eprintln!("case: public_history_meta_discovery_and_dispatch_with_room_tools_disabled");
+        assert_meta_history_discovery_and_dispatch(false);
+    }
+    {
+        eprintln!("case: public_history_meta_discovery_and_dispatch_with_room_tools_enabled");
+        assert_meta_history_discovery_and_dispatch(true);
+    }
 }

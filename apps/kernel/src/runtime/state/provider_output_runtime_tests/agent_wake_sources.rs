@@ -1438,10 +1438,14 @@ async fn a_fresh_kernel_with_a_scheduled_timer_raises_no_false_stall_alert() {
 
 #[tokio::test]
 async fn committed_wake_delivers_after_lost_ack_cases() {
-    eprintln!("case: committed_timer_delivers_when_its_writer_ack_is_lost");
-    committed_wake_delivers_after_lost_ack("wake_intent").await;
-    eprintln!("case: committed_driver_wake_delivers_when_its_writer_ack_is_lost");
-    committed_wake_delivers_after_lost_ack("wake_occurrence").await;
+    {
+        eprintln!("case: committed_timer_delivers_when_its_writer_ack_is_lost");
+        committed_wake_delivers_after_lost_ack("wake_intent").await;
+    }
+    {
+        eprintln!("case: committed_driver_wake_delivers_when_its_writer_ack_is_lost");
+        committed_wake_delivers_after_lost_ack("wake_occurrence").await;
+    }
 }
 
 async fn committed_wake_delivers_after_lost_ack(operation: &str) {
@@ -3148,10 +3152,14 @@ async fn stated_wait_rescue_cases() {
     // told about it, and the turn the backstop fires to start does not arm another: a lane that
     // only restates its wait must not burn a turn every interval while nothing is pending
     // (20A7 11-27: ~30 lanes looping on exactly that), and it is told, never stranded silently.
-    eprintln!("case: a_backstop_rescues_a_stated_wait_once_and_never_chains");
-    assert_stated_wait_rescue(false).await;
-    eprintln!("case: an_ordinary_timer_named_like_a_backstop_keeps_its_turns_rescue");
-    assert_stated_wait_rescue(true).await;
+    {
+        eprintln!("case: a_backstop_rescues_a_stated_wait_once_and_never_chains");
+        assert_stated_wait_rescue(false).await;
+    }
+    {
+        eprintln!("case: an_ordinary_timer_named_like_a_backstop_keeps_its_turns_rescue");
+        assert_stated_wait_rescue(true).await;
+    }
 }
 
 #[tokio::test]

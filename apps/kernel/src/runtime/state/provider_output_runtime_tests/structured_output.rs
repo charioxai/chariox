@@ -2327,11 +2327,15 @@ async fn an_idle_run_is_polled_at_the_idle_rate_after_an_empty_poll() {
 
 #[tokio::test]
 async fn received_output_survives_publication_deferral_cases() {
-    eprintln!("case: a_terminal_failure_survives_a_pending_publication_and_an_empty_followup");
-    assert_received_output_survives_publication_deferral(PublicationDeferral::Terminal).await;
-    eprintln!("case: cancellation_keeps_every_final_batch_after_the_first_publication_fails");
-    assert_received_output_survives_publication_deferral(PublicationDeferral::FailedFirstWrite)
-        .await;
+    {
+        eprintln!("case: a_terminal_failure_survives_a_pending_publication_and_an_empty_followup");
+        assert_received_output_survives_publication_deferral(PublicationDeferral::Terminal).await;
+    }
+    {
+        eprintln!("case: cancellation_keeps_every_final_batch_after_the_first_publication_fails");
+        assert_received_output_survives_publication_deferral(PublicationDeferral::FailedFirstWrite)
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

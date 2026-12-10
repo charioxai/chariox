@@ -62,12 +62,24 @@ async fn assert_browser_dispatch(
 
 #[tokio::test]
 async fn browser_dispatch_cases() {
-    eprintln!("case: hosted_slice_context_browser_dispatch_accepts_canonical_parent_without_room");
-    assert_browser_dispatch(MACHINE, &canonical_worker(0), Some(SLICE), Some(SLICE)).await;
-    eprintln!("case: hosted_slice_context_browser_dispatch_preserves_private_synthetic_worker");
-    assert_browser_dispatch("slice:private", "private-worker", None, Some("private")).await;
-    eprintln!("case: hosted_slice_context_browser_dispatch_does_not_trust_ordinary_friendly_alias");
-    assert_browser_dispatch(MACHINE, "ordinary-worker", Some(SLICE), None).await;
-    eprintln!("case: hosted_slice_context_browser_dispatch_rejects_wrong_parent");
-    assert_browser_dispatch("machine-other", &canonical_worker(0), Some(SLICE), None).await;
+    {
+        eprintln!(
+            "case: hosted_slice_context_browser_dispatch_accepts_canonical_parent_without_room"
+        );
+        assert_browser_dispatch(MACHINE, &canonical_worker(0), Some(SLICE), Some(SLICE)).await;
+    }
+    {
+        eprintln!("case: hosted_slice_context_browser_dispatch_preserves_private_synthetic_worker");
+        assert_browser_dispatch("slice:private", "private-worker", None, Some("private")).await;
+    }
+    {
+        eprintln!(
+            "case: hosted_slice_context_browser_dispatch_does_not_trust_ordinary_friendly_alias"
+        );
+        assert_browser_dispatch(MACHINE, "ordinary-worker", Some(SLICE), None).await;
+    }
+    {
+        eprintln!("case: hosted_slice_context_browser_dispatch_rejects_wrong_parent");
+        assert_browser_dispatch("machine-other", &canonical_worker(0), Some(SLICE), None).await;
+    }
 }

@@ -21,14 +21,22 @@ impl Drop for IsolatedHome {
 
 #[tokio::test]
 async fn waiting_secret_input_reloads_metadata_cases() {
-    eprintln!("case: waiting_secret_input_reloads_removed_handle");
-    waiting_secret_input_reloads_metadata("remove").await;
-    eprintln!("case: waiting_browser_secret_input_reloads_host_policy");
-    waiting_secret_input_reloads_metadata("host").await;
-    eprintln!("case: waiting_secret_input_reloads_source_and_provenance");
-    waiting_secret_input_reloads_metadata("source").await;
-    eprintln!("case: waiting_computer_secret_input_reloads_use_policy");
-    waiting_secret_input_reloads_metadata("computer-use").await;
+    {
+        eprintln!("case: waiting_secret_input_reloads_removed_handle");
+        waiting_secret_input_reloads_metadata("remove").await;
+    }
+    {
+        eprintln!("case: waiting_browser_secret_input_reloads_host_policy");
+        waiting_secret_input_reloads_metadata("host").await;
+    }
+    {
+        eprintln!("case: waiting_secret_input_reloads_source_and_provenance");
+        waiting_secret_input_reloads_metadata("source").await;
+    }
+    {
+        eprintln!("case: waiting_computer_secret_input_reloads_use_policy");
+        waiting_secret_input_reloads_metadata("computer-use").await;
+    }
 }
 
 async fn waiting_secret_input_reloads_metadata(change: &str) {
@@ -112,10 +120,14 @@ async fn waiting_secret_input_reloads_metadata(change: &str) {
 
 #[tokio::test]
 async fn corrupt_restarted_room_public_lifecycle_cases() {
-    eprintln!("case: corrupt_restarted_room_cannot_block_unrelated_credential_removal");
-    corrupt_restarted_room_public_lifecycle(false).await;
-    eprintln!("case: corrupt_restarted_room_remains_publicly_deletable");
-    corrupt_restarted_room_public_lifecycle(true).await;
+    {
+        eprintln!("case: corrupt_restarted_room_cannot_block_unrelated_credential_removal");
+        corrupt_restarted_room_public_lifecycle(false).await;
+    }
+    {
+        eprintln!("case: corrupt_restarted_room_remains_publicly_deletable");
+        corrupt_restarted_room_public_lifecycle(true).await;
+    }
 }
 
 async fn corrupt_restarted_room_public_lifecycle(delete_only: bool) {

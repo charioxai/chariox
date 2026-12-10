@@ -719,25 +719,29 @@ mod origin_rejection_tests {
     fn origin_rejected_cases() {
         // MP-08 / MP-10 / MP-11: a stale origin on a leased skill tool must not be
         // reported as a rejected agent message, or the agent cannot recover.
-        eprintln!("case: leased_skill_tool_origin_rejection_names_the_current_prompt");
-        let skill = origin_rejected(true, Some("prompt-now")).payload["error"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(skill.contains("skill tool") && skill.contains("current prompt_id"));
-        // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
-        eprintln!(
-            "case: leased_agent_message_origin_rejection_names_the_current_turn_and_the_retry"
-        );
-        let stale = origin_rejected(false, Some("prompt-now")).payload["error"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(stale, "stale sender turn. The current turn is `prompt-now`. Retry send_agent_message with origin_prompt_id set to `prompt-now`.");
-        let ended = origin_rejected(false, None).payload["error"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(ended, "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.");
+        {
+            eprintln!("case: leased_skill_tool_origin_rejection_names_the_current_prompt");
+            let skill = origin_rejected(true, Some("prompt-now")).payload["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(skill.contains("skill tool") && skill.contains("current prompt_id"));
+            // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
+        }
+        {
+            eprintln!(
+                "case: leased_agent_message_origin_rejection_names_the_current_turn_and_the_retry"
+            );
+            let stale = origin_rejected(false, Some("prompt-now")).payload["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(stale, "stale sender turn. The current turn is `prompt-now`. Retry send_agent_message with origin_prompt_id set to `prompt-now`.");
+            let ended = origin_rejected(false, None).payload["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(ended, "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.");
+        }
     }
 }

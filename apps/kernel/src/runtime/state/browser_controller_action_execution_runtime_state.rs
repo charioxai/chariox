@@ -1158,12 +1158,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_mutation_scenario_cases() {
-        eprintln!("case: same_tab_controller_mutations_execute_in_ledger_order");
-        queued_mutation_scenario(ImportScenario::None).await;
-        eprintln!("case: pending_import_cancels_already_queued_controller_mutation");
-        queued_mutation_scenario(ImportScenario::PendingRecovery).await;
-        eprintln!("case: exclusive_import_drains_controller_actions_before_recording_recovery");
-        queued_mutation_scenario(ImportScenario::ExclusiveStart).await;
+        {
+            eprintln!("case: same_tab_controller_mutations_execute_in_ledger_order");
+            queued_mutation_scenario(ImportScenario::None).await;
+        }
+        {
+            eprintln!("case: pending_import_cancels_already_queued_controller_mutation");
+            queued_mutation_scenario(ImportScenario::PendingRecovery).await;
+        }
+        {
+            eprintln!("case: exclusive_import_drains_controller_actions_before_recording_recovery");
+            queued_mutation_scenario(ImportScenario::ExclusiveStart).await;
+        }
     }
 
     enum ImportScenario {
