@@ -40,6 +40,12 @@ pub enum KernelBrowserCommand {
     /// Row 548 (protocol 1015): restart the user's browser: its controller process stops and starts again, and the Tabs come
     /// back at their URLs with their opener links. Unlike `Stop` the browser is up again when this answers.
     Restart,
+    /// Row 745 (protocol 1027): list sites with stored cookies in the owner's kernel browser (read-only; never launches a stopped browser or returns cookie values/names).
+    SignedInSites,
+    /// Row 745 (protocol 1027): clear cookies and origin storage for one site in the owner's kernel browser and return the remaining sites.
+    SignOutSite {
+        site: String,
+    },
     /// Protocol 556: `State` that waits (<= 2000 ms) until the browser state differs from the one
     /// `after` names (the `revision` of the caller's last read; empty reads at once). Replaces a poll.
     StateWait {

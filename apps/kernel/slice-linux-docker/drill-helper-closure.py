@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-SEEDS = ['native-x11.py', 'browser-desktop-protection.py', 'browser-protection-regions.mjs', 'browser-controller-frames.mjs', 'kernel-browser-refusal.mjs', 'kernel-browser-timing.mjs', 'native-keyboard-channel.mjs', 'browser-controller-snapshot.mjs', 'linux-owned-desktop.mjs', 'desktop-applications.mjs', 'linux-owned-process.mjs', 'linux-desktop-session.py', 'native-computer.mjs', 'native-computer.py', 'native-clipboard.py', 'slice-keyboard.py', 'slice-text-finder.py', 'x11-text-keyboard.py', 'x11-keymap-fence.py', 'browser-controller-actions.mjs', 'kernel-browser-native-tab-state.mjs', 'kernel-browser-native-worker.mjs', 'kernel-browser-policy.mjs', 'kernel-browser-tab-groups.mjs', 'native-accessibility.mjs', 'native-accessibility.py', 'room-native-protection.py']
+SEEDS = ['native-x11.py', 'browser-desktop-protection.py', 'browser-protection-regions.mjs', 'browser-controller-frames.mjs', 'kernel-browser-refusal.mjs', 'kernel-browser-timing.mjs', 'native-keyboard-channel.mjs', 'browser-controller-snapshot.mjs', 'linux-owned-desktop.mjs', 'desktop-applications.mjs', 'linux-owned-process.mjs', 'linux-desktop-session.py', 'native-computer.mjs', 'native-computer.py', 'native-clipboard.py', 'slice-keyboard.py', 'slice-text-finder.py', 'x11-text-keyboard.py', 'x11-keymap-fence.py', 'browser-controller-actions.mjs', 'kernel-browser-native-tab-state.mjs', 'kernel-browser-native-worker.mjs', 'kernel-browser-policy.mjs', 'kernel-browser-sites.mjs', 'kernel-browser-tab-groups.mjs', 'native-accessibility.mjs', 'native-accessibility.py', 'room-native-protection.py']
 
 
 def references(docker, name):

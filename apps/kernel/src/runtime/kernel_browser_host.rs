@@ -432,7 +432,16 @@ impl KernelBrowserHost {
             || (method == "host.browser"
                 && matches!(
                     params["op"].as_str(),
-                    Some("open" | "close" | "navigate" | "resize" | "input" | "stop" | "restart")
+                    Some(
+                        "open"
+                            | "close"
+                            | "navigate"
+                            | "resize"
+                            | "input"
+                            | "stop"
+                            | "restart"
+                            | "sign_out_site"
+                    )
                 ));
         let mutation_lane = if mutation {
             Some(
@@ -565,6 +574,18 @@ impl KernelBrowserHost {
             .host_is_live()
             .map_err(crate::error::HostFailure::Other)?
         {
+            // Row 745: inspecting or signing out sites never launches a stopped browser.
+            if method == "host.browser" && params["op"] == "signed_in_sites" {
+                return Ok(serde_json::json!({ "state": "stopped", "sites": [] }));
+            }
+            if method == "host.browser" && params["op"] == "sign_out_site" {
+                return Ok(serde_json::json!({
+                    "state": "stopped",
+                    "site": params["site"].as_str().unwrap_or(""),
+                    "cleared_cookies": 0,
+                    "sites": [],
+                }));
+            }
             // MP-11: state/observation reads cannot start or recover a controller for a
             // person's display, and nothing restarts a browser a `stop` ended. An agent that
             // holds the grant may read from a controller that is simply not running: that read

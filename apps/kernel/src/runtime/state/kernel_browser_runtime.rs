@@ -130,6 +130,8 @@ fn browser_tool_params(arguments: serde_json::Value) -> Result<serde_json::Value
             | KernelBrowserCommand::DisplayRelease { .. }
             | KernelBrowserCommand::DisplayActors
             | KernelBrowserCommand::ShowTab { .. }
+            | KernelBrowserCommand::SignedInSites
+            | KernelBrowserCommand::SignOutSite { .. }
             | KernelBrowserCommand::Computer { .. }
     ) {
         return Err(host_error(
@@ -241,6 +243,9 @@ impl KernelRuntimeState {
             }
             command => (command, None),
         };
+        if let KernelBrowserCommand::SignOutSite { ref site } = command {
+            validate_sign_out_site(site)?;
+        }
         if let KernelBrowserCommand::PasteSecret {
             credential_id,
             tab_id,
@@ -1078,6 +1083,42 @@ pub(super) fn host_error(message: String) -> DaemonError {
     crate::error::HostFailure::from(message).into_daemon("kernel_browser")
 }
 
+fn validate_sign_out_site(raw: &str) -> Result<(), DaemonError> {
+    let trimmed = raw.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(host_error(
+            "Row 745: site must be a valid domain or host name".into(),
+        ));
+    }
+    let ipv6 = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if ipv6.contains(':')
+        && ipv6
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    {
+        return Ok(());
+    }
+    if trimmed.contains("..")
+        || trimmed.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(host_error(
+            "Row 745: site must be a valid domain or host name".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod document_tests {
     use super::*;
@@ -1349,5 +1390,43 @@ mod document_tests {
             error.contains("terminal display adapter required"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn row_745_agents_cannot_list_or_sign_out_sites() {
+        for command in [
+            serde_json::json!({"op":"signed_in_sites"}),
+            serde_json::json!({"op":"sign_out_site","site":"github.com"}),
+        ] {
+            let error = browser_tool_params(serde_json::json!({"command": command}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("terminal display adapter required"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_745_sign_out_site_validates_hostnames() {
+        assert!(super::validate_sign_out_site("github.com").is_ok());
+        assert!(super::validate_sign_out_site("127.0.0.1").is_ok());
+        assert!(super::validate_sign_out_site("localhost").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "https://github.com",
+            "github.com/login",
+            "github.com?x=1",
+            "a..b.com",
+            "-bad.com",
+            "bad host",
+        ] {
+            assert!(
+                super::validate_sign_out_site(bad).is_err(),
+                "expected invalid site: {bad}"
+            );
+        }
     }
 }
