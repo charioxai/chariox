@@ -45,6 +45,8 @@ pub enum DeviceCommand {
     Wifi(WifiCommand),
     /// Bluetooth through BlueZ.
     Bluetooth(BluetoothCommand),
+    /// Mobile data and the SIM through ModemManager and NetworkManager.
+    Mobile(MobileCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,19 @@ pub enum BluetoothCommand {
     Forget { address: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MobileCommand {
+    /// The modem, its SIM, the network it is on and the mobile data switch.
+    Status,
+    /// Turns mobile data on or off; on keeps it on across restarts, like the phone shell's switch.
+    SetDataEnabled { on: bool },
+    /// Allows or forbids mobile data while roaming on another carrier's network.
+    SetDataRoaming { allowed: bool },
+    /// Unlocks a PIN-locked SIM with its PIN.
+    UnlockSim { pin: SimPin },
+}
+
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -108,6 +123,33 @@ impl fmt::Debug for WifiPassword {
 }
 
 impl Drop for WifiPassword {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// A SIM PIN the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimPin(String);
+
+impl SimPin {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SimPin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SimPin([REDACTED])")
+    }
+}
+
+impl Drop for SimPin {
     fn drop(&mut self) {
         self.0.zeroize();
     }
@@ -144,6 +186,8 @@ pub enum DeviceResult {
     Wifi { wifi: WifiState },
     /// The Bluetooth state after the command.
     Bluetooth { bluetooth: BluetoothState },
+    /// The mobile state after the command.
+    Mobile { mobile: MobileState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,4 +260,71 @@ pub enum BluetoothDeviceKind {
     Phone,
     Computer,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileState {
+    pub sim: SimState,
+    /// The carrier the phone is registered with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    pub registration: MobileRegistration,
+    /// The best radio generation in use, while registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_technology: Option<MobileAccessTechnology>,
+    /// Signal strength in percent.
+    pub signal_percent: u8,
+    /// The person's mobile data switch.
+    pub data_enabled: bool,
+    /// Mobile data is up now.
+    pub data_connected: bool,
+    /// Mobile data may run while roaming on another carrier's network.
+    pub data_roaming_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SimState {
+    /// No SIM card is in the phone.
+    Missing,
+    /// The SIM waits for its PIN; `retries_left` wrong PINs block it until its PUK is entered.
+    PinRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries_left: Option<u8>,
+    },
+    /// Too many wrong PINs blocked the SIM; only the carrier's PUK unblocks it.
+    PukRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries_left: Option<u8>,
+    },
+    /// The phone is locked to another carrier or SIM; only that carrier unlocks it.
+    CarrierLocked,
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileRegistration {
+    /// On the SIM's own carrier.
+    Home,
+    /// On another carrier's network.
+    Roaming,
+    Searching,
+    /// The network refused the SIM.
+    Denied,
+    /// Not on any network.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MobileAccessTechnology {
+    #[serde(rename = "2g")]
+    G2,
+    #[serde(rename = "3g")]
+    G3,
+    #[serde(rename = "4g")]
+    G4,
+    #[serde(rename = "5g")]
+    G5,
 }

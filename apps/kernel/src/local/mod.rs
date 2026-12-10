@@ -345,8 +345,9 @@ pub use api::{
 };
 pub use api::{
     BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState, DeviceArea,
-    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult, WifiCommand,
-    WifiNetwork, WifiPassword, WifiSecurity, WifiState,
+    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
+    WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,
