@@ -22,6 +22,34 @@ impl SessionService {
         )
     }
 
+    /// Completes the node run from its validated final output, submitted by
+    /// the provider run `ran_on` names, recorded on the node run in this same
+    /// write.
+    pub(crate) fn complete_workflow_node_run_from_output(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        max_turns: Option<usize>,
+        ran_on: Option<WorkflowNodeRunProvider>,
+    ) -> Result<WorkflowCompletionUpdate, DaemonError> {
+        if let Some(ran_on) = ran_on {
+            self.record_workflow_node_ran_on(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            )?;
+        }
+        self.complete_workflow_node_run(
+            session_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            None,
+            max_turns,
+        )
+    }
+
     /// Completes the node run after the turn of the provider run `ran_on`
     /// names, recorded on the node run in this same write.
     pub(crate) fn complete_workflow_node_run_after_provider_turn(
