@@ -6,6 +6,8 @@ use crate::auth::{RelaySubjectKind, VerifiedRelayIdentity};
 pub const MINIMUM_KERNEL_REGISTRATION_PROTOCOL: u32 = 1012;
 /// First kernel protocol that reads the registration acknowledgment.
 pub const DAEMON_REGISTERED_PROTOCOL: u32 = 1014;
+/// First kernel protocol that reads the TURN credentials the relay pushes.
+pub const DAEMON_ICE_SERVERS_PROTOCOL: u32 = 1024;
 /// Close reason for a receiver whose outgoing reply queue filled.
 pub const REPLY_QUEUE_FULL_CLOSE_REASON: &str = "try again later";
 
@@ -485,6 +487,53 @@ pub enum RelayEnvelope {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         kernel_reload: bool,
     },
+}
+
+impl RelayEnvelope {
+    /// The first kernel protocol that reads this envelope from the relay. A kernel cannot parse a
+    /// kind it does not know, and one that does not yet skip such a kind drops its relay link in a
+    /// loop and can no longer be reached to update it (row 973). So the relay sends a kernel only
+    /// the kinds its registered protocol reads: a new kind the relay pushes to kernels names the
+    /// protocol that introduced it here.
+    pub fn first_kernel_protocol(&self) -> u32 {
+        match self {
+            Self::DaemonRegistered => DAEMON_REGISTERED_PROTOCOL,
+            Self::DaemonIceServers { .. } => DAEMON_ICE_SERVERS_PROTOCOL,
+            Self::DaemonRegister { .. }
+            | Self::DaemonHeartbeat { .. }
+            | Self::ClientConnect { .. }
+            | Self::ClientConnectDisplayResume { .. }
+            | Self::ClientConnected { .. }
+            | Self::ClientMetadataRequest { .. }
+            | Self::ClientMetadataResponse { .. }
+            | Self::DaemonPeerRequest { .. }
+            | Self::DaemonIncomingPeerRequest { .. }
+            | Self::DaemonIncomingPeerResponse { .. }
+            | Self::DaemonPeerResponse { .. }
+            | Self::DaemonPeerEvent { .. }
+            | Self::DaemonIncomingPeerEvent { .. }
+            | Self::DaemonDisplayTunnelRegister { .. }
+            | Self::DaemonDisplayTunnelRegistered { .. }
+            | Self::DaemonDisplayTunnelRevoke { .. }
+            | Self::DaemonDisplayTunnelOpen { .. }
+            | Self::DaemonDisplayTunnelResponseStart { .. }
+            | Self::DaemonDisplayTunnelChunk { .. }
+            | Self::DaemonDisplayTunnelClientChunk { .. }
+            | Self::DaemonDisplayTunnelClientClose { .. }
+            | Self::DaemonDisplayTunnelClose { .. }
+            | Self::ClientRequest { .. }
+            | Self::DaemonRequest { .. }
+            | Self::DaemonResponse { .. }
+            | Self::ClientResponse { .. }
+            | Self::ClientSubscribe { .. }
+            | Self::ClientUnsubscribe { .. }
+            | Self::DaemonSubscribe { .. }
+            | Self::DaemonUnsubscribe { .. }
+            | Self::DaemonEvent { .. }
+            | Self::ClientEvent { .. }
+            | Self::Close { .. } => MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+        }
+    }
 }
 
 /// The `Close` reason a client gets when its `ClientConnect` names a kernel the relay has no
