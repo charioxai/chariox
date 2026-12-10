@@ -193,6 +193,8 @@ response_policies! {
         KernelBrowser,
         Notes,
         Dictation,
+        // The machine's device services; external grant holders use the host terminal.
+        Device,
         VisibleRegionCaptured,
     ],
     Public => [

@@ -290,6 +290,7 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    mod device;
     mod dictation;
     mod outside_events;
     mod peer_rooms;

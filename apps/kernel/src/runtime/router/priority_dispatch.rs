@@ -105,6 +105,10 @@ impl CommandRouter {
                     .await?;
                 Ok(LocalDaemonResponse::Dictation { result })
             }),
+            LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
+                let result = self.runtime_state.device_request(request.command).await;
+                Ok(LocalDaemonResponse::Device { result })
+            }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {
                 self.runtime_state
                     .set_agent_parent(
