@@ -162,7 +162,7 @@ fn an_unrelated_or_earlier_process_is_not_this_tools_process() {
     );
     assert!(running.stopped(at(base, 3)).is_empty());
     assert_eq!(running.stopped(at(base, 9)).len(), 1);
-    /// Review of #1745, P1: a lone unclaimed child is no proof of ownership.
+    // Review of #1745, P1: a lone unclaimed child is no proof of ownership.
     // A lone unrelated child is not taken as this tools process.
     let base = Instant::now();
     let server = Server::with(vec![child(33, 1_100, &["node", "server.js"])]);

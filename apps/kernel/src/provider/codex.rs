@@ -201,7 +201,7 @@ mod tests {
     use crate::mcp::CharioxMcpServerConfig;
     use crate::provider::{AgentEndpointMode, LaunchProviderRequest, RuntimeMcpBinding};
 
-    use super::{logout_codex, plan_codex_launch, resolve_codex_executable};
+    use super::{logout_codex, plan_codex_launch};
 
     fn env_guard() -> crate::env_lock::EnvGuard {
         crate::env_lock::lock()

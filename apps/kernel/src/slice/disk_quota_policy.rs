@@ -282,14 +282,12 @@ mod tests {
             .expect_err("unsupported home-volume quota must fail closed");
         assert!(error.to_string().contains("persistent-home quota"));
         // Non persistent home storage is rejected.
-        let limits = limits();
         let mut evidence = verified_evidence();
         evidence.persistent_home.is_persistent = false;
         let error = require_verified_quotas(Some(&limits), Some(&evidence))
             .expect_err("tmpfs cannot satisfy the persistent-home quota");
         assert!(error.to_string().contains("tmpfs"));
         // Unreadable or changed quota readback is rejected.
-        let limits = limits();
         let mut evidence = verified_evidence();
         evidence.persistent_home.effective_limit_bytes = None;
         let error = require_verified_quotas(Some(&limits), Some(&evidence))

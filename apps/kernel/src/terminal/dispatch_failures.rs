@@ -104,9 +104,9 @@ mod tests {
             ),
             "Waiting for the result."
         );
-        /// Live (orch10-cards, PCD-01 F5): after a restart the person's card read "agent-1: Repeated
-        /// invalid turn end; owner must resume or cancel". A blocked task's card says in plain words
-        /// what happened and what Resume and Cancel do.
+        // Live (orch10-cards, PCD-01 F5): after a restart the person's card read "agent-1: Repeated
+        // invalid turn end; owner must resume or cancel". A blocked task's card says in plain words
+        // what happened and what Resume and Cancel do.
         // A blocked task card reads in plain words.
         assert_eq!(
             public_task_failure_reason("Repeated invalid turn end; owner must resume or cancel"),

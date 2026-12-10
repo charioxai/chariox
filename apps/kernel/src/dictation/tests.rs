@@ -189,16 +189,18 @@ async fn download_verifies_the_checksum_and_installs_the_model() {
 #[tokio::test]
 async fn download_resumes_a_partial_file_or_restarts_when_range_is_ignored() {
     // Download resumes a partial file with a range request.
-    let dir = scratch("resume");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.bin.part"), &MODEL_BYTES[..20]).unwrap();
-    let (url, seen) = serve(MODEL_BYTES, true, 1);
-    let (service, _) = service(&dir, spec_for(url, MODEL_BYTES), "hi");
-    service.start_download(OWNER);
-    assert_eq!(settle(&service).await.model, DictationModelState::Ready);
-    assert_eq!(*seen.lock().unwrap(), vec![Some("20".to_string())]);
-    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), MODEL_BYTES);
-    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let dir = scratch("resume");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.bin.part"), &MODEL_BYTES[..20]).unwrap();
+        let (url, seen) = serve(MODEL_BYTES, true, 1);
+        let (service, _) = service(&dir, spec_for(url, MODEL_BYTES), "hi");
+        service.start_download(OWNER);
+        assert_eq!(settle(&service).await.model, DictationModelState::Ready);
+        assert_eq!(*seen.lock().unwrap(), vec![Some("20".to_string())]);
+        assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), MODEL_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     // Download restarts when the server ignores the range.
     let dir = scratch("norange");
     std::fs::create_dir_all(&dir).unwrap();

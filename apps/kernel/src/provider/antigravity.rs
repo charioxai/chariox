@@ -276,8 +276,7 @@ mod tests {
     };
 
     use super::{
-        plan_antigravity_launch, resolve_antigravity_executable, ANTIGRAVITY_GEMINI_DIR_ENV,
-        ANTIGRAVITY_STRUCTURED_ENDPOINT,
+        plan_antigravity_launch, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_STRUCTURED_ENDPOINT,
     };
 
     #[test]
