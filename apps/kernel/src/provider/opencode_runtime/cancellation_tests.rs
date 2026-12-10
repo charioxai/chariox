@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn a_session_error_fails_only_its_own_prompt() {
-    // Late abort error does not fail follow up with old snapshot error.
-    check_session_error(false);
-    // Reused session still reports a correlated current prompt error.
-    check_session_error(true);
+    {
+        // Late abort error does not fail follow up with old snapshot error.
+        check_session_error(false);
+    }
+    {
+        // Reused session still reports a correlated current prompt error.
+        check_session_error(true);
+    }
 }
 
 fn check_session_error(current_error: bool) {
@@ -87,12 +91,18 @@ fn check_session_error(current_error: bool) {
 
 #[test]
 fn an_error_without_an_assistant_settles_only_the_correlated_idle_prompt() {
-    // Reused session settles an idle follow up error before assistant creation.
-    check_error_without_assistant("user-next", "idle", true);
-    // Uncorrelated error does not fail a busy follow up after the grace period.
-    check_error_without_assistant("user-next", "busy", false);
-    // Uncorrelated error requires the current user in the idle snapshot.
-    check_error_without_assistant("user-cancelled", "idle", false);
+    {
+        // Reused session settles an idle follow up error before assistant creation.
+        check_error_without_assistant("user-next", "idle", true);
+    }
+    {
+        // Uncorrelated error does not fail a busy follow up after the grace period.
+        check_error_without_assistant("user-next", "busy", false);
+    }
+    {
+        // Uncorrelated error requires the current user in the idle snapshot.
+        check_error_without_assistant("user-cancelled", "idle", false);
+    }
 }
 
 fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bool) {

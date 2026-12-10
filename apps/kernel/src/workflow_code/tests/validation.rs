@@ -521,33 +521,37 @@ fn enforces_materialized_queue_limit_including_default_queue() {
 
 #[test]
 fn enforces_endpoint_and_generated_prompt_byte_limits() {
-    // Enforces endpoint limit.
-    let definition = minimal_definition();
-    let limits = WorkflowCodeLimitsConfig {
-        max_endpoints: 0,
-        ..WorkflowCodeLimitsConfig::default()
-    };
-    let report = definition.validate_with_limits(&limits);
-    assert!(!report.ok);
-    assert!(report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "limit_exceeded"
-            && diagnostic.message.contains("endpoints count 1 exceeds")
-    }));
-    // Enforces generated prompt byte limit.
-    let mut definition = minimal_definition();
-    definition.nodes[0].instructions = Some("x".repeat(128));
-    let limits = WorkflowCodeLimitsConfig {
-        max_generated_prompt_bytes: 64,
-        ..WorkflowCodeLimitsConfig::default()
-    };
-    let report = definition.validate_with_limits(&limits);
-    assert!(!report.ok);
-    assert!(report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "limit_exceeded"
-            && diagnostic
-                .message
-                .contains("workflow generated prompt text uses")
-    }));
+    {
+        // Enforces endpoint limit.
+        let definition = minimal_definition();
+        let limits = WorkflowCodeLimitsConfig {
+            max_endpoints: 0,
+            ..WorkflowCodeLimitsConfig::default()
+        };
+        let report = definition.validate_with_limits(&limits);
+        assert!(!report.ok);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "limit_exceeded"
+                && diagnostic.message.contains("endpoints count 1 exceeds")
+        }));
+    }
+    {
+        // Enforces generated prompt byte limit.
+        let mut definition = minimal_definition();
+        definition.nodes[0].instructions = Some("x".repeat(128));
+        let limits = WorkflowCodeLimitsConfig {
+            max_generated_prompt_bytes: 64,
+            ..WorkflowCodeLimitsConfig::default()
+        };
+        let report = definition.validate_with_limits(&limits);
+        assert!(!report.ok);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "limit_exceeded"
+                && diagnostic
+                    .message
+                    .contains("workflow generated prompt text uses")
+        }));
+    }
 }
 
 #[test]

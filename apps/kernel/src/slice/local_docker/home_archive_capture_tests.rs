@@ -155,16 +155,20 @@ fn home_archive_stream_failed_tar_removes_partial_and_preserves_prior() {
 #[test]
 fn home_archive_stream_failure_removes_the_created_file() {
     let _lock = crate::env_lock::lock();
-    // Home archive stream empty tar is rejected and removed.
-    let f = Fixture::new("empty");
-    assert!(f.capture().is_err());
-    assert!(!f.root.join("home.tar.zst").exists());
-    f.no_layer_archive();
-    // Home archive stream spawn failure removes created file.
-    let f = Fixture::new("spawnfailed");
-    assert!(f.capture().is_err());
-    assert!(!f.root.join("home.tar.zst").exists());
-    f.no_layer_archive();
+    {
+        // Home archive stream empty tar is rejected and removed.
+        let f = Fixture::new("empty");
+        assert!(f.capture().is_err());
+        assert!(!f.root.join("home.tar.zst").exists());
+        f.no_layer_archive();
+    }
+    {
+        // Home archive stream spawn failure removes created file.
+        let f = Fixture::new("spawnfailed");
+        assert!(f.capture().is_err());
+        assert!(!f.root.join("home.tar.zst").exists());
+        f.no_layer_archive();
+    }
 }
 
 #[test]

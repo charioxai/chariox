@@ -7,12 +7,18 @@ use crate::config::PersistedCloudRelayProfile;
 async fn r2_owner_authorization_recovers_or_stays_terminal_by_binding_state() {
     crate::test_support::isolated_env_test!();
     let _lock = crate::env_lock::lock();
-    // Expired consumed owner context retires before unique context reissuance.
-    assert_owner_authorization_recovery(true, false).await;
-    // R2 initial owner lookup outage recovers same context after reopen.
-    assert_owner_authorization_recovery(false, false).await;
-    // R2 legacy consumed binding without marker stays terminal.
-    assert_owner_authorization_recovery(true, true).await;
+    {
+        // Expired consumed owner context retires before unique context reissuance.
+        assert_owner_authorization_recovery(true, false).await;
+    }
+    {
+        // R2 initial owner lookup outage recovers same context after reopen.
+        assert_owner_authorization_recovery(false, false).await;
+    }
+    {
+        // R2 legacy consumed binding without marker stays terminal.
+        assert_owner_authorization_recovery(true, true).await;
+    }
 }
 
 async fn assert_owner_authorization_recovery(consumed: bool, legacy: bool) {

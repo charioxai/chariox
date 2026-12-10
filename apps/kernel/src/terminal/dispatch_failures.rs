@@ -97,21 +97,27 @@ mod tests {
 
     #[test]
     fn task_failure_and_blocked_cards_read_in_plain_words() {
-        // Owner task failure uses plain waiting words.
-        assert_eq!(
-            public_task_failure_reason(
-                "Waiting for an attributed result and condition_met receipt; retained obligations"
-            ),
-            "Waiting for the result."
-        );
-        // Live (orch10-cards, PCD-01 F5): after a restart the person's card read "agent-1: Repeated
-        // invalid turn end; owner must resume or cancel". A blocked task's card says in plain words
-        // what happened and what Resume and Cancel do.
-        // A blocked task card reads in plain words.
-        assert_eq!(
-            public_task_failure_reason("Repeated invalid turn end; owner must resume or cancel"),
-            "Its turn ended before its work was done. Resume to continue, or Cancel."
-        );
+        {
+            // Owner task failure uses plain waiting words.
+            assert_eq!(
+                public_task_failure_reason(
+                    "Waiting for an attributed result and condition_met receipt; retained obligations"
+                ),
+                "Waiting for the result."
+            );
+        }
+        {
+            // Live (orch10-cards, PCD-01 F5): after a restart the person's card read "agent-1: Repeated
+            // invalid turn end; owner must resume or cancel". A blocked task's card says in plain words
+            // what happened and what Resume and Cancel do.
+            // A blocked task card reads in plain words.
+            assert_eq!(
+                public_task_failure_reason(
+                    "Repeated invalid turn end; owner must resume or cancel"
+                ),
+                "Its turn ended before its work was done. Resume to continue, or Cancel."
+            );
+        }
     }
 
     #[test]

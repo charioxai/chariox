@@ -1492,10 +1492,14 @@ fn new_home_prompt_clears_prior_explicit_completion_replay() {
 
 #[test]
 fn output_only_settlement_waits_for_or_synthesizes_completion_by_provider() {
-    // Explicit provider synthesizes completion after authoritative output only settlement.
-    assert_output_only_settlement("codex");
-    // Structured claude commentary waits for authoritative turn completion.
-    assert_output_only_settlement("claude");
+    {
+        // Explicit provider synthesizes completion after authoritative output only settlement.
+        assert_output_only_settlement("codex");
+    }
+    {
+        // Structured claude commentary waits for authoritative turn completion.
+        assert_output_only_settlement("claude");
+    }
 }
 
 fn assert_output_only_settlement(provider: &str) {

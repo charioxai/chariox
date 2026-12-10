@@ -450,18 +450,23 @@ mod tests {
 
     #[test]
     fn macos_profile_escapes_protected_roots_and_allows_nested_unsynced_repos() {
-        // Macos profile allows nested unsynced git repo exceptions.
-        let profile = super::macos_seatbelt_profile(
-            &[PathBuf::from("/repo/selected")],
-            &[PathBuf::from("/repo/selected/other-repo")],
-        );
-        assert!(profile.contains("(deny file-write* (subpath \"/repo/selected\"))"));
-        assert!(profile.contains("(allow file-write* (subpath \"/repo/selected/other-repo\"))"));
-        assert!(profile.ends_with("(allow default)\n"));
-        // Macos profile escapes protected roots.
-        let profile = super::macos_seatbelt_profile(&[PathBuf::from("/repo/quoted \"root\"")], &[]);
-        assert!(profile.contains("(deny file-write* (subpath \"/repo/quoted \\\"root\\\"\"))"));
-        assert!(profile.ends_with("(allow default)\n"));
+        {
+            // Macos profile allows nested unsynced git repo exceptions.
+            let profile = super::macos_seatbelt_profile(
+                &[PathBuf::from("/repo/selected")],
+                &[PathBuf::from("/repo/selected/other-repo")],
+            );
+            assert!(profile.contains("(deny file-write* (subpath \"/repo/selected\"))"));
+            assert!(profile.contains("(allow file-write* (subpath \"/repo/selected/other-repo\"))"));
+            assert!(profile.ends_with("(allow default)\n"));
+        }
+        {
+            // Macos profile escapes protected roots.
+            let profile =
+                super::macos_seatbelt_profile(&[PathBuf::from("/repo/quoted \"root\"")], &[]);
+            assert!(profile.contains("(deny file-write* (subpath \"/repo/quoted \\\"root\\\"\"))"));
+            assert!(profile.ends_with("(allow default)\n"));
+        }
     }
 
     #[cfg(target_os = "macos")]

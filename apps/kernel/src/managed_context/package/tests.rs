@@ -455,38 +455,44 @@ fn empty_package_round_trips_as_explicit_empty_context() {
 
 #[test]
 fn package_readers_recover_retained_older_schema_packages() {
-    // Provider account package reader recovers a retained schema two package.
-    let fixture = PackageFixture::new("schema-two");
-    let exported =
-        export_managed_context_package(fixture.export_request(ManagedContextPackageKernel::Empty))
-            .expect("export current package");
-    let legacy_export = rewrite_package_schema(exported, 2, true, true);
-    let extracted = extract_managed_context_package(fixture.import_request(&legacy_export))
-        .expect("extract retained schema-two package");
-    assert!(matches!(
-        extracted.provider_accounts,
-        ManagedContextPackageProviderAccounts::None
-    ));
-    assert!(matches!(
-        extracted.git_credentials,
-        ManagedContextPackageGitCredentials::None
-    ));
-    drop(extracted);
-    fixture.cleanup();
-    // Git credential package reader recovers a retained schema three package.
-    let fixture = PackageFixture::new("schema-three");
-    let exported =
-        export_managed_context_package(fixture.export_request(ManagedContextPackageKernel::Empty))
-            .expect("export current package");
-    let legacy_export = rewrite_package_schema(exported, 3, false, true);
-    let extracted = extract_managed_context_package(fixture.import_request(&legacy_export))
-        .expect("extract retained schema-three package");
-    assert!(matches!(
-        extracted.git_credentials,
-        ManagedContextPackageGitCredentials::None
-    ));
-    drop(extracted);
-    fixture.cleanup();
+    {
+        // Provider account package reader recovers a retained schema two package.
+        let fixture = PackageFixture::new("schema-two");
+        let exported = export_managed_context_package(
+            fixture.export_request(ManagedContextPackageKernel::Empty),
+        )
+        .expect("export current package");
+        let legacy_export = rewrite_package_schema(exported, 2, true, true);
+        let extracted = extract_managed_context_package(fixture.import_request(&legacy_export))
+            .expect("extract retained schema-two package");
+        assert!(matches!(
+            extracted.provider_accounts,
+            ManagedContextPackageProviderAccounts::None
+        ));
+        assert!(matches!(
+            extracted.git_credentials,
+            ManagedContextPackageGitCredentials::None
+        ));
+        drop(extracted);
+        fixture.cleanup();
+    }
+    {
+        // Git credential package reader recovers a retained schema three package.
+        let fixture = PackageFixture::new("schema-three");
+        let exported = export_managed_context_package(
+            fixture.export_request(ManagedContextPackageKernel::Empty),
+        )
+        .expect("export current package");
+        let legacy_export = rewrite_package_schema(exported, 3, false, true);
+        let extracted = extract_managed_context_package(fixture.import_request(&legacy_export))
+            .expect("extract retained schema-three package");
+        assert!(matches!(
+            extracted.git_credentials,
+            ManagedContextPackageGitCredentials::None
+        ));
+        drop(extracted);
+        fixture.cleanup();
+    }
 }
 
 fn rewrite_package_schema(

@@ -137,23 +137,27 @@ fn snapshot_resume_retains_record_until_unpause_and_desktop_both_succeed() {
 fn snapshot_resume_never_unpauses_or_starts_what_it_did_not_pause() {
     crate::test_support::isolated_env_test!();
     let _lock = crate::env_lock::lock();
-    // Snapshot resume handles crash before pause without unpausing running container.
-    let f = Fixture::new();
-    f.status("true running");
-    f.begin();
-    f.recover().unwrap();
-    assert!(!f.calls().contains("unpause "));
-    assert!(f.calls().contains("exec "));
-    // Snapshot resume never starts a stopped container or an unowned pause.
-    let f = Fixture::new();
-    f.recover().unwrap();
-    assert!(f.calls().is_empty());
-    f.begin();
-    f.status("false exited");
-    f.recover().unwrap();
-    assert!(!f.calls().contains("exec "));
-    assert!(!f.calls().contains("unpause "));
-    assert!(!f.journal().exists());
+    {
+        // Snapshot resume handles crash before pause without unpausing running container.
+        let f = Fixture::new();
+        f.status("true running");
+        f.begin();
+        f.recover().unwrap();
+        assert!(!f.calls().contains("unpause "));
+        assert!(f.calls().contains("exec "));
+    }
+    {
+        // Snapshot resume never starts a stopped container or an unowned pause.
+        let f = Fixture::new();
+        f.recover().unwrap();
+        assert!(f.calls().is_empty());
+        f.begin();
+        f.status("false exited");
+        f.recover().unwrap();
+        assert!(!f.calls().contains("exec "));
+        assert!(!f.calls().contains("unpause "));
+        assert!(!f.journal().exists());
+    }
 }
 
 #[test]

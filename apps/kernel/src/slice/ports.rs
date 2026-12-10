@@ -220,22 +220,26 @@ mod tests {
 
     #[test]
     fn allocation_avoids_the_ephemeral_range_unless_every_set_is_inside_it() {
-        // Allocation skips sets inside the configured ephemeral range.
-        let ephemeral = 20000..=20009;
-        let ports = allocate_ports(&BTreeMap::new(), Some(&ephemeral), |_| false)
-            .expect("a set outside the ephemeral range should be free");
-        assert_eq!(
-            ports,
-            LocalDockerSlicePorts::dynamic_candidate(10).to_assignment()
-        );
-        // Allocation falls back to a free set when every set is ephemeral.
-        let ephemeral = 1024..=65535;
-        let ports = allocate_ports(&BTreeMap::new(), Some(&ephemeral), |_| false)
-            .expect("a free set should still be allocated");
-        assert_eq!(
-            ports,
-            LocalDockerSlicePorts::dynamic_candidate(0).to_assignment()
-        );
+        {
+            // Allocation skips sets inside the configured ephemeral range.
+            let ephemeral = 20000..=20009;
+            let ports = allocate_ports(&BTreeMap::new(), Some(&ephemeral), |_| false)
+                .expect("a set outside the ephemeral range should be free");
+            assert_eq!(
+                ports,
+                LocalDockerSlicePorts::dynamic_candidate(10).to_assignment()
+            );
+        }
+        {
+            // Allocation falls back to a free set when every set is ephemeral.
+            let ephemeral = 1024..=65535;
+            let ports = allocate_ports(&BTreeMap::new(), Some(&ephemeral), |_| false)
+                .expect("a free set should still be allocated");
+            assert_eq!(
+                ports,
+                LocalDockerSlicePorts::dynamic_candidate(0).to_assignment()
+            );
+        }
     }
 
     #[test]

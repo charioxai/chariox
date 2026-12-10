@@ -814,8 +814,8 @@ async fn a_hot_reload_keeps_the_stopped_kernel_and_its_terminals_until_exec() {
 const SLEEPER: &str = "sh -c 'echo $$ > {dir}/sleeper; exec sleep 120'";
 
 #[tokio::test]
-async fn a_background_job_stays_who_launched_it_when_the_other_submits_next(// An agents background job stays the agents when a person submits before the shell launches it.
-) {
+async fn a_background_job_stays_who_launched_it_when_the_other_submits_next() {
+    // An agents background job stays the agents when a person submits before the shell launches it.
     assert!(
         who_owns_the_job_two_lines_launch(&agent("a"), &TerminalActor::User).await,
         "the person's later line took the agent's job"
@@ -855,43 +855,47 @@ async fn a_command_belongs_to_whoever_pressed_enter_when_the_text_came_in_separa
 
 #[tokio::test]
 async fn every_job_a_line_starts_including_a_background_pipeline_belongs_to_its_submitter() {
-    // Every job one line starts belongs to that lines submitter.
-    let a = agent("a");
-    let line = "sleep 120 & echo $! > '{dir}/one'; sleep 121 & echo $! > '{dir}/two'\r";
-    let shells = TempDir::new();
-    for shell in integrated_shells(shells.path()) {
-        assert_eq!(
-            who_owns(
-                shell.as_deref(),
-                &[
-                    (&a, line.to_string()),
-                    (&TerminalActor::User, "true\r".to_string())
-                ],
-                &["one", "two"]
-            )
-            .await,
-            [true, true],
-            "{shell:?}: the person's later line took a job the agent's line started"
-        );
+    {
+        // Every job one line starts belongs to that lines submitter.
+        let a = agent("a");
+        let line = "sleep 120 & echo $! > '{dir}/one'; sleep 121 & echo $! > '{dir}/two'\r";
+        let shells = TempDir::new();
+        for shell in integrated_shells(shells.path()) {
+            assert_eq!(
+                who_owns(
+                    shell.as_deref(),
+                    &[
+                        (&a, line.to_string()),
+                        (&TerminalActor::User, "true\r".to_string())
+                    ],
+                    &["one", "two"]
+                )
+                .await,
+                [true, true],
+                "{shell:?}: the person's later line took a job the agent's line started"
+            );
+        }
     }
-    // A pipeline in the background belongs to its line in every member.
-    let a = agent("a");
-    let line = "sh -c 'echo $$ > {dir}/head; exec sleep 120' | sh -c 'echo $$ > {dir}/tail; exec sleep 121' &\r";
-    let shells = TempDir::new();
-    for shell in integrated_shells(shells.path()) {
-        assert_eq!(
-            who_owns(
-                shell.as_deref(),
-                &[
-                    (&a, line.to_string()),
-                    (&TerminalActor::User, "true\r".to_string())
-                ],
-                &["head", "tail"]
-            )
-            .await,
-            [true, true],
-            "{shell:?}: a member of the agent's background pipeline took the person's line"
-        );
+    {
+        // A pipeline in the background belongs to its line in every member.
+        let a = agent("a");
+        let line = "sh -c 'echo $$ > {dir}/head; exec sleep 120' | sh -c 'echo $$ > {dir}/tail; exec sleep 121' &\r";
+        let shells = TempDir::new();
+        for shell in integrated_shells(shells.path()) {
+            assert_eq!(
+                who_owns(
+                    shell.as_deref(),
+                    &[
+                        (&a, line.to_string()),
+                        (&TerminalActor::User, "true\r".to_string())
+                    ],
+                    &["head", "tail"]
+                )
+                .await,
+                [true, true],
+                "{shell:?}: a member of the agent's background pipeline took the person's line"
+            );
+        }
     }
 }
 
@@ -986,10 +990,14 @@ async fn who_owns_a_job_in_a_shell_without_marks(first: &TerminalActor, second: 
 
 #[tokio::test]
 async fn a_jobs_owner_stays_who_started_it_in_a_shell_without_marks() {
-    // An agents job stays the agents when a person submits next in a shell without marks.
-    who_owns_a_job_in_a_shell_without_marks(&agent("a"), &TerminalActor::User).await;
-    // A persons job stays the persons when an agent submits next in a shell without marks.
-    who_owns_a_job_in_a_shell_without_marks(&TerminalActor::User, &agent("a")).await;
+    {
+        // An agents job stays the agents when a person submits next in a shell without marks.
+        who_owns_a_job_in_a_shell_without_marks(&agent("a"), &TerminalActor::User).await;
+    }
+    {
+        // A persons job stays the persons when an agent submits next in a shell without marks.
+        who_owns_a_job_in_a_shell_without_marks(&TerminalActor::User, &agent("a")).await;
+    }
 }
 
 #[tokio::test]
@@ -3304,10 +3312,14 @@ async fn an_open_waits_for_its_commit_without_holding_the_terminal_registry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_parser_or_renderer_does_not_delay_another_terminals_echo() {
-    // A paused parser does not delay another terminals echo.
-    unrelated_echo_while_screen_paused(false).await;
-    // A paused renderer does not delay another terminals echo.
-    unrelated_echo_while_screen_paused(true).await;
+    {
+        // A paused parser does not delay another terminals echo.
+        unrelated_echo_while_screen_paused(false).await;
+    }
+    {
+        // A paused renderer does not delay another terminals echo.
+        unrelated_echo_while_screen_paused(true).await;
+    }
 }
 
 async fn unrelated_echo_while_screen_paused(rendering: bool) {

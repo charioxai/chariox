@@ -83,56 +83,70 @@ fn assert_late_output_rejected_for(method: &str, params: Value, retry: Option<&s
 
 #[test]
 fn mp08_mp10_cancel_rejects_every_kind_of_late_output() {
-    // MP-08 MP-10 cancel retry rejects late command completion.
-    assert_late_output_rejected(
-        "item/completed",
-        json!({
-            "turnId":"original", "item":{"type":"commandExecution", "id":"old-command", "status":"completed", "command":"sleep 120", "aggregatedOutput":"SHOULD_NOT_FINISH", "exitCode":0}
-        }),
-    );
-    // MP-08 MP-10 cancel retry rejects late command delta.
-    assert_late_output_rejected(
-        "item/commandExecution/outputDelta",
-        json!({
-            "turnId":"original", "itemId":"old-command", "delta":"SHOULD_NOT_FINISH"
-        }),
-    );
-    // MP-08 MP-10 cancel retry rejects correlated legacy completion.
-    assert_late_output_rejected(
-        "codex/event/exec_command_end",
-        json!({
-            "turn_id":"original", "msg":{"call_id":"old-command", "command":"sleep 120", "aggregated_output":"SHOULD_NOT_FINISH", "exit_code":0}
-        }),
-    );
-    // MP-08 MP-10 cancel retry rejects late tool start and progress.
-    assert_late_output_rejected(
-        "item/started",
-        json!({"turnId":"original", "item":{"type":"commandExecution", "id":"old-command", "status":"inProgress", "command":"sleep 120"}}),
-    );
-    assert_late_output_rejected(
-        "item/mcpToolCall/progress",
-        json!({"turnId":"original", "itemId":"old-command", "message":"late progress"}),
-    );
-    // MP-08 MP-10 cancel retry rejects late error and abort.
-    assert_late_output_rejected(
-        "error",
-        json!({"turnId":"original", "error":{"message":"old error"}}),
-    );
-    assert_late_output_rejected(
-        "codex/event/turn_aborted",
-        json!({"turn_id":"original", "msg":{"reason":"old abort"}}),
-    );
-    // MP-08 MP-10 cancel retry rejects late usage.
-    assert_late_output_rejected(
-        "thread/tokenUsage/updated",
-        json!({"turnId":"original", "threadId":"thread", "tokenUsage":{"total":{"totalTokens":123}, "last":{"totalTokens":123}, "modelContextWindow":1000}}),
-    );
-    // MP-08 MP-10 cancel without retry rejects late output.
-    assert_late_output_rejected_for(
-        "item/agentMessage/delta",
-        json!({"turnId":"original", "itemId":"late-answer", "delta":"SHOULD_NOT_FINISH"}),
-        None,
-    );
+    {
+        // MP-08 MP-10 cancel retry rejects late command completion.
+        assert_late_output_rejected(
+            "item/completed",
+            json!({
+                "turnId":"original", "item":{"type":"commandExecution", "id":"old-command", "status":"completed", "command":"sleep 120", "aggregatedOutput":"SHOULD_NOT_FINISH", "exitCode":0}
+            }),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel retry rejects late command delta.
+        assert_late_output_rejected(
+            "item/commandExecution/outputDelta",
+            json!({
+                "turnId":"original", "itemId":"old-command", "delta":"SHOULD_NOT_FINISH"
+            }),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel retry rejects correlated legacy completion.
+        assert_late_output_rejected(
+            "codex/event/exec_command_end",
+            json!({
+                "turn_id":"original", "msg":{"call_id":"old-command", "command":"sleep 120", "aggregated_output":"SHOULD_NOT_FINISH", "exit_code":0}
+            }),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel retry rejects late tool start and progress.
+        assert_late_output_rejected(
+            "item/started",
+            json!({"turnId":"original", "item":{"type":"commandExecution", "id":"old-command", "status":"inProgress", "command":"sleep 120"}}),
+        );
+        assert_late_output_rejected(
+            "item/mcpToolCall/progress",
+            json!({"turnId":"original", "itemId":"old-command", "message":"late progress"}),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel retry rejects late error and abort.
+        assert_late_output_rejected(
+            "error",
+            json!({"turnId":"original", "error":{"message":"old error"}}),
+        );
+        assert_late_output_rejected(
+            "codex/event/turn_aborted",
+            json!({"turn_id":"original", "msg":{"reason":"old abort"}}),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel retry rejects late usage.
+        assert_late_output_rejected(
+            "thread/tokenUsage/updated",
+            json!({"turnId":"original", "threadId":"thread", "tokenUsage":{"total":{"totalTokens":123}, "last":{"totalTokens":123}, "modelContextWindow":1000}}),
+        );
+    }
+    {
+        // MP-08 MP-10 cancel without retry rejects late output.
+        assert_late_output_rejected_for(
+            "item/agentMessage/delta",
+            json!({"turnId":"original", "itemId":"late-answer", "delta":"SHOULD_NOT_FINISH"}),
+            None,
+        );
+    }
 }
 
 #[test]

@@ -5,12 +5,16 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 #[test]
 fn claude_process_resources_end_settles_the_pending_stream() {
-    // MP-08 / MP-09 / MP-10 / MP-11: real launch, parser and resource monitor;
-    // the common transcript tracker must outlive adapter-local turn cleanup.
-    // Claude process resources end only the overweight stream and name the limit.
-    process_end_settles_pending_stream(true);
-    // Claude process resources outside end settles pending stream.
-    process_end_settles_pending_stream(false);
+    {
+        // MP-08 / MP-09 / MP-10 / MP-11: real launch, parser and resource monitor;
+        // the common transcript tracker must outlive adapter-local turn cleanup.
+        // Claude process resources end only the overweight stream and name the limit.
+        process_end_settles_pending_stream(true);
+    }
+    {
+        // Claude process resources outside end settles pending stream.
+        process_end_settles_pending_stream(false);
+    }
 }
 
 #[cfg(unix)]

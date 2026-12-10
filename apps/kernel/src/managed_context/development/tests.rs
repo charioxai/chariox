@@ -1707,34 +1707,38 @@ fn import_rejects_git_administrative_overlay_paths() {
 
 #[test]
 fn export_refuses_nonportable_git_aliases_and_expanding_attributes() {
-    // Export fails on nonportable git admin aliases.
-    let root = test_root("export-git-admin-alias");
-    let repository = root.join("repository");
-    init_repository(&repository, "tracked.txt", "base\n");
-    fs::create_dir(repository.join("git~1")).expect("create NTFS alias fixture");
-    fs::write(repository.join("git~1/config"), "must not be omitted\n")
-        .expect("write NTFS alias fixture");
-    let error = one_repo_export(&root, &repository, "git-admin-alias")
-        .expect_err("nonportable dirty Git alias must fail export");
-    assert!(error.to_string().contains("unsafe repository path"));
-    fs::remove_dir_all(root).expect("remove test root");
-    // Export rejects checkout expanding attributes.
-    let root = test_root("checkout-attributes");
-    let repository = root.join("repository");
-    init_repository(&repository, "tracked.txt", "$Id$\n");
-    fs::write(
-        repository.join(".gitattributes"),
-        "tracked.txt ident working-tree-encoding=UTF-32\n",
-    )
-    .expect("write transforming attributes");
-    git(&repository, &["add", ".gitattributes"]);
-    git(&repository, &["commit", "-m", "add checkout transforms"]);
-    let error = one_repo_export(&root, &repository, "checkout-attributes")
-        .expect_err("checkout transforms must fail export");
-    assert!(error
-        .to_string()
-        .contains("checkout-transforming attribute"));
-    fs::remove_dir_all(root).expect("remove test root");
+    {
+        // Export fails on nonportable git admin aliases.
+        let root = test_root("export-git-admin-alias");
+        let repository = root.join("repository");
+        init_repository(&repository, "tracked.txt", "base\n");
+        fs::create_dir(repository.join("git~1")).expect("create NTFS alias fixture");
+        fs::write(repository.join("git~1/config"), "must not be omitted\n")
+            .expect("write NTFS alias fixture");
+        let error = one_repo_export(&root, &repository, "git-admin-alias")
+            .expect_err("nonportable dirty Git alias must fail export");
+        assert!(error.to_string().contains("unsafe repository path"));
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+    {
+        // Export rejects checkout expanding attributes.
+        let root = test_root("checkout-attributes");
+        let repository = root.join("repository");
+        init_repository(&repository, "tracked.txt", "$Id$\n");
+        fs::write(
+            repository.join(".gitattributes"),
+            "tracked.txt ident working-tree-encoding=UTF-32\n",
+        )
+        .expect("write transforming attributes");
+        git(&repository, &["add", ".gitattributes"]);
+        git(&repository, &["commit", "-m", "add checkout transforms"]);
+        let error = one_repo_export(&root, &repository, "checkout-attributes")
+            .expect_err("checkout transforms must fail export");
+        assert!(error
+            .to_string()
+            .contains("checkout-transforming attribute"));
+        fs::remove_dir_all(root).expect("remove test root");
+    }
 }
 
 #[test]
@@ -2648,38 +2652,43 @@ fn noise_import_request(
 
 #[test]
 fn development_import_checks_checkout_room_before_and_after_cloning() {
-    // Development import rechecks checkout room after staging and cloning.
-    use crate::managed_context::limits::{with_volume, DISK_RESERVE_BYTES};
-    const FILE_BYTES: usize = 2 << 20;
-    let (root, request, destination) = noise_import_request("checkout-after-staging", FILE_BYTES);
-    // Room for the extracted artifacts and the clone, but not for the checkout that follows them:
-    // admission measured before staging would let the checkout fill the volume.
-    let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 13 / 4;
-    let error = with_volume(&root.join("managed"), capacity, || {
-        import_development_context(request)
-    })
-    .expect_err("the checkout must be refused once staging has consumed the room");
-    assert!(error.to_string().contains("free space on"), "{error}");
-    assert!(!destination.exists());
-    assert_no_import_temporaries(&root.join("managed"));
-    fs::remove_dir_all(root).expect("remove test root");
-    // Development import refuses a clone that does not fit before launching git.
-    let (root, request, destination) = noise_import_request("clone-without-room", FILE_BYTES);
-    // Room for the archive snapshot and extracted artifacts, not for Git to duplicate the pack.
-    let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 11 / 4;
-    let error = with_volume(&root.join("managed"), capacity, || {
-        import_development_context(request)
-    })
-    .expect_err("the clone must be refused before Git fills the volume");
-    assert!(
-        error
-            .to_string()
-            .contains("development context repository clone"),
-        "{error}"
-    );
-    assert!(!destination.exists());
-    assert_no_import_temporaries(&root.join("managed"));
-    fs::remove_dir_all(root).expect("remove test root");
+    {
+        // Development import rechecks checkout room after staging and cloning.
+        use crate::managed_context::limits::{with_volume, DISK_RESERVE_BYTES};
+        const FILE_BYTES: usize = 2 << 20;
+        let (root, request, destination) =
+            noise_import_request("checkout-after-staging", FILE_BYTES);
+        // Room for the extracted artifacts and the clone, but not for the checkout that follows them:
+        // admission measured before staging would let the checkout fill the volume.
+        let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 13 / 4;
+        let error = with_volume(&root.join("managed"), capacity, || {
+            import_development_context(request)
+        })
+        .expect_err("the checkout must be refused once staging has consumed the room");
+        assert!(error.to_string().contains("free space on"), "{error}");
+        assert!(!destination.exists());
+        assert_no_import_temporaries(&root.join("managed"));
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+    {
+        // Development import refuses a clone that does not fit before launching git.
+        let (root, request, destination) = noise_import_request("clone-without-room", FILE_BYTES);
+        // Room for the archive snapshot and extracted artifacts, not for Git to duplicate the pack.
+        let capacity = DISK_RESERVE_BYTES + (FILE_BYTES as u64) * 11 / 4;
+        let error = with_volume(&root.join("managed"), capacity, || {
+            import_development_context(request)
+        })
+        .expect_err("the clone must be refused before Git fills the volume");
+        assert!(
+            error
+                .to_string()
+                .contains("development context repository clone"),
+            "{error}"
+        );
+        assert!(!destination.exists());
+        assert_no_import_temporaries(&root.join("managed"));
+        fs::remove_dir_all(root).expect("remove test root");
+    }
 }
 
 // Dirty files larger than the room left refuse cleanly before the volume fills: every staged

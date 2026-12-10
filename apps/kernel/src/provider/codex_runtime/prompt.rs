@@ -404,26 +404,40 @@ mod prompt_tests {
 
     #[test]
     fn codex_hidden_context_reaches_each_turn_without_losing_the_conversation() {
-        // Managed codex sends stable base once and turn context each time.
-        assert_codex_hidden_context_continuity(true, false, false, false, true);
-        // Attached codex sends stable base once and turn context each time.
-        assert_codex_hidden_context_continuity(false, false, false, false, true);
-        // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
-        // Native codex turns keep hidden context out of user input.
-        assert_codex_hidden_context_continuity(false, false, false, false, false);
-        // MP-08/MP-10: managed initialization and resume must keep the first
-        // conversation when a later prompt refreshes hidden runtime context.
-        // Managed codex hidden context refresh preserves conversation.
-        assert_codex_hidden_context_continuity(true, false, false, false, false);
-        // Resumed codex hidden context refresh preserves conversation.
-        assert_codex_hidden_context_continuity(true, true, false, false, false);
-        // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
-        // Skill codex context failure is not a successful delivery.
-        assert_codex_hidden_context_continuity(false, false, true, false, false);
-        assert_codex_hidden_context_continuity(true, true, true, false, false);
-        // Leased skill existing hidden context failure is not a delivery.
-        assert_codex_hidden_context_continuity(false, false, true, true, false);
-        assert_codex_hidden_context_continuity(true, true, true, true, false);
+        {
+            // Managed codex sends stable base once and turn context each time.
+            assert_codex_hidden_context_continuity(true, false, false, false, true);
+        }
+        {
+            // Attached codex sends stable base once and turn context each time.
+            assert_codex_hidden_context_continuity(false, false, false, false, true);
+        }
+        {
+            // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
+            // Native codex turns keep hidden context out of user input.
+            assert_codex_hidden_context_continuity(false, false, false, false, false);
+        }
+        {
+            // MP-08/MP-10: managed initialization and resume must keep the first
+            // conversation when a later prompt refreshes hidden runtime context.
+            // Managed codex hidden context refresh preserves conversation.
+            assert_codex_hidden_context_continuity(true, false, false, false, false);
+        }
+        {
+            // Resumed codex hidden context refresh preserves conversation.
+            assert_codex_hidden_context_continuity(true, true, false, false, false);
+        }
+        {
+            // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
+            // Skill codex context failure is not a successful delivery.
+            assert_codex_hidden_context_continuity(false, false, true, false, false);
+            assert_codex_hidden_context_continuity(true, true, true, false, false);
+        }
+        {
+            // Leased skill existing hidden context failure is not a delivery.
+            assert_codex_hidden_context_continuity(false, false, true, true, false);
+            assert_codex_hidden_context_continuity(true, true, true, true, false);
+        }
     }
 
     fn assert_codex_hidden_context_continuity(

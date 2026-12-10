@@ -1201,80 +1201,88 @@ mod tests {
 
     #[test]
     fn sync_selection_uses_metadata_for_explicit_runs_and_defaults_only_for_unspecified_fields() {
-        // Sync selection still uses message metadata for explicit runs.
-        let selection = resolve_sync_selection(
-            &[message("opencode", "gpt-5.4", "low")],
-            OpenCodeConfiguredDefaults {
-                model: Some("opencode/gpt-5.4".to_string()),
-                variant: Some("medium".to_string()),
-                ..OpenCodeConfiguredDefaults::default()
-            },
-            "opencode/gpt-5.4",
-            Some("high"),
-        );
-        assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(selection.variant.as_deref(), Some("low"));
-        // Sync selection uses defaults only for unspecified launch fields.
-        let selection = resolve_sync_selection(
-            &[],
-            OpenCodeConfiguredDefaults {
-                model: Some("opencode/gpt-5.4".to_string()),
-                variant: Some("medium".to_string()),
-                ..OpenCodeConfiguredDefaults::default()
-            },
-            "default",
-            None,
-        );
-        assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(selection.variant.as_deref(), Some("medium"));
+        {
+            // Sync selection still uses message metadata for explicit runs.
+            let selection = resolve_sync_selection(
+                &[message("opencode", "gpt-5.4", "low")],
+                OpenCodeConfiguredDefaults {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    variant: Some("medium".to_string()),
+                    ..OpenCodeConfiguredDefaults::default()
+                },
+                "opencode/gpt-5.4",
+                Some("high"),
+            );
+            assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(selection.variant.as_deref(), Some("low"));
+        }
+        {
+            // Sync selection uses defaults only for unspecified launch fields.
+            let selection = resolve_sync_selection(
+                &[],
+                OpenCodeConfiguredDefaults {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    variant: Some("medium".to_string()),
+                    ..OpenCodeConfiguredDefaults::default()
+                },
+                "default",
+                None,
+            );
+            assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(selection.variant.as_deref(), Some("medium"));
+        }
     }
 
     const DEEPSEEK_HISTORY: &str = r#"[{"info":{"id":"msg-1","sessionID":"session-1","role":"assistant","providerID":"opencode","modelID":"deepseek-v4.1-flash-free"},"parts":[]}]"#;
 
     #[test]
     fn a_run_keeps_its_model_until_opencode_answers_with_another() {
-        // A new run keeps its model over the session history of the run before it.
-        let server = crate::provider::FakeOpenCodeServer::start_with_messages(
-            crate::provider::PromptReply::Status {
-                code: 204,
-                body: "",
-            },
-            DEEPSEEK_HISTORY,
-        );
-        let selection = super::sync_opencode_run_selection_for_session(
-            "run-2",
-            &server.endpoint,
-            "session-1",
-            "opencode/big-pickle",
-            None,
-            false,
-        )
-        .expect("sync should read the fake server");
-        assert_eq!(
-            selection.model, None,
-            "a run that has sent no prompt must not adopt the model of the previous run's messages"
-        );
-        // A run that has sent a prompt adopts the model opencode answered with.
-        let server = crate::provider::FakeOpenCodeServer::start_with_messages(
-            crate::provider::PromptReply::Status {
-                code: 204,
-                body: "",
-            },
-            DEEPSEEK_HISTORY,
-        );
-        let selection = super::sync_opencode_run_selection_for_session(
-            "run-2",
-            &server.endpoint,
-            "session-1",
-            "opencode/big-pickle",
-            None,
-            true,
-        )
-        .expect("sync should read the fake server");
-        assert_eq!(
-            selection.model.as_deref(),
-            Some("opencode/deepseek-v4.1-flash-free")
-        );
+        {
+            // A new run keeps its model over the session history of the run before it.
+            let server = crate::provider::FakeOpenCodeServer::start_with_messages(
+                crate::provider::PromptReply::Status {
+                    code: 204,
+                    body: "",
+                },
+                DEEPSEEK_HISTORY,
+            );
+            let selection = super::sync_opencode_run_selection_for_session(
+                "run-2",
+                &server.endpoint,
+                "session-1",
+                "opencode/big-pickle",
+                None,
+                false,
+            )
+            .expect("sync should read the fake server");
+            assert_eq!(
+                selection.model, None,
+                "a run that has sent no prompt must not adopt the model of the previous run's messages"
+            );
+        }
+        {
+            // A run that has sent a prompt adopts the model opencode answered with.
+            let server = crate::provider::FakeOpenCodeServer::start_with_messages(
+                crate::provider::PromptReply::Status {
+                    code: 204,
+                    body: "",
+                },
+                DEEPSEEK_HISTORY,
+            );
+            let selection = super::sync_opencode_run_selection_for_session(
+                "run-2",
+                &server.endpoint,
+                "session-1",
+                "opencode/big-pickle",
+                None,
+                true,
+            )
+            .expect("sync should read the fake server");
+            assert_eq!(
+                selection.model.as_deref(),
+                Some("opencode/deepseek-v4.1-flash-free")
+            );
+        }
     }
 
     #[test]

@@ -109,23 +109,27 @@ mod tests {
 
     #[test]
     fn a_time_with_or_without_a_named_zone_is_read() {
-        // A time with a zone is the next such time.
-        // 16:00 UTC the same day.
-        assert_eq!(
-            utc("You've hit your weekly limit \u{b7} resets 4pm (UTC)"),
-            Some(1_794_758_400_000)
-        );
-        // 02:00 UTC is tomorrow.
-        assert_eq!(
-            utc("You've hit your session limit \u{b7} resets 2am (UTC)"),
-            Some(1_794_794_400_000)
-        );
-        // A named zone and minutes are read.
-        // 3:50am Madrid (UTC+1) is 02:50 UTC.
-        assert_eq!(
-            utc("limit \u{b7} resets 3:50am (Europe/Madrid)"),
-            Some(1_794_797_400_000)
-        );
+        {
+            // A time with a zone is the next such time.
+            // 16:00 UTC the same day.
+            assert_eq!(
+                utc("You've hit your weekly limit \u{b7} resets 4pm (UTC)"),
+                Some(1_794_758_400_000)
+            );
+            // 02:00 UTC is tomorrow.
+            assert_eq!(
+                utc("You've hit your session limit \u{b7} resets 2am (UTC)"),
+                Some(1_794_794_400_000)
+            );
+        }
+        {
+            // A named zone and minutes are read.
+            // 3:50am Madrid (UTC+1) is 02:50 UTC.
+            assert_eq!(
+                utc("limit \u{b7} resets 3:50am (Europe/Madrid)"),
+                Some(1_794_797_400_000)
+            );
+        }
     }
 
     #[test]

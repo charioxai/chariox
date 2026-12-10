@@ -175,51 +175,55 @@ fn active_provider_run_lookup_prefers_new_starting_run_over_parked_fallback() {
 
 #[test]
 fn claude_native_and_headless_runs_use_pty_output_pumping() {
-    // Claude native tui runs use pty output pumping.
-    let providers = ProviderProcessService::new();
-    let request = LaunchProviderRequest::new("session-1", "claude", "default", "sonnet", "low")
-        .with_client_interface(ProviderClientInterface::NativeTui);
-    let run = RuntimeProviderRun::new(
-        "provider-run-1",
-        &request,
-        ProviderLaunchResult {
-            endpoint_mode: AgentEndpointMode::Managed,
-            process_label: "claude:native-tui".to_string(),
-            pty_target: None,
-            pty_program: Some("claude".to_string()),
-            pty_args: Vec::new(),
-            pty_env: std::collections::BTreeMap::new(),
-            pty_env_remove: Vec::new(),
-            working_directory: None,
-            structured_endpoint: None,
-        },
-    );
-    assert!(!providers.run_uses_structured_prompt_io(&run));
-    // Claude headless runs use pty output pumping.
-    let providers = ProviderProcessService::new();
-    let request = LaunchProviderRequest::new(
-        "session-1",
-        "claude",
-        "claude-headless",
-        "default",
-        "claude-sonnet-4-6",
-    );
-    let run = RuntimeProviderRun::new(
-        "provider-run-1",
-        &request,
-        ProviderLaunchResult {
-            endpoint_mode: AgentEndpointMode::Managed,
-            process_label: "claude:headless".to_string(),
-            pty_target: None,
-            pty_program: Some("claude".to_string()),
-            pty_args: Vec::new(),
-            pty_env: std::collections::BTreeMap::new(),
-            pty_env_remove: Vec::new(),
-            working_directory: None,
-            structured_endpoint: None,
-        },
-    );
-    assert!(!providers.run_uses_structured_prompt_io(&run));
+    {
+        // Claude native tui runs use pty output pumping.
+        let providers = ProviderProcessService::new();
+        let request = LaunchProviderRequest::new("session-1", "claude", "default", "sonnet", "low")
+            .with_client_interface(ProviderClientInterface::NativeTui);
+        let run = RuntimeProviderRun::new(
+            "provider-run-1",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "claude:native-tui".to_string(),
+                pty_target: None,
+                pty_program: Some("claude".to_string()),
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        assert!(!providers.run_uses_structured_prompt_io(&run));
+    }
+    {
+        // Claude headless runs use pty output pumping.
+        let providers = ProviderProcessService::new();
+        let request = LaunchProviderRequest::new(
+            "session-1",
+            "claude",
+            "claude-headless",
+            "default",
+            "claude-sonnet-4-6",
+        );
+        let run = RuntimeProviderRun::new(
+            "provider-run-1",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "claude:headless".to_string(),
+                pty_target: None,
+                pty_program: Some("claude".to_string()),
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        assert!(!providers.run_uses_structured_prompt_io(&run));
+    }
 }
 
 #[test]

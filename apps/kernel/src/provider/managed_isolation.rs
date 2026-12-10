@@ -4238,10 +4238,14 @@ mod tests {
     #[test]
     fn managed_collector_apply_protects_runtime_home_and_config_ancestors() {
         crate::test_support::isolated_env_test!();
-        // Managed collector apply protects runtime home ancestor.
-        run_managed_runtime_home_ancestor_launch_probe("home");
-        // Managed collector apply protects runtime config ancestor.
-        run_managed_runtime_home_ancestor_launch_probe("config");
+        {
+            // Managed collector apply protects runtime home ancestor.
+            run_managed_runtime_home_ancestor_launch_probe("home");
+        }
+        {
+            // Managed collector apply protects runtime config ancestor.
+            run_managed_runtime_home_ancestor_launch_probe("config");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -6048,33 +6052,42 @@ printf 'managed account environment probe passed\n'
 
     #[test]
     fn managed_launch_keeps_the_workspace_cwd_and_starts_from_the_real_profile_home() {
-        // Managed launch keeps the workspace as the provider protocol cwd.
-        let request =
-            LaunchProviderRequest::new("session-1", "codex", "codex", "default", "gpt-5.6-luna");
-        assert_eq!(
-            managed_launch_working_directory(
-                &request,
-                Path::new("/home/chariox/provider-accounts/codex/default"),
-                Path::new("/home/chariox/workspaces/repo"),
-            ),
-            PathBuf::from("/home/chariox/workspaces/repo"),
-        );
-        // Managed provider account launch starts from the real profile home.
-        let request = LaunchProviderRequest::new(
-            "provider-account",
-            "managed-utility",
-            "managed-utility",
-            "default",
-            "default",
-        );
-        assert_eq!(
-            managed_launch_working_directory(
-                &request,
-                Path::new("/home/chariox/provider-accounts/codex/default"),
-                Path::new(SANDBOX_HOME),
-            ),
-            PathBuf::from("/home/chariox/provider-accounts/codex/default"),
-        );
+        {
+            // Managed launch keeps the workspace as the provider protocol cwd.
+            let request = LaunchProviderRequest::new(
+                "session-1",
+                "codex",
+                "codex",
+                "default",
+                "gpt-5.6-luna",
+            );
+            assert_eq!(
+                managed_launch_working_directory(
+                    &request,
+                    Path::new("/home/chariox/provider-accounts/codex/default"),
+                    Path::new("/home/chariox/workspaces/repo"),
+                ),
+                PathBuf::from("/home/chariox/workspaces/repo"),
+            );
+        }
+        {
+            // Managed provider account launch starts from the real profile home.
+            let request = LaunchProviderRequest::new(
+                "provider-account",
+                "managed-utility",
+                "managed-utility",
+                "default",
+                "default",
+            );
+            assert_eq!(
+                managed_launch_working_directory(
+                    &request,
+                    Path::new("/home/chariox/provider-accounts/codex/default"),
+                    Path::new(SANDBOX_HOME),
+                ),
+                PathBuf::from("/home/chariox/provider-accounts/codex/default"),
+            );
+        }
     }
 
     #[test]

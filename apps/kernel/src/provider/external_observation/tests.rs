@@ -106,29 +106,35 @@ fn completion_statuses_are_scoped_to_provider_policy() {
 
 #[test]
 fn status_markers_need_boundaries_and_provider_policy_tolerates_casing() {
-    // Status prefix markers require boundaries.
-    let codex = ExternalProviderObservationPolicy::for_provider("codex");
-    assert!(codex.status_settles("codex task_complete\n{}"));
-    assert!(!codex.status_settles("codex task_completed\n{}"));
-    assert!(codex.status_is_passive_telemetry("codex token_count\n{}"));
-    assert!(!codex.status_is_passive_telemetry("codex token_count_extra\n{}"));
-    let claude = ExternalProviderObservationPolicy::for_provider("claude");
-    assert!(claude.status_settles("claude message completed {}"));
-    assert!(!claude.status_settles("claude message completedness {}"));
-    assert!(claude.status_is_passive_telemetry("claude ai-title {}"));
-    assert!(!claude.status_is_passive_telemetry("claude ai-title-extra {}"));
-    let opencode = ExternalProviderObservationPolicy::for_provider("opencode");
-    assert!(opencode.status_settles("opencode message completed {}"));
-    assert!(!opencode.status_settles("opencode message completedness {}"));
-    // Provider policy tolerates legacy provider casing and whitespace.
-    let codex = ExternalProviderObservationPolicy::for_provider(" Codex ");
-    assert!(codex.status_settles(" Codex task_complete\n{}"));
-    assert!(codex.status_is_passive_telemetry(" CODEX token_count\n{}"));
-    let claude = ExternalProviderObservationPolicy::for_provider(" CLAUDE ");
-    assert!(claude.status_settles(" Claude message completed\n{}"));
-    assert!(claude.status_is_passive_telemetry(" CLAUDE last-prompt {\"lastPrompt\":\"prompt\"}"));
-    let opencode = ExternalProviderObservationPolicy::for_provider(" OpenCode ");
-    assert!(opencode.status_settles(" OpenCode message completed\n{}"));
+    {
+        // Status prefix markers require boundaries.
+        let codex = ExternalProviderObservationPolicy::for_provider("codex");
+        assert!(codex.status_settles("codex task_complete\n{}"));
+        assert!(!codex.status_settles("codex task_completed\n{}"));
+        assert!(codex.status_is_passive_telemetry("codex token_count\n{}"));
+        assert!(!codex.status_is_passive_telemetry("codex token_count_extra\n{}"));
+        let claude = ExternalProviderObservationPolicy::for_provider("claude");
+        assert!(claude.status_settles("claude message completed {}"));
+        assert!(!claude.status_settles("claude message completedness {}"));
+        assert!(claude.status_is_passive_telemetry("claude ai-title {}"));
+        assert!(!claude.status_is_passive_telemetry("claude ai-title-extra {}"));
+        let opencode = ExternalProviderObservationPolicy::for_provider("opencode");
+        assert!(opencode.status_settles("opencode message completed {}"));
+        assert!(!opencode.status_settles("opencode message completedness {}"));
+    }
+    {
+        // Provider policy tolerates legacy provider casing and whitespace.
+        let codex = ExternalProviderObservationPolicy::for_provider(" Codex ");
+        assert!(codex.status_settles(" Codex task_complete\n{}"));
+        assert!(codex.status_is_passive_telemetry(" CODEX token_count\n{}"));
+        let claude = ExternalProviderObservationPolicy::for_provider(" CLAUDE ");
+        assert!(claude.status_settles(" Claude message completed\n{}"));
+        assert!(
+            claude.status_is_passive_telemetry(" CLAUDE last-prompt {\"lastPrompt\":\"prompt\"}")
+        );
+        let opencode = ExternalProviderObservationPolicy::for_provider(" OpenCode ");
+        assert!(opencode.status_settles(" OpenCode message completed\n{}"));
+    }
 }
 
 #[test]
@@ -227,30 +233,36 @@ fn codex_token_count_is_passive_telemetry_and_does_not_settle() {
 
 #[test]
 fn normalized_observed_prompt_text_drops_whitespace_empties_and_generated_markup() {
-    // Normalized observed prompt text collapses whitespace and ignores empty.
-    assert_eq!(
-        normalized_observed_prompt_text("  run   this\nnow\t"),
-        Some("run this now".to_string())
-    );
-    assert_eq!(normalized_observed_prompt_text(" \n\t "), None);
-    // Normalized observed prompt text ignores generated attachment markup.
-    assert_eq!(
-        normalized_observed_prompt_text(
-            "inspect this\n<image name=[Image #1] path=\"/tmp/screenshot.png\"> </image>"
-        ),
-        Some("inspect this".to_string())
-    );
-    assert_eq!(
-        normalized_observed_prompt_text(
-            "read this <file name=\"notes.txt\" path=\"/tmp/notes.txt\"> </file> now"
-        ),
-        Some("read this now".to_string())
-    );
-    // Normalized observed prompt text keeps a leading file mention nobody attached.
-    assert_eq!(
-        normalized_observed_prompt_text("@/repo/lib.rs Review this"),
-        Some("@/repo/lib.rs Review this".to_string())
-    );
+    {
+        // Normalized observed prompt text collapses whitespace and ignores empty.
+        assert_eq!(
+            normalized_observed_prompt_text("  run   this\nnow\t"),
+            Some("run this now".to_string())
+        );
+        assert_eq!(normalized_observed_prompt_text(" \n\t "), None);
+    }
+    {
+        // Normalized observed prompt text ignores generated attachment markup.
+        assert_eq!(
+            normalized_observed_prompt_text(
+                "inspect this\n<image name=[Image #1] path=\"/tmp/screenshot.png\"> </image>"
+            ),
+            Some("inspect this".to_string())
+        );
+        assert_eq!(
+            normalized_observed_prompt_text(
+                "read this <file name=\"notes.txt\" path=\"/tmp/notes.txt\"> </file> now"
+            ),
+            Some("read this now".to_string())
+        );
+    }
+    {
+        // Normalized observed prompt text keeps a leading file mention nobody attached.
+        assert_eq!(
+            normalized_observed_prompt_text("@/repo/lib.rs Review this"),
+            Some("@/repo/lib.rs Review this".to_string())
+        );
+    }
 }
 
 #[test]

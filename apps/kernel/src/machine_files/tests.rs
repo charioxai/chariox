@@ -1665,14 +1665,22 @@ async fn home_source_replacement_is_refused(source_path: &str, reason: &str) {
 
 #[tokio::test]
 async fn l9_home_source_replacement_is_refused_however_the_path_is_written() {
-    // L9 home source replacement is refused.
-    home_source_replacement_is_refused("~/project", "source itself").await;
-    // L9 home source replacement with a trailing slash is refused.
-    home_source_replacement_is_refused("~/project/", "source itself").await;
-    // L9 home source replacement with a current directory is refused.
-    home_source_replacement_is_refused("~/./project", "source itself").await;
-    // L9 home source replacement with a parent directory is refused.
-    home_source_replacement_is_refused("~/project/../project", "must not contain").await;
+    {
+        // L9 home source replacement is refused.
+        home_source_replacement_is_refused("~/project", "source itself").await;
+    }
+    {
+        // L9 home source replacement with a trailing slash is refused.
+        home_source_replacement_is_refused("~/project/", "source itself").await;
+    }
+    {
+        // L9 home source replacement with a current directory is refused.
+        home_source_replacement_is_refused("~/./project", "source itself").await;
+    }
+    {
+        // L9 home source replacement with a parent directory is refused.
+        home_source_replacement_is_refused("~/project/../project", "must not contain").await;
+    }
 }
 
 #[tokio::test]

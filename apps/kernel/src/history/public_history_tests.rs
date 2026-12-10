@@ -1207,10 +1207,14 @@ fn public_history_nonmatching_stream_growth_still_restarts_cursor() {
 
 #[test]
 fn public_history_upgrades_from_versions_four_and_five_retire_internal_turns() {
-    // Public history upgrade retires internal turns without losing public answers.
-    upgrade_retires_internal_turns_from_version(4);
-    // Public history version five upgrade retires owner resume echoes.
-    upgrade_retires_internal_turns_from_version(5);
+    {
+        // Public history upgrade retires internal turns without losing public answers.
+        upgrade_retires_internal_turns_from_version(4);
+    }
+    {
+        // Public history version five upgrade retires owner resume echoes.
+        upgrade_retires_internal_turns_from_version(5);
+    }
 }
 
 fn upgrade_retires_internal_turns_from_version(stored_version: u32) {

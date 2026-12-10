@@ -86,21 +86,25 @@ mod tests {
 
     #[test]
     fn compacted_rows_keep_exact_boundaries_and_sparse_identities() {
-        // Unicode deltas keep exact row boundaries.
-        let rows =
-            coalesce_history_page_entries(vec![page(10, "é"), page(11, "中"), page(12, "é")]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].entry.text, "é中é");
-        assert_eq!(rows[0].sequence_end, Some(12));
-        assert_eq!(rows[0].sequence_byte_lengths, vec![2, 3, 2]);
-        assert_eq!(rows[0].total_chars, 3);
-        // Interleaved agent sequences keep sparse row identities.
-        let rows =
-            coalesce_history_page_entries(vec![page(10, "é"), page(12, "中"), page(13, "é")]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].sequence_indices, vec![10, 12, 13]);
-        assert_eq!(rows[0].sequence_end, Some(13));
-        assert_eq!(rows[0].entry.text, "é中é");
+        {
+            // Unicode deltas keep exact row boundaries.
+            let rows =
+                coalesce_history_page_entries(vec![page(10, "é"), page(11, "中"), page(12, "é")]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].entry.text, "é中é");
+            assert_eq!(rows[0].sequence_end, Some(12));
+            assert_eq!(rows[0].sequence_byte_lengths, vec![2, 3, 2]);
+            assert_eq!(rows[0].total_chars, 3);
+        }
+        {
+            // Interleaved agent sequences keep sparse row identities.
+            let rows =
+                coalesce_history_page_entries(vec![page(10, "é"), page(12, "中"), page(13, "é")]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].sequence_indices, vec![10, 12, 13]);
+            assert_eq!(rows[0].sequence_end, Some(13));
+            assert_eq!(rows[0].entry.text, "é中é");
+        }
     }
 
     #[test]

@@ -639,28 +639,32 @@ mod tests {
 
     #[test]
     fn mp11_f4_legacy_journal_and_changed_destination_replay_preserve_user_data() {
-        // Mp11 f4 legacy path only journal preserves user entries.
-        let (root, context, home) = fixture("legacy");
-        fs::write(
-            context.join(PUBLISHED_ENTRIES_NAME),
-            br#"["skills/imported"]"#,
-        )
-        .unwrap();
-        assert!(remove_ordinary_entries(&context, &home).is_err());
-        assert_eq!(
-            fs::read(home.join("skills/imported/original")).unwrap(),
-            b"imported"
-        );
-        fs::remove_dir_all(root).unwrap();
-        // Mp11 f4 publication replay rejects changed destination and preserves staging.
-        let (root, context, home) = fixture("replay");
-        fs::write(home.join("skills/imported/new"), b"user addition").unwrap();
-        assert!(publish_ordinary_entries(&context, &home).is_err());
-        assert!(remove_ordinary_entries(&context, &home).is_err());
-        assert_eq!(
-            fs::read(home.join("skills/imported/new")).unwrap(),
-            b"user addition"
-        );
-        fs::remove_dir_all(root).unwrap();
+        {
+            // Mp11 f4 legacy path only journal preserves user entries.
+            let (root, context, home) = fixture("legacy");
+            fs::write(
+                context.join(PUBLISHED_ENTRIES_NAME),
+                br#"["skills/imported"]"#,
+            )
+            .unwrap();
+            assert!(remove_ordinary_entries(&context, &home).is_err());
+            assert_eq!(
+                fs::read(home.join("skills/imported/original")).unwrap(),
+                b"imported"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+        {
+            // Mp11 f4 publication replay rejects changed destination and preserves staging.
+            let (root, context, home) = fixture("replay");
+            fs::write(home.join("skills/imported/new"), b"user addition").unwrap();
+            assert!(publish_ordinary_entries(&context, &home).is_err());
+            assert!(remove_ordinary_entries(&context, &home).is_err());
+            assert_eq!(
+                fs::read(home.join("skills/imported/new")).unwrap(),
+                b"user addition"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

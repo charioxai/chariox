@@ -240,17 +240,21 @@ mod tests {
 
     #[test]
     fn catalog_failures_keep_a_port_conflict_message_and_hide_other_provider_text() {
-        // A port conflict keeps its specialised message.
-        let conflict = message(failed_start("Address already in use"));
-        assert_eq!(
-            conflict,
-            "Another program is using port 1. Retry to start OpenCode on a free port."
-        );
-        // An unrecognised failure says retry and shows no provider text.
-        let unrecognised = message(failed_start("client_secret=private-fixture-marker"));
-        assert_eq!(
-            unrecognised,
-            "OpenCode could not start its model catalog. Retry starting OpenCode."
-        );
+        {
+            // A port conflict keeps its specialised message.
+            let conflict = message(failed_start("Address already in use"));
+            assert_eq!(
+                conflict,
+                "Another program is using port 1. Retry to start OpenCode on a free port."
+            );
+        }
+        {
+            // An unrecognised failure says retry and shows no provider text.
+            let unrecognised = message(failed_start("client_secret=private-fixture-marker"));
+            assert_eq!(
+                unrecognised,
+                "OpenCode could not start its model catalog. Retry starting OpenCode."
+            );
+        }
     }
 }

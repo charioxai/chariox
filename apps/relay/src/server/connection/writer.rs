@@ -2177,10 +2177,14 @@ mod tests {
     }
     #[tokio::test]
     async fn bulk_reply_advances_under_continuous_or_delayed_small_events() {
-        // Bulk reply advances under continuous small events.
-        bulk_reply_under_small_producer(Duration::ZERO).await;
-        // Bulk reply advances under small events with delayed receipts.
-        bulk_reply_under_small_producer(Duration::from_millis(30)).await;
+        {
+            // Bulk reply advances under continuous small events.
+            bulk_reply_under_small_producer(Duration::ZERO).await;
+        }
+        {
+            // Bulk reply advances under small events with delayed receipts.
+            bulk_reply_under_small_producer(Duration::from_millis(30)).await;
+        }
     }
 
     // MP-08/MP-10/MP-11: bulk display events from distinct subscriptions must

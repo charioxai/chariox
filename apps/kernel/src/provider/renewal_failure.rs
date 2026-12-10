@@ -76,49 +76,53 @@ mod tests {
 
     #[test]
     fn mp08_mp10_mp11_renewal_failure_codes_profile_gate_and_negative_cases() {
-        // Mp08 mp10 mp11 opencode generic refresh failure requires profile gate.
-        assert!(renewal_failed("opencode", "Token refresh failed"));
-        assert!(renewal_failed(
-            "opencode",
-            "provider protocol failure: Token refresh failed"
-        ));
-        // The receiving kernel must still establish a renewable login profile.
-        assert!(!oauth_renewal_evidence("Token refresh failed"));
-        for provider in ["codex", "claude", "dev-stub"] {
-            assert!(!renewal_failed(provider, "Token refresh failed"));
-        }
-        assert!(!renewal_failed(
-            "opencode",
-            "Token refresh failed: network timeout"
-        ));
-        assert!(!renewal_failed(
-            "opencode",
-            "workspace service: Token refresh failed"
-        ));
-        // Mp08 mp10 mp11 renewal failure codes and negative cases.
-        for provider in ["codex", "claude", "opencode"] {
-            assert!(renewal_failed(provider, "refresh_token_reused"));
-            assert!(renewal_failed(provider, "HTTP 401 Unauthorized"));
+        {
+            // Mp08 mp10 mp11 opencode generic refresh failure requires profile gate.
+            assert!(renewal_failed("opencode", "Token refresh failed"));
             assert!(renewal_failed(
-                provider,
-                "HTTP 401 Unauthorized after refresh"
+                "opencode",
+                "provider protocol failure: Token refresh failed"
             ));
-            assert!(renewal_failed(
-                provider,
-                "OAuth refresh failed: invalid_grant"
+            // The receiving kernel must still establish a renewable login profile.
+            assert!(!oauth_renewal_evidence("Token refresh failed"));
+            for provider in ["codex", "claude", "dev-stub"] {
+                assert!(!renewal_failed(provider, "Token refresh failed"));
+            }
+            assert!(!renewal_failed(
+                "opencode",
+                "Token refresh failed: network timeout"
             ));
             assert!(!renewal_failed(
-                provider,
-                "HTTP 401 from a workspace service"
+                "opencode",
+                "workspace service: Token refresh failed"
             ));
-            assert!(!renewal_failed(provider, "network timeout"));
-            assert!(!renewal_failed(provider, "refresh failed: network timeout"));
         }
-        assert!(!renewal_failed("dev-stub", "refresh_token_reused"));
-        assert!(renewal_failed(
-            "claude",
-            "Claude StopFailure [authentication_failed]: login required"
-        ));
+        {
+            // Mp08 mp10 mp11 renewal failure codes and negative cases.
+            for provider in ["codex", "claude", "opencode"] {
+                assert!(renewal_failed(provider, "refresh_token_reused"));
+                assert!(renewal_failed(provider, "HTTP 401 Unauthorized"));
+                assert!(renewal_failed(
+                    provider,
+                    "HTTP 401 Unauthorized after refresh"
+                ));
+                assert!(renewal_failed(
+                    provider,
+                    "OAuth refresh failed: invalid_grant"
+                ));
+                assert!(!renewal_failed(
+                    provider,
+                    "HTTP 401 from a workspace service"
+                ));
+                assert!(!renewal_failed(provider, "network timeout"));
+                assert!(!renewal_failed(provider, "refresh failed: network timeout"));
+            }
+            assert!(!renewal_failed("dev-stub", "refresh_token_reused"));
+            assert!(renewal_failed(
+                "claude",
+                "Claude StopFailure [authentication_failed]: login required"
+            ));
+        }
     }
 }
 

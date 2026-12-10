@@ -142,20 +142,24 @@ mod tests {
 
     #[test]
     fn codex_retries_only_mcp_handshake_timeouts_not_stale_threads() {
-        // Classifies codex mcp handshake timeout as retryable.
-        let error = DaemonError::ProviderProtocol {
-            provider_run_id: "provider-run-1".to_string(),
-            operation: "thread/start",
-            message: "error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: chariox: timed out handshaking with MCP server after 30s"
-                .to_string(),
-        };
-        assert!(is_codex_mcp_handshake_timeout(&error));
-        // Does not retry stale codex thread errors.
-        let error = DaemonError::ProviderProtocol {
-            provider_run_id: "provider-run-1".to_string(),
-            operation: "thread/resume",
-            message: "no rollout found for thread".to_string(),
-        };
-        assert!(!is_codex_mcp_handshake_timeout(&error));
+        {
+            // Classifies codex mcp handshake timeout as retryable.
+            let error = DaemonError::ProviderProtocol {
+                provider_run_id: "provider-run-1".to_string(),
+                operation: "thread/start",
+                message: "error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: chariox: timed out handshaking with MCP server after 30s"
+                    .to_string(),
+            };
+            assert!(is_codex_mcp_handshake_timeout(&error));
+        }
+        {
+            // Does not retry stale codex thread errors.
+            let error = DaemonError::ProviderProtocol {
+                provider_run_id: "provider-run-1".to_string(),
+                operation: "thread/resume",
+                message: "no rollout found for thread".to_string(),
+            };
+            assert!(!is_codex_mcp_handshake_timeout(&error));
+        }
     }
 }

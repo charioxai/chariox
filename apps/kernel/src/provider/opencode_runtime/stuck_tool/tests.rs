@@ -72,59 +72,67 @@ fn a_command_killed_while_opencode_shows_it_running_is_stopped_after_five_second
 
 #[test]
 fn a_finished_or_young_command_is_never_stopped() {
-    // A command that ended normally is never stopped.
-    let base = Instant::now();
-    let server = Server::with(Vec::new());
-    let mut running = tools(&server, 41_002);
-    running.note(&part("prt_ok", "running", "echo hi", 1_000), base, 1_000);
-    // OpenCode completes the part as soon as the process ends.
-    running.note(
-        &part("prt_ok", "completed", "echo hi", 1_000),
-        at(base, 1),
-        2_000,
-    );
-    assert!(running.is_empty());
-    assert!(running.stopped(at(base, 30)).is_empty());
-    // A tool younger than two seconds is not looked at.
-    let base = Instant::now();
-    let server = Server::with(Vec::new());
-    let mut running = tools(&server, 41_010);
-    running.note(&part("prt_new", "running", COMMAND, 1_000), base, 1_000);
-    assert!(running.stopped(at(base, 1)).is_empty());
+    {
+        // A command that ended normally is never stopped.
+        let base = Instant::now();
+        let server = Server::with(Vec::new());
+        let mut running = tools(&server, 41_002);
+        running.note(&part("prt_ok", "running", "echo hi", 1_000), base, 1_000);
+        // OpenCode completes the part as soon as the process ends.
+        running.note(
+            &part("prt_ok", "completed", "echo hi", 1_000),
+            at(base, 1),
+            2_000,
+        );
+        assert!(running.is_empty());
+        assert!(running.stopped(at(base, 30)).is_empty());
+    }
+    {
+        // A tool younger than two seconds is not looked at.
+        let base = Instant::now();
+        let server = Server::with(Vec::new());
+        let mut running = tools(&server, 41_010);
+        running.note(&part("prt_new", "running", COMMAND, 1_000), base, 1_000);
+        assert!(running.stopped(at(base, 1)).is_empty());
+    }
 }
 
 #[test]
 fn a_live_or_ambiguous_command_process_is_left_alone() {
-    // A running command with its process alive is left alone.
-    let base = Instant::now();
-    let server = Server::with(vec![child(
-        11,
-        1_500,
-        &["bash", "-c", "make -j8 && echo done"],
-    )]);
-    let mut running = tools(&server, 41_003);
-    running.note(
-        &part("prt_live", "running", "make -j8 && echo done", 1_000),
-        base,
-        1_000,
-    );
-    for seconds in [3, 10, 60, 600] {
-        assert!(running.stopped(at(base, seconds)).is_empty());
+    {
+        // A running command with its process alive is left alone.
+        let base = Instant::now();
+        let server = Server::with(vec![child(
+            11,
+            1_500,
+            &["bash", "-c", "make -j8 && echo done"],
+        )]);
+        let mut running = tools(&server, 41_003);
+        running.note(
+            &part("prt_live", "running", "make -j8 && echo done", 1_000),
+            base,
+            1_000,
+        );
+        for seconds in [3, 10, 60, 600] {
+            assert!(running.stopped(at(base, seconds)).is_empty());
+        }
     }
-    // Two processes that cannot be told apart leave the command alone.
-    let base = Instant::now();
-    let server = Server::with(vec![
-        child(14, 1_100, &["make"]),
-        child(15, 1_200, &["node", "server.js"]),
-    ]);
-    let mut running = tools(&server, 41_005);
-    running.note(
-        &part("prt_two", "running", "FOO=1 make", 1_000),
-        base,
-        1_000,
-    );
-    for seconds in [3, 10, 100] {
-        assert!(running.stopped(at(base, seconds)).is_empty());
+    {
+        // Two processes that cannot be told apart leave the command alone.
+        let base = Instant::now();
+        let server = Server::with(vec![
+            child(14, 1_100, &["make"]),
+            child(15, 1_200, &["node", "server.js"]),
+        ]);
+        let mut running = tools(&server, 41_005);
+        running.note(
+            &part("prt_two", "running", "FOO=1 make", 1_000),
+            base,
+            1_000,
+        );
+        for seconds in [3, 10, 100] {
+            assert!(running.stopped(at(base, seconds)).is_empty());
+        }
     }
 }
 
@@ -150,29 +158,33 @@ fn a_command_waiting_in_a_wrapper_shell_is_paired_by_its_command() {
 
 #[test]
 fn an_unrelated_or_earlier_process_is_not_this_tools_process() {
-    // A process that started before the command is not its process.
-    let base = Instant::now();
-    // An MCP server that has been up for an hour.
-    let server = Server::with(vec![child(16, 1_000, &["npx", "playwright-mcp"])]);
-    let mut running = tools(&server, 41_006);
-    running.note(
-        &part("prt_early", "running", COMMAND, 3_600_000),
-        base,
-        3_600_000,
-    );
-    assert!(running.stopped(at(base, 3)).is_empty());
-    assert_eq!(running.stopped(at(base, 9)).len(), 1);
-    // Review of #1745, P1: a lone unclaimed child is no proof of ownership.
-    // A lone unrelated child is not taken as this tools process.
-    let base = Instant::now();
-    let server = Server::with(vec![child(33, 1_100, &["node", "server.js"])]);
-    let mut running = tools(&server, 41_022);
-    running.note(&part("prt_lone", "running", "make", 1_000), base, 1_000);
-    assert!(running.stopped(at(base, 3)).is_empty());
-    // The unrelated process ends; the tool's own was never there.
-    server.set(Some(Vec::new()));
-    assert!(running.stopped(at(base, 4)).is_empty());
-    assert_eq!(running.stopped(at(base, 10)).len(), 1);
+    {
+        // A process that started before the command is not its process.
+        let base = Instant::now();
+        // An MCP server that has been up for an hour.
+        let server = Server::with(vec![child(16, 1_000, &["npx", "playwright-mcp"])]);
+        let mut running = tools(&server, 41_006);
+        running.note(
+            &part("prt_early", "running", COMMAND, 3_600_000),
+            base,
+            3_600_000,
+        );
+        assert!(running.stopped(at(base, 3)).is_empty());
+        assert_eq!(running.stopped(at(base, 9)).len(), 1);
+    }
+    {
+        // Review of #1745, P1: a lone unclaimed child is no proof of ownership.
+        // A lone unrelated child is not taken as this tools process.
+        let base = Instant::now();
+        let server = Server::with(vec![child(33, 1_100, &["node", "server.js"])]);
+        let mut running = tools(&server, 41_022);
+        running.note(&part("prt_lone", "running", "make", 1_000), base, 1_000);
+        assert!(running.stopped(at(base, 3)).is_empty());
+        // The unrelated process ends; the tool's own was never there.
+        server.set(Some(Vec::new()));
+        assert!(running.stopped(at(base, 4)).is_empty());
+        assert_eq!(running.stopped(at(base, 10)).len(), 1);
+    }
 }
 
 #[test]

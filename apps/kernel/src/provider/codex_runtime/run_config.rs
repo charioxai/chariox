@@ -48,13 +48,17 @@ mod tests {
 
     #[test]
     fn codex_model_override_omits_default_and_provider_prefix() {
-        // Default codex model omits resume override.
-        assert_eq!(normalize_codex_model("default"), None);
-        assert_eq!(normalize_codex_model("  "), None);
-        // Explicit codex model is sent without provider prefix.
-        assert_eq!(
-            normalize_codex_model("codex/gpt-5.5"),
-            Some("gpt-5.5".to_string())
-        );
+        {
+            // Default codex model omits resume override.
+            assert_eq!(normalize_codex_model("default"), None);
+            assert_eq!(normalize_codex_model("  "), None);
+        }
+        {
+            // Explicit codex model is sent without provider prefix.
+            assert_eq!(
+                normalize_codex_model("codex/gpt-5.5"),
+                Some("gpt-5.5".to_string())
+            );
+        }
     }
 }

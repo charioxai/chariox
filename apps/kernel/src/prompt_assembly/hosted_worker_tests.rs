@@ -26,12 +26,20 @@ fn assert_prompt_context(machine: &str, worker: &str, slice: Option<&str>, expec
 
 #[test]
 fn hosted_slice_context_prompt_trusts_only_a_canonical_worker_on_its_machine() {
-    // Hosted slice context prompt uses canonical worker and parent machine without room.
-    assert_prompt_context(MACHINE, &canonical_worker(0), Some(SLICE), true);
-    // Hosted slice context prompt preserves private synthetic machine.
-    assert_prompt_context("slice:private", "private-worker", None, true);
-    // Hosted slice context prompt does not trust friendly alias on ordinary machine.
-    assert_prompt_context(MACHINE, "ordinary-worker", Some(SLICE), false);
-    // Hosted slice context prompt rejects canonical worker bound to other machine.
-    assert_prompt_context("machine-other", &canonical_worker(0), Some(SLICE), false);
+    {
+        // Hosted slice context prompt uses canonical worker and parent machine without room.
+        assert_prompt_context(MACHINE, &canonical_worker(0), Some(SLICE), true);
+    }
+    {
+        // Hosted slice context prompt preserves private synthetic machine.
+        assert_prompt_context("slice:private", "private-worker", None, true);
+    }
+    {
+        // Hosted slice context prompt does not trust friendly alias on ordinary machine.
+        assert_prompt_context(MACHINE, "ordinary-worker", Some(SLICE), false);
+    }
+    {
+        // Hosted slice context prompt rejects canonical worker bound to other machine.
+        assert_prompt_context("machine-other", &canonical_worker(0), Some(SLICE), false);
+    }
 }

@@ -572,84 +572,90 @@ mod tests {
     fn streamable_http_proxy_honours_no_proxy_and_ipv6_loopback() {
         crate::test_support::isolated_env_test!();
         let _environment_lock = crate::env_lock::lock();
-        // Streamable http proxy respects no proxy for external mcp.
-        let _environment_restore = EnvironmentRestore::capture(&[
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ]);
-        for name in [
-            "ALL_PROXY",
-            "all_proxy",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "no_proxy",
-        ] {
-            std::env::remove_var(name);
+        {
+            // Streamable http proxy respects no proxy for external mcp.
+            let _environment_restore = EnvironmentRestore::capture(&[
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ]);
+            for name in [
+                "ALL_PROXY",
+                "all_proxy",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "no_proxy",
+            ] {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
+            std::env::set_var("NO_PROXY", ".example.invalid");
+            let proxy = streamable_http::configured_proxy_for_url("http://mcp.example.invalid/api")
+                .expect("NO_PROXY should bypass malformed proxy configuration");
+            assert!(proxy.is_none());
         }
-        std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
-        std::env::set_var("NO_PROXY", ".example.invalid");
-        let proxy = streamable_http::configured_proxy_for_url("http://mcp.example.invalid/api")
-            .expect("NO_PROXY should bypass malformed proxy configuration");
-        assert!(proxy.is_none());
-        // Streamable http proxy bypasses bracketed ipv6 loopback.
-        let _environment_restore = EnvironmentRestore::capture(&[
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ]);
-        for name in [
-            "ALL_PROXY",
-            "all_proxy",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
-            std::env::remove_var(name);
+        {
+            // Streamable http proxy bypasses bracketed ipv6 loopback.
+            let _environment_restore = EnvironmentRestore::capture(&[
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ]);
+            for name in [
+                "ALL_PROXY",
+                "all_proxy",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
+            let proxy = streamable_http::configured_proxy_for_url("http://[::1]:43120/mcp")
+                .expect("IPv6 loopback should bypass malformed proxy configuration");
+            assert!(proxy.is_none());
         }
-        std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
-        let proxy = streamable_http::configured_proxy_for_url("http://[::1]:43120/mcp")
-            .expect("IPv6 loopback should bypass malformed proxy configuration");
-        assert!(proxy.is_none());
-        // Streamable http proxy matches bracketed ipv6 no proxy host.
-        let _environment_restore = EnvironmentRestore::capture(&[
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ]);
-        for name in [
-            "ALL_PROXY",
-            "all_proxy",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "no_proxy",
-        ] {
-            std::env::remove_var(name);
+        {
+            // Streamable http proxy matches bracketed ipv6 no proxy host.
+            let _environment_restore = EnvironmentRestore::capture(&[
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ]);
+            for name in [
+                "ALL_PROXY",
+                "all_proxy",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "no_proxy",
+            ] {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
+            std::env::set_var("NO_PROXY", "2001:db8::1");
+            let proxy = streamable_http::configured_proxy_for_url("http://[2001:db8::1]:43120/mcp")
+                .expect("NO_PROXY should match a bracketed IPv6 URL host");
+            assert!(proxy.is_none());
         }
-        std::env::set_var("HTTP_PROXY", "not-a-valid-proxy://secret@example.invalid");
-        std::env::set_var("NO_PROXY", "2001:db8::1");
-        let proxy = streamable_http::configured_proxy_for_url("http://[2001:db8::1]:43120/mcp")
-            .expect("NO_PROXY should match a bracketed IPv6 URL host");
-        assert!(proxy.is_none());
     }
 
     #[test]

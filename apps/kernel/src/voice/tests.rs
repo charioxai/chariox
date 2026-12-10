@@ -393,15 +393,19 @@ Traceback (most recent call last):
 
 #[test]
 fn spoken_text_cues_code_only_replies_and_keeps_identifiers() {
-    // Spoken code only returns concise cue with truncated true.
-    let raw = "```rust\nfn main() { println!(\"hi\"); }\n```\n";
-    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
-    assert_eq!(summary.text, "Done. I updated the code.");
-    assert!(summary.truncated);
-    // Spoken preserves underscores inside identifiers.
-    let raw = "Selected `en_US` voice with _clean_ emphasis.";
-    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
-    assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
+    {
+        // Spoken code only returns concise cue with truncated true.
+        let raw = "```rust\nfn main() { println!(\"hi\"); }\n```\n";
+        let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+        assert_eq!(summary.text, "Done. I updated the code.");
+        assert!(summary.truncated);
+    }
+    {
+        // Spoken preserves underscores inside identifiers.
+        let raw = "Selected `en_US` voice with _clean_ emphasis.";
+        let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+        assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
+    }
 }
 
 #[test]
