@@ -216,8 +216,11 @@ fn validate_empty_workspace(workspace: &Path) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Creates what is missing owner-only. A directory that is already there keeps its mode: the
+/// state root is the kernel's own home, and the kernel never changes a directory it did not
+/// create (row 1028).
 fn ensure_real_private_directory(path: &Path) -> Result<(), DaemonError> {
-    match fs::create_dir(path) {
+    match crate::private_directory::create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => {
@@ -234,13 +237,6 @@ fn ensure_real_private_directory(path: &Path) -> Result<(), DaemonError> {
         return Err(empty_context_error(
             "empty managed workspace path must be a real directory",
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            empty_context_io_error("secure empty managed workspace directory", error)
-        })?;
     }
     Ok(())
 }

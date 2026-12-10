@@ -3737,8 +3737,8 @@ impl ProviderAccountProfileRegistry {
                 "managed account profile has no parent directory",
             )
         })?;
-        fs::create_dir_all(managed_parent).map_err(registry_io("materialize account profile"))?;
-        set_private_dir_permissions(managed_parent)?;
+        crate::private_directory::create(managed_parent)
+            .map_err(registry_io("materialize account profile"))?;
         if managed_context.is_none() {
             self.reconcile_materialized_replica_rollback(owner_user_id, provider, profile_id)?;
         }
@@ -3785,7 +3785,6 @@ impl ProviderAccountProfileRegistry {
 
         let stage_result = (|| {
             create_private_roots(&staging_locator)?;
-            set_private_dir_permissions(&staging_root)?;
             for (destination, contents) in &decoded_files {
                 atomic_write_private(destination, contents)?;
             }
@@ -5155,10 +5154,12 @@ fn effective_xdg(name: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+/// Row 1028: a Default profile's roots are the user's own (`~/.config`, `~/.cache`, CODEX_HOME).
+/// A root that is already there keeps its mode; only a root the kernel creates is owner-only.
 fn create_private_roots(locator: &ProviderAccountLocator) -> Result<(), DaemonError> {
     for root in locator.roots() {
-        fs::create_dir_all(root).map_err(registry_io("create managed account profile"))?;
-        set_private_dir_permissions(root)?;
+        crate::private_directory::create(root)
+            .map_err(registry_io("create managed account profile"))?;
     }
     Ok(())
 }
@@ -5860,8 +5861,8 @@ fn atomic_write_private_internal(
     _account_registry_write: bool,
 ) -> Result<(), DaemonError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(registry_io("write account profile registry"))?;
-    set_private_dir_permissions(parent)?;
+    crate::private_directory::create(parent)
+        .map_err(registry_io("write account profile registry"))?;
     let suffix: String = rand::thread_rng()
         .sample_iter(&Alphanumeric)
         .take(8)
@@ -5898,18 +5899,6 @@ fn atomic_write_private_internal(
         let _ = fs::remove_file(&temporary);
     }
     result
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> Result<(), DaemonError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(registry_io("secure account profile directory"))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> Result<(), DaemonError> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -7960,8 +7949,7 @@ mod tests {
             "chariox-linked-kind-{}",
             rand::thread_rng().gen::<u64>()
         ));
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let linked = registry
             .link_existing("owner-a", "opencode", "Imported Work", &linked_root)
             .unwrap();
@@ -8160,6 +8148,45 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Row 1028: the roots of the Default OpenCode profile are the user's own `~/.config` and
+    /// `~/.cache`. Resolving the profile once set both to mode 700.
+    #[cfg(unix)]
+    #[test]
+    fn resolving_a_default_profile_keeps_the_mode_of_the_users_existing_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+        for name in [
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "OPENCODE_CONFIG_DIR",
+        ] {
+            std::env::remove_var(name);
+        }
+        let (root, registry) = fixture();
+        let home = root.join("home");
+        let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for existing in [".config", ".cache"] {
+            fs::create_dir_all(home.join(existing)).unwrap();
+            fs::set_permissions(home.join(existing), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        registry
+            .migrate_effective_defaults("owner-a", &home)
+            .unwrap();
+        registry
+            .resolve_environment("owner-a", "opencode", "default")
+            .unwrap();
+
+        assert_eq!(mode(home.join(".config")), 0o755);
+        assert_eq!(mode(home.join(".cache")), 0o755);
+        // What the kernel created is owner-only.
+        assert_eq!(mode(home.join(".config/opencode")), 0o700);
+        assert_eq!(mode(home.join(".local/share")), 0o700);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn assigns_sequential_provider_aliases_when_labels_are_omitted() {
         let (root, registry) = fixture();
@@ -8169,8 +8196,7 @@ mod tests {
 
         let second = registry.create_managed("owner-a", "codex", "").unwrap();
         let linked_root = root.join("linked-codex");
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let third = registry
             .link_existing("owner-a", "codex", "   ", &linked_root)
             .unwrap();
@@ -8584,8 +8610,7 @@ mod tests {
         let _lock = crate::env_lock::lock();
         let (root, registry) = fixture();
         let linked = root.join("linked-codex");
-        fs::create_dir_all(&linked).unwrap();
-        set_private_dir_permissions(&linked).unwrap();
+        crate::private_directory::create(&linked).unwrap();
         let first = registry
             .link_existing("owner-a", "codex", "first", &linked)
             .unwrap();
@@ -8610,8 +8635,7 @@ mod tests {
         let (root, registry) = fixture();
         let real = root.join("codex-real");
         let alias = root.join("codex-alias");
-        fs::create_dir_all(&real).unwrap();
-        set_private_dir_permissions(&real).unwrap();
+        crate::private_directory::create(&real).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         std::env::set_var("CODEX_HOME", &alias);
         let imported =
@@ -8817,8 +8841,7 @@ mod tests {
             .create_managed("owner-a", "claude", "Managed")
             .unwrap();
         let linked_root = root.join("linked-claude");
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let linked = registry
             .link_existing("owner-a", "claude", "Linked", &linked_root)
             .unwrap();
@@ -10151,8 +10174,7 @@ mod tests {
         let (root, registry) = fixture();
         let home = root.join("home");
         let native_root = home.join(".claude");
-        fs::create_dir_all(&native_root).unwrap();
-        set_private_dir_permissions(&native_root).unwrap();
+        crate::private_directory::create(&native_root).unwrap();
         let native_file = native_root.join("settings.json");
         fs::write(&native_file, b"{\"provider_owned\":true}\n").unwrap();
         let existing = registry
@@ -10315,8 +10337,7 @@ mod tests {
     fn linked_profiles_are_never_deleted_by_registration_removal() {
         let (root, registry) = fixture();
         let linked = root.join("linked");
-        fs::create_dir_all(&linked).unwrap();
-        set_private_dir_permissions(&linked).unwrap();
+        crate::private_directory::create(&linked).unwrap();
         let profile = registry
             .link_existing("owner-a", "claude", "Existing", &linked)
             .unwrap();
@@ -10338,8 +10359,7 @@ mod tests {
 
         let (root, registry) = fixture();
         let control_state = root.join("var/lib/chariox/home");
-        fs::create_dir_all(&control_state).unwrap();
-        set_private_dir_permissions(&control_state).unwrap();
+        crate::private_directory::create(&control_state).unwrap();
         let linked = registry
             .link_existing("owner-a", "claude", "Control state", &control_state)
             .unwrap();

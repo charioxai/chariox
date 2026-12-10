@@ -561,8 +561,7 @@ fn copy_adapter_package(source_manifest: &Path, destination: &Path) -> Result<()
 }
 
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(destination).map_err(io_error("connector.adapter.register"))?;
-    set_private_dir_permissions(destination, "connector.adapter.register")?;
+    ensure_private_dir(destination, "connector.adapter.register")?;
     for entry in fs::read_dir(source).map_err(io_error("connector.adapter.register"))? {
         let entry = entry.map_err(io_error("connector.adapter.register"))?;
         let path = entry.path();
@@ -634,9 +633,10 @@ pub fn connector_error(operation: &'static str, message: String) -> DaemonError 
     DaemonError::LocalTransport { operation, message }
 }
 
+/// Creates what is missing owner-only. A directory that is already there keeps its mode: the
+/// kernel never changes a directory it did not create (row 1028).
 fn ensure_private_dir(path: &Path, operation: &'static str) -> Result<(), DaemonError> {
-    fs::create_dir_all(path).map_err(io_error(operation))?;
-    set_private_dir_permissions(path, operation)
+    crate::private_directory::create(path).map_err(io_error(operation))
 }
 
 fn atomic_write_private(
@@ -669,17 +669,6 @@ fn atomic_write_private(
     }
     fs::rename(&tmp_path, path).map_err(io_error(operation))?;
     set_private_file_permissions(path, operation)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path, operation: &'static str) -> Result<(), DaemonError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io_error(operation))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path, _operation: &'static str) -> Result<(), DaemonError> {
-    Ok(())
 }
 
 #[cfg(unix)]

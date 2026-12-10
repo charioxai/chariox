@@ -419,9 +419,6 @@ fn managed_slice_boundaries_for_kernel(
 fn prepare_managed_provider_home(
     config: &BootstrapConfig,
 ) -> Result<std::path::PathBuf, DaemonError> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     let path = std::env::var_os("CHARIOX_MANAGED_PROVIDER_HOME")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
@@ -444,7 +441,11 @@ fn prepare_managed_provider_home(
             "managed provider HOME must be absolute and separate from kernel state",
         ));
     }
-    std::fs::create_dir_all(&path)
+    // Row 1028: the variable can name any directory of the machine. A system directory is
+    // refused, and a directory that was already there is used as it is or refused, never changed.
+    crate::config::refuse_system_directory("CHARIOX_MANAGED_PROVIDER_HOME", &path)
+        .map_err(|refusal| supervisor_error(&refusal))?;
+    crate::private_directory::create(&path)
         .map_err(|error| supervisor_error(&format!("create managed provider HOME: {error}")))?;
     let metadata = std::fs::symlink_metadata(&path)
         .map_err(|error| supervisor_error(&format!("inspect managed provider HOME: {error}")))?;
@@ -454,8 +455,18 @@ fn prepare_managed_provider_home(
         ));
     }
     #[cfg(unix)]
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| supervisor_error(&format!("protect managed provider HOME: {error}")))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Others who can write to it could replace a provider's settings or login.
+        let mode = metadata.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(supervisor_error(&format!(
+                "managed provider HOME `{}` can be written by other users (mode {:o}) and the kernel does not change a directory it did not create; make it private yourself (chmod 700) or remove it",
+                path.display(),
+                mode & 0o7777
+            )));
+        }
+    }
     Ok(path)
 }
 
@@ -790,6 +801,64 @@ mod broker_proxy_tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
+    }
+
+    /// Row 1028: `CHARIOX_MANAGED_PROVIDER_HOME` can name any directory of the machine.
+    #[test]
+    fn an_existing_managed_provider_home_is_used_as_it_is_or_refused_never_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = crate::test_support::TestTempDir::new("managed-provider-home");
+        let home = root.join("home");
+        let config = BootstrapConfig {
+            process_home: home.clone(),
+            chariox_home: home.join(".chariox"),
+            envelope_path: root.join("managed-bootstrap.json"),
+            receipt_path: root.join("bootstrap-receipt.json"),
+            manifest_path: root.join("release-manifest.json"),
+            signature_path: root.join("release-manifest.sig"),
+            public_key_path: root.join("release-public-key"),
+            kernel_binary: root.join("bin/kernel"),
+            kernel_host: "127.0.0.1".to_string(),
+            kernel_port: 43118,
+        };
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let set_mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let previous = std::env::var_os("CHARIOX_MANAGED_PROVIDER_HOME");
+
+        let existing = root.join("existing-provider-home");
+        std::fs::create_dir(&existing).unwrap();
+        set_mode(&existing, 0o755);
+        std::env::set_var("CHARIOX_MANAGED_PROVIDER_HOME", &existing);
+        assert_eq!(prepare_managed_provider_home(&config).unwrap(), existing);
+        assert_eq!(mode(&existing), 0o755);
+
+        set_mode(&existing, 0o777);
+        let refusal = prepare_managed_provider_home(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("does not change a directory it did not create"),
+            "{refusal}"
+        );
+        assert_eq!(mode(&existing), 0o777);
+
+        std::env::set_var("CHARIOX_MANAGED_PROVIDER_HOME", "/tmp");
+        let refusal = prepare_managed_provider_home(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("a system directory"), "{refusal}");
+
+        let created = root.join("created/provider-home");
+        std::env::set_var("CHARIOX_MANAGED_PROVIDER_HOME", &created);
+        assert_eq!(prepare_managed_provider_home(&config).unwrap(), created);
+        assert_eq!(mode(&created), 0o700);
+
+        restore_env("CHARIOX_MANAGED_PROVIDER_HOME", previous);
     }
 
     #[test]

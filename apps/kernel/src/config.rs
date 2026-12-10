@@ -39,6 +39,7 @@ pub use skills::{SkillMetadataBudgetPercent, UserSkillsConfig};
 mod socket_path;
 mod system_directories;
 pub use system_directories::refuse_system_directories;
+pub(crate) use system_directories::refuse_system_directory;
 mod storage;
 pub(crate) use paths::{default_config_dir, default_state_dir, kernel_state_roots};
 pub(crate) use socket_path::validate_local_socket_path;

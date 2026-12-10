@@ -50,6 +50,7 @@ pub(crate) mod outbound_dial;
 pub mod owner_managed_bootstrap;
 pub(crate) mod person_assets;
 pub mod person_doc;
+pub(crate) mod private_directory;
 pub(crate) mod process_spawn;
 pub mod project_environment;
 pub(crate) mod prompt_assembly;

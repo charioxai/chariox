@@ -124,18 +124,12 @@ impl Dir {
         checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) }).map(drop)
     }
 
-    /// Whether this folder is `uid`'s alone: owned by `uid`, and closed to everyone else (a folder of
-    /// `uid` that is open to others is closed first). A folder of another owner is never used.
+    /// Whether this folder is `uid`'s alone: owned by `uid`, and closed to everyone else. A folder
+    /// of another owner or one open to others is never used, and never closed here: the kernel
+    /// does not change a directory it did not create (row 1028).
     pub(super) fn is_private_to(&self, uid: u32) -> io::Result<bool> {
         let stat = self.stat()?;
-        if stat.st_uid != uid {
-            return Ok(false);
-        }
-        if stat.st_mode & 0o777 != 0o700 {
-            // SAFETY: the descriptor is open.
-            checked(unsafe { libc::fchmod(self.0.as_raw_fd(), 0o700) })?;
-        }
-        Ok(true)
+        Ok(stat.st_uid == uid && stat.st_mode & 0o077 == 0)
     }
 
     /// Moves `name` of this folder to `to` as `new_name`; fails with `EEXIST` when `new_name` is taken.

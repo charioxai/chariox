@@ -89,7 +89,7 @@ pub(crate) fn is_system_directory(path: &Path) -> bool {
 /// Refuses `path` as a directory of the kernel's own: a system directory, or one the kernel
 /// would have to create directly under `/`, which is what an empty variable in front of the
 /// path leaves.
-fn refuse_system_directory(what: &str, path: &Path) -> Result<(), String> {
+pub(crate) fn refuse_system_directory(what: &str, path: &Path) -> Result<(), String> {
     let directory = absolute(path);
     if is_system_directory(&directory) {
         return Err(format!(

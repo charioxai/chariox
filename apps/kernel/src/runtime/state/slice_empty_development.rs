@@ -91,8 +91,6 @@ pub(super) fn materialize(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && expected.is_none() => {
             // Publish the receipt and workspace together. The agent can write only workspace/.
             let staging = parent.join(STAGING);
-            fs::create_dir(&staging)
-                .map_err(|error| slice_development_io_error("create", &staging, error))?;
             let result = (|| {
                 ensure_private_real_directory(&staging)?;
                 ensure_private_real_directory(&staging.join("workspace"))?;

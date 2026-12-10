@@ -836,9 +836,8 @@ fn read_bounded_source_file(path: &Path) -> Result<Vec<u8>, DaemonError> {
 }
 
 fn create_private_directory(path: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(path)
-        .map_err(|error| source_io_error("create source snapshot path", error))?;
-    set_private_directory(path)
+    crate::private_directory::create(path)
+        .map_err(|error| source_io_error("create source snapshot path", error))
 }
 
 fn set_private_directory(path: &Path) -> Result<(), DaemonError> {

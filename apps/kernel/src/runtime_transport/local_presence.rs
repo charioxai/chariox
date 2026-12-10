@@ -190,8 +190,7 @@ fn write_presence_record(path: &Path, record: &LocalKernelPresenceRecord) -> std
     let Some(parent) = path.parent() else {
         return Err(std::io::Error::other("active kernel path has no parent"));
     };
-    fs::create_dir_all(parent)?;
-    set_owner_only_directory_permissions(parent)?;
+    crate::private_directory::create(parent)?;
     let temporary_path = path.with_extension(format!("{}.tmp", std::process::id()));
     let contents = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     let mut file = fs::File::create(&temporary_path)?;
@@ -222,17 +221,6 @@ fn prune_stale_presence_records(directory: &Path, now_ms: u64) {
             let _ = fs::remove_file(path);
         }
     }
-}
-
-#[cfg(unix)]
-fn set_owner_only_directory_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_directory_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(unix)]

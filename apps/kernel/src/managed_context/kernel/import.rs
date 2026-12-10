@@ -1176,10 +1176,11 @@ fn ensure_budgeted_directory(
     Ok(())
 }
 
+/// Row 1028: the parent of `CHARIOX_CAPABILITY_ISOLATION_ROOT` lands here, so a directory that
+/// is already there keeps its mode.
 fn ensure_private_directory(path: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(path)
-        .map_err(|error| import_io_error("create private kernel context directory", error))?;
-    set_private_directory_permissions(path)
+    crate::private_directory::create(path)
+        .map_err(|error| import_io_error("create private kernel context directory", error))
 }
 
 fn write_json_file(
