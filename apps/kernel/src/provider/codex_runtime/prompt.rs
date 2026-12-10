@@ -155,7 +155,17 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
-    let mut input = codex_input(&envelope.visible_user_prompt, &envelope.attachments);
+    let attachment_root = run.agent_instance_id().map(|agent_id| {
+        crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+            run.session_id(),
+            agent_id,
+        )
+    });
+    let mut input = codex_input(
+        &envelope.visible_user_prompt,
+        &envelope.attachments,
+        attachment_root.as_deref(),
+    );
     if let Some(delivery) = &envelope.skill_delivery {
         input.extend(delivery.codex_input.iter().cloned());
     }

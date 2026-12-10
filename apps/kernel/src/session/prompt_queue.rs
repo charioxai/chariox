@@ -90,10 +90,9 @@ impl PromptAttachment {
         self.contents_base64.as_deref()
     }
 
-    /// Text decoding shared by provider input and Room observation protection.
-    pub(crate) fn text_contents(&self) -> Option<String> {
-        use base64::Engine as _;
-        let textual = self.mime.starts_with("text/")
+    /// Whether the attachment's bytes are text a provider can read in the prompt.
+    pub(crate) fn is_textual(&self) -> bool {
+        self.mime.starts_with("text/")
             || matches!(
                 self.mime.as_str(),
                 "application/json"
@@ -104,8 +103,13 @@ impl PromptAttachment {
                     | "application/x-yaml"
             )
             || self.mime.ends_with("+json")
-            || self.mime.ends_with("+xml");
-        if !textual {
+            || self.mime.ends_with("+xml")
+    }
+
+    /// Text decoding shared by provider input and Room observation protection.
+    pub(crate) fn text_contents(&self) -> Option<String> {
+        use base64::Engine as _;
+        if !self.is_textual() {
             return None;
         }
         let bytes = base64::engine::general_purpose::STANDARD
