@@ -903,7 +903,7 @@ mod tests {
         // inspectable user process is covered by the fail-closed test below.
         let _system_parent = fault::inject(tree.priv_parent, libc::EPERM);
         assert!(inspect(tree.session).is_err());
-        assert_eq!(ancestry(&peer).unwrap(), [peer.clone()]);
+        assert_eq!(ancestry(&peer).unwrap(), std::slice::from_ref(&peer));
         assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
         assert!(holder(&peer, tree.session).is_err());
         let _requester = fault::inject_exe(peer.pid, libc::EACCES);
