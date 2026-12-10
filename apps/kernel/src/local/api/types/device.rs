@@ -54,6 +54,8 @@ pub enum DeviceCommand {
     Display(DisplayCommand),
     /// Battery and charging through UPower; read only.
     Power(PowerCommand),
+    /// The person's address book through evolution-data-server, the one the phone's own apps use.
+    Contacts(ContactsCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -76,6 +78,7 @@ impl DeviceCommand {
                 | Self::Sound(SoundCommand::Status)
                 | Self::Display(DisplayCommand::Status)
                 | Self::Power(PowerCommand::Status)
+                | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
         )
     }
 
@@ -188,6 +191,130 @@ pub enum PowerCommand {
     Status,
 }
 
+/// How many contacts `list` answers with when the request names no `limit`.
+pub const CONTACTS_LIST_LIMIT: u16 = 50;
+/// The most contacts one `list` answers with.
+pub const CONTACTS_LIST_LIMIT_MAX: u16 = 200;
+
+/// Contact data is the person's: `Debug` tells the step, the contact's id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContactsCommand {
+    /// The contacts sorted by name. `query` keeps those whose name or an email address contains
+    /// it, or one of whose phone numbers it is: spaces, dashes and brackets do not count, and a
+    /// national number finds its `+` country-code form. `limit` is 1 to 200, 50 when absent.
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+    },
+    /// One contact with its note and organization.
+    Get { id: String },
+    /// Adds a contact; it needs a name, a phone number or an email address.
+    Create {
+        name: String,
+        phones: Vec<ContactPhone>,
+        emails: Vec<ContactEmail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organization: Option<String>,
+    },
+    /// Replaces these fields of a contact: a phone, an email, the note or the organization left
+    /// out is removed. Everything else the address book holds about the contact, such as its
+    /// photo and addresses, stays as it is.
+    Update {
+        id: String,
+        name: String,
+        phones: Vec<ContactPhone>,
+        emails: Vec<ContactEmail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organization: Option<String>,
+    },
+    /// Removes a contact from the address book, for the phone's own apps too.
+    Delete { id: String },
+}
+
+impl fmt::Debug for ContactsCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List { query, limit } => formatter
+                .debug_struct("List")
+                .field("query", &query.as_ref().map(|_| "[REDACTED]"))
+                .field("limit", limit)
+                .finish(),
+            Self::Get { id } => formatter.debug_struct("Get").field("id", id).finish(),
+            Self::Create { phones, emails, .. } => formatter
+                .debug_struct("Create")
+                .field("phones", &phones.len())
+                .field("emails", &emails.len())
+                .finish_non_exhaustive(),
+            Self::Update {
+                id, phones, emails, ..
+            } => formatter
+                .debug_struct("Update")
+                .field("id", id)
+                .field("phones", &phones.len())
+                .field("emails", &emails.len())
+                .finish_non_exhaustive(),
+            Self::Delete { id } => formatter.debug_struct("Delete").field("id", id).finish(),
+        }
+    }
+}
+
+/// One phone number of a contact, written as the person wrote it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactPhone {
+    pub number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactPhoneLabel>,
+}
+
+impl fmt::Debug for ContactPhone {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactPhone([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactPhoneLabel {
+    Mobile,
+    Home,
+    Work,
+    /// Another kind of number, such as a fax.
+    Other,
+}
+
+/// One email address of a contact.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactEmail {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactEmailLabel>,
+}
+
+impl fmt::Debug for ContactEmail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactEmail([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for an email address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactEmailLabel {
+    Home,
+    Work,
+    Other,
+}
+
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -281,6 +408,8 @@ pub enum DeviceResult {
     Display { display: DisplayState },
     /// The battery's state.
     Power { power: PowerState },
+    /// What the contacts command found or left in the address book.
+    Contacts { contacts: ContactsResult },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,4 +620,69 @@ pub enum BatteryWarning {
     Critical,
     /// So low that the machine is about to shut down or hibernate by itself.
     ShutdownImminent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContactsResult {
+    /// The answer to `list`: the first `limit` matching contacts by name, then by id. `total`
+    /// counts every match, so it is larger than the list when the limit cut it.
+    List {
+        contacts: Vec<ContactSummary>,
+        total: u32,
+    },
+    /// The answer to `get`, `create` and `update`: the contact as the address book holds it now.
+    Contact { contact: Contact },
+    /// The answer to `delete`: the contact with this id is gone.
+    Deleted { id: String },
+}
+
+/// A contact as a list shows it. `Debug` tells its id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactSummary {
+    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
+    pub id: String,
+    /// The name the phone's apps show; empty for a contact saved with a number or address only.
+    pub name: String,
+    pub phones: Vec<ContactPhone>,
+    pub emails: Vec<ContactEmail>,
+}
+
+impl fmt::Debug for ContactSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContactSummary")
+            .field("id", &self.id)
+            .field("phones", &self.phones.len())
+            .field("emails", &self.emails.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A contact with everything Chariox reads of it. `Debug` tells its id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact {
+    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
+    pub id: String,
+    /// The name the phone's apps show; empty for a contact saved with a number or address only.
+    pub name: String,
+    pub phones: Vec<ContactPhone>,
+    pub emails: Vec<ContactEmail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+}
+
+impl fmt::Debug for Contact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Contact")
+            .field("id", &self.id)
+            .field("phones", &self.phones.len())
+            .field("emails", &self.emails.len())
+            .finish_non_exhaustive()
+    }
 }

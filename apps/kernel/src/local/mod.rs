@@ -339,11 +339,13 @@ pub use api::{
 };
 pub use api::{
     BatteryState, BatteryWarning, BluetoothCommand, BluetoothDevice, BluetoothDeviceKind,
-    BluetoothState, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
-    DeviceResult, DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand,
-    MobileRegistration, MobileState, PowerCommand, PowerState, SimPin, SimState, SoundCommand,
-    SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiPassword, WifiSecurity,
-    WifiState, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
+    BluetoothState, Contact, ContactEmail, ContactEmailLabel, ContactPhone, ContactPhoneLabel,
+    ContactSummary, ContactsCommand, ContactsResult, DeviceArea, DeviceAreaStatus,
+    DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult, DisplayCommand, DisplayState,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, PowerCommand,
+    PowerState, SimPin, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand,
+    WifiNetwork, WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
+    CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
 };
 pub use api::{
     BindRoomEnvironmentSliceRequest, CaptureRoomEnvironmentScreenshotRequest,

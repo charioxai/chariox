@@ -1,5 +1,5 @@
 //! Protocol 1034: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
-//! battery controls.
+//! battery controls and its address book.
 use super::*;
 
 #[test]
@@ -10,7 +10,7 @@ fn device_1034_snapshot() {
     let bytes = include_bytes!("device-1034.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1cb796f36597faeaf5f8d6fa4ae22a32552339a70de90570959f79563ca567f8"
+        "6f1dd0d0452ae2c252ffc0db8c1849c49840a0695636f76654d64c1ac47efc7a"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -39,6 +39,13 @@ fn device_1034_snapshot() {
         "display_status_request",
         "display_set_brightness_request",
         "power_status_request",
+        "contacts_list_request",
+        "contacts_list_query_request",
+        "contacts_get_request",
+        "contacts_create_request",
+        "contacts_create_number_only_request",
+        "contacts_update_request",
+        "contacts_delete_request",
     ] {
         let request: crate::local::LocalDaemonRequest =
             serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -67,6 +74,11 @@ fn device_1034_snapshot() {
         "power_state_not_charging",
         "power_state_critical",
         "power_state_shutdown_imminent",
+        "contacts_list",
+        "contacts_list_empty",
+        "contacts_contact",
+        "contacts_contact_number_only",
+        "contacts_deleted",
     ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
         assert_eq!(
@@ -81,6 +93,16 @@ fn device_1034_snapshot() {
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "status"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "limit": -1}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "name": "Ana"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "get"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": ["+34 612 345 678"], "emails": []}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [{"number": "+34 612 345 678", "label": "fax"}], "emails": []}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [{"address": "ana@example.org", "label": "mobile"}]}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [], "photo": "ana.jpg"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "update", "name": "Ana", "phones": [], "emails": []}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),

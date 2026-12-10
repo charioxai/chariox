@@ -18,6 +18,9 @@ use zbus::{fdo::DBusProxy, names::BusName, Connection};
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
+mod contacts;
+#[cfg(test)]
+mod contacts_tests;
 mod display;
 #[cfg(test)]
 mod display_tests;
@@ -37,6 +40,9 @@ mod sound_tests;
 mod test_bus;
 #[cfg(test)]
 mod tests;
+mod vcard;
+#[cfg(test)]
+mod vcard_tests;
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
@@ -210,12 +216,22 @@ impl DeviceServices {
                 let power = power::Power::new(&system).run(command).await?;
                 Ok(DeviceResult::Power { power })
             }
+            DeviceCommand::Contacts(command) => {
+                let session = self.request_bus(Bus::Session, waits.call).await?;
+                let contacts = contacts::Contacts::new(&session).run(command).await?;
+                Ok(DeviceResult::Contacts { contacts })
+            }
         }
     }
 
     /// The system bus for one request; every call made on it ends within `call`.
     async fn system(&self, call: Duration) -> Result<Connection, DaemonError> {
-        self.connect(Bus::System, call)
+        self.request_bus(Bus::System, call).await
+    }
+
+    /// A bus for one request; every call made on it ends within `call`.
+    async fn request_bus(&self, bus: Bus, call: Duration) -> Result<Connection, DaemonError> {
+        self.connect(bus, call)
             .await
             .map_err(|message| DaemonError::MachineRequest {
                 code: "device_bus_unavailable".into(),
@@ -377,6 +393,16 @@ fn log_warn(message: &str, fields: serde_json::Value) {
 
 fn log_debug(message: &str, fields: serde_json::Value) {
     crate::logging::debug_with_fields(LOG_COMPONENT, message, fields);
+}
+
+/// What the log tells of a refusal that may quote the person's own data, such as a contact or
+/// the text of an Inbox card: its D-Bus name, never its text.
+fn error_name(error: &zbus::Error) -> String {
+    match (refusal_name(error), error) {
+        (Some(name), _) => name,
+        (None, zbus::Error::InputOutput(error)) => error.kind().to_string(),
+        (None, _) => "the bus connection failed".to_owned(),
+    }
 }
 
 /// Whether the kernel's log, as a test captured it, holds a device record with this message

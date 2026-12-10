@@ -5879,11 +5879,27 @@ files and set through logind on the foreground session of the kernel's user): `s
 `set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower,
 read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
 on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
-or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`.
+or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`. `contacts`
+(evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
+read): `list { query?, limit? }` (`limit` 1 to 200, 50 when absent) answers
+`{ kind: "list", contacts, total }`, the contacts as `{ id, name, phones, emails }` sorted by name
+and `total` counting every match; `query` keeps the contacts whose name or email address contains
+it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
+national number finds its `+` country-code form. `get { id }`,
+`create { name, phones, emails, note?, organization? }` and `update { id, name, phones, emails,
+note?, organization? }` answer `{ kind: "contact", contact }`, the contact with its `note` and
+`organization`; `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
+with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
+`home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
+contact's vCard (photo, addresses, `X-` fields) as it was.
 The Wi-Fi `password` and the SIM `pin` exist only in the request: the kernel hands them to
 NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
-fingerprints. The reads (`areas` and each `status`) run again on a retry and are neither cached
-nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
+fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
+holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
+so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
+and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
+The reads (`areas`, each `status`, and the contacts `list` and `get`) run again on a retry and are
+neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
 `device_permission_denied`, `device_unsupported`; `wifi_absent`, `wifi_off`,
@@ -5897,8 +5913,9 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `sim_puk_required`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
 `sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
 `display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
-`display_unavailable`;
-`power_no_battery` and `power_unavailable`. `device-1034.json` pins the shape (Rust hash test
+`display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
+`contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
+`contacts_unavailable`. `device-1034.json` pins the shape (Rust hash test
 `device_1034_snapshot`). Older kernels refuse the request; clients feature-detect 1034. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
 
