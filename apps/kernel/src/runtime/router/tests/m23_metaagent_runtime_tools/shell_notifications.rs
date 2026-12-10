@@ -2,7 +2,6 @@
 //! call on one side, a stand-in for the shell's notification service on a private session bus
 //! on the other.
 use super::person_inbox_notify::{room, Room};
-use super::*;
 use crate::device::test_bus::PrivateBus;
 use crate::device::test_shell::{stop, ShellWorld};
 use crate::device::{DeviceServices, DeviceWaits};

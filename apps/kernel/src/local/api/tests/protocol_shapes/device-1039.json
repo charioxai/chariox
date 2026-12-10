@@ -897,5 +897,31 @@
         }
       }
     }
+  },
+  "device_notification_sources": {
+    "NotificationSources": {
+      "sources": [
+        {
+          "kind": "device",
+          "source_id": "device_5f1c0de2a4b7",
+          "kernel_id": "kernel-phone",
+          "session_id": "",
+          "workflow_id": "device",
+          "exit_node_id": "event",
+          "exit_ordinal": 0,
+          "name": "Device events",
+          "display_name": "Device events",
+          "available": true,
+          "options": [
+            {
+              "name": "event",
+              "label": "Event",
+              "type": "text",
+              "field": "event"
+            }
+          ]
+        }
+      ]
+    }
   }
 }

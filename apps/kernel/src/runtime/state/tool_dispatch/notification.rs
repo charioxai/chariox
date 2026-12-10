@@ -126,8 +126,8 @@ impl KernelRuntimeState {
                     .owned
                     .durable_state_store
                     .notification_inventory(session.owner_user_id())?;
-                // The owner's agent also follows the owner's App events and watchers: they belong
-                // to the owner, not to a Room.
+                // The owner's agent also follows the owner's App events and watchers and this
+                // machine's device events: they belong to the owner, not to a Room.
                 let sources = sources
                     .into_iter()
                     .filter(|s| {
@@ -138,6 +138,7 @@ impl KernelRuntimeState {
                                         s.kind,
                                         crate::local::NotificationSourceKind::AppEvent
                                             | crate::local::NotificationSourceKind::Watcher
+                                            | crate::local::NotificationSourceKind::Device
                                     )))
                     })
                     .collect::<Vec<_>>();
