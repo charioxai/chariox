@@ -5,10 +5,24 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MachineAcquisitionRequest {
-    /// The machines the connected service offers now, with their stock.
-    Options {},
-    /// Acquire one: the named class and region, else the first option in stock. A repeated `request_id`
-    /// returns the allocation the first try got.
+    /// The machines the connected service offers now, with their stock. Each filter that is set
+    /// narrows the list, so a caller can search a long catalog for the machine it needs.
+    Options {
+        /// Words the option's class, region or note must all contain (case is ignored).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_vcpu: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_ram_gb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rate_per_minute_micros: Option<u64>,
+    },
+    /// Acquire one: the class (and region) the caller names from the options. A service that lists
+    /// no options has only its own default. A repeated `request_id` returns the allocation the first
+    /// try got.
     Acquire {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -38,18 +52,17 @@ pub enum MachineAcquisitionRequest {
     SetLimits {
         #[serde(default)]
         scope: LimitScope,
+        /// The account's machines at once (`scope` account only): acquiring without asking has no
+        /// count of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machines_at_once: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spend_per_day_micros: Option<u64>,
-        /// The classes agents may acquire without asking (`scope` no_ask only): the named classes, or an empty list for the smallest only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        classes: Option<Vec<String>>,
     },
 }
 
 /// Which limits a change is about: the account's (the connected service holds them) or the owner's
-/// own limits for acquiring without asking (the kernel's `agents.offload_*` settings).
+/// own daily budget for acquiring without asking (the kernel's `agents.offload_daily_cap_micros`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitScope {
@@ -82,19 +95,17 @@ pub struct AccountLimitsReading {
     pub version: u64,
 }
 
-/// The owner's limits for acquiring without asking: what they set, and what applies once the account
-/// limits bound it.
+/// The owner's daily budget for acquiring without asking: what they set, and what applies once the
+/// account's daily limit bounds it. Any machine fits while the day's cost stays within the budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoAskLimitsReading {
     pub enabled: bool,
-    pub machines_at_once: u32,
-    /// `None` is no cap of its own.
+    /// `None` is no budget of its own: the account's daily limit is the budget.
     pub spend_per_day_micros: Option<u64>,
-    pub classes: Option<Vec<String>>,
-    pub effective_machines_at_once: u32,
+    /// `None` is no budget at all: nothing is acquired without asking.
     pub effective_spend_per_day_micros: Option<u64>,
-    /// True when an account limit lowers a no-ask value.
+    /// True when the account's daily limit lowers the owner's budget.
     pub clamped: bool,
 }
 

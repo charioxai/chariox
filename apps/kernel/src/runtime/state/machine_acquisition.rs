@@ -857,8 +857,8 @@ pub(crate) fn machine_tool_specs() -> Vec<crate::transport::runtime_tools::Runti
     use crate::transport::runtime_tools::RuntimeToolSpec;
     let schema = |properties, required| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     [
-        ("chariox.machines.options", "List the machines you can acquire now, as the connected service offers them: class_id, region, size, rate per minute in the account's currency and whether it is in stock. Pick one for chariox.machines.acquire. An option that is not available cannot be acquired.", schema(serde_json::json!({}),serde_json::json!([]))),
-        ("chariox.machines.acquire", "Acquire a machine for work you need to run elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options to acquire exactly that option; without it the first option in stock is acquired. A named option out of stock is refused with the options in stock. The kernel asks the owner first unless the owner lets agents acquire without asking: within the owner's limits (allowed classes, machines at once, daily spending; service limits always apply) it goes ahead with no card (the Room records class, rate and cost); outside them the owner's card says why; unanswered after 60 s the call returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: then call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release earlier when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for; the card shows it.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"}}),serde_json::json!([]))),
+        ("chariox.machines.options", "The machines you can acquire now: class_id, region, size, rate per minute and stock; an unavailable one cannot be acquired. Narrow a long list with query (words in class, region or note), region, min_vcpu, min_ram_gb, max_rate_per_minute_micros.", schema(serde_json::json!({"query":{"type":"string"},"region":{"type":"string"},"min_vcpu":{"type":"integer","minimum":1},"min_ram_gb":{"type":"integer","minimum":1},"max_rate_per_minute_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
+        ("chariox.machines.acquire", "Acquire a machine to run work elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options; nothing is picked for you. An option out of stock is refused with those in stock. The kernel asks the owner first unless they let agents acquire without asking: then any size goes ahead with no card while the day's cost stays within their daily budget (the Room records class, rate and cost); otherwise the card says why. Unanswered after 60 s the call returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release earlier when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for; the card shows it.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.status", "Read an allocation's state, its verified target kernel and the installed build toolchain version when the target answers. Use the allocation_ref returned by acquire. Without allocation_ref it lists every live allocation of the owner: ref, class, region, state, created, hard stop. The machine remains charged until deletion is confirmed.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.release", "Delete an acquired machine when its work is finished. Returns the allocation state; poll status until deleted to confirm the allocation has ended.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!(["allocation_ref"]))),
     ].into_iter().map(|(name,description,input_schema)|RuntimeToolSpec{name:name.into(),description:description.into(),input_schema}).collect()
@@ -869,8 +869,8 @@ pub(crate) fn limits_tool_specs() -> Vec<crate::transport::runtime_tools::Runtim
     use crate::transport::runtime_tools::RuntimeToolSpec;
     let schema = |properties, required| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     [
-        ("chariox.machines.limits", "Read the account's machine limits (machines at once, spend per day) and the owner's limits for acquiring without asking.", schema(serde_json::json!({}),serde_json::json!([]))),
-        ("chariox.machines.set_limits", "Change account or no_ask limits. Lowers apply; raises require the person’s /sudo naming the scope and exact bounds/classes. A refusal gives the owner step. Spend is in millionths; classes is no_ask only, empty for the smallest class.", schema(serde_json::json!({"scope":{"type":"string","enum":["account","no_ask"]},"machines_at_once":{"type":"integer","minimum":1},"spend_per_day_micros":{"type":"integer","minimum":0},"classes":{"type":"array","items":{"type":"string"}}}),serde_json::json!([]))),
+        ("chariox.machines.limits", "Read the account's machine limits (machines at once, spend per day) and the owner's daily budget for acquiring unasked.", schema(serde_json::json!({}),serde_json::json!([]))),
+        ("chariox.machines.set_limits", "Change account limits or the no_ask daily budget. Lowers apply; raises require the person’s /sudo naming the scope and exact bounds. A refusal gives the owner step. Spend is in millionths. no_ask has no machine count: only spend_per_day_micros.", schema(serde_json::json!({"scope":{"type":"string","enum":["account","no_ask"]},"machines_at_once":{"type":"integer","minimum":1},"spend_per_day_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
     ].into_iter().map(|(name,description,input_schema)|RuntimeToolSpec{name:name.into(),description:description.into(),input_schema}).collect()
 }
 impl KernelRuntimeState {
@@ -892,12 +892,15 @@ impl KernelRuntimeState {
             scope: Option<crate::local::LimitScope>,
             machines_at_once: Option<u32>,
             spend_per_day_micros: Option<u64>,
-            classes: Option<Vec<String>>,
+            query: Option<String>,
+            min_vcpu: Option<u32>,
+            min_ram_gb: Option<u32>,
+            max_rate_per_minute_micros: Option<u64>,
         }
         let args: Args = serde_json::from_value(args).map_err(|_| {
             acquisition_error(
                 "invalid_request",
-                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref for status and release, scope, machines_at_once, spend_per_day_micros and classes for set_limits, and no arguments for options and limits",
+                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref for status and release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
             )
         })?;
         let runs = self
@@ -929,7 +932,13 @@ impl KernelRuntimeState {
             .clone()
             .unwrap_or_else(|| format!("machine-{:032x}", rand::random::<u128>()));
         let request = match tool {
-            "chariox.machines.options" => MachineAcquisitionRequest::Options {},
+            "chariox.machines.options" => MachineAcquisitionRequest::Options {
+                query: args.query.clone(),
+                region: args.region.clone(),
+                min_vcpu: args.min_vcpu,
+                min_ram_gb: args.min_ram_gb,
+                max_rate_per_minute_micros: args.max_rate_per_minute_micros,
+            },
             "chariox.machines.acquire" => MachineAcquisitionRequest::Acquire {
                 request_id: Some(request_id.clone()),
                 class_id: args.class_id.clone(),
@@ -948,7 +957,6 @@ impl KernelRuntimeState {
                 scope: args.scope.unwrap_or_default(),
                 machines_at_once: args.machines_at_once,
                 spend_per_day_micros: args.spend_per_day_micros,
-                classes: args.classes.clone(),
             },
             _ => {
                 return Err(acquisition_error(
@@ -1042,8 +1050,23 @@ impl KernelRuntimeState {
             ));
         };
         match request {
-            MachineAcquisitionRequest::Options {} => Ok(MachineAcquisitionResult::Options {
-                options: capability.offers,
+            MachineAcquisitionRequest::Options {
+                query,
+                region,
+                min_vcpu,
+                min_ram_gb,
+                max_rate_per_minute_micros,
+            } => Ok(MachineAcquisitionResult::Options {
+                options: choice::matching_options(
+                    capability.offers,
+                    &choice::OptionFilter {
+                        query,
+                        region,
+                        min_vcpu,
+                        min_ram_gb,
+                        max_rate_per_minute_micros,
+                    },
+                ),
                 default: capability.offer,
                 account_machines: capability.account_machines,
                 account_spend: capability.account_spend,
@@ -1058,19 +1081,17 @@ impl KernelRuntimeState {
                 scope,
                 machines_at_once,
                 spend_per_day_micros,
-                classes,
             } => {
-                if machines_at_once.is_none() && spend_per_day_micros.is_none() && classes.is_none()
-                {
+                if machines_at_once.is_none() && spend_per_day_micros.is_none() {
                     return Err(acquisition_error(
                         "invalid_request",
-                        "Name machines_at_once, spend_per_day_micros or classes to change",
+                        "Name machines_at_once or spend_per_day_micros to change",
                     ));
                 }
-                if classes.is_some() && scope == crate::local::LimitScope::Account {
+                if machines_at_once.is_some() && scope == crate::local::LimitScope::NoAsk {
                     return Err(acquisition_error(
                         "invalid_request",
-                        "classes belong to the limits for acquiring without asking: use scope no_ask",
+                        "Acquiring without asking has no machine count: its one limit is the daily budget, spend_per_day_micros. machines_at_once belongs to scope account",
                     ));
                 }
                 let mut account = read_account_limits(&capability, &plane).await?;
@@ -1106,15 +1127,10 @@ impl KernelRuntimeState {
                         }
                     }
                     crate::local::LimitScope::NoAsk => {
-                        self.change_no_ask_limits(
-                            caller,
-                            machines_at_once,
-                            spend_per_day_micros,
-                            classes,
-                            &capability,
-                            account.as_ref(),
-                        )
-                        .await?;
+                        if let Some(budget) = spend_per_day_micros {
+                            self.change_no_ask_budget(caller, budget, account.as_ref())
+                                .await?;
+                        }
                     }
                 }
                 Ok(MachineAcquisitionResult::Limits {

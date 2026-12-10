@@ -8075,24 +8075,31 @@ card names the chosen option, and its title names the requesting agent and the o
 ### No-ask offload and rental budget — local 1015 (relay peer 452)
 
 An owner's per-kernel no-ask budget decides when an agent's machine acquisition (`chariox.machines.acquire`, and the
-machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time:
-`agents.offload_without_asking`, together with its budget limits in the same user config:
+machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time. Its one limit is
+the daily budget: any machine size, and any number of machines, goes ahead while the day's cost (with the new machine's
+first minute) stays within it.
 
 | key | value | unset |
 |---|---|---|
 | `agents.offload_without_asking` | `true` (`Within budget`) / `false` (`Ask every time`) | `Ask every time`: every acquisition asks the owner |
-| `agents.offload_classes` | class ids from the machine options, comma-separated | only the smallest class offered |
-| `agents.offload_max_machines` | positive integer | 4 |
-| `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | no cap |
+| `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | the account's own daily limit is the budget; with no account limit either, every acquisition asks |
 
-Settings (web) > Machines & kernels shows them as the **Offload and rent without asking** budget (`Ask every time` vs
-`Within budget`, with **Allowed sizes**, **At the same time**, and **Spending cap** rows when `Within budget` is
-chosen). Both the CLI (`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same
-`[budget|ask|on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]` syntax and report the full
-budget. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
-`/sudo`. Account-level machine limits (`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines
-in the account) use a separate dedicated limits path: agents may read and lower those account limits, while raising them
-requires the owner (via an approval card showing old → new values or their `/sudo`).
+There is no list of allowed classes and no "at the same time" count (the keys `agents.offload_classes` and
+`agents.offload_max_machines` are gone): the account's own limits, held by the connected service, still bound how many
+machines run and what they cost. Settings (web) > Machines & kernels shows the **Offload and rent without asking**
+choice (`Ask every time` vs `Within budget`) with a **Spending cap** row when `Within budget` is chosen. Both the CLI
+(`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same `[budget|ask|on|off | cap <amount>|none]`
+syntax. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
+`/sudo`. `MachineAcquisition` `limits` answers `no_ask` as `{enabled, spend_per_day_micros,
+effective_spend_per_day_micros, clamped}`; `set_limits` with `scope: no_ask` takes `spend_per_day_micros` only, and an
+agent's raise needs the owner's `/sudo raise no-ask limits to <amount> <currency> a day`. Account-level machine limits
+(`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines in the account) use a separate dedicated
+limits path: agents may read and lower those account limits, while raising them requires the owner's `/sudo`.
+
+An acquire names its machine: `acquire` without `class_id` is refused (`invalid_request`) when the service lists options,
+and nothing is picked for the caller; a retry of a `request_id` may leave `class_id` out and keeps the option its first try
+named. `options` takes optional filters (`query`, `region`, `min_vcpu`, `min_ram_gb`, `max_rate_per_minute_micros`); each
+one that is set narrows the list.
 
 The kernel decides in one place (`machine_acquisition/without_asking.rs`). When the budget is active (`Within budget`), a request
 for an allowed class, while fewer than the maximum machines acquired without asking are running and

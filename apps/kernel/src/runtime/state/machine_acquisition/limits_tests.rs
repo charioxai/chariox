@@ -232,12 +232,10 @@ async fn service(machines: u32, spend: u64) -> Service {
     service
 }
 
-fn no_ask(machines: Option<u32>, cap: Option<u64>) -> crate::config::UserAgentsConfig {
+fn no_ask(budget: Option<u64>) -> crate::config::UserAgentsConfig {
     crate::config::UserAgentsConfig {
         offload_without_asking: Some(true),
-        offload_classes: Some(vec!["small".into()]),
-        offload_max_machines: machines,
-        offload_daily_cap_micros: cap,
+        offload_daily_cap_micros: budget,
         ..Default::default()
     }
 }
@@ -436,11 +434,9 @@ fn no_card(state: &KernelRuntimeState, room: &str) {
 #[tokio::test]
 async fn machine_limits_tool_reads_account_and_no_ask_limits() {
     let service = service(4, 10_000_000).await;
-    let (state, token, _room, _worktree) = super::without_asking_tests::agent_kernel(
-        service.api_url.clone(),
-        no_ask(Some(3), Some(5_000_000)),
-    )
-    .await;
+    let (state, token, _room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(5_000_000)))
+            .await;
     let read = tool(
         &state,
         &token,
@@ -453,19 +449,23 @@ async fn machine_limits_tool_reads_account_and_no_ask_limits() {
         read["limits"]["account"],
         serde_json::json!({"machines_at_once":4,"spend_per_day_micros":10_000_000,"currency":"EUR","version":1})
     );
-    let no_ask = &read["limits"]["no_ask"];
-    assert_eq!(no_ask["enabled"], true);
-    assert_eq!(no_ask["machines_at_once"], 3);
-    assert_eq!(no_ask["effective_machines_at_once"], 3);
-    assert_eq!(no_ask["effective_spend_per_day_micros"], 5_000_000);
-    assert_eq!(no_ask["clamped"], false);
+    assert_eq!(
+        read["limits"]["no_ask"],
+        serde_json::json!({
+            "enabled": true,
+            "spend_per_day_micros": 5_000_000,
+            "effective_spend_per_day_micros": 5_000_000,
+            "clamped": false,
+        }),
+        "the daily budget is the one limit of acquiring without asking"
+    );
 }
 
 #[tokio::test]
-async fn a_no_ask_value_above_the_account_limit_reads_as_clamped() {
+async fn a_budget_above_the_account_limit_reads_as_clamped() {
     let service = service(2, 3_000_000).await;
     let (state, token, _room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(6), None))
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(9_000_000)))
             .await;
     let read = tool(
         &state,
@@ -476,13 +476,31 @@ async fn a_no_ask_value_above_the_account_limit_reads_as_clamped() {
     .await
     .unwrap();
     let no_ask = &read["limits"]["no_ask"];
-    assert_eq!(no_ask["machines_at_once"], 6, "what the person set stays");
-    assert_eq!(no_ask["effective_machines_at_once"], 2);
     assert_eq!(
-        no_ask["effective_spend_per_day_micros"], 3_000_000,
-        "no cap of its own is bounded by the account's"
+        no_ask["spend_per_day_micros"], 9_000_000,
+        "what the person set stays"
     );
+    assert_eq!(no_ask["effective_spend_per_day_micros"], 3_000_000);
     assert_eq!(no_ask["clamped"], true);
+}
+
+#[tokio::test]
+async fn without_a_budget_of_the_owners_the_account_limit_is_the_budget() {
+    let service = service(2, 3_000_000).await;
+    let (state, token, _room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
+    let read = tool(
+        &state,
+        &token,
+        "chariox.machines.limits",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let no_ask = &read["limits"]["no_ask"];
+    assert_eq!(no_ask["spend_per_day_micros"], serde_json::Value::Null);
+    assert_eq!(no_ask["effective_spend_per_day_micros"], 3_000_000);
+    assert_eq!(no_ask["clamped"], false);
 }
 
 #[tokio::test]
@@ -492,8 +510,7 @@ async fn a_service_without_account_limits_has_none_to_read_or_change() {
         .no_limits
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (state, token, _room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let read = tool(
         &state,
         &token,
@@ -519,11 +536,9 @@ async fn a_service_without_account_limits_has_none_to_read_or_change() {
 #[tokio::test]
 async fn agent_lower_is_sent_without_approval() {
     let service = service(4, 10_000_000).await;
-    let (state, token, room, _worktree) = super::without_asking_tests::agent_kernel(
-        service.api_url.clone(),
-        no_ask(Some(4), Some(8_000_000)),
-    )
-    .await;
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(8_000_000)))
+            .await;
     let lowered = tool(
         &state,
         &token,
@@ -541,26 +556,20 @@ async fn agent_lower_is_sent_without_approval() {
     assert_eq!(sets.len(), 1);
     assert!(sets[0].get("approval").is_none(), "{}", sets[0]);
     no_card(&state, &room);
-    // The no-ask limits are the kernel's own: a lower changes its settings and asks nobody.
+    // The daily budget is the kernel's own: a lower changes its setting and asks nobody.
     let lowered = tool(
         &state,
         &token,
         "chariox.machines.set_limits",
-        serde_json::json!({"scope":"no_ask","machines_at_once":2}),
+        serde_json::json!({"scope":"no_ask","spend_per_day_micros":2_000_000}),
     )
     .await
     .unwrap();
-    assert_eq!(lowered["limits"]["no_ask"]["machines_at_once"], 2);
     assert_eq!(
-        state
-            .owned
-            .config_projection
-            .snapshot()
-            .user_config
-            .agents
-            .offload_max_machines,
-        Some(2)
+        lowered["limits"]["no_ask"]["spend_per_day_micros"],
+        2_000_000
     );
+    assert_eq!(no_ask_budget(&state), Some(2_000_000));
     assert_eq!(
         service.sets.lock().unwrap().len(),
         1,
@@ -573,8 +582,7 @@ async fn agent_lower_is_sent_without_approval() {
 async fn agent_raise_needs_the_exact_named_owner_window() {
     let service = service(2, 10_000_000).await;
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let args = serde_json::json!({"spend_per_day_micros":15_000_000});
     let error = change(&state, &token, args.clone()).await.unwrap_err();
     owner_step(&error);
@@ -606,12 +614,11 @@ async fn agent_raise_needs_the_exact_named_owner_window() {
 async fn an_unnamed_or_insufficient_raise_changes_nothing() {
     let service = service(2, 10_000_000).await;
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     for grant in [
         None,
         Some("raise account limits to 3 machines"),
-        Some("raise no-ask limits to 4 machines"),
+        Some("raise no-ask limits to 15 EUR a day"),
     ] {
         if let Some(text) = grant {
             named_window(&state, &room, text).await;
@@ -631,8 +638,7 @@ async fn an_unnamed_or_insufficient_raise_changes_nothing() {
 async fn an_agent_cannot_send_an_obsolete_expected_limit_version() {
     let service = service(2, 10_000_000).await;
     let (state, _token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     named_window(&state, &room, "raise account limits to 4 machines").await;
     {
         let mut account = service.account.lock().unwrap();
@@ -684,23 +690,76 @@ async fn an_agent_cannot_send_an_obsolete_expected_limit_version() {
 async fn a_no_ask_raise_needs_its_own_named_owner_scope() {
     let service = service(8, 10_000_000).await;
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None))
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2_000_000)))
             .await;
-    let args = serde_json::json!({"scope":"no_ask","machines_at_once":5});
-    named_window(&state, &room, "raise account limits to 5 machines").await;
+    let args = serde_json::json!({"scope":"no_ask","spend_per_day_micros":5_000_000});
+    named_window(&state, &room, "raise account limits to 5 EUR a day").await;
     owner_step(&change(&state, &token, args.clone()).await.unwrap_err());
     assert_eq!(
-        no_ask_max(&state),
-        Some(2),
-        "account authority cannot raise no-ask limits"
+        no_ask_budget(&state),
+        Some(2_000_000),
+        "account authority cannot raise the no-ask budget"
     );
     no_card(&state, &room);
-    named_window(&state, &room, "raise no-ask limits to 5 machines").await;
+    named_window(&state, &room, "raise no-ask limits to 5 EUR a day").await;
     let answer = change(&state, &token, args).await.unwrap();
-    assert_eq!(answer["limits"]["no_ask"]["machines_at_once"], 5);
+    assert_eq!(
+        answer["limits"]["no_ask"]["spend_per_day_micros"],
+        5_000_000
+    );
     assert!(
         service.sets.lock().unwrap().is_empty(),
         "the service holds no no-ask limits"
+    );
+    no_card(&state, &room);
+}
+
+// Row 981: with no budget anywhere nothing goes ahead unasked, so an agent naming a first budget
+// raises it from nothing and needs the person's say-so like any other raise.
+#[tokio::test]
+async fn an_agent_cannot_give_itself_a_first_budget() {
+    let service = service(8, 10_000_000).await;
+    service
+        .no_limits
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
+    owner_step(
+        &change(
+            &state,
+            &token,
+            serde_json::json!({"scope":"no_ask","spend_per_day_micros":5_000_000}),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(no_ask_budget(&state), None);
+    no_card(&state, &room);
+}
+
+// Row 981: acquiring without asking has no machine count and no class list of its own.
+#[tokio::test]
+async fn a_machine_count_or_class_list_is_not_a_no_ask_limit() {
+    let service = service(8, 10_000_000).await;
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2_000_000)))
+            .await;
+    let before = state.owned.config_projection.snapshot().user_config.agents;
+    for args in [
+        serde_json::json!({"scope":"no_ask","machines_at_once":1}),
+        serde_json::json!({"scope":"no_ask","machines_at_once":1,"spend_per_day_micros":1_000_000}),
+        serde_json::json!({"scope":"no_ask","classes":["small"]}),
+    ] {
+        let error = change(&state, &token, args.clone()).await.unwrap_err();
+        assert!(
+            matches!(&error, DaemonError::MachineRequest { code, .. } if code == "invalid_request"),
+            "{args}: {error}"
+        );
+    }
+    assert_eq!(
+        state.owned.config_projection.snapshot().user_config.agents,
+        before,
+        "a refused change writes nothing, not even the lower beside it"
     );
     no_card(&state, &room);
 }
@@ -709,8 +768,7 @@ async fn a_no_ask_raise_needs_its_own_named_owner_scope() {
 async fn an_agent_cannot_send_its_own_approval() {
     let service = service(2, 10_000_000).await;
     let (state, _token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let agent = super::without_asking_tests::only_agent(&state);
     let raise = ControlPlaneRequest::SetLimits {
         expected_version: 1,
@@ -761,10 +819,9 @@ async fn an_agent_cannot_send_its_own_approval() {
 #[tokio::test]
 async fn no_ask_limits_clamp_to_the_account_limit() {
     let service = service(1, 10_000_000).await;
-    // The person allows 6 without asking; the account allows 1.
+    // The person set no count (there is none to set); the account allows 1.
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(6), None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let first = super::without_asking_tests::acquire(&state, &token, "first", "small").await;
     assert!(first.is_ok(), "within both limits: {first:?}");
     no_card(&state, &room);
@@ -794,7 +851,7 @@ async fn the_account_spend_bounds_a_no_ask_cap_in_the_same_currency() {
     let service = service(4, 0).await;
     let (state, token, room, _worktree) = super::without_asking_tests::agent_kernel(
         service.api_url.clone(),
-        no_ask(Some(4), Some(9_000_000_000)),
+        no_ask(Some(9_000_000_000)),
     )
     .await;
     let message = super::without_asking_tests::acquire_waits_for_a_card(
@@ -815,8 +872,7 @@ async fn a_failed_limits_read_never_allows_a_no_ask_acquire() {
         .limits_down
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(4), None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let message = super::without_asking_tests::acquire_waits_for_a_card(
         &state, &token, &room, "one", "small",
     )
@@ -829,20 +885,40 @@ async fn a_failed_limits_read_never_allows_a_no_ask_acquire() {
 }
 
 #[tokio::test]
-async fn a_service_without_account_limits_leaves_the_no_ask_limits_as_they_are() {
+async fn a_service_without_account_limits_leaves_the_owners_budget_as_it_is() {
     let service = service(1, 0).await;
     service
         .no_limits
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(3), None))
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(9_000_000)))
             .await;
-    for request_id in ["a", "b"] {
+    for (request_id, class) in [("a", "small"), ("b", "big")] {
         let acquired =
-            super::without_asking_tests::acquire(&state, &token, request_id, "small").await;
+            super::without_asking_tests::acquire(&state, &token, request_id, class).await;
         assert!(acquired.is_ok(), "{acquired:?}");
     }
     no_card(&state, &room);
+}
+
+// Row 981: the budget is the one bound on what goes ahead unasked; with none, the person decides.
+#[tokio::test]
+async fn without_any_budget_every_acquisition_asks_the_owner() {
+    let service = service(1, 0).await;
+    service
+        .no_limits
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
+    let message = super::without_asking_tests::acquire_waits_for_a_card(
+        &state, &token, &room, "one", "small",
+    )
+    .await;
+    assert!(
+        message.contains("Asked because no daily budget is set for acquiring without asking."),
+        "{message}"
+    );
+    assert!(service.acquires.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -919,8 +995,7 @@ async fn a_full_account_refuses_an_acquire_before_the_person_is_asked_and_a_retr
         .counts
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(4), None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     // Within the person's no-ask limits and the account's: the one machine goes ahead.
     let first = super::without_asking_tests::acquire(&state, &token, "first", "small").await;
     assert!(first.is_ok(), "{first:?}");
@@ -955,130 +1030,14 @@ fn keep_the_account(
     state.owned.config_projection.update(config);
 }
 
-fn classes_of(state: &KernelRuntimeState) -> Option<Vec<String>> {
+fn no_ask_budget(state: &KernelRuntimeState) -> Option<u64> {
     state
         .owned
         .config_projection
         .snapshot()
         .user_config
         .agents
-        .offload_classes
-}
-
-#[tokio::test]
-async fn no_ask_classes_lower_directly_and_need_the_exact_named_target_to_expand() {
-    let service = service(8, 10_000_000).await;
-    let settings = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(None, None)
-    };
-    let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
-    let account = state.owned.config_projection.snapshot().cloud_relay;
-    let lowered = change(
-        &state,
-        &token,
-        serde_json::json!({"scope":"no_ask","classes":["small"]}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        lowered["limits"]["no_ask"]["classes"],
-        serde_json::json!(["small"])
-    );
-    assert_eq!(classes_of(&state), Some(vec!["small".into()]));
-    keep_the_account(&state, &account);
-    no_card(&state, &room);
-    for text in [
-        "raise no-ask limits to 8 machines",
-        "raise account limits to 8 machines",
-        "raise no-ask limits to classes [\"small\"]",
-    ] {
-        named_window(&state, &room, text).await;
-        owner_step(
-            &change(
-                &state,
-                &token,
-                serde_json::json!({"scope":"no_ask","classes":["small","big"]}),
-            )
-            .await
-            .unwrap_err(),
-        );
-        assert_eq!(classes_of(&state), Some(vec!["small".into()]));
-        no_card(&state, &room);
-    }
-    named_window(
-        &state,
-        &room,
-        "raise no-ask limits to classes [\"big\",\"small\"]",
-    )
-    .await;
-    let answer = change(
-        &state,
-        &token,
-        serde_json::json!({"scope":"no_ask","classes":["small","big"]}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        answer["limits"]["no_ask"]["classes"],
-        serde_json::json!(["small", "big"])
-    );
-    assert_eq!(classes_of(&state), Some(vec!["small".into(), "big".into()]));
-    keep_the_account(&state, &account);
-    let reset = change(
-        &state,
-        &token,
-        serde_json::json!({"scope":"no_ask","classes":[]}),
-    )
-    .await
-    .unwrap();
-    assert!(reset["limits"]["no_ask"]["classes"].is_null());
-    assert_eq!(classes_of(&state), None);
-    no_card(&state, &room);
-}
-
-#[tokio::test]
-async fn a_class_the_service_does_not_offer_and_classes_of_the_account_scope_are_refused() {
-    let service = service(8, 10_000_000).await;
-    let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
-    let error = tool(
-        &state,
-        &token,
-        "chariox.machines.set_limits",
-        serde_json::json!({"scope":"no_ask","classes":["huge"]}),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("huge is not a machine class the service offers"),
-        "{error}"
-    );
-    let error = tool(
-        &state,
-        &token,
-        "chariox.machines.set_limits",
-        serde_json::json!({"classes":["small"]}),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("scope no_ask"), "{error}");
-    assert_eq!(classes_of(&state), Some(vec!["small".into()]));
-    no_card(&state, &room);
-}
-
-fn no_ask_max(state: &KernelRuntimeState) -> Option<u32> {
-    state
-        .owned
-        .config_projection
-        .snapshot()
-        .user_config
-        .agents
-        .offload_max_machines
+        .offload_daily_cap_micros
 }
 
 #[tokio::test]
@@ -1124,100 +1083,39 @@ async fn a_named_approval_is_not_stale_when_only_usage_moves_between_reads() {
 }
 
 #[tokio::test]
-async fn a_combined_no_ask_change_requires_one_grant_for_every_raise_before_any_write() {
-    let service = service(8, 10_000_000).await;
-    let settings = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(Some(2), None)
-    };
-    let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
-    let account = state.owned.config_projection.snapshot().cloud_relay;
-    owner_step(
-        &change(
-            &state,
-            &token,
-            serde_json::json!({"scope":"no_ask","classes":["small"],"machines_at_once":5}),
-        )
-        .await
-        .unwrap_err(),
-    );
-    assert_eq!(
-        classes_of(&state),
-        Some(vec!["small".into(), "big".into()]),
-        "the lower did not apply alone"
-    );
-    assert_eq!(no_ask_max(&state), Some(2));
-    change(
-        &state,
-        &token,
-        serde_json::json!({"scope":"no_ask","classes":["small"]}),
-    )
-    .await
-    .unwrap();
-    keep_the_account(&state, &account);
-    let before = state.owned.config_projection.snapshot().user_config.agents;
-    for text in [
-        "raise no-ask limits to classes [\"small\",\"big\"]",
-        "raise no-ask limits to 5 machines",
-    ] {
-        named_window(&state, &room, text).await;
-        owner_step(&change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small","big"],"machines_at_once":5})).await.unwrap_err());
-        assert_eq!(
-            state.owned.config_projection.snapshot().user_config.agents,
-            before,
-            "alternating partial grants never change either field"
-        );
-        no_card(&state, &room);
-    }
-    named_window(
-        &state,
-        &room,
-        "raise no-ask limits to 5 machines and classes [\"small\",\"big\"]",
-    )
-    .await;
-    change(
-        &state,
-        &token,
-        serde_json::json!({"scope":"no_ask","classes":["small","big"],"machines_at_once":5}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(classes_of(&state), Some(vec!["small".into(), "big".into()]));
-    assert_eq!(no_ask_max(&state), Some(5));
-    no_card(&state, &room);
-}
-
-#[tokio::test]
 async fn a_named_no_ask_raise_never_overwrites_a_newer_owner_setting() {
     use std::future::Future;
     let service = service(8, 10_000_000).await;
     let (state, _token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None))
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2_000_000)))
             .await;
-    named_window(&state, &room, "raise no-ask limits to 5 machines").await;
-    let capability: MachineAllocationCapability = serde_json::from_value(serde_json::json!({
-        "revision":"v1","actions":["acquire","limits","set_limits"],"offer":null,
-        "offers":[option("small",2,1_000),option("big",8,4_000)]
-    }))
-    .unwrap();
+    named_window(&state, &room, "raise no-ask limits to 5 EUR a day").await;
     let caller = AgentCaller {
         room: room.clone(),
         owner: the_owner(&state, &room),
         agent: Some(super::without_asking_tests::only_agent(&state)),
     };
+    let account = limits::AccountLimits {
+        values: crate::local::AccountLimitValues {
+            machines_at_once: 8,
+            spend_per_day_micros: 10_000_000,
+        },
+        currency: "EUR".into(),
+        version: 1,
+        machines_in_use: None,
+        spend_today_micros: None,
+    };
     let app = Arc::clone(&state.app);
     let mut held = app.lock().await;
     // Poll the real transaction until it waits for the existing app mutex after planning.
-    let mut change =
-        Box::pin(state.change_no_ask_limits(Some(caller), Some(5), None, None, &capability, None));
+    let mut change = Box::pin(state.change_no_ask_budget(Some(caller), 5_000_000, Some(&account)));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(
         change.as_mut().poll(&mut context).is_pending(),
         "the planned write waits on the app mutex"
     );
     // The owner's normal app settings entry writes under its held mutex; no raw store or hook.
-    held.set_user_config_value("agents.offload_max_machines", "1")
+    held.set_user_config_value("agents.offload_daily_cap_micros", "1000000")
         .unwrap();
     let owner_config = held.config().clone();
     drop(held);
@@ -1225,8 +1123,8 @@ async fn a_named_no_ask_raise_never_overwrites_a_newer_owner_setting() {
     let error = change.await.unwrap_err().to_string();
     assert!(error.contains("changed while this was open"), "{error}");
     assert_eq!(
-        no_ask_max(&state),
-        Some(1),
+        no_ask_budget(&state),
+        Some(1_000_000),
         "the person's edit is not overwritten"
     );
     no_card(&state, &room);
@@ -1236,8 +1134,7 @@ async fn a_named_no_ask_raise_never_overwrites_a_newer_owner_setting() {
 async fn an_unrepresentable_sub_cent_raise_is_never_rounded_to_a_broader_grant() {
     let service = service(2, 10_000_000).await;
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None))
-            .await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
     let error = change(
         &state,
         &token,
@@ -1277,17 +1174,14 @@ fn named_limit_refusals_keep_the_exact_amount_without_floating_point_rounding() 
 #[tokio::test]
 async fn a_no_ask_write_failure_preserves_live_projection_and_disk() {
     let service = service(8, 10_000_000).await;
-    let settings = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(Some(4), Some(9_000_000))
-    };
+    let settings = no_ask(Some(9_000_000));
     let (state, token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
     let initial_projection = state.owned.config_projection.snapshot();
     let (path, before_live) = {
         let mut app = state.app.lock().await;
         // Seed this test kernel's own file through the ordinary successful settings path.
-        app.set_user_config_value("agents.offload_max_machines", "4")
+        app.set_user_config_value("agents.offload_daily_cap_micros", "9000000")
             .unwrap();
         (
             app.config().user_config_path.clone(),
@@ -1316,8 +1210,7 @@ async fn a_no_ask_write_failure_preserves_live_projection_and_disk() {
         &state,
         &token,
         serde_json::json!({
-            "scope":"no_ask", "classes":["small"],
-            "machines_at_once":2, "spend_per_day_micros":4_000_000
+            "scope":"no_ask", "spend_per_day_micros":4_000_000
         }),
     )
     .await
@@ -1335,7 +1228,7 @@ async fn a_no_ask_write_failure_preserves_live_projection_and_disk() {
     assert_eq!(
         state.app.lock().await.config().user_config,
         before_live,
-        "a failed first write must not leave even the first planned class change live"
+        "a failed write must not leave the planned budget live"
     );
     assert_eq!(
         state.owned.config_projection.snapshot().user_config,
@@ -1369,12 +1262,9 @@ async fn a_no_ask_write_failure_preserves_live_projection_and_disk() {
 }
 
 #[tokio::test]
-async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings() {
+async fn a_no_ask_write_publishes_only_the_complete_persisted_settings() {
     let service = service(8, 10_000_000).await;
-    let settings = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(Some(4), Some(9_000_000))
-    };
+    let settings = no_ask(Some(9_000_000));
     let (state, token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
     let (path, mut expected) = {
@@ -1384,8 +1274,6 @@ async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings(
             app.config().user_config.clone(),
         )
     };
-    expected.agents.offload_classes = Some(vec!["small".into()]);
-    expected.agents.offload_max_machines = Some(2);
     expected.agents.offload_daily_cap_micros = Some(4_000_000);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observe = seen.clone();
@@ -1400,8 +1288,7 @@ async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings(
         &state,
         &token,
         serde_json::json!({
-            "scope":"no_ask", "classes":["small"],
-            "machines_at_once":2, "spend_per_day_micros":4_000_000
+            "scope":"no_ask", "spend_per_day_micros":4_000_000
         }),
     )
     .await
@@ -1435,16 +1322,13 @@ async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings(
 #[tokio::test]
 async fn a_no_ask_published_sync_failure_commits_live_and_both_projections_before_error() {
     let service = service(8, 10_000_000).await;
-    let settings = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(Some(4), Some(9_000_000))
-    };
+    let settings = no_ask(Some(9_000_000));
     let (state, token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
     let initial_projection = state.owned.config_projection.snapshot();
     let (path, app_projection, mut expected) = {
         let mut app = state.app.lock().await;
-        app.set_user_config_value("agents.offload_max_machines", "4")
+        app.set_user_config_value("agents.offload_daily_cap_micros", "9000000")
             .unwrap();
         // Per-instance cfg(test) stage control, consumed only after the real file rename.
         app.test_fail_no_ask_directory_sync();
@@ -1455,8 +1339,6 @@ async fn a_no_ask_published_sync_failure_commits_live_and_both_projections_befor
         )
     };
     state.owned.config_projection.update(initial_projection);
-    expected.agents.offload_classes = Some(vec!["small".into()]);
-    expected.agents.offload_max_machines = Some(2);
     expected.agents.offload_daily_cap_micros = Some(4_000_000);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observe = seen.clone();
@@ -1476,8 +1358,7 @@ async fn a_no_ask_published_sync_failure_commits_live_and_both_projections_befor
         &state,
         &token,
         serde_json::json!({
-            "scope":"no_ask", "classes":["small"],
-            "machines_at_once":2, "spend_per_day_micros":4_000_000
+            "scope":"no_ask", "spend_per_day_micros":4_000_000
         }),
     )
     .await
@@ -1569,9 +1450,8 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
     }
     let service = service(8, 10_000_000).await;
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None))
-            .await;
-    named_window(&state, &room, "raise no-ask limits to 5 machines").await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
+    named_window(&state, &room, "raise no-ask limits to 5 EUR a day").await;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let complete = done.clone();
     let app = state.app.clone();
@@ -1579,7 +1459,7 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
         future: std::sync::Mutex::new(Some(Box::pin(async move {
             let mut app = app.lock().await;
             // The owner's normal owned settings entry: actual persistence and projection, no raw store.
-            app.set_user_config_value("agents.offload_max_machines", "1")
+            app.set_user_config_value("agents.offload_daily_cap_micros", "1000000")
                 .unwrap();
             complete.store(true, std::sync::atomic::Ordering::SeqCst);
         }))),
@@ -1591,9 +1471,9 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
         .owned
         .config_projection
         .observe_updates(move |config| {
-            let max = config.user_config.agents.offload_max_machines;
+            let max = config.user_config.agents.offload_daily_cap_micros;
             observe.lock().unwrap().push(max);
-            if max == Some(5) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if max == Some(5_000_000) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 // Poll the real owner future while this publication holds the app mutex.
                 // Its actual mutex wake polls it at release, before the original caller can replay.
                 lower.poll_now();
@@ -1602,7 +1482,7 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
     change(
         &state,
         &token,
-        serde_json::json!({"scope":"no_ask", "machines_at_once":5}),
+        serde_json::json!({"scope":"no_ask", "spend_per_day_micros":5_000_000}),
     )
     .await
     .unwrap();
@@ -1615,20 +1495,20 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
         (
             app.config().user_config_path.clone(),
             app.config_projection_store(),
-            app.config().user_config.agents.offload_max_machines,
+            app.config().user_config.agents.offload_daily_cap_micros,
         )
     };
     let disk: crate::config::CharioxUserConfig =
         toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    assert_eq!(live, Some(1));
-    assert_eq!(disk.agents.offload_max_machines, Some(1));
+    assert_eq!(live, Some(1_000_000));
+    assert_eq!(disk.agents.offload_daily_cap_micros, Some(1_000_000));
     assert_eq!(
         app_projection
             .snapshot()
             .user_config
             .agents
-            .offload_max_machines,
-        Some(1)
+            .offload_daily_cap_micros,
+        Some(1_000_000)
     );
     assert_eq!(
         state
@@ -1637,13 +1517,13 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
             .snapshot()
             .user_config
             .agents
-            .offload_max_machines,
-        Some(1),
+            .offload_daily_cap_micros,
+        Some(1_000_000),
         "a lower owner cap cannot be replaced by the earlier higher snapshot"
     );
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![Some(5), Some(1)],
+        vec![Some(5_000_000), Some(1_000_000)],
         "exactly one publication per committed change; no stale higher-cap replay"
     );
     no_card(&state, &room);
@@ -1653,10 +1533,7 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
 #[tokio::test]
 async fn public_no_ask_settings_set_and_unset_keep_the_committed_error_and_single_publication() {
     let service = service(8, 10_000_000).await;
-    let initial = crate::config::UserAgentsConfig {
-        offload_classes: Some(vec!["small".into(), "big".into()]),
-        ..no_ask(Some(4), Some(9_000_000))
-    };
+    let initial = no_ask(Some(9_000_000));
     let (state, _token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
     let (path, app_projection, mut expected) = {
@@ -1677,11 +1554,7 @@ async fn public_no_ask_settings_set_and_unset_keep_the_committed_error_and_singl
             observe.lock().unwrap().push(config.user_config.clone());
         });
     let mut writes = 0;
-    for (key, value) in [
-        ("agents.offload_classes", "small"),
-        ("agents.offload_max_machines", "2"),
-        ("agents.offload_daily_cap_micros", "4000000"),
-    ] {
+    for (key, value) in [("agents.offload_daily_cap_micros", "4000000")] {
         for unset in [false, true] {
             let wire = if unset {
                 serde_json::json!({"UnsetUserConfigValue":{"path":key}})
@@ -1703,23 +1576,7 @@ async fn public_no_ask_settings_set_and_unset_keep_the_committed_error_and_singl
             )
             .await
             .unwrap_err();
-            match key {
-                "agents.offload_classes" => {
-                    expected.agents.offload_classes = if unset {
-                        None
-                    } else {
-                        Some(vec!["small".into()])
-                    }
-                }
-                "agents.offload_max_machines" => {
-                    expected.agents.offload_max_machines = if unset { None } else { Some(2) }
-                }
-                "agents.offload_daily_cap_micros" => {
-                    expected.agents.offload_daily_cap_micros =
-                        if unset { None } else { Some(4_000_000) }
-                }
-                _ => unreachable!(),
-            }
+            expected.agents.offload_daily_cap_micros = if unset { None } else { Some(4_000_000) };
             let disk: crate::config::CharioxUserConfig =
                 toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(
@@ -1785,7 +1642,7 @@ async fn public_no_ask_enabled_set_and_unset_prepublication_failure_preserves_al
         let initial_enabled = value != Some("true");
         let initial = crate::config::UserAgentsConfig {
             offload_without_asking: Some(initial_enabled),
-            ..no_ask(Some(4), Some(9_000_000))
+            ..no_ask(Some(9_000_000))
         };
         let (state, _token, room, _worktree) =
             super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
@@ -1896,7 +1753,7 @@ async fn public_no_ask_enabled_set_and_unset_keep_committed_outcome_and_read_onl
     let service = service(8, 10_000_000).await;
     let initial = crate::config::UserAgentsConfig {
         offload_without_asking: Some(false),
-        ..no_ask(Some(4), Some(9_000_000))
+        ..no_ask(Some(9_000_000))
     };
     let (state, _token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
@@ -2065,7 +1922,7 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
         let service = service(8, 10_000_000).await;
         let (mut state, _token, room, _worktree) = super::without_asking_tests::agent_kernel(
             service.api_url.clone(),
-            no_ask(Some(5), None),
+            no_ask(Some(5_000_000)),
         )
         .await;
         if distinct {
@@ -2095,7 +1952,7 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
                 // The same public Settings executor used by the owner, not a raw projection write.
                 let request: crate::local::LocalDaemonRequest =
                     serde_json::from_value(serde_json::json!({
-                        "SetUserConfigValue":{"path":"agents.offload_max_machines","value":"1"}
+                        "SetUserConfigValue":{"path":"agents.offload_daily_cap_micros","value":"1000000"}
                     }))
                     .unwrap();
                 let command = crate::runtime::command::KernelCommand::from_local_request(
@@ -2116,7 +1973,7 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
                 else {
                     panic!("the actual public owner lower must complete");
                 };
-                assert_eq!(config.agents.offload_max_machines, Some(1));
+                assert_eq!(config.agents.offload_daily_cap_micros, Some(1_000_000));
                 complete.store(true, std::sync::atomic::Ordering::SeqCst);
             }))),
         });
@@ -2134,14 +1991,14 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
                 observe_owned
                     .lock()
                     .unwrap()
-                    .push(config.user_config.agents.offload_max_machines);
+                    .push(config.user_config.agents.offload_daily_cap_micros);
             });
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observe = seen.clone();
         app_projection.observe_updates(move |config| {
-            let max = config.user_config.agents.offload_max_machines;
+            let max = config.user_config.agents.offload_daily_cap_micros;
             observe.lock().unwrap().push(max);
-            if max == Some(5) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if max == Some(5_000_000) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 // Poll only until the actual lower waits for this writer's app mutex.
                 // The real mutex wake resumes that future at release, before any stale replay.
                 lower.poll_now();
@@ -2179,10 +2036,10 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
         let live = state.app.lock().await.config().user_config.clone();
         let disk: crate::config::CharioxUserConfig =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(live.agents.offload_max_machines, Some(1));
-        assert_eq!(disk.agents.offload_max_machines, Some(1));
+        assert_eq!(live.agents.offload_daily_cap_micros, Some(1_000_000));
+        assert_eq!(disk.agents.offload_daily_cap_micros, Some(1_000_000));
         assert_eq!(disk.artifacts.operational.retention_days, expected_days);
-        assert_eq!(app_projection.snapshot().user_config.agents.offload_max_machines, Some(1),
+        assert_eq!(app_projection.snapshot().user_config.agents.offload_daily_cap_micros, Some(1_000_000),
             "an unrelated ordinary write cannot replay the captured higher cap over the owner's lower");
         assert_eq!(
             state
@@ -2191,17 +2048,17 @@ async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_l
                 .snapshot()
                 .user_config
                 .agents
-                .offload_max_machines,
-            Some(1)
+                .offload_daily_cap_micros,
+            Some(1_000_000)
         );
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![Some(5), Some(1)],
+            vec![Some(5_000_000), Some(1_000_000)],
             "one publication per committed change, without a stale full-config replay"
         );
         assert_eq!(
             *seen_owned.lock().unwrap(),
-            vec![Some(5), Some(1)],
+            vec![Some(5_000_000), Some(1_000_000)],
             "the distinct owned handle is mirrored once under the app lock, never after the lower"
         );
         assert!(service.sets.lock().unwrap().is_empty());

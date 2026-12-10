@@ -8,8 +8,9 @@
 //! on that row; no transition writes another option. The row's lifetime is the store's: it
 //! stays for the replay window after its last write (`durable_state::acquire_choices`).
 //!
-//! An option P is a listed class with its region, or the service's own default when it lists no
-//! options; both are remembered and replayed the same way, whatever the service lists later.
+//! An option P is the listed class (with its region) the caller named, or the service's own default
+//! when it lists no options; both are remembered and replayed the same way, whatever the service
+//! lists later. The kernel never picks a class for a caller.
 //!
 //! | row \ outcome of a try | accepted (new or replay) | closed refusal | anything else: refusal, failure before or after the post, lost response, timeout | restart |
 //! |-----------------|-----------------------------|----------------|---------------------|---------|
@@ -57,37 +58,71 @@ use crate::runtime::cloud_api_client::{
 };
 use sha2::Digest;
 
-/// The option an acquire asks for: the one the agent named, else the first option the service
-/// lists in stock. A service that lists no options is asked for its own default.
+/// The option an acquire asks for: the one the caller named. Nothing is picked for a caller that
+/// names none, so a machine is never acquired at a size nobody chose. A service that lists no
+/// options is asked for its own default.
 pub(super) fn acquire_choice(
     capability: &MachineAllocationCapability,
     class_id: Option<String>,
     region: Option<String>,
 ) -> Result<AcquireOption, DaemonError> {
-    if class_id.is_some() || capability.offers.is_empty() {
-        if class_id.is_none() && region.is_some() {
-            return Err(acquisition_error(
-                "invalid_request",
-                "Pass class_id with region, from chariox.machines.options",
-            ));
+    match class_id {
+        Some(class_id) => Ok(AcquireOption::Named { class_id, region }),
+        None if capability.offers.is_empty() && region.is_none() => {
+            Ok(AcquireOption::ServiceDefault)
         }
-        return Ok(match class_id {
-            Some(class_id) => AcquireOption::Named { class_id, region },
-            None => AcquireOption::ServiceDefault,
-        });
-    }
-    match capability.offers.iter().find(|option| {
-        option.available && region.as_ref().is_none_or(|region| &option.region == region)
-    }) {
-        Some(option) => Ok(AcquireOption::Named {
-            class_id: option.class_id.clone(),
-            region: Some(option.region.clone()),
-        }),
         None => Err(acquisition_error(
-            "capacity_unavailable",
-            "No machine option is in stock right now, so this try was not sent. Try again later: chariox.machines.options shows the options and their stock",
+            "invalid_request",
+            "Name the machine to acquire: pass class_id (and region) from chariox.machines.options, which lists every size with its rate and stock",
         )),
     }
+}
+
+/// What a caller searching the options asks for; a field left out does not narrow the list.
+pub(super) struct OptionFilter {
+    pub(super) query: Option<String>,
+    pub(super) region: Option<String>,
+    pub(super) min_vcpu: Option<u32>,
+    pub(super) min_ram_gb: Option<u32>,
+    pub(super) max_rate_per_minute_micros: Option<u64>,
+}
+
+/// The options that match every part of `filter`, in the service's order.
+pub(super) fn matching_options(
+    options: Vec<crate::local::MachineOption>,
+    filter: &OptionFilter,
+) -> Vec<crate::local::MachineOption> {
+    let words: Vec<String> = filter
+        .query
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    options
+        .into_iter()
+        .filter(|option| {
+            let text = format!(
+                "{} {} {}",
+                option.class_id,
+                option.region,
+                option.note.as_deref().unwrap_or_default()
+            )
+            .to_lowercase();
+            words.iter().all(|word| text.contains(word))
+                && filter
+                    .region
+                    .as_ref()
+                    .is_none_or(|region| &option.region == region)
+                && filter.min_vcpu.is_none_or(|vcpu| option.vcpu >= vcpu)
+                && filter
+                    .min_ram_gb
+                    .is_none_or(|ram_gb| option.ram_gb >= f64::from(ram_gb))
+                && filter
+                    .max_rate_per_minute_micros
+                    .is_none_or(|rate| option.rate_per_minute.amount_micros <= rate)
+        })
+        .collect()
 }
 
 /// A refused acquire names what the service refused. A closed request says nothing was allocated

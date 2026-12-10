@@ -465,7 +465,7 @@ export type SessionConfigState = {
 export type CharioxUserConfig = {
   skills?: { metadata_budget_percent: number }
   version: number
-  agents?: { offload_without_asking?: boolean; offload_classes?: string[]; offload_max_machines?: number; offload_daily_cap_micros?: number }
+  agents?: { offload_without_asking?: boolean; offload_daily_cap_micros?: number }
   slices?: {
     linux?: {
       disk_layer_mb?: number

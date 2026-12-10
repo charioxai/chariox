@@ -28,7 +28,12 @@ struct Script {
     release_leaves: &'static str,
     /// The next list takes its snapshot, signals `.0`, and answers only after `.1` is notified.
     held_list: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// How many machines the account allows at once; `None` is a service without account limits.
+    account_machines: Option<u32>,
 }
+
+/// A daily budget no test reaches.
+const AMPLE_BUDGET: u64 = 1_000_000_000;
 
 #[derive(Clone)]
 enum AcquireReply {
@@ -77,6 +82,7 @@ async fn service() -> Service {
             acquire: AcquireReply::Machine,
             release_leaves: "deleted",
             held_list: None,
+            account_machines: None,
         })),
     };
     let (seen, listed, script) = (
@@ -138,11 +144,26 @@ async fn answer(
         machine_json(&allocation_ref, "creating")
     };
     let (status, response) = match request["action"].as_str().unwrap() {
-        "capabilities" => (
+        "capabilities" => {
+            let actions: &[&str] = match script.lock().unwrap().account_machines {
+                Some(_) => &["acquire", "limits"],
+                None => &["acquire"],
+            };
+            (
+                200,
+                serde_json::json!({"kind":"capabilities","machine_allocation":{
+                "revision":"v1","actions":actions,"offer":null,
+                "offers":[option("small", 2, 1_000), option("big", 8, 4_000)]}})
+                .to_string(),
+            )
+        }
+        "limits" => (
             200,
-            serde_json::json!({"kind":"capabilities","machine_allocation":{
-            "revision":"v1","actions":["acquire"],"offer":null,
-            "offers":[option("small", 2, 1_000), option("big", 8, 4_000)]}})
+            serde_json::json!({
+                "kind":"limits",
+                "machines_at_once": script.lock().unwrap().account_machines.unwrap(),
+                "spend_per_day_micros": AMPLE_BUDGET, "currency":"EUR", "version":1
+            })
             .to_string(),
         ),
         "acquire" => {
@@ -316,18 +337,18 @@ pub(super) async fn agent_kernel(
     (state, token, room, worktree)
 }
 
-fn allowed(
-    classes: Option<&[&str]>,
-    max: Option<u32>,
-    cap: Option<u64>,
-) -> crate::config::UserAgentsConfig {
+/// The owner lets agents acquire without asking, within this daily budget.
+fn allowed(budget: u64) -> crate::config::UserAgentsConfig {
     crate::config::UserAgentsConfig {
         offload_without_asking: Some(true),
-        offload_classes: classes.map(|classes| classes.iter().map(|c| (*c).to_owned()).collect()),
-        offload_max_machines: max,
-        offload_daily_cap_micros: cap,
+        offload_daily_cap_micros: Some(budget),
         ..Default::default()
     }
+}
+
+/// The account allows this many machines at once: the only count there is.
+fn account_allows(service: &Service, machines: u32) {
+    service.script.lock().unwrap().account_machines = Some(machines);
 }
 
 /// The key a request has in the ledger: main's derived service request_id for this agent.
@@ -512,7 +533,7 @@ async fn within_the_limits_an_agent_acquires_with_no_card_and_the_room_records_c
 {
     let service = service().await;
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, None, None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     let acquired = tokio::time::timeout(
         Duration::from_secs(5),
         acquire(&state, &token, "r1", "small"),
@@ -584,32 +605,48 @@ async fn within_the_limits_an_agent_acquires_with_no_card_and_the_room_records_c
     );
 }
 
+// Row 981: within the daily budget an agent acquires the size its work needs, and as many
+// machines as it needs, with no card.
 #[tokio::test]
-async fn a_class_the_owner_did_not_allow_asks_the_owner_and_the_card_says_why() {
+async fn any_size_and_any_number_of_machines_go_ahead_within_the_budget() {
     let service = service().await;
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, None, None)).await;
-    let message = acquire_waits_for_a_card(&state, &token, &room, "r1", "big").await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
+    for (index, class) in ["big", "small", "big", "small", "big", "big"]
+        .into_iter()
+        .enumerate()
+    {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            acquire(&state, &token, &format!("r{index}"), class),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("machine {index} ({class}) waited for an owner decision"))
+        .unwrap();
+    }
+    assert_eq!(service.acquires.lock().unwrap().len(), 6);
     assert!(
-        message
-            .contains("Asked because big is not a class agents may acquire without asking (small)"),
-        "{message}"
+        state
+            .owned
+            .session_store
+            .get_session(&room)
+            .unwrap()
+            .active_interactions()
+            .is_empty(),
+        "nothing was asked"
     );
-    assert!(service.acquires.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn more_machines_than_the_owner_allows_at_the_same_time_ask_the_owner() {
+async fn more_machines_than_the_account_allows_ask_the_owner() {
     let service = service().await;
-    let (state, token, room, _workspace) = agent_kernel(
-        service.api_url.clone(),
-        allowed(Some(&["small", "big"]), Some(1), None),
-    )
-    .await;
+    account_allows(&service, 1);
+    let (state, token, room, _workspace) =
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     acquire(&state, &token, "r1", "big").await.unwrap();
     let message = acquire_waits_for_a_card(&state, &token, &room, "r2", "small").await;
     assert!(
-        message.contains("Asked because the most machines acquired without asking at the same time (1) are already running"),
+        message.contains("Asked because the account allows 1 machine."),
         "{message}"
     );
     assert_eq!(service.acquires.lock().unwrap().len(), 1);
@@ -625,14 +662,32 @@ async fn more_machines_than_the_owner_allows_at_the_same_time_ask_the_owner() {
     assert_eq!(service.acquires.lock().unwrap().len(), 2);
 }
 
+// Row 981: a machine whose first minute does not fit what is left of the day's budget asks.
 #[tokio::test]
-async fn spending_at_the_daily_cap_asks_the_owner() {
+async fn a_machine_that_does_not_fit_the_rest_of_the_budget_asks_the_owner() {
     let service = service().await;
+    // One minute of small (1 000) fits; one of big (4 000) does not.
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, None, Some(0))).await;
+        agent_kernel(service.api_url.clone(), allowed(3_000)).await;
+    let message = acquire_waits_for_a_card(&state, &token, &room, "r1", "big").await;
+    assert!(message.contains("at the daily budget of"), "{message}");
+    assert!(service.acquires.lock().unwrap().is_empty());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        acquire(&state, &token, "r2", "small"),
+    )
+    .await
+    .expect("the smaller machine fits the budget")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn spending_at_the_daily_budget_asks_the_owner() {
+    let service = service().await;
+    let (state, token, room, _workspace) = agent_kernel(service.api_url.clone(), allowed(0)).await;
     let message = acquire_waits_for_a_card(&state, &token, &room, "r1", "small").await;
     assert!(
-        message.contains("Asked because machines acquired without asking cost 0 EUR today, at the daily cap of 0 EUR"),
+        message.contains("Asked because machines acquired without asking cost 0 EUR today, at the daily budget of 0 EUR"),
         "{message}"
     );
     assert!(service.acquires.lock().unwrap().is_empty());
@@ -641,7 +696,7 @@ async fn spending_at_the_daily_cap_asks_the_owner() {
 #[tokio::test]
 async fn with_the_setting_off_every_acquisition_asks_the_owner() {
     let service = service().await;
-    let mut settings = allowed(None, None, None);
+    let mut settings = allowed(AMPLE_BUDGET);
     settings.offload_without_asking = Some(false);
     let (state, token, room, _workspace) = agent_kernel(service.api_url.clone(), settings).await;
     let message = acquire_waits_for_a_card(&state, &token, &room, "r1", "small").await;
@@ -654,8 +709,6 @@ async fn with_the_setting_off_every_acquisition_asks_the_owner() {
 fn only_the_owner_changes_the_setting_and_its_limits() {
     for path in [
         "agents.offload_without_asking",
-        "agents.offload_classes",
-        "agents.offload_max_machines",
         "agents.offload_daily_cap_micros",
     ] {
         let set = LocalDaemonRequest::SetUserConfigValue(crate::local::SetUserConfigValueRequest {
@@ -686,7 +739,7 @@ fn only_the_owner_changes_the_setting_and_its_limits() {
 #[tokio::test]
 async fn a_card_closed_without_an_answer_names_its_cause_and_never_claims_an_owner_decision() {
     let service = service().await;
-    let mut settings = allowed(None, None, None);
+    let mut settings = allowed(AMPLE_BUDGET);
     settings.offload_without_asking = Some(false);
     let (state, token, room, _workspace) = agent_kernel(service.api_url.clone(), settings).await;
     for (request_id, close) in [("timed-out", true), ("withdrawn", false)] {
@@ -762,7 +815,7 @@ async fn a_card_closed_without_an_answer_names_its_cause_and_never_claims_an_own
 async fn a_status_read_that_finds_the_machine_deleted_closes_its_record() {
     let service = service().await;
     let (state, token, _room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, None, None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     acquire(&state, &token, "r1", "small").await.unwrap();
     service.machines.lock().unwrap()[0].state = "deleted".into();
     state
@@ -792,8 +845,9 @@ async fn a_status_read_that_finds_the_machine_deleted_closes_its_record() {
 #[tokio::test]
 async fn a_list_snapshotted_before_an_acquisition_was_accepted_never_frees_its_place() {
     let service = service().await;
+    account_allows(&service, 2);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(2), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     acquire(&state, &token, "r0", "small").await.unwrap();
     let (reached, gate) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -815,7 +869,10 @@ async fn a_list_snapshotted_before_an_acquisition_was_accepted_never_frees_its_p
     assert_eq!(a["allocation"]["allocation_ref"], "alloc-2");
     gate.notify_one();
     let message = waits_for_a_card(&state, &room, b).await;
-    assert!(message.contains("(2) are already running"), "{message}");
+    assert!(
+        message.contains("the account allows 2 machines"),
+        "{message}"
+    );
     assert_eq!(service.acquires.lock().unwrap().len(), 2);
     let acquired = state
         .owned
@@ -833,8 +890,9 @@ async fn a_list_snapshotted_before_an_acquisition_was_accepted_never_frees_its_p
 #[tokio::test]
 async fn an_acquisition_whose_answer_was_lost_keeps_counting_until_a_retry_settles_it() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     service.script.lock().unwrap().acquire = AcquireReply::Lost;
     let error = acquire(&state, &token, "r1", "small")
         .await
@@ -843,7 +901,10 @@ async fn an_acquisition_whose_answer_was_lost_keeps_counting_until_a_retry_settl
     assert!(error.contains("retry with request_id \"r1\""), "{error}");
     service.script.lock().unwrap().acquire = AcquireReply::Machine;
     let message = acquire_waits_for_a_card(&state, &token, &room, "r2", "small").await;
-    assert!(message.contains("(1) are already running"), "{message}");
+    assert!(
+        message.contains("the account allows 1 machine"),
+        "{message}"
+    );
     let replayed = tokio::time::timeout(
         Duration::from_secs(5),
         acquire(&state, &token, "r1", "small"),
@@ -863,8 +924,9 @@ async fn an_acquisition_whose_answer_was_lost_keeps_counting_until_a_retry_settl
 #[tokio::test]
 async fn a_refused_retry_of_a_lost_answer_keeps_the_machine_counted() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     service.script.lock().unwrap().acquire = AcquireReply::Lost;
     acquire(&state, &token, "r1", "small").await.unwrap_err();
     service.script.lock().unwrap().acquire = AcquireReply::Refused;
@@ -886,7 +948,10 @@ async fn a_refused_retry_of_a_lost_answer_keeps_the_machine_counted() {
     );
     service.script.lock().unwrap().acquire = AcquireReply::Machine;
     let message = acquire_waits_for_a_card(&state, &token, &room, "r2", "small").await;
-    assert!(message.contains("(1) are already running"), "{message}");
+    assert!(
+        message.contains("the account allows 1 machine"),
+        "{message}"
+    );
 }
 
 /// Review 5969099840: two overlapping attempts at the same request, both refused, each release
@@ -894,8 +959,9 @@ async fn a_refused_retry_of_a_lost_answer_keeps_the_machine_counted() {
 #[tokio::test]
 async fn overlapping_attempts_that_are_all_refused_free_the_place_and_the_budget() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, _room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), Some(1_000))).await;
+        agent_kernel(service.api_url.clone(), allowed(1_000)).await;
     let gate = Arc::new(tokio::sync::Notify::new());
     service.script.lock().unwrap().acquire = AcquireReply::Held {
         gate: gate.clone(),
@@ -950,8 +1016,9 @@ async fn overlapping_attempts_that_are_all_refused_free_the_place_and_the_budget
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attempt_registered_while_a_sibling_admits_keeps_the_place_through_its_refusal() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     let (stopped, go_on) =
         stop_unrecorded_attempt(&ledger_key(&state, &only_agent(&state), "gap-held"));
     let b = spawn_acquire(&state, &token, "gap-held", "small");
@@ -988,8 +1055,9 @@ async fn an_attempt_registered_while_a_sibling_admits_keeps_the_place_through_it
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attempt_that_finds_its_siblings_row_released_is_admitted_anew() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     let (stopped, go_on) =
         stop_unrecorded_attempt(&ledger_key(&state, &only_agent(&state), "gap-freed"));
     let b = spawn_acquire(&state, &token, "gap-freed", "small");
@@ -1014,8 +1082,9 @@ async fn an_attempt_that_finds_its_siblings_row_released_is_admitted_anew() {
 #[tokio::test]
 async fn a_machine_that_arrives_after_a_siblings_refusal_is_recorded() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     let refuse_a = hold_next_acquire(&service, true);
     let a = spawn_acquire(&state, &token, "both", "small");
     acquires_reach(&service, 1).await;
@@ -1038,8 +1107,9 @@ async fn a_machine_that_arrives_after_a_siblings_refusal_is_recorded() {
 #[tokio::test]
 async fn a_retry_that_fails_reauthorization_keeps_a_lost_answer_counted() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     service.script.lock().unwrap().acquire = AcquireReply::Lost;
     acquire(&state, &token, "r1", "small").await.unwrap_err();
     let agent = state
@@ -1074,7 +1144,10 @@ async fn a_retry_that_fails_reauthorization_keeps_a_lost_answer_counted() {
     );
     service.script.lock().unwrap().acquire = AcquireReply::Machine;
     let message = acquire_waits_for_a_card(&state, &token, &room, "r2", "small").await;
-    assert!(message.contains("(1) are already running"), "{message}");
+    assert!(
+        message.contains("the account allows 1 machine"),
+        "{message}"
+    );
 }
 
 /// Review 5968697039 finding 2: an acquisition without a request_id whose answer was lost names
@@ -1082,8 +1155,9 @@ async fn a_retry_that_fails_reauthorization_keeps_a_lost_answer_counted() {
 #[tokio::test]
 async fn a_lost_answer_names_the_generated_request_id_and_a_retry_with_it_settles() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, _room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     service.script.lock().unwrap().acquire = AcquireReply::Lost;
     let error = state
         .machine_tool(
@@ -1129,8 +1203,9 @@ async fn a_lost_answer_names_the_generated_request_id_and_a_retry_with_it_settle
 #[tokio::test]
 async fn a_cancelled_acquisition_is_settled_by_the_services_answer() {
     let service = service().await;
+    account_allows(&service, 2);
     let (state, token, _room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(2), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     for (request_id, refuse) in [("accepted", false), ("refused", true)] {
         let gate = Arc::new(tokio::sync::Notify::new());
         service.script.lock().unwrap().acquire = AcquireReply::Held {
@@ -1169,8 +1244,9 @@ async fn a_cancelled_acquisition_is_settled_by_the_services_answer() {
 #[tokio::test]
 async fn a_retry_of_an_accepted_request_replays_it_without_asking_again() {
     let service = service().await;
+    account_allows(&service, 4);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(4), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     acquire(&state, &token, "r1", "small").await.unwrap();
     let replayed = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1200,8 +1276,9 @@ async fn a_retry_of_an_accepted_request_replays_it_without_asking_again() {
 #[tokio::test]
 async fn a_machine_being_deleted_counts_until_its_deletion_is_confirmed() {
     let service = service().await;
+    account_allows(&service, 1);
     let (state, token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(1), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     service.script.lock().unwrap().release_leaves = "deleting";
     acquire(&state, &token, "r1", "small").await.unwrap();
     state
@@ -1214,7 +1291,10 @@ async fn a_machine_being_deleted_counts_until_its_deletion_is_confirmed() {
         .unwrap();
     assert!(!notices(&state).iter().any(|n| n.contains("ended after")));
     let message = acquire_waits_for_a_card(&state, &token, &room, "r2", "small").await;
-    assert!(message.contains("(1) are already running"), "{message}");
+    assert!(
+        message.contains("the account allows 1 machine"),
+        "{message}"
+    );
     service.machines.lock().unwrap()[0].state = "deleted".into();
     state
         .machine_tool(
@@ -1241,8 +1321,9 @@ async fn a_machine_being_deleted_counts_until_its_deletion_is_confirmed() {
 async fn a_jobs_cleanup_settles_its_pending_acquisition() {
     use crate::durable_state::acquired_machines::{Admitted, Registered};
     let service = service().await;
+    account_allows(&service, 2);
     let (state, _token, room, _workspace) =
-        agent_kernel(service.api_url.clone(), allowed(None, Some(2), None)).await;
+        agent_kernel(service.api_url.clone(), allowed(AMPLE_BUDGET)).await;
     let store = &state.owned.durable_state_store;
     for job in ["job-gone", "job-found"] {
         assert_eq!(

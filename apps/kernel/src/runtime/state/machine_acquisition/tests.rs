@@ -15,6 +15,7 @@ fn fixture(
     let workspace = crate::test_support::TestWorktree::new("offload-owner-decision");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.agents.offload_without_asking = Some(automatic);
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
     let (room, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(workspace.session_request())

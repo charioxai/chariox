@@ -543,11 +543,8 @@ pub(in crate::runtime::state) async fn agent_kernel(
     let worktree = crate::test_support::TestWorktree::new("machine-tool");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.agents.offload_without_asking = Some(true);
-    // These tests are about which option an acquire takes, not about the owner's limits: every
-    // class the stand-in service lists is allowed.
-    config.user_config.agents.offload_classes = Some(vec!["small".into(), "big".into()]);
-    // One test acquires more machines than the default maximum allows without asking.
-    config.user_config.agents.offload_max_machines = Some(100);
+    // These tests are about which option an acquire takes, not about the owner's budget.
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
@@ -626,7 +623,7 @@ async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() 
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"rental"}),
+            serde_json::json!({"request_id":"rental","class_id":"small"}),
         )
         .await
         .unwrap();
@@ -682,7 +679,7 @@ async fn a_release_the_service_leaves_ready_is_an_error_not_a_success() {
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"ignored-release"}),
+            serde_json::json!({"request_id":"ignored-release","class_id":"small"}),
         )
         .await
         .unwrap();
@@ -712,7 +709,7 @@ async fn a_release_into_deleting_reports_deleting() {
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"deleting-release"}),
+            serde_json::json!({"request_id":"deleting-release","class_id":"small"}),
         )
         .await
         .unwrap();
@@ -739,7 +736,7 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"lagging-list"}),
+            serde_json::json!({"request_id":"lagging-list","class_id":"small"}),
         )
         .await
         .unwrap();
@@ -807,8 +804,9 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
     assert_eq!(status.payload["access_reason"], "kernel_offline");
 }
 
+// Row 981: the caller names the machine; the kernel never picks a size for it.
 #[tokio::test]
-async fn acquire_without_a_class_takes_the_first_option_in_stock() {
+async fn acquire_without_a_class_is_refused_and_nothing_is_picked() {
     let service = service(
         vec![
             option("big", "north", false),
@@ -819,19 +817,35 @@ async fn acquire_without_a_class_takes_the_first_option_in_stock() {
     )
     .await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    for args in [
+        serde_json::json!({"request_id":"r1"}),
+        serde_json::json!({"request_id":"r2","region":"north"}),
+    ] {
+        let error = state
+            .machine_tool(&token, "chariox.machines.acquire", args)
+            .await
+            .unwrap_err();
+        let DaemonError::MachineRequest { code, message } = &error else {
+            panic!("expected a machine refusal: {error}")
+        };
+        assert_eq!(code, "invalid_request");
+        assert!(
+            message.contains("class_id") && message.contains("chariox.machines.options"),
+            "{message}"
+        );
+    }
+    assert!(service.acquires.lock().unwrap().is_empty());
+    // The same request_id then names its machine and goes ahead.
     let result = state
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"r1"}),
+            serde_json::json!({"request_id":"r1","class_id":"medium","region":"south"}),
         )
         .await
         .unwrap();
-    assert_eq!(result.payload["option"]["class_id"], "small");
-    let acquires = service.acquires.lock().unwrap();
-    assert_eq!(acquires.len(), 1);
-    assert_eq!(acquires[0]["class_id"], "small");
-    assert_eq!(acquires[0]["region"], "north");
+    assert_eq!(result.payload["option"]["class_id"], "medium");
+    assert_eq!(service.acquires.lock().unwrap().len(), 1);
 }
 
 // Row 368: the agent's hard stop travels to the service in a generic field; the service enforces it.
@@ -843,7 +857,7 @@ async fn acquire_passes_the_requested_hard_stop_to_the_service() {
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"with-stop","timeout_s":300}),
+            serde_json::json!({"request_id":"with-stop","class_id":"small","timeout_s":300}),
         )
         .await
         .unwrap();
@@ -851,7 +865,7 @@ async fn acquire_passes_the_requested_hard_stop_to_the_service() {
         .machine_tool(
             &token,
             "chariox.machines.acquire",
-            serde_json::json!({"request_id":"without-stop"}),
+            serde_json::json!({"request_id":"without-stop","class_id":"small"}),
         )
         .await
         .unwrap();
@@ -861,20 +875,6 @@ async fn acquire_passes_the_requested_hard_stop_to_the_service() {
         acquires[1].get("timeout_s").is_none(),
         "no limit is invented for a request without one"
     );
-}
-
-#[tokio::test]
-async fn acquire_with_nothing_in_stock_is_refused_before_the_service_is_asked() {
-    let service = service(vec![option("big", "north", false)], &[]).await;
-    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let error = state
-        .machine_tool(&token, "chariox.machines.acquire", serde_json::json!({}))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("No machine option is in stock"), "{error}");
-    assert!(error.contains("chariox.machines.options"), "{error}");
-    assert!(service.acquires.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -936,19 +936,16 @@ async fn a_retry_keeps_the_option_its_request_took_after_the_stock_changed() {
     )
     .await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let acquire = || {
-        state.machine_tool(
-            &token,
-            "chariox.machines.acquire",
-            serde_json::json!({"request_id":"r1"}),
-        )
-    };
-    acquire().await.unwrap();
+    let acquire =
+        |args: serde_json::Value| state.machine_tool(&token, "chariox.machines.acquire", args);
+    acquire(acquire_args("r1")).await.unwrap();
     // The response was lost and the option sold out meanwhile: nothing is in stock any more.
     for offer in service.offers.lock().unwrap().iter_mut() {
         offer.available = false;
     }
-    let retried = acquire().await.unwrap();
+    let retried = acquire(serde_json::json!({"request_id":"r1"}))
+        .await
+        .unwrap();
     assert_eq!(
         retried.payload["allocation"]["allocation_ref"],
         "allocation-1"
@@ -968,16 +965,24 @@ async fn a_refused_request_resends_its_option_and_a_new_request_id_chooses_again
     )
     .await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let acquire = |request_id: &str| {
-        state.machine_tool(&token, "chariox.machines.acquire", acquire_args(request_id))
-    };
+    let acquire =
+        |args: serde_json::Value| state.machine_tool(&token, "chariox.machines.acquire", args);
     // The listing still shows "big" in stock, but the service has sold it.
-    assert!(acquire("r1").await.is_err());
+    assert!(
+        acquire(serde_json::json!({"request_id":"r1","class_id":"big","region":"north"}))
+            .await
+            .is_err()
+    );
     service.offers.lock().unwrap()[0].available = false;
-    let error = acquire("r1").await.unwrap_err().to_string();
+    let error = acquire(serde_json::json!({"request_id":"r1"}))
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("big in north is out of stock"), "{error}");
     assert_closed(&error, "r1");
-    acquire("r2").await.unwrap();
+    acquire(serde_json::json!({"request_id":"r2","class_id":"small","region":"south"}))
+        .await
+        .unwrap();
     let acquires = service.acquires.lock().unwrap();
     let pairs: Vec<_> = acquires
         .iter()
@@ -1041,8 +1046,9 @@ fn choose_big(state: &KernelRuntimeState, agent: &str, request_id: &str, at_ms: 
         .unwrap());
 }
 
+/// The first option of `two_in_stock`, as an agent names it.
 fn acquire_args(request_id: &str) -> serde_json::Value {
-    serde_json::json!({ "request_id": request_id })
+    serde_json::json!({ "request_id": request_id, "class_id": "small", "region": "north" })
 }
 
 /// The stock the retries below start from: two options in stock.
@@ -1544,7 +1550,13 @@ async fn an_accepted_default_request_replays_the_default_after_options_appear() 
     let service = service(vec![], &[]).await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
     let agent = agent_of(&state, &token);
-    let acquire = || state.machine_tool(&token, "chariox.machines.acquire", acquire_args("r1"));
+    let acquire = || {
+        state.machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"r1"}),
+        )
+    };
     service
         .answers
         .lock()
@@ -1590,9 +1602,14 @@ async fn a_retry_inside_the_replay_window_keeps_its_option_and_one_after_it_choo
     let agent = agent_of(&state, &token);
     choose_big(&state, &agent, "inside", now() - WINDOW_MS + 60_000);
     choose_big(&state, &agent, "after", now() - WINDOW_MS - 1);
-    for request_id in ["inside", "after"] {
+    // Inside the window the request keeps the option its row holds; after it, the row is gone and
+    // the caller names its machine anew.
+    for args in [
+        serde_json::json!({"request_id":"inside"}),
+        acquire_args("after"),
+    ] {
         state
-            .machine_tool(&token, "chariox.machines.acquire", acquire_args(request_id))
+            .machine_tool(&token, "chariox.machines.acquire", args)
             .await
             .unwrap();
     }
@@ -1771,7 +1788,7 @@ async fn owner_card_title(args: serde_json::Value) -> (String, String, String) {
 #[tokio::test]
 async fn the_owner_card_for_an_agents_machine_request_names_the_agent_and_its_purpose() {
     let (name, title, message) = owner_card_title(
-        serde_json::json!({"request_id":"r1","purpose":"Build the kernel\nfor the drill"}),
+        serde_json::json!({"request_id":"r1","class_id":"small","purpose":"Build the kernel\nfor the drill"}),
     )
     .await;
     assert_eq!(
@@ -1783,7 +1800,8 @@ async fn the_owner_card_for_an_agents_machine_request_names_the_agent_and_its_pu
 
 #[tokio::test]
 async fn the_owner_card_names_the_agent_that_gave_no_purpose() {
-    let (name, title, _) = owner_card_title(serde_json::json!({"request_id":"r1"})).await;
+    let (name, title, _) =
+        owner_card_title(serde_json::json!({"request_id":"r1","class_id":"small"})).await;
     assert_eq!(
         title,
         format!("{name} asks for a machine and gave no purpose.")
@@ -1889,7 +1907,11 @@ async fn an_acquire_without_a_request_id_waits_names_its_id_and_the_retry_uses_t
         .unwrap();
     let (room, owner) = (session.id().to_owned(), session.owner_user_id().to_owned());
     let waiting = state
-        .machine_tool(&token, "chariox.machines.acquire", serde_json::json!({}))
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"class_id":"small"}),
+        )
         .await
         .unwrap()
         .payload;
