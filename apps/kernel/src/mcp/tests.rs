@@ -458,9 +458,16 @@ fn http_mcp_does_not_redirect_credentials_to_an_unchecked_destination() {
         write!(stream, "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
     destination.set_nonblocking(true).unwrap();
+    // The proxy request is synchronous: once it returned, any redirect it followed has connected.
+    let request_returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let returned = request_returned.clone();
     let destination_server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        loop {
+            let last_look = returned.load(std::sync::atomic::Ordering::SeqCst);
+            if Instant::now() >= deadline {
+                break;
+            }
             match destination.accept() {
                 Ok((mut stream, _)) => {
                     let headers = read_request(&mut stream);
@@ -469,6 +476,9 @@ fn http_mcp_does_not_redirect_credentials_to_an_unchecked_destination() {
                     return headers.to_ascii_lowercase().contains("x-project-key:");
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_look {
+                        break;
+                    }
                     thread::sleep(Duration::from_millis(10))
                 }
                 Err(error) => panic!("destination listener failed: {error}"),
@@ -488,6 +498,7 @@ fn http_mcp_does_not_redirect_credentials_to_an_unchecked_destination() {
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         &std::collections::BTreeMap::from([("MCP_KEY".into(), "test-mcp-key".into())]),
     );
+    request_returned.store(true, std::sync::atomic::Ordering::SeqCst);
     source_server.join().unwrap();
     assert!(
         !destination_server.join().unwrap(),

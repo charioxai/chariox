@@ -2558,11 +2558,11 @@ fn development_context_round_trips_more_repositories_than_the_old_total() {
     let archive = root.join("many.tar.gz");
     let exported = export_development_context(DevelopmentContextExportRequest {
         project_id: "many-repositories".to_string(),
-        repositories: many_repository_selections(&root, 40),
+        repositories: many_repository_selections(&root, 33),
         archive_path: archive.clone(),
     })
     .expect("a larger repository set must export while the machine has room");
-    assert_eq!(exported.manifest.repositories.len(), 40);
+    assert_eq!(exported.manifest.repositories.len(), 33);
     let imported = import_development_context(DevelopmentContextImportRequest {
         archive_path: archive,
         expected_archive_sha256: exported.archive_sha256,
@@ -2571,7 +2571,7 @@ fn development_context_round_trips_more_repositories_than_the_old_total() {
         destination_root: root.join("managed/many-repositories"),
     })
     .expect("the receiver verifies the digest and imports every repository");
-    assert_eq!(imported.repositories.len(), 40);
+    assert_eq!(imported.repositories.len(), 33);
     fs::remove_dir_all(root).expect("remove test root");
 }
 

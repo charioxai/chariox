@@ -2176,13 +2176,13 @@ mod tests {
         outcome.expect("the started bulk reply starved behind small events");
     }
     #[tokio::test]
-    async fn bulk_reply_advances_under_continuous_small_events() {
+    async fn bulk_reply_advances_under_continuous_or_delayed_small_events() {
+        // Bulk reply advances under continuous small events.
         bulk_reply_under_small_producer(Duration::ZERO).await;
-    }
-    #[tokio::test]
-    async fn bulk_reply_advances_under_small_events_with_delayed_receipts() {
+        // Bulk reply advances under small events with delayed receipts.
         bulk_reply_under_small_producer(Duration::from_millis(30)).await;
     }
+
     // MP-08/MP-10/MP-11: bulk display events from distinct subscriptions must
     // leave receiver capacity for a later request and correlated reply.
     #[tokio::test]

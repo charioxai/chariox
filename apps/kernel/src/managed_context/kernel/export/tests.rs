@@ -1374,7 +1374,7 @@ fn kernel_context_exports_beyond_the_old_extension_and_file_count_totals() {
 #[test]
 fn kernel_context_exports_beyond_the_old_snapshot_byte_total() {
     crate::test_support::isolated_env_test!();
-    // Old total: 128 MiB of serialized snapshot; this is about 2x (30 scripts x 9 MiB, base64 inflated).
-    let snapshot = export_beyond_old_totals(30, 9 * 1024 * 1024);
-    assert_eq!(snapshot.payload.extensions.len(), 30);
+    // Old total: 128 MiB of serialized snapshot; 14 scripts x 9 MiB is over 168 MiB once base64 encoded.
+    let snapshot = export_beyond_old_totals(14, 9 * 1024 * 1024);
+    assert_eq!(snapshot.payload.extensions.len(), 14);
 }
