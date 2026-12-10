@@ -5031,3 +5031,64 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     forward: ["https://example.test/next"],
   });
 }));
+
+test("Row 502: mute updates tab muted state through tabGroups and refuses invalid or unavailable mute", () => using(async ({ host }) => {
+  const started = await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://example.com/" });
+  const tabId = opened.tab_id;
+  const mutedTargets = new Set();
+  host.tabGroups = {
+    async setMuted(target, muted) {
+      if (muted) mutedTargets.add(target);
+      else mutedTargets.delete(target);
+      return Boolean(muted);
+    },
+    async mutedTargets() { return [...mutedTargets]; },
+    close() {},
+  };
+
+  const muted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true });
+  assert.equal(muted.tabs.find(t => t.tab_id === tabId)?.muted, true);
+  assert.equal(mutedTargets.size, 1);
+
+  const unmuted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: false });
+  assert.equal(unmuted.tabs.find(t => t.tab_id === tabId)?.muted, false);
+  assert.equal(mutedTargets.size, 0);
+
+  await assert.rejects(
+    host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: "yes" }),
+    /boolean muted/,
+  );
+
+  host.tabGroups = null;
+  await assert.rejects(
+    host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true }),
+    { code: "browser_action_failed" },
+  );
+}));
+
+// Review o#2096 (P2): native tab muting needs only the owned Tab and its generation, never a read of every page's renderer.
+test("Row 502: mute reaches the tab extension while another Tab's renderer does not answer", { timeout: 8000 }, () => using(async ({ host }) => {
+  const playing = await host.request({ op: "open", url: "https://example.com/playing" });
+  const loading = await host.request({ op: "open", url: "https://example.com/loading" });
+  const tab = playing.tabs[0];
+  const target = host.tabs.get(tab.tab_id).target_id;
+  const calls = [];
+  host.tabGroups = {
+    async setMuted(targetId, muted) { calls.push([targetId, muted]); return muted; },
+    async mutedTargets() { return []; },
+    close() {},
+  };
+  // Reading every page waits on the unrelated (loading) renderer for good.
+  host.browser.reconcile = () => new Promise(() => {});
+  const limit = promise => Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), 3000))]);
+  const muted = await limit(host.request({ op: "mute", tab_id: tab.tab_id, generation: loading.generation, muted: true }));
+  assert.ok(muted, "mute waited for the renderer of another Tab");
+  assert.deepEqual(calls, [[target, true]]);
+  assert.equal(muted.tabs.find(t => t.tab_id === tab.tab_id)?.muted, true);
+  await assert.rejects(
+    limit(host.request({ op: "mute", tab_id: "host-tab-missing", generation: loading.generation, muted: true })).then(r => { if (r === null) throw new Error("timed out"); return r; }),
+    { code: "user_domain_stale_reference" },
+  );
+  await assert.rejects(host.request({ op: "mute", tab_id: tab.tab_id, generation: loading.generation + 1, muted: false }), { code: "user_domain_stale_epoch" });
+}));
