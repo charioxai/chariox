@@ -378,31 +378,33 @@ mod registry_tests {
         }
     }
 
-    // The passphrase is the owner's to type; an agent never sends it.
     #[test]
-    fn sudo_cannot_unlock_the_vault() {
-        assert!(sudo_request_forbidden(
-            &LocalDaemonRequest::UnlockCredentialVault(
-                crate::local::UnlockCredentialVaultRequest {
-                    passphrase: crate::local::VaultPassphrase::new("passphrase"),
-                    duration: crate::local::VaultUnlockDuration::Once,
-                    surface: crate::local::VaultUnlockSurface::VaultWindow,
-                }
-            )
-        ));
-    }
-
-    // A sudo window belongs to one turn on one kernel: it cannot name a background process.
-    #[test]
-    fn sudo_cannot_cover_a_background_process() {
-        assert!(sudo_request_forbidden(
-            &LocalDaemonRequest::CoverKernelAccessProcess(
-                crate::local::CoverKernelAccessProcessRequest {
-                    pid: 2,
-                    start: None
-                }
-            )
-        ));
+    fn sudo_request_forbidden_cases() {
+        // The passphrase is the owner's to type; an agent never sends it.
+        {
+            eprintln!("case: sudo_cannot_unlock_the_vault");
+            assert!(sudo_request_forbidden(
+                &LocalDaemonRequest::UnlockCredentialVault(
+                    crate::local::UnlockCredentialVaultRequest {
+                        passphrase: crate::local::VaultPassphrase::new("passphrase"),
+                        duration: crate::local::VaultUnlockDuration::Once,
+                        surface: crate::local::VaultUnlockSurface::VaultWindow,
+                    }
+                )
+            ));
+            // A sudo window belongs to one turn on one kernel: it cannot name a background process.
+        }
+        {
+            eprintln!("case: sudo_cannot_cover_a_background_process");
+            assert!(sudo_request_forbidden(
+                &LocalDaemonRequest::CoverKernelAccessProcess(
+                    crate::local::CoverKernelAccessProcessRequest {
+                        pid: 2,
+                        start: None
+                    }
+                )
+            ));
+        }
     }
 }
 

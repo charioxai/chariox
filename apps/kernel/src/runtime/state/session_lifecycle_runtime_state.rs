@@ -2170,58 +2170,58 @@ mod tests {
     }
 
     #[test]
-    fn codex_linux_slice_sessions_keep_live_sync_off_by_default() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice");
+    fn with_agent_defaults_cases() {
+        {
+            eprintln!("case: codex_linux_slice_sessions_keep_live_sync_off_by_default");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice");
 
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("codex linux slice should be adjusted");
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("codex linux slice should be adjusted");
 
-        assert_eq!(adjusted.workspace_live_sync_mode, None);
-    }
+            assert_eq!(adjusted.workspace_live_sync_mode, None);
+        }
+        {
+            eprintln!("case: codex_linux_slice_sessions_reject_explicit_managed_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice")
+                .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Managed);
 
-    #[test]
-    fn codex_linux_slice_sessions_reject_explicit_managed_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice")
-            .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Managed);
+            let error = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect_err("managed codex linux slice should be rejected");
 
-        let error = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect_err("managed codex linux slice should be rejected");
+            assert!(error
+                .to_string()
+                .contains("do not support managed workspace live sync"));
+        }
+        {
+            eprintln!("case: codex_linux_slice_sessions_keep_explicit_tracked_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice")
+                .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Tracked);
 
-        assert!(error
-            .to_string()
-            .contains("do not support managed workspace live sync"));
-    }
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("codex linux slice should accept tracked mode");
 
-    #[test]
-    fn codex_linux_slice_sessions_keep_explicit_tracked_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice")
-            .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Tracked);
+            assert_eq!(
+                adjusted.workspace_live_sync_mode,
+                Some(crate::config::WorkspaceLiveSyncMode::Tracked)
+            );
+        }
+        {
+            eprintln!("case: non_codex_linux_slice_sessions_keep_requested_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("opencode"))
+                .with_slice_ref("linux-slice");
 
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("codex linux slice should accept tracked mode");
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("non-codex slice should not be adjusted");
 
-        assert_eq!(
-            adjusted.workspace_live_sync_mode,
-            Some(crate::config::WorkspaceLiveSyncMode::Tracked)
-        );
-    }
-
-    #[test]
-    fn non_codex_linux_slice_sessions_keep_requested_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("opencode"))
-            .with_slice_ref("linux-slice");
-
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("non-codex slice should not be adjusted");
-
-        assert_eq!(adjusted.workspace_live_sync_mode, None);
+            assert_eq!(adjusted.workspace_live_sync_mode, None);
+        }
     }
 
     #[test]

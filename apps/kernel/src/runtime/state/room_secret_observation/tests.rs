@@ -968,13 +968,24 @@ fn fresh_capture_never_reauthorizes_pre_upgrade_history() {
 }
 
 #[test]
-fn marker_io_failure_aborts_input_and_withholds_capture() {
-    let root = TestRoot::new();
-    let path = root.path().join("file");
-    std::fs::write(&path, b"not a directory").unwrap();
-    let store = RoomSecretObservations::new(path, BTreeSet::new());
-    assert!(store.register("room", "synthetic-only").is_err());
-    assert!(store.require("room", true).is_err());
+fn path_cases() {
+    {
+        eprintln!("case: marker_io_failure_aborts_input_and_withholds_capture");
+        let root = TestRoot::new();
+        let path = root.path().join("file");
+        std::fs::write(&path, b"not a directory").unwrap();
+        let store = RoomSecretObservations::new(path, BTreeSet::new());
+        assert!(store.register("room", "synthetic-only").is_err());
+        assert!(store.require("room", true).is_err());
+    }
+    {
+        eprintln!("case: non_vault_source_does_not_revoke_on_unrelated_vault_mutation");
+        let root = TestRoot::new();
+        let store = RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new());
+        store.register_credential_source("file-room", None).unwrap();
+        store.register("file-room", "synthetic-file-value").unwrap();
+        assert!(!store.uses_vault_key("file-room", "unrelated-key").unwrap());
+    }
 }
 
 #[test]
@@ -1069,15 +1080,6 @@ fn revocation_io_failure_keeps_memory_protected() {
     assert!(store.forget("room").is_err());
     assert!(store.require("room", false).is_err());
     assert!(store.protects_bytes("room"));
-}
-
-#[test]
-fn non_vault_source_does_not_revoke_on_unrelated_vault_mutation() {
-    let root = TestRoot::new();
-    let store = RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new());
-    store.register_credential_source("file-room", None).unwrap();
-    store.register("file-room", "synthetic-file-value").unwrap();
-    assert!(!store.uses_vault_key("file-room", "unrelated-key").unwrap());
 }
 
 fn browser_credential(id: &str, key: &str) -> crate::config::UserCredentialConfig {

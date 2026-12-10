@@ -3916,19 +3916,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_closing_a_pending_native_question_does_not_hang() {
-        assert_closing_provider_decisions_does_not_hang(
-            crate::session::RuntimeInteractionKind::Choice,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_closing_a_pending_startup_permission_does_not_hang() {
-        assert_closing_provider_decisions_does_not_hang(
-            crate::session::RuntimeInteractionKind::Permission,
-        )
-        .await;
+    async fn closing_provider_decisions_does_not_hang_cases() {
+        {
+            eprintln!("case: shutdown_closing_a_pending_native_question_does_not_hang");
+            assert_closing_provider_decisions_does_not_hang(
+                crate::session::RuntimeInteractionKind::Choice,
+            )
+            .await;
+        }
+        {
+            eprintln!("case: shutdown_closing_a_pending_startup_permission_does_not_hang");
+            assert_closing_provider_decisions_does_not_hang(
+                crate::session::RuntimeInteractionKind::Permission,
+            )
+            .await;
+        }
     }
 
     /// Row 746 (2nd half): an agent message to an idle peer interrupted by a cold restart
@@ -5765,13 +5767,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_turn_recovery_gives_up_on_ends_failed_as_interrupted_by_restart() {
-        assert_restart_owner_prompt_retires_failure(false).await;
-    }
-
-    #[tokio::test]
-    async fn queued_restart_owner_prompt_retires_failure_after_source_detaches() {
-        assert_restart_owner_prompt_retires_failure(true).await;
+    async fn restart_owner_prompt_retires_failure_cases() {
+        {
+            eprintln!("case: a_turn_recovery_gives_up_on_ends_failed_as_interrupted_by_restart");
+            assert_restart_owner_prompt_retires_failure(false).await;
+        }
+        {
+            eprintln!("case: queued_restart_owner_prompt_retires_failure_after_source_detaches");
+            assert_restart_owner_prompt_retires_failure(true).await;
+        }
     }
 
     async fn assert_restart_owner_prompt_retires_failure(detach_source: bool) {
@@ -6756,30 +6760,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn structured_ack_restart_prefers_durable_agent_session_over_dispatch_session() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Dispatching,
-            true,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn structured_output_restart_updates_delivered_prompt_to_durable_agent_session() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Delivered,
-            true,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn restart_session_mismatch_without_a_provider_run_remains_pending() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Dispatching,
-            false,
-        )
-        .await;
+    async fn restart_prefers_durable_agent_session_over_prompt_session_cases() {
+        {
+            eprintln!(
+                "case: structured_ack_restart_prefers_durable_agent_session_over_dispatch_session"
+            );
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                true,
+            )
+            .await;
+        }
+        {
+            eprintln!(
+                "case: structured_output_restart_updates_delivered_prompt_to_durable_agent_session"
+            );
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                true,
+            )
+            .await;
+        }
+        {
+            eprintln!("case: restart_session_mismatch_without_a_provider_run_remains_pending");
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                false,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

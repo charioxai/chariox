@@ -1914,21 +1914,24 @@ async fn spawn_receipt_after_moves(back: bool, failed_write: bool) {
 }
 
 #[tokio::test]
-async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
-    spawn_receipt_after_moves(false, false).await;
-}
-
-// Review P2 on #1870: a lane moved away and back before its spawn receipt.
-#[tokio::test]
-async fn a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim() {
-    spawn_receipt_after_moves(true, false).await;
-}
-
-// Review P1 on #1870: the receipt accepts and ends the moved lane's claim in one write, so a
-// failed write leaves no accepted claim behind for Stop on the old parent to trip over.
-#[tokio::test]
-async fn a_failed_spawn_receipt_after_the_lane_moved_leaves_stop_no_accepted_claim() {
-    spawn_receipt_after_moves(false, true).await;
+async fn spawn_receipt_after_moves_cases() {
+    {
+        eprintln!("case: a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim");
+        spawn_receipt_after_moves(false, false).await;
+        // Review P2 on #1870: a lane moved away and back before its spawn receipt.
+    }
+    {
+        eprintln!("case: a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim");
+        spawn_receipt_after_moves(true, false).await;
+        // Review P1 on #1870: the receipt accepts and ends the moved lane's claim in one write, so a
+        // failed write leaves no accepted claim behind for Stop on the old parent to trip over.
+    }
+    {
+        eprintln!(
+            "case: a_failed_spawn_receipt_after_the_lane_moved_leaves_stop_no_accepted_claim"
+        );
+        spawn_receipt_after_moves(false, true).await;
+    }
 }
 
 // Review P1 on #1870: the old parent's claim survives a move whose release write failed; the

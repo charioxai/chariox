@@ -1657,21 +1657,21 @@ async fn a_decline_between_the_schedulers_selection_and_its_claim(
 }
 
 #[tokio::test]
-async fn a_cancel_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing(
-) {
-    a_decline_between_the_schedulers_selection_and_its_claim(
-        crate::local::UsageLimitStopAction::Cancel,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_not_now_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing(
-) {
-    a_decline_between_the_schedulers_selection_and_its_claim(
-        crate::local::UsageLimitStopAction::NotNow,
-    )
-    .await;
+async fn a_decline_between_the_schedulers_selection_and_its_claim_cases() {
+    {
+        eprintln!("case: a_cancel_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing");
+        a_decline_between_the_schedulers_selection_and_its_claim(
+            crate::local::UsageLimitStopAction::Cancel,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: a_not_now_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing");
+        a_decline_between_the_schedulers_selection_and_its_claim(
+            crate::local::UsageLimitStopAction::NotNow,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

@@ -6,18 +6,19 @@ use crate::provider::{
 };
 
 #[tokio::test]
-async fn native_confirmation_before_same_account_model_commit_survives() {
-    assert_native_confirmation_survives("model").await;
-}
-
-#[tokio::test]
-async fn native_confirmation_before_same_account_effort_commit_survives() {
-    assert_native_confirmation_survives("effort").await;
-}
-
-#[tokio::test]
-async fn native_confirmation_before_selection_only_account_pin_survives() {
-    assert_native_confirmation_survives("pin").await;
+async fn native_confirmation_survives_cases() {
+    {
+        eprintln!("case: native_confirmation_before_same_account_model_commit_survives");
+        assert_native_confirmation_survives("model").await;
+    }
+    {
+        eprintln!("case: native_confirmation_before_same_account_effort_commit_survives");
+        assert_native_confirmation_survives("effort").await;
+    }
+    {
+        eprintln!("case: native_confirmation_before_selection_only_account_pin_survives");
+        assert_native_confirmation_survives("pin").await;
+    }
 }
 
 async fn assert_native_confirmation_survives(change: &str) {

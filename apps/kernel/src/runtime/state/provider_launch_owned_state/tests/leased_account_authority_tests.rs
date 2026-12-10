@@ -553,9 +553,9 @@ async fn mp11_amfix_exact_profile_launch_matches_admission_and_home_alias() {
 #[tokio::test]
 async fn leased_agent_launch_takes_the_inputs_of_the_project_holding_its_folder() {
     leased_project_inputs(false, false).await;
+    // MP-08/MP-10/MP-11: create the linked checkout through the leased-agent entry point.
 }
 
-// MP-08/MP-10/MP-11: create the linked checkout through the leased-agent entry point.
 #[tokio::test]
 async fn leased_linked_worktree_launch_takes_project_inputs() {
     leased_project_inputs(true, false).await;

@@ -207,43 +207,44 @@ mod tests {
     }
 
     #[test]
-    fn request_credential_secret_uses_prompt_timeout_for_relay_response() {
-        let config = config_with_timeout(60_000);
-        let timeout = remote_home_credential_tool_response_timeout(
-            &config,
-            crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL,
-            &serde_json::json!({
-                "prompt": {
-                    "timeout_sec": 600
-                }
-            }),
-        );
-        assert_eq!(timeout, Duration::from_secs(615));
-    }
-
-    #[test]
-    fn other_home_credential_tools_keep_default_relay_timeout() {
-        let config = config_with_timeout(60_000);
-        let timeout = remote_home_credential_tool_response_timeout(
-            &config,
-            crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL,
-            &serde_json::json!({
-                "prompt": {
-                    "timeout_sec": 600
-                }
-            }),
-        );
-        assert_eq!(timeout, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn computer_secret_waits_for_home_approval_and_vault_unlock() {
-        let config = config_with_timeout(60_000);
-        let timeout = remote_home_credential_tool_response_timeout(
-            &config,
-            crate::transport::runtime_tools::PASTE_SECRET_TO_COMPUTER_TOOL,
-            &serde_json::json!({"credential_id": "desktop-login"}),
-        );
-        assert_eq!(timeout, Duration::from_secs(345));
+    fn config_with_timeout_cases() {
+        {
+            eprintln!("case: request_credential_secret_uses_prompt_timeout_for_relay_response");
+            let config = config_with_timeout(60_000);
+            let timeout = remote_home_credential_tool_response_timeout(
+                &config,
+                crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL,
+                &serde_json::json!({
+                    "prompt": {
+                        "timeout_sec": 600
+                    }
+                }),
+            );
+            assert_eq!(timeout, Duration::from_secs(615));
+        }
+        {
+            eprintln!("case: other_home_credential_tools_keep_default_relay_timeout");
+            let config = config_with_timeout(60_000);
+            let timeout = remote_home_credential_tool_response_timeout(
+                &config,
+                crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL,
+                &serde_json::json!({
+                    "prompt": {
+                        "timeout_sec": 600
+                    }
+                }),
+            );
+            assert_eq!(timeout, Duration::from_secs(60));
+        }
+        {
+            eprintln!("case: computer_secret_waits_for_home_approval_and_vault_unlock");
+            let config = config_with_timeout(60_000);
+            let timeout = remote_home_credential_tool_response_timeout(
+                &config,
+                crate::transport::runtime_tools::PASTE_SECRET_TO_COMPUTER_TOOL,
+                &serde_json::json!({"credential_id": "desktop-login"}),
+            );
+            assert_eq!(timeout, Duration::from_secs(345));
+        }
     }
 }

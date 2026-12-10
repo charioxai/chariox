@@ -1410,23 +1410,25 @@ mod tests {
     }
 
     #[test]
-    fn timeout_without_default_returns_explicit_timeout_result() {
-        let resolution = timeout_runtime_interaction_resolution(&interaction(None));
+    fn timeout_runtime_interaction_resolution_cases() {
+        {
+            eprintln!("case: timeout_without_default_returns_explicit_timeout_result");
+            let resolution = timeout_runtime_interaction_resolution(&interaction(None));
 
-        assert_eq!(resolution.status, "timed_out");
-        assert_eq!(resolution.choice_id, None);
-        assert_eq!(resolution.reply, None);
-    }
+            assert_eq!(resolution.status, "timed_out");
+            assert_eq!(resolution.choice_id, None);
+            assert_eq!(resolution.reply, None);
+        }
+        {
+            eprintln!("case: timeout_with_default_returns_timed_out_status_never_answered");
+            let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
 
-    #[test]
-    fn timeout_with_default_returns_timed_out_status_never_answered() {
-        let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
-
-        assert_eq!(resolution.status, "timed_out");
-        assert!(resolution.is_timed_out());
-        assert_eq!(resolution.explicit_choice(), None);
-        assert_eq!(resolution.choice_id.as_deref(), Some("no"));
-        assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+            assert_eq!(resolution.status, "timed_out");
+            assert!(resolution.is_timed_out());
+            assert_eq!(resolution.explicit_choice(), None);
+            assert_eq!(resolution.choice_id.as_deref(), Some("no"));
+            assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+        }
     }
 
     #[test]

@@ -189,17 +189,17 @@ async fn accepted_catalog_continuation_survives_source_provider_retirement() {
 #[tokio::test]
 async fn loader_turn_completion_schedules_the_promised_continuation() {
     loader_turn_promised_continuation_starts(false, false).await;
+    // The Claude Stop hook completes the prompt without the managed settlement, so
+    // the task is still unsettled when the idle agent's continuation runs.
 }
 
-// The Claude Stop hook completes the prompt without the managed settlement, so
-// the task is still unsettled when the idle agent's continuation runs.
 #[tokio::test]
 async fn loader_turn_ended_by_the_stop_hook_still_continues() {
     loader_turn_promised_continuation_starts(false, true).await;
+    // P2-4: the turn's client can leave as the turn ends. The kernel owns the
+    // promised continuation, so it must not depend on any client staying attached.
 }
 
-// P2-4: the turn's client can leave as the turn ends. The kernel owns the
-// promised continuation, so it must not depend on any client staying attached.
 #[tokio::test]
 async fn loader_turn_continuation_survives_the_last_client_leaving() {
     loader_turn_promised_continuation_starts(true, false).await;

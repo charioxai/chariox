@@ -10,23 +10,27 @@ use tokio::time::timeout;
 static WORKFLOW_COMPILER_CASES: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test]
-async fn kernel_access_workflow_apply_rechecks_app_wait() {
-    revoked_workflow(false, false).await;
-}
-
-#[tokio::test]
-async fn kernel_access_workflow_run_rechecks_app_wait() {
-    revoked_workflow(true, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_workflow_apply_rechecks_compiler_wait() {
-    revoked_workflow(false, true).await;
+async fn revoked_workflow_cases() {
+    {
+        eprintln!("case: kernel_access_workflow_apply_rechecks_app_wait");
+        revoked_workflow(false, false).await;
+    }
+    {
+        eprintln!("case: kernel_access_workflow_run_rechecks_app_wait");
+        revoked_workflow(true, false).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kernel_access_workflow_run_rechecks_compiler_wait() {
-    revoked_workflow(true, true).await;
+async fn revoked_workflow_compiler_cases() {
+    {
+        eprintln!("case: kernel_access_workflow_apply_rechecks_compiler_wait");
+        revoked_workflow(false, true).await;
+    }
+    {
+        eprintln!("case: kernel_access_workflow_run_rechecks_compiler_wait");
+        revoked_workflow(true, true).await;
+    }
 }
 
 async fn revoked_workflow(run: bool, compiler_wait: bool) {

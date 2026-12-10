@@ -1268,16 +1268,22 @@ async fn profile_compaction_preserves_history_for_the_next_native_session_turn()
 #[path = "profile_compaction/remote_profile_notice.rs"]
 mod remote_profile_notice;
 
-// MP-08 / MP-10 / MP-11: failed source compaction must not give the smaller
-// model the same oversized native transcript, on local or ordinary worker paths.
 #[tokio::test]
-async fn failed_source_compaction_clears_only_matching_native_resume_before_local_commit() {
-    assert_failed_source_compaction_starts_fresh(false).await;
-}
-
-#[tokio::test]
-async fn failed_source_compaction_clears_only_matching_native_resume_before_worker_commit() {
-    assert_failed_source_compaction_starts_fresh(true).await;
+async fn failed_source_compaction_starts_fresh_cases() {
+    // MP-08 / MP-10 / MP-11: failed source compaction must not give the smaller
+    // model the same oversized native transcript, on local or ordinary worker paths.
+    {
+        eprintln!(
+            "case: failed_source_compaction_clears_only_matching_native_resume_before_local_commit"
+        );
+        assert_failed_source_compaction_starts_fresh(false).await;
+    }
+    {
+        eprintln!(
+        "case: failed_source_compaction_clears_only_matching_native_resume_before_worker_commit"
+    );
+        assert_failed_source_compaction_starts_fresh(true).await;
+    }
 }
 
 async fn assert_failed_source_compaction_starts_fresh(leased: bool) {
@@ -1546,13 +1552,17 @@ async fn check_deferred_downshift_without_a_live_source(ended_only: bool) {
 }
 
 #[tokio::test]
-async fn a_deferred_downshift_after_the_source_run_ended_does_not_resume_the_oversized_session() {
-    check_deferred_downshift_without_a_live_source(true).await;
-}
-
-#[tokio::test]
-async fn a_deferred_downshift_after_a_restart_does_not_resume_the_retained_native_session() {
-    check_deferred_downshift_without_a_live_source(false).await;
+async fn deferred_downshift_without_a_live_source_cases() {
+    {
+        eprintln!("case: a_deferred_downshift_after_the_source_run_ended_does_not_resume_the_oversized_session");
+        check_deferred_downshift_without_a_live_source(true).await;
+    }
+    {
+        eprintln!(
+        "case: a_deferred_downshift_after_a_restart_does_not_resume_the_retained_native_session"
+    );
+        check_deferred_downshift_without_a_live_source(false).await;
+    }
 }
 
 // MP-08 / MP-10 / MP-11: real launches keep selection default, not the resolved id.

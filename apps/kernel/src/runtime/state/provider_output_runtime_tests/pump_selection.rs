@@ -375,38 +375,42 @@ async fn a_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_
     );
 }
 
-/// Review P2 on #1854: as above, with a leased agent's projected run as the Room's previous run.
-/// The cleanup hands the Room back while the removal has marked the run ended but not yet published
-/// it; the removal then publishes the end and lets go of the Room, so no ended run keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_room() {
-    a_leased_run_ended_during_a_failed_launchs_cleanup(
-        "pump-selection-hand-back-leased",
-        |runtime, _, agent| {
-            runtime
-                .owned
-                .destroy_agent(agent.id(), crate::session::DEFAULT_LOCAL_USER_ID)
-                .map(drop)
-        },
-    )
-    .await;
-}
-
-/// Review P2 on #1854 (r10): the same with the leased agent moved home. The move's commit ends the
-/// projected run while a failed launch's cleanup holds the Room, and that cleanup hands the Room back
-/// before the end is published.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_leased_predecessor_moved_home_during_a_failed_launchs_cleanup_does_not_get_the_room() {
-    a_leased_run_ended_during_a_failed_launchs_cleanup(
-        "pump-selection-hand-back-move-home",
-        |runtime, session_id, agent| {
-            runtime
-                .owned
-                .retire_agent_move_provider_projection(session_id, agent)
-                .map(drop)
-        },
-    )
-    .await;
+async fn a_leased_run_ended_during_a_failed_launchs_cleanup_cases() {
+    // Review P2 on #1854: as above, with a leased agent's projected run as the Room's previous run.
+    // The cleanup hands the Room back while the removal has marked the run ended but not yet published
+    // it; the removal then publishes the end and lets go of the Room, so no ended run keeps it.
+    {
+        eprintln!(
+        "case: a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_room"
+    );
+        a_leased_run_ended_during_a_failed_launchs_cleanup(
+            "pump-selection-hand-back-leased",
+            |runtime, _, agent| {
+                runtime
+                    .owned
+                    .destroy_agent(agent.id(), crate::session::DEFAULT_LOCAL_USER_ID)
+                    .map(drop)
+            },
+        )
+        .await;
+        // Review P2 on #1854 (r10): the same with the leased agent moved home. The move's commit ends the
+        // projected run while a failed launch's cleanup holds the Room, and that cleanup hands the Room back
+        // before the end is published.
+    }
+    {
+        eprintln!("case: a_leased_predecessor_moved_home_during_a_failed_launchs_cleanup_does_not_get_the_room");
+        a_leased_run_ended_during_a_failed_launchs_cleanup(
+            "pump-selection-hand-back-move-home",
+            |runtime, session_id, agent| {
+                runtime
+                    .owned
+                    .retire_agent_move_provider_projection(session_id, agent)
+                    .map(drop)
+            },
+        )
+        .await;
+    }
 }
 
 /// A leased agent's projected run holds the Room; a local launch fails, and its cleanup has

@@ -657,20 +657,22 @@ mod tests {
     }
 
     #[test]
-    fn a_named_reset_is_waited_for_and_then_retried_a_few_times() {
-        assert_eq!(next_resume_at(1_000, Some(5_000), 0), Some(5_000));
-        assert_eq!(next_resume_at(9_000, Some(5_000), 0), Some(9_000));
-        assert_eq!(next_resume_at(10_000, Some(5_000), 1), Some(70_000));
-        assert_eq!(next_resume_at(10_000, Some(5_000), 2), Some(310_000));
-        assert_eq!(next_resume_at(10_000, Some(5_000), 3), Some(910_000));
-        assert_eq!(next_resume_at(10_000, Some(5_000), 4), None);
-    }
-
-    #[test]
-    fn an_unnamed_reset_backs_off_and_then_asks() {
-        assert_eq!(next_resume_at(0, None, 0), Some(900_000));
-        assert_eq!(next_resume_at(0, None, 1), Some(1_800_000));
-        assert_eq!(next_resume_at(0, None, 3), Some(7_200_000));
-        assert_eq!(next_resume_at(0, None, 4), None);
+    fn next_resume_at_cases() {
+        {
+            eprintln!("case: a_named_reset_is_waited_for_and_then_retried_a_few_times");
+            assert_eq!(next_resume_at(1_000, Some(5_000), 0), Some(5_000));
+            assert_eq!(next_resume_at(9_000, Some(5_000), 0), Some(9_000));
+            assert_eq!(next_resume_at(10_000, Some(5_000), 1), Some(70_000));
+            assert_eq!(next_resume_at(10_000, Some(5_000), 2), Some(310_000));
+            assert_eq!(next_resume_at(10_000, Some(5_000), 3), Some(910_000));
+            assert_eq!(next_resume_at(10_000, Some(5_000), 4), None);
+        }
+        {
+            eprintln!("case: an_unnamed_reset_backs_off_and_then_asks");
+            assert_eq!(next_resume_at(0, None, 0), Some(900_000));
+            assert_eq!(next_resume_at(0, None, 1), Some(1_800_000));
+            assert_eq!(next_resume_at(0, None, 3), Some(7_200_000));
+            assert_eq!(next_resume_at(0, None, 4), None);
+        }
     }
 }
