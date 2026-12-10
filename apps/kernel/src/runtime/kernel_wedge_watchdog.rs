@@ -233,85 +233,92 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
 /// `supervision` names who would start the kernel again. It may start a bounded lookup, so it is
 /// asked only when a wedge begins and again right before an exit, never on a healthy tick.
 fn watch(router: Weak<CommandRouter>, supervision: fn() -> Option<String>) {
-    let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
     let mut degraded = DegradedPresence::default();
     loop {
-        std::thread::sleep(tick);
+        std::thread::sleep(crate::runtime::stall_watchdog::STALL_THRESHOLD);
         let Some(router) = router.upgrade() else {
             return;
         };
-        let config = router.relay_config_snapshot();
-        let verdict = judge(
-            crate::runtime::app_lock::current_holder(),
-            crate::runtime::stall_watchdog::open_operations(),
-            token_lifetime(config.relay_token.as_deref()),
-        );
-        match verdict {
-            Verdict::Healthy => {
-                if degraded.set(&router, false, crate::session::unix_epoch_ms()) {
-                    crate::logging::info_with_fields(
-                        "kernel.wedge_watchdog",
-                        "the operation that held the kernel finished; the kernel is no longer degraded",
-                        serde_json::json!({}),
-                    );
-                }
+        tick(&router, supervision, &mut degraded);
+    }
+}
+
+/// One look of the watchdog at the kernel, on its own thread.
+pub(crate) fn tick(
+    router: &CommandRouter,
+    supervision: impl Fn() -> Option<String>,
+    degraded: &mut DegradedPresence,
+) {
+    let config = router.relay_config_snapshot();
+    let verdict = judge(
+        crate::runtime::app_lock::current_holder(),
+        crate::runtime::stall_watchdog::open_operations(),
+        token_lifetime(config.relay_token.as_deref()),
+    );
+    match verdict {
+        Verdict::Healthy => {
+            if degraded.set(router, false, crate::session::unix_epoch_ms()) {
+                crate::logging::info_with_fields(
+                    "kernel.wedge_watchdog",
+                    "the operation that held the kernel finished; the kernel is no longer degraded",
+                    serde_json::json!({}),
+                );
             }
-            Verdict::Wedged { .. } if degraded.0 => {}
-            Verdict::Wedged {
-                holder,
-                token_lifetime,
-            } => {
+        }
+        Verdict::Wedged { .. } if degraded.0 => {}
+        Verdict::Wedged {
+            holder,
+            token_lifetime,
+        } => {
+            crate::logging::error_with_fields(
+                "kernel.wedge_watchdog",
+                "one operation has held the kernel for longer than its relay token lasts",
+                serde_json::json!({
+                    "holder_operation": holder.operation,
+                    "holder_thread": holder.thread,
+                    "held_ms": holder.held.as_millis(),
+                    "token_lifetime_ms": token_lifetime.as_millis(),
+                }),
+            );
+            let reason = Reason {
+                holder_operation: holder.operation.to_owned(),
+                held_ms: u64::try_from(holder.held.as_millis()).unwrap_or(u64::MAX),
+                token_lifetime_ms: u64::try_from(token_lifetime.as_millis()).unwrap_or(u64::MAX),
+            };
+            let record =
+                RestartRecord::new(config.private_runtime_state_root(), attempt_id(), &reason);
+            let reload = |supervisor: &str| try_hot_reload(supervisor, holder.hold);
+            let exit = |supervisor: &str| {
                 crate::logging::error_with_fields(
                     "kernel.wedge_watchdog",
-                    "one operation has held the kernel for longer than its relay token lasts",
-                    serde_json::json!({
-                        "holder_operation": holder.operation,
-                        "holder_thread": holder.thread,
-                        "held_ms": holder.held.as_millis(),
-                        "token_lifetime_ms": token_lifetime.as_millis(),
-                    }),
+                    "the kernel exits so its supervisor starts it again",
+                    serde_json::json!({ "restart_supervisor": supervisor }),
                 );
-                let reason = Reason {
-                    holder_operation: holder.operation.to_owned(),
-                    held_ms: u64::try_from(holder.held.as_millis()).unwrap_or(u64::MAX),
-                    token_lifetime_ms: u64::try_from(token_lifetime.as_millis())
-                        .unwrap_or(u64::MAX),
-                };
-                let record =
-                    RestartRecord::new(config.private_runtime_state_root(), attempt_id(), &reason);
-                let reload = |supervisor: &str| try_hot_reload(supervisor, holder.hold);
-                let exit = |supervisor: &str| {
+                // The check and the exit are one step: the hold cannot end in between.
+                holder.hold.while_stands(|| std::process::exit(1)).is_some()
+            };
+            match supervised_recovery(supervision, &record, reload, exit) {
+                WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
+                    "kernel.wedge_watchdog",
+                    "the operation that held the kernel finished during recovery; the kernel stays up",
+                    serde_json::json!({ "holder_operation": holder.operation }),
+                ),
+                WedgeEnd::Exit(_) => unreachable!("the kernel's exit does not return"),
+                WedgeEnd::Unsupervised => {
+                    degraded.set(
+                        router,
+                        true,
+                        crate::session::unix_epoch_ms().saturating_sub(reason.held_ms),
+                    );
                     crate::logging::error_with_fields(
                         "kernel.wedge_watchdog",
-                        "the kernel exits so its supervisor starts it again",
-                        serde_json::json!({ "restart_supervisor": supervisor }),
+                        "the kernel is degraded and stays up: nothing would start it again if it exited",
+                        serde_json::json!({
+                            "holder_operation": holder.operation,
+                            "held_ms": reason.held_ms,
+                            "detail": degraded_body(&reason),
+                        }),
                     );
-                    // The check and the exit are one step: the hold cannot end in between.
-                    holder.hold.while_stands(|| std::process::exit(1)).is_some()
-                };
-                match supervised_recovery(supervision, &record, reload, exit) {
-                    WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
-                        "kernel.wedge_watchdog",
-                        "the operation that held the kernel finished during recovery; the kernel stays up",
-                        serde_json::json!({ "holder_operation": holder.operation }),
-                    ),
-                    WedgeEnd::Exit(_) => unreachable!("the kernel's exit does not return"),
-                    WedgeEnd::Unsupervised => {
-                        degraded.set(
-                            &router,
-                            true,
-                            crate::session::unix_epoch_ms().saturating_sub(reason.held_ms),
-                        );
-                        crate::logging::error_with_fields(
-                            "kernel.wedge_watchdog",
-                            "the kernel is degraded and stays up: nothing would start it again if it exited",
-                            serde_json::json!({
-                                "holder_operation": holder.operation,
-                                "held_ms": reason.held_ms,
-                                "detail": degraded_body(&reason),
-                            }),
-                        );
-                    }
                 }
             }
         }

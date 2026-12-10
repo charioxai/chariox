@@ -249,26 +249,51 @@ async fn following_grant(router: &crate::runtime::router::CommandRouter, f: &Fix
     grant
 }
 
-/// Lets the follower's task read what just changed.
-async fn follower_runs() {
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+/// Requests the durable writer took so far. Each thing the follower sees is one, whether it
+/// changes what was told or not.
+fn writes(kernel: &KernelRuntimeState) -> u64 {
+    kernel.owned.durable_state_store.writer_requests_received()
 }
 
-/// The presence events in the grant's inbox, in order, once the router delivered what is there.
+/// Waits until `done` holds. The follower runs on this test's thread whenever the test waits, and
+/// finishes the pass it began before the test runs again.
+async fn until(done: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the follower got there");
+}
+
+/// The presence events in the grant's inbox, in order, once `count` of them were delivered. What
+/// the follower records keeps the order it saw, so an exact list also shows nothing else came
+/// before the last one.
 async fn delivered(
     router: &crate::runtime::router::CommandRouter,
     grant: &str,
+    count: usize,
 ) -> Vec<(String, serde_json::Value)> {
-    follower_runs().await;
-    router.runtime_state().owned.route_workflow_notifications();
-    let LocalDaemonResponse::EventsListed { events, .. } =
-        dispatch(router, grant, serde_json::json!({"ListEvents":{"since":0}}))
-            .await
-            .unwrap()
-    else {
-        panic!("expected events")
+    let read = async {
+        loop {
+            router.runtime_state().owned.route_workflow_notifications();
+            let LocalDaemonResponse::EventsListed { events, .. } =
+                dispatch(router, grant, serde_json::json!({"ListEvents":{"since":0}}))
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected events")
+            };
+            if events.len() >= count {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     };
-    events
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .unwrap_or_else(|_| panic!("{count} presence events were not delivered"))
         .into_iter()
         .map(|event| match event.value {
             OutsideEventValue::Notification { output, .. } => {
@@ -307,27 +332,29 @@ async fn losing_the_relay_link_is_told_once_and_its_return_once() {
 
     // A kernel that was never connected has lost nothing, and its first connection restores nothing.
     set_relay_link(&kernel, false).await;
-    follower_runs().await;
+    let before = writes(&kernel);
     set_relay_link(&kernel, true).await;
-    assert!(delivered(&router, &grant).await.is_empty());
+    until(|| writes(&kernel) > before).await;
 
     // The connector marks the link down on every failed attempt: one loss is one record.
-    for _ in 0..3 {
+    set_relay_link(&kernel, false).await;
+    let before = writes(&kernel);
+    until(|| writes(&kernel) > before).await;
+    for _ in 0..2 {
         set_relay_link(&kernel, false).await;
-        follower_runs().await;
     }
-    let events = delivered(&router, &grant).await;
+    let events = delivered(&router, &grant, 1).await;
     assert_eq!(names(&events), ["relay_link_lost"]);
     assert_eq!(events[0].1["kernel_id"], home);
     assert_eq!(events[0].1["since_ms"], events[0].1["at_ms"]);
 
     set_relay_link(&kernel, true).await;
-    let events = delivered(&router, &grant).await;
+    let events = delivered(&router, &grant, 2).await;
     assert_eq!(names(&events), ["relay_link_lost", "relay_link_restored"]);
 
     // The next loss is a new one.
     set_relay_link(&kernel, false).await;
-    let events = delivered(&router, &grant).await;
+    let events = delivered(&router, &grant, 3).await;
     assert_eq!(
         names(&events),
         ["relay_link_lost", "relay_link_restored", "relay_link_lost"]
@@ -387,22 +414,18 @@ async fn a_kernel_that_leaves_the_owners_list_is_told_offline_and_online_when_it
         )
     };
 
-    // The first list after the kernel started is the baseline.
+    // Kernels no list held before join silently.
     list(&[&studio, &laptop]);
-    assert!(delivered(&router, &grant).await.is_empty());
-
     list(&[&laptop]);
-    let events = delivered(&router, &grant).await;
+    let events = delivered(&router, &grant, 1).await;
     assert_eq!(told(&events), [("offline", "studio")]);
     assert_eq!(events[0].1["kernel_id"], "kernel-b");
     assert!(events[0].1["since_ms"].as_u64().unwrap() <= events[0].1["at_ms"].as_u64().unwrap());
-    // It stays away: nothing more is told.
+    // It stays away: nothing more is told, so its return is the next record.
     list(&[&laptop]);
-    assert_eq!(delivered(&router, &grant).await.len(), 1);
-
     list(&[&studio, &laptop]);
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 2).await),
         [("offline", "studio"), ("online", "studio")]
     );
     drop((follower, router, kernel));
@@ -435,7 +458,7 @@ async fn a_kernel_that_returns_after_this_kernel_restarted_is_told_online() {
         list(&router, &[&studio, &laptop]);
         list(&router, &[&laptop]);
         assert_eq!(
-            told(&delivered(&router, &grant).await),
+            told(&delivered(&router, &grant, 1).await),
             [("offline", "studio")]
         );
         drop((follower, router, kernel));
@@ -447,7 +470,7 @@ async fn a_kernel_that_returns_after_this_kernel_restarted_is_told_online() {
     let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
     list(&router, &[&studio, &laptop]);
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 1).await),
         [("online", "studio")]
     );
     drop((follower, router, kernel));
@@ -461,20 +484,25 @@ async fn a_change_whose_write_failed_is_recorded_at_the_next_change() {
     let kernel = router.runtime_state();
     let grant = following_grant(&router, &f).await;
     let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let before = writes(&kernel);
     set_relay_link(&kernel, true).await;
-    follower_runs().await;
-    let store = kernel.owned.durable_state_store.clone();
-    store.set_writer_fatal_for_test(true);
+    until(|| writes(&kernel) > before).await;
+    // The writer fails the next record: what it would compare with is not there.
+    let db = rusqlite::Connection::open(kernel.owned.durable_state_store.path()).unwrap();
+    db.execute_batch("ALTER TABLE workflow_notification_kernel_presence RENAME TO held_aside")
+        .unwrap();
+    let before = writes(&kernel);
     set_relay_link(&kernel, false).await;
-    follower_runs().await;
-    store.set_writer_fatal_for_test(false);
+    until(|| writes(&kernel) > before).await;
+    db.execute_batch("ALTER TABLE held_aside RENAME TO workflow_notification_kernel_presence")
+        .unwrap();
     // The next thing seen, here a list, finds the loss still untold.
     kernel.owned.notification_inventory_projection.update(
         Default::default(),
         vec![listed_kernel("kernel-b", "studio")],
     );
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 1).await),
         [("relay_link_lost", "this kernel")]
     );
     drop((follower, router, kernel));
@@ -493,27 +521,26 @@ async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kern
         listed_kernel("kernel-b", "studio"),
         listed_kernel("kernel-c", "laptop"),
     );
+    let before = writes(&kernel);
     set_relay_link(&kernel, true).await;
-    follower_runs().await;
+    until(|| writes(&kernel) > before).await;
     projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
 
     // The link drops: the connector shows the remembered machines, with no live kernel; that
     // is no list, so no kernel is told offline.
     set_relay_link(&kernel, false).await;
-    follower_runs().await;
     projection.retain_remembered(Default::default());
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 1).await),
         [("relay_link_lost", "this kernel")]
     );
 
     // Back: the first list is compared with the last one before the loss, so the kernel that
     // really went away meanwhile is told once and the one still there not at all.
     set_relay_link(&kernel, true).await;
-    follower_runs().await;
     projection.update(Default::default(), vec![studio.clone()]);
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 3).await),
         [
             ("relay_link_lost", "this kernel"),
             ("relay_link_restored", "this kernel"),
@@ -577,8 +604,7 @@ async fn the_machine_list_is_kept_fresh_exactly_while_kernel_presence_is_followe
     }
     assert!(projection.watched(), "nothing told the kernel yet");
     projection.update(Default::default(), Vec::new());
-    follower_runs().await;
-    assert!(!projection.watched());
+    until(|| !projection.watched()).await;
     drop((follower, router, kernel));
     cleanup(f);
 }
@@ -601,7 +627,7 @@ async fn a_kernel_listed_as_a_new_process_is_told_restarted_once() {
     // The next list holds the same kernel under a later start: it was replaced in between.
     projection.update(Default::default(), vec![studio(200)]);
     projection.update(Default::default(), vec![studio(200)]);
-    let events = delivered(&router, &grant).await;
+    let events = delivered(&router, &grant, 1).await;
     assert_eq!(told(&events), [("restarted", "studio")], "{events:?}");
     assert_eq!(events[0].1["since_ms"], 200);
     drop((follower, router, kernel));
@@ -610,39 +636,57 @@ async fn a_kernel_listed_as_a_new_process_is_told_restarted_once() {
 
 #[tokio::test]
 async fn the_wedge_watchdog_tells_degraded_once_and_recovered_once_from_its_own_thread() {
+    use crate::runtime::kernel_wedge_watchdog::{tick, DegradedPresence};
+    use base64::Engine as _;
     let mut f = Fixture::new();
     let router = router(&mut f);
     let kernel = router.runtime_state();
     let home = kernel.owned.config_projection.snapshot().daemon_id;
     let grant = following_grant(&router, &f).await;
     let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
-    let mut degraded = crate::runtime::kernel_wedge_watchdog::DegradedPresence::default();
-
-    // The watchdog's thread tells it while this runtime does not run at all: telling never
-    // waits for the runtime. The state lasts three ticks and is told once.
-    let ticks = |degraded: &mut crate::runtime::kernel_wedge_watchdog::DegradedPresence,
-                 state: bool,
-                 since_ms: u64| {
+    // A relay token that lasts one second: one hold of the kernel past it is a wedge.
+    let mut config = kernel.owned.config_projection.snapshot();
+    config.relay_token = Some(format!(
+        "header.{}.signature",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&serde_json::json!({"iat": 1_000, "exp": 1_001})).unwrap())
+    ));
+    kernel.owned.config_projection.update(config);
+    let mut degraded = DegradedPresence::default();
+    // Ticks of the watchdog on a thread of its own, with nothing that would start the kernel
+    // again: the runtime of this test does not run meanwhile.
+    let ticks = |degraded: &mut DegradedPresence| {
         std::thread::scope(|watchdog| {
             watchdog
                 .spawn(|| {
-                    (0..3)
-                        .map(|_| degraded.set(&router, state, since_ms))
-                        .collect::<Vec<_>>()
+                    for _ in 0..3 {
+                        tick(&router, || None, degraded);
+                    }
                 })
                 .join()
                 .unwrap()
         })
     };
-    assert_eq!(ticks(&mut degraded, true, 1_000), [true, false, false]);
-    let events = delivered(&router, &grant).await;
+
+    let hold = crate::runtime::app_lock::mark_holder("a test that holds the kernel");
+    let held_from = crate::session::unix_epoch_ms();
+    // The hold has to outlast the token: that takes the token's second.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    ticks(&mut degraded);
+    drop(hold);
+    let events = delivered(&router, &grant, 1).await;
     assert_eq!(told(&events), [("degraded", "this kernel")]);
     assert_eq!(events[0].1["kernel_id"], home);
-    assert_eq!(events[0].1["since_ms"], 1_000);
+    let since = events[0].1["since_ms"].as_u64().unwrap();
+    assert!(
+        (held_from.saturating_sub(100)..held_from + 100).contains(&since),
+        "{since}"
+    );
 
-    assert_eq!(ticks(&mut degraded, false, 2_000), [true, false, false]);
+    // The hold ended: told once however many ticks see it.
+    ticks(&mut degraded);
     assert_eq!(
-        told(&delivered(&router, &grant).await),
+        told(&delivered(&router, &grant, 2).await),
         [("degraded", "this kernel"), ("recovered", "this kernel")]
     );
     drop((follower, router, kernel));
