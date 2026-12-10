@@ -235,6 +235,9 @@ pub(super) async fn tell_changes(
         }
     }
     let mut changes = select_all(streams);
+    // What changed while the bus was being asked for these signals reached nobody: said once,
+    // so whoever watches reads what is so now.
+    tell.changed();
     // Where each level last counted.
     let mut levels: HashMap<(String, &'static str), u32> = HashMap::new();
     while let Some((index, message)) = changes.next().await {

@@ -357,7 +357,8 @@ pub(super) async fn follow(
             Ok(sound) => {
                 if let Some(mut printed) = sound.monitor() {
                     let mut chunk = [0u8; 4096];
-                    // What it prints is not read: the state is asked for as a whole.
+                    // What it prints is not read: the state is asked for as a whole. It first
+                    // prints what there is, which says once what changed while it started.
                     while matches!(printed.read(&mut chunk).await, Ok(read) if read > 0) {
                         tell.changed();
                     }
