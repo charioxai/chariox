@@ -1,9 +1,11 @@
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{DeviceArea, DeviceAvailability, DeviceResult, LocalDaemonResponse};
 
-/// The request exactly as a client sends it, and as an agent submits it through `chariox.kernel_request`.
+/// The request exactly as a client sends it, and as an agent submits it through
+/// `chariox.kernel_request`. A kernel under test has no buses of its own, so every area is
+/// absent and the test machine's own NetworkManager or BlueZ is never asked.
 #[test]
-fn device_areas_answer_every_area_in_order_with_a_service_or_a_reason() {
+fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_services() {
     let harness = LocalRouterTestHarness::new();
     let request =
         serde_json::from_value(serde_json::json!({"Device": {"command": {"op": "areas"}}}))
@@ -17,16 +19,32 @@ fn device_areas_answer_every_area_in_order_with_a_service_or_a_reason() {
     else {
         panic!("unexpected device response");
     };
-    assert_eq!(
-        areas.iter().map(|status| status.area).collect::<Vec<_>>(),
-        DeviceArea::ALL.to_vec()
-    );
-    for status in areas {
-        match status.availability {
-            DeviceAvailability::Available { service } => assert!(!service.is_empty()),
-            DeviceAvailability::Absent { reason } => {
-                assert!(reason.ends_with('.'), "{:?}: {reason}", status.area)
+    let answered: Vec<_> = areas
+        .iter()
+        .map(|status| match &status.availability {
+            DeviceAvailability::Absent { reason } => (status.area, reason.as_str()),
+            DeviceAvailability::Available { service } => {
+                panic!("{:?} reached the test machine's {service}", status.area)
             }
-        }
-    }
+        })
+        .collect();
+    let no_system_bus = "This machine has no D-Bus system bus.";
+    assert_eq!(
+        answered,
+        [
+            (DeviceArea::Network, no_system_bus),
+            (DeviceArea::Bluetooth, no_system_bus),
+            (DeviceArea::Modem, no_system_bus),
+            (
+                DeviceArea::Sound,
+                "PipeWire is not running for this kernel's user."
+            ),
+            (DeviceArea::Display, "This machine has no screen backlight."),
+            (DeviceArea::Power, no_system_bus),
+            (
+                DeviceArea::Contacts,
+                "This machine has no D-Bus session bus."
+            ),
+        ]
+    );
 }

@@ -65,8 +65,6 @@ url = "2.5.4"
 unicode-normalization = "0.1.24"
 vt100 = "0.16.2"
 zeroize = { version = "1.8.1", features = ["derive"] }
-# Phone device services talk to NetworkManager, BlueZ, ModemManager, UPower and logind over D-Bus.
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 ed25519-dalek = "2.1.1"
 chariox-event-protocol = { path = "../../packages/event-protocol" }
 mimalloc = { version = "0.1", default-features = false }
@@ -86,6 +84,10 @@ anyhow = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Phone device services talk to NetworkManager, BlueZ, ModemManager, UPower and logind over D-Bus.
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

@@ -1,0 +1,86 @@
+//! Device services off Linux. A phone's system controls run on Linux services (NetworkManager,
+//! BlueZ, ModemManager and the others), so on another system every area is absent and says so.
+use crate::error::DaemonError;
+use crate::local::{DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceResult};
+
+const NEEDS_LINUX: &str = "Device services need Linux.";
+
+/// Nothing to find on this system.
+#[derive(Debug, Clone)]
+pub struct DeviceEnvironment;
+
+impl DeviceEnvironment {
+    pub fn of_this_machine() -> Self {
+        Self
+    }
+
+    #[cfg(test)]
+    pub fn without_buses(_dir: &std::path::Path) -> Self {
+        Self
+    }
+}
+
+pub struct DeviceServices;
+
+impl DeviceServices {
+    pub fn new(_environment: DeviceEnvironment) -> Self {
+        Self
+    }
+
+    pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        match command {
+            DeviceCommand::Areas => Ok(DeviceResult::Areas {
+                areas: DeviceArea::ALL
+                    .into_iter()
+                    .map(|area| DeviceAreaStatus {
+                        area,
+                        availability: DeviceAvailability::Absent {
+                            reason: NEEDS_LINUX.to_owned(),
+                        },
+                    })
+                    .collect(),
+            }),
+            DeviceCommand::Wifi(_) | DeviceCommand::Bluetooth(_) | DeviceCommand::Mobile(_) => {
+                Err(DaemonError::MachineRequest {
+                    code: "device_unsupported".to_owned(),
+                    message: NEEDS_LINUX.to_owned(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::WifiCommand;
+
+    #[tokio::test]
+    async fn every_area_is_absent_and_every_command_says_device_services_need_linux() {
+        let services = DeviceServices::new(DeviceEnvironment::of_this_machine());
+
+        let areas = services.handle(DeviceCommand::Areas).await.unwrap();
+        let refusal = services
+            .handle(DeviceCommand::Wifi(WifiCommand::Status))
+            .await
+            .unwrap_err();
+
+        let DeviceResult::Areas { areas } = areas else {
+            panic!("expected the areas");
+        };
+        assert_eq!(areas.len(), DeviceArea::ALL.len());
+        for status in areas {
+            assert_eq!(
+                status.availability,
+                DeviceAvailability::Absent {
+                    reason: "Device services need Linux.".to_owned()
+                }
+            );
+        }
+        assert!(matches!(
+            refusal,
+            DaemonError::MachineRequest { code, message }
+                if code == "device_unsupported" && message == "Device services need Linux."
+        ));
+    }
+}
