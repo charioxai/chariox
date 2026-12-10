@@ -28,7 +28,7 @@ on:
       - 'scripts/lib/protocol-versions.mjs'
       - 'scripts/package-runtime-release.mjs'
       - 'scripts/test-app-fetch-clients.mjs'
-      - 'scripts/ci-app-*.test.mjs'
+      - 'scripts/ci-app-*.mjs'
       - 'patches/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -63,7 +63,7 @@ on:
       - 'scripts/lib/protocol-versions.mjs'
       - 'scripts/package-runtime-release.mjs'
       - 'scripts/test-app-fetch-clients.mjs'
-      - 'scripts/ci-app-*.test.mjs'
+      - 'scripts/ci-app-*.mjs'
       - 'patches/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -133,30 +133,52 @@ jobs:
           "$TRUSTED_NODE_DIR/node" --version
       - name: Test package, persistence, Node worker containment and Rust/Node wire contract
         if: matrix.check == 'components'
-        run: cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
+        run: >-
+          node scripts/ci-app-summary.mjs
+          --step "Test package, persistence, Node worker containment and Rust/Node wire contract"
+          --kind cargo --
+          cargo test --locked -p chariox-app-package -p chariox-app-runtime -p chariox-app-node-worker -- --test-threads=1
       - name: Test actual native SDK fixture through the worker peer
-        if: matrix.check == 'components'
-        run: cargo test --locked -p chariox-app-runtime --features test-fixtures --test worker_sdk_fixture -- --test-threads=1
+        if: ${{ !cancelled() && matrix.check == 'components' }}
+        run: >-
+          node scripts/ci-app-summary.mjs
+          --step "Test actual native SDK fixture through the worker peer"
+          --kind cargo --
+          cargo test --locked -p chariox-app-runtime --features test-fixtures --test worker_sdk_fixture -- --test-threads=1
       - name: Test Node SDK and v2 JS SDK
-        if: matrix.check == 'components'
+        if: ${{ !cancelled() && matrix.check == 'components' }}
         run: |
-          node --test --test-concurrency=1 packages/app-sdk/test/*.test.js
-          node --test --test-concurrency=1 packages/app-sdk-js/test/*.test.mjs
+          app_sdk_failures=0
+          if ! node scripts/ci-app-summary.mjs --step "Test Node SDK" --kind node-test -- node --test --test-concurrency=1 packages/app-sdk/test/*.test.js; then
+            app_sdk_failures=1
+          fi
+          if ! node scripts/ci-app-summary.mjs --step "Test v2 JS SDK" --kind node-test -- node --test --test-concurrency=1 packages/app-sdk-js/test/*.test.mjs; then
+            app_sdk_failures=1
+          fi
+          exit "$app_sdk_failures"
       - name: Test pinned Fetch clients through the broker adapter
-        if: matrix.check == 'components'
-        run: node scripts/test-app-fetch-clients.mjs
+        if: ${{ !cancelled() && matrix.check == 'components' }}
+        run: >-
+          node scripts/ci-app-summary.mjs
+          --step "Test pinned Fetch clients through the broker adapter"
+          --kind node-test --
+          node scripts/test-app-fetch-clients.mjs
       - uses: pnpm/action-setup@v4
+        if: ${{ !cancelled() }}
         with:
           version: 9.15.0
       - name: Install only developer command dependencies without lifecycle scripts
+        if: ${{ !cancelled() }}
         run: >-
           pnpm install --frozen-lockfile --ignore-scripts
           --filter @chariox/cli... --filter chariox
           --child-concurrency 1 --network-concurrency 4
       - name: Build shared command contracts
+        if: ${{ !cancelled() }}
+        id: build_client
         run: pnpm build:kernel-client
       - name: Typecheck and test App developer and terminal installation commands
-        if: matrix.check == 'components'
+        if: ${{ !cancelled() && matrix.check == 'components' && steps.build_client.outcome == 'success' }}
         shell: bash
         run: |
           node --input-type=module <<'NODE'
@@ -166,7 +188,7 @@ jobs:
           writeFileSync(join(process.env.RUNNER_TEMP, 'app-developer-tsconfig.json'), JSON.stringify({
             extends: join(root, 'apps/cli/tsconfig.json'),
             compilerOptions: {
-              declaration: false, declarationMap: false, sourceMap: false,
+              declaration: false, declarationMap: false, sourceMap: false, noEmitOnError: false,
               typeRoots: [join(root, 'node_modules/@types'), join(root, 'apps/cli/node_modules/@types')],
             },
             include: ['app-developer.ts', 'app-developer.test.ts', 'app-command.ts', 'app-command.test.ts',
@@ -178,12 +200,26 @@ jobs:
           NODE
           # Emit only this dependency graph to the normal package output so ESM
           # resolves the installed workspace dependencies without custom links.
-          pnpm exec tsc -p "$RUNNER_TEMP/app-developer-tsconfig.json"
-          node --test --test-concurrency=1 \
+          # Do not abort on tsc type errors: still run the emitted CLI tests and
+          # propagate failure after recording both diagnostics and failing tests.
+          app_developer_failures=0
+          if ! node scripts/ci-app-summary.mjs \
+            --step "Typecheck App developer and terminal installation commands" \
+            --kind tsc -- \
+            pnpm exec tsc -p "$RUNNER_TEMP/app-developer-tsconfig.json"; then
+            app_developer_failures=1
+          fi
+          if ! node scripts/ci-app-summary.mjs \
+            --step "Test App developer and terminal installation commands" \
+            --kind node-test -- \
+            node --test --test-concurrency=1 \
             apps/cli/dist/app-developer.test.js apps/cli/dist/app-command.test.js \
             apps/cli/dist/app-install-file.test.js apps/cli/dist/app-command-handler.test.js \
             apps/cli/dist/commands.test.js apps/cli/dist/cli-exit-controller.test.js \
-            apps/cli/dist/prompt-input-history-controller.test.js
+            apps/cli/dist/prompt-input-history-controller.test.js; then
+            app_developer_failures=1
+          fi
+          exit "$app_developer_failures"
       - name: Remove developer command build output
         if: always() && matrix.check == 'components'
         shell: bash
@@ -195,14 +231,18 @@ jobs:
           rmSync(join(process.env.RUNNER_TEMP, 'app-developer-tsconfig.json'), { force: true });
           NODE
       - name: Test Chromium launch and sandbox probing
-        if: matrix.check == 'components'
+        if: ${{ !cancelled() && matrix.check == 'components' }}
         run: >-
+          node scripts/ci-app-summary.mjs
+          --step "Test Chromium launch and sandbox probing"
+          --kind node-test --
           node --test --test-concurrency=1
           apps/kernel/slice-linux-docker/chromium-sandbox.test.mjs
           apps/kernel/slice-linux-docker/provision-desktop-audio.test.mjs
           apps/kernel/slice-linux-docker/docker/chromium-sandbox-probe.test.mjs
       - name: Add swap for the kernel test build
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        id: swap
         # Match the main CI's memory preparation for the same large libtest build.
         # The selected App assertions and their job deadline stay unchanged.
         run: |
@@ -212,13 +252,16 @@ jobs:
           sudo swapon /mnt/chariox-swap
           free -h
       - name: Test kernel App routing and durable writer
-        if: matrix.check == 'components'
+        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
         env:
           RUST_MIN_STACK: '16777216'
         run: |
           # Compile once. A compile failure stops immediately; independent
           # fixture failures must not hide the other selected kernel results.
-          cargo test --locked -p chariox-kernel --lib --no-run
+          node scripts/ci-app-summary.mjs \
+            --step "Test kernel App routing and durable writer (compile)" \
+            --kind cargo -- \
+            cargo test --locked -p chariox-kernel --lib --no-run
           run_kernel_test() {
             if [ "${RUNNER_OS:-}" = "Linux" ]; then
               scripts/ci/delegated.sh "$@"
@@ -268,16 +311,19 @@ jobs:
             durable_state:: \
             queued_event_prompt_derives_reply_and_context_capabilities_independently \
           ; do
-            if ! run_kernel_test cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
               app_kernel_failures=1
             fi
           done
           exit "$app_kernel_failures"
       - name: Test native CLI developer dispatch
-        if: matrix.check == 'native-cli'
+        if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}
         shell: bash
         run: |
-          cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: --no-run
+          node scripts/ci-app-summary.mjs \
+            --step "Test native CLI developer dispatch (compile)" \
+            --kind cargo -- \
+            cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: --no-run
           run_kernel_test() {
             if [ "${RUNNER_OS:-}" = "Linux" ]; then
               scripts/ci/delegated.sh "$@"
@@ -285,9 +331,9 @@ jobs:
               "$@"
             fi
           }
-          run_kernel_test cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1
+          run_kernel_test node scripts/ci-app-summary.mjs --step "Test native CLI developer dispatch" --kind cargo -- cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1
       - name: Check shared protocol snapshots and terminal catalog
-        if: matrix.check == 'components'
+        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
         shell: bash
         env:
           RUST_MIN_STACK: '16777216'
@@ -299,8 +345,14 @@ jobs:
               "$@"
             fi
           }
-          run_kernel_test cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1
-          run_kernel_test cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1
+          app_protocol_failures=0
+          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1; then
+            app_protocol_failures=1
+          fi
+          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1; then
+            app_protocol_failures=1
+          fi
+          exit "$app_protocol_failures"
       - name: Remove staged trusted Node.js directory
         if: always() && matrix.check == 'components'
         shell: bash
