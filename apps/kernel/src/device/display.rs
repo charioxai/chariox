@@ -75,6 +75,14 @@ impl Panel {
         })
     }
 
+    /// The backlight says the screen is switched off: its power state is anything but on.
+    fn screen_off(&self) -> bool {
+        std::fs::read_to_string(self.dir.join("bl_power"))
+            .ok()
+            .and_then(|power| power.trim().parse::<u32>().ok())
+            .is_some_and(|power| power != 0)
+    }
+
     /// The highest brightness value of this backlight; never zero.
     fn max(&self) -> Result<u32, DaemonError> {
         match self.number("max_brightness")? {
@@ -135,11 +143,26 @@ impl<'a> Display<'a> {
             }
             let value = panel.value(percent)?;
             let system = system.await?;
-            foreground_session(&system)
+            let set = foreground_session(&system)
                 .await?
                 .set_brightness("backlight", &panel.name, value)
-                .await
-                .map_err(refused)?;
+                .await;
+            if let Err(error) = set {
+                let refusal = Refusal::of(&error);
+                // Some panels fail a write while the screen is off and keep the value all the
+                // same (the OnePlus 6's does): the screen comes back on at it, so the change is
+                // made. The backlight's own file says which it was.
+                if panel.number("brightness").ok() != Some(value) {
+                    return Err(if refusal == Refusal::Refused && panel.screen_off() {
+                        failure(
+                            "display_screen_off",
+                            "The screen is off. Turn it on, then set the brightness.",
+                        )
+                    } else {
+                        refusal.says()
+                    });
+                }
+            }
         }
         panel.state()
     }
@@ -192,47 +215,75 @@ fn unreadable() -> DaemonError {
     )
 }
 
-/// logind's refusal in plain words; what logind itself said goes to the log.
-fn refused(error: zbus::Error) -> DaemonError {
-    if timed_out(&error) {
-        return failure(
-            "display_unavailable",
-            "logind did not answer in time. Try again.",
-        );
+/// How logind did not do what it was asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    TimedOut,
+    /// The session lost its seat or the foreground since it was picked.
+    NoSession,
+    PermissionDenied,
+    /// logind answered with an error of its own.
+    Refused,
+    Unavailable,
+}
+
+impl Refusal {
+    /// Sorts logind's error; what logind itself said goes to the log.
+    fn of(error: &zbus::Error) -> Self {
+        if timed_out(error) {
+            return Self::TimedOut;
+        }
+        match refusal_name(error).as_deref() {
+            Some(NOT_YOUR_DEVICE) => Self::NoSession,
+            Some("org.freedesktop.DBus.Error.AccessDenied") => Self::PermissionDenied,
+            Some(name)
+                if !matches!(
+                    name,
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.NoReply"
+                ) =>
+            {
+                log_warn(
+                    "logind refused a brightness change",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+                Self::Refused
+            }
+            _ => {
+                log_warn(
+                    "logind does not answer a brightness change",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+                Self::Unavailable
+            }
+        }
     }
-    match refusal_name(&error).as_deref() {
-        // The session lost its seat or the foreground since it was picked.
-        Some(NOT_YOUR_DEVICE) => no_session(),
-        Some("org.freedesktop.DBus.Error.AccessDenied") => failure(
-            "device_permission_denied",
-            "This machine does not let Chariox change the screen brightness. Run the kernel as the user who is signed in on the screen.",
-        ),
-        Some(name)
-            if !matches!(
-                name,
-                "org.freedesktop.DBus.Error.ServiceUnknown"
-                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                    | "org.freedesktop.DBus.Error.NoReply"
-            ) =>
-        {
-            log_warn(
-                "logind refused a brightness change",
-                serde_json::json!({"error": error.to_string()}),
-            );
-            failure(
+
+    /// The refusal in plain words.
+    fn says(self) -> DaemonError {
+        match self {
+            Self::TimedOut => failure(
+                "display_unavailable",
+                "logind did not answer in time. Try again.",
+            ),
+            Self::NoSession => no_session(),
+            Self::PermissionDenied => failure(
+                "device_permission_denied",
+                "This machine does not let Chariox change the screen brightness. Run the kernel as the user who is signed in on the screen.",
+            ),
+            Self::Refused => failure(
                 "display_refused",
                 "logind refused that; its reason is in the kernel's log. Try again.",
-            )
-        }
-        _ => {
-            log_warn(
-                "logind does not answer a brightness change",
-                serde_json::json!({"error": error.to_string()}),
-            );
-            failure(
+            ),
+            Self::Unavailable => failure(
                 "display_unavailable",
                 "logind does not answer. Check that it runs on this machine, then try again.",
-            )
+            ),
         }
     }
+}
+
+fn refused(error: zbus::Error) -> DaemonError {
+    Refusal::of(&error).says()
 }

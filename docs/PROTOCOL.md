@@ -5917,7 +5917,8 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `mobile_unavailable`, `sim_missing`, `sim_pin_required`, `sim_pin_invalid`, `sim_pin_wrong`,
 `sim_puk_required`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
 `sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
-`display_no_session`, `display_brightness_invalid`, `display_refused`, `display_unavailable`;
+`display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
+`display_unavailable`;
 `power_no_battery` and `power_unavailable`. `device-1039.json` pins the shape (Rust hash test
 `device_1039_snapshot`). Older kernels refuse the request; clients feature-detect 1039. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).

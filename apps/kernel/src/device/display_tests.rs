@@ -38,6 +38,16 @@ enum LogindError {
     OperationInProgress(String),
 }
 
+/// The name sd-bus gives an errno logind passes on.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "System.Error")]
+enum SystemError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    #[allow(clippy::upper_case_acronyms)]
+    EPROTO(String),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Refuses {
     /// The session left the foreground between being listed and being asked.
@@ -51,6 +61,8 @@ struct World {
     backlight: PathBuf,
     refuses: Option<Refuses>,
     hangs: bool,
+    /// The panel's driver keeps a value it fails to write.
+    driver_keeps_failed_writes: bool,
     /// Every brightness logind was asked to set: the session's object, the subsystem, the
     /// backlight and the value.
     set: Vec<(String, String, String, u32)>,
@@ -149,6 +161,43 @@ impl OwnersSession {
     }
 }
 
+/// The foreground session of a machine whose panel driver fails every write, as the OnePlus 6's
+/// does while its screen is off. logind passes the failure on.
+struct FailingPanelSession {
+    path: String,
+    world: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.login1.Session")]
+impl FailingPanelSession {
+    fn set_brightness(
+        &self,
+        subsystem: String,
+        name: String,
+        brightness: u32,
+    ) -> Result<(), SystemError> {
+        let mut world = self.world.get();
+        if world.driver_keeps_failed_writes {
+            std::fs::write(
+                world.backlight.join(&name).join("brightness"),
+                format!("{brightness}\n"),
+            )
+            .unwrap();
+        }
+        world
+            .set
+            .push((self.path.clone(), subsystem, name, brightness));
+        Err(SystemError::EPROTO(
+            "Failed to write to brightness device: Protocol error".into(),
+        ))
+    }
+
+    #[zbus(property)]
+    fn active(&self) -> bool {
+        true
+    }
+}
+
 struct Setup {
     /// The sessions logind lists: the user, the seat (empty without one) and whether the session
     /// is in the foreground. Session `n` of the list is served at `session_path(n)`.
@@ -158,6 +207,8 @@ struct Setup {
     logind: bool,
     /// logind answers that the foreground session is not the caller's to change.
     owners_only: bool,
+    /// The panel's driver fails every write.
+    panel_fails_writes: bool,
     /// Shortens the wait a test is about.
     shorten: fn(&mut DeviceWaits),
 }
@@ -177,6 +228,7 @@ impl Default for Setup {
             backlights: vec![(PANEL, "platform", 1023, 314)],
             logind: true,
             owners_only: false,
+            panel_fails_writes: false,
             shorten: |_| {},
         }
     }
@@ -206,6 +258,7 @@ async fn phone(setup: Setup) -> Phone {
         backlight: backlight.clone(),
         refuses: None,
         hangs: false,
+        driver_keeps_failed_writes: false,
         set: Vec::new(),
     })));
 
@@ -215,8 +268,15 @@ async fn phone(setup: Setup) -> Phone {
         let mut sessions = Vec::new();
         for (index, (user, seat, active)) in setup.sessions.iter().enumerate() {
             let path = session_path(index);
-            if *active && !seat.is_empty() && setup.owners_only {
+            let foreground = *active && !seat.is_empty();
+            if foreground && setup.owners_only {
                 server.at(path.as_str(), OwnersSession).await.unwrap();
+            } else if foreground && setup.panel_fails_writes {
+                let session = FailingPanelSession {
+                    path: path.clone(),
+                    world: world.clone(),
+                };
+                server.at(path.as_str(), session).await.unwrap();
             } else {
                 let session = Session {
                     path: path.clone(),
@@ -529,6 +589,83 @@ async fn a_refusal_keeps_what_logind_said_for_the_log() {
         log.records()
     );
     assert_eq!(phone.value(PANEL), "314\n");
+}
+
+/// A phone whose panel driver fails every write, with the backlight's power state as given:
+/// 4 while the screen is off, 0 while it is on.
+async fn phone_with_failing_panel(bl_power: &str) -> Phone {
+    let phone = phone(Setup {
+        panel_fails_writes: true,
+        ..Setup::default()
+    })
+    .await;
+    std::fs::write(phone.backlight(PANEL).join("bl_power"), bl_power).unwrap();
+    phone
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_the_panel_kept_while_its_write_failed_is_set() {
+    let log = crate::logging::capture::start();
+    let phone = phone_with_failing_panel("4\n").await;
+    phone.world().driver_keeps_failed_writes = true;
+
+    let display = phone.set(50).await.unwrap();
+
+    assert_eq!(display, percent(50));
+    assert_eq!(phone.value(PANEL), "512\n");
+    assert_eq!(phone.world().set.len(), 1);
+    assert!(
+        logged(
+            &log,
+            "logind refused a brightness change",
+            "Failed to write to brightness device: Protocol error"
+        ),
+        "{:?}",
+        log.records()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_fails_with_the_screen_off_says_to_turn_the_screen_on() {
+    let phone = phone_with_failing_panel("4\n").await;
+
+    let refused = phone.set(50).await.unwrap_err();
+
+    assert_eq!(
+        code(refused),
+        refusal(
+            "display_screen_off",
+            "The screen is off. Turn it on, then set the brightness."
+        )
+    );
+    assert_eq!(phone.value(PANEL), "314\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_fails_with_the_screen_on_stays_a_refusal() {
+    let phone = phone_with_failing_panel("0\n").await;
+
+    let refused = phone.set(50).await.unwrap_err();
+
+    assert_eq!(
+        code(refused),
+        refusal(
+            "display_refused",
+            "logind refused that; its reason is in the kernel's log. Try again."
+        )
+    );
+    assert_eq!(phone.value(PANEL), "314\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_refusal_of_logind_itself_is_read_as_the_screen_being_off() {
+    let phone = phone(Setup::default()).await;
+    std::fs::write(phone.backlight(PANEL).join("bl_power"), "4\n").unwrap();
+    phone.world().refuses = Some(Refuses::NotInForeground);
+
+    let refused = phone.set(50).await.unwrap_err();
+
+    assert_eq!(code(refused), refusal("display_no_session", NO_SESSION));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
