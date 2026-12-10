@@ -1,0 +1,126 @@
+# Phone and machine settings
+
+Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
+Bluetooth, mobile data or the SIM. The kernel controls each one through the same Linux service the
+phone's own shell uses, so what you change shows up in the shell's quick settings too, and the
+other way around.
+
+Send one kernel request with `chariox.kernel_request`. The request is `Device`, with a `command`
+naming the area in `op` and the step in `action`:
+
+```json
+{"request": {"Device": {"command": {"op": "areas"}}}}
+```
+
+Add `"kernel": "<name>"` next to `request` to change the settings of another of the person's
+kernels, for example their phone while you run on their computer.
+
+Every command answers with the state after it, so you rarely need a separate `status`.
+
+## Start with `areas`
+
+`areas` lists every area in a fixed order. Each one is either `available`, with the service behind
+it, or `absent`, with the reason. A server has no phone services, and that is normal: tell the
+person which service is missing and do not retry. Off Linux every area is absent.
+
+| Area | Service | Commands |
+|---|---|---|
+| `network` | NetworkManager | `op: "wifi"` |
+| `bluetooth` | BlueZ | `op: "bluetooth"` |
+| `modem` | ModemManager | `op: "mobile"` |
+| `sound` | PipeWire | none yet |
+| `display` | the kernel backlight, through logind | none yet |
+| `power` | UPower | none yet |
+| `contacts` | the shell's address book (evolution-data-server) | none yet |
+
+## Wi-Fi (`op: "wifi"`)
+
+- `{"op": "wifi", "action": "status"}`: whether Wi-Fi is on (`enabled`), whether a hardware switch
+  or airplane mode keeps the radio off (`radio_available`), and the networks in range. Each
+  network is listed once, the joined one first and then by signal, with its `security` (`open`,
+  `password` or `enterprise`), `connected` and `saved`.
+- `{"op": "wifi", "action": "set_enabled", "enabled": true}` turns Wi-Fi on or off.
+- `{"op": "wifi", "action": "scan"}` asks for a fresh scan. Read `status` a few seconds later.
+- `{"op": "wifi", "action": "connect", "ssid": "Home"}` joins a saved or open network. A network
+  with `security: "password"` that is not saved takes `"password": "..."`. The request answers
+  once the phone is on the network or the network refused it, which can take 30 seconds; a network
+  shows `connected` only when the phone is really on it.
+- `{"op": "wifi", "action": "forget", "ssid": "Home"}` deletes the saved network.
+
+The password is the person's. Ask them for it; never guess one. The kernel hands it only to
+NetworkManager and keeps it out of its records. When `connect` answers `wifi_password_wrong`, ask
+the person to type it again and send `connect` with the new `password`: for a saved network this
+replaces the saved password. A first join that fails saves nothing, so there is nothing to forget.
+
+Enterprise (802.1X) networks are joined from the phone's own Wi-Fi settings for now.
+
+## Bluetooth (`op: "bluetooth"`)
+
+- `{"op": "bluetooth", "action": "status"}`: whether Bluetooth is on (`enabled`), whether it is
+  looking for devices (`discovering`), and the devices: connected ones first, then paired ones,
+  then by name. Each has an `address`, a `name`, a `kind` and, when the device reports one, a
+  `battery_percent`. Devices in range that never told their name are left out until paired.
+- `{"op": "bluetooth", "action": "set_enabled", "enabled": true}` turns Bluetooth on or off. On
+  also lifts the block the phone's own switch sets.
+- `{"op": "bluetooth", "action": "set_discovering", "on": true}` starts a scan that keeps running
+  after the request returns. New devices appear in `status` within seconds. The scan ends by itself
+  after two minutes; send `on: false` as soon as the person has found their device.
+- `pair`, `connect`, `disconnect` and `forget` each take the device's `address` as `status` shows
+  it, for example `{"op": "bluetooth", "action": "pair", "address": "AA:BB:CC:DD:EE:FF"}`.
+
+Before `pair`, ask the person to put the device in pairing mode. When the device asks for a code,
+the phone's screen shows the prompt: the person confirms or types the code there. `pair` and
+`connect` answer when the device has answered, which can take more than a minute while the person
+confirms.
+
+## Mobile data and SIM (`op: "mobile"`)
+
+- `{"op": "mobile", "action": "status"}`: the SIM (`sim.state` is `ready`, `missing`,
+  `pin_required`, `puk_required` or `carrier_locked`; the locked states tell `retries_left` when
+  the modem does), the `operator`, the `registration` (`home`, `roaming`, `searching`, `denied` or
+  `none`), the `access_technology` (`2g` to `5g`), `signal_percent`, and the data switches
+  `data_enabled`, `data_connected` and `data_roaming_allowed`.
+- `{"op": "mobile", "action": "set_data_enabled", "on": true}` turns mobile data on or off. The
+  setting stays across restarts. Off never turns the modem off: calls and SMS keep working.
+- `{"op": "mobile", "action": "set_data_roaming", "allowed": false}` allows or forbids mobile data
+  on another carrier's network. Roaming can cost the person money: turn it on only when they ask.
+- `{"op": "mobile", "action": "unlock_sim", "pin": "..."}` unlocks a SIM in `pin_required` with
+  the person's PIN.
+
+The PIN is the person's. Ask them for it and send exactly what they give you; never guess and
+never try a default such as 0000 or 1234. A SIM allows only a few wrong tries (`retries_left`) and
+then blocks itself until its PUK is entered, which Chariox cannot do yet. After `sim_pin_wrong`,
+tell the person how many tries are left and ask again; do not resend the same PIN.
+
+## When a request is refused
+
+Every refusal has a `code` and a message saying what to do next. Pass the message on in your own
+words, or take the step it names when it is yours to take, such as turning the radio on. Never
+show the person the code alone.
+
+| Code | Meaning and next step |
+|---|---|
+| `device_bus_unavailable`, `device_unsupported` | This machine has no system bus, or is not Linux. Not a phone: say so, do not retry. |
+| `device_permission_denied` | The machine's setup does not let the kernel's user change this area. The message says what to allow. Tell the person; do not work around it. |
+| `wifi_absent`, `bluetooth_absent`, `mobile_absent` | The machine has no such radio or modem. |
+| `wifi_off`, `bluetooth_off` | Turn it on with `set_enabled`, then repeat the command. |
+| `wifi_network_not_in_range` | `scan`, read `status`, and ask the person to move closer if it is still missing. |
+| `wifi_network_not_saved` | Nothing to forget. |
+| `wifi_password_required` | Ask the person for the password and send `connect` with it. |
+| `wifi_password_wrong` | Ask the person to type the password again and send `connect` with it. |
+| `wifi_password_not_needed` | The network is open: send `connect` without `password`. |
+| `wifi_security_unsupported` | WEP or enterprise: the message says which. Not joinable from here. |
+| `wifi_join_failed`, `wifi_join_timeout` | The network did not let the phone on. Ask the person to move closer, then try once more. |
+| `bluetooth_blocked` | A switch outside Chariox keeps Bluetooth off (the phone's radio switch, airplane mode or a hardware switch). The message says which; the person turns it on. |
+| `bluetooth_device_unknown` | Start a scan with `set_discovering`, read `status`, and use an `address` it shows. |
+| `bluetooth_device_unreachable` | The device is off or too far. Ask the person to turn it on and bring it closer. |
+| `bluetooth_pairing_failed` | The device or the person refused, or the codes differed. Ask the person to check the code on both, then `pair` again. |
+| `bluetooth_pairing_timeout` | Nobody confirmed in time. Ask the person to put the device in pairing mode and confirm on the phone's screen, then `pair` again. |
+| `sim_missing` | No SIM card is in the phone. |
+| `sim_pin_required` | Ask the person for the SIM PIN and send `unlock_sim`. |
+| `sim_pin_invalid` | A PIN is 4 to 8 digits; nothing was sent to the SIM. Ask again. |
+| `sim_pin_wrong` | One try is used. Tell the person how many are left and ask again. |
+| `sim_puk_required`, `sim_carrier_locked` | Only the carrier can help: the message says what to ask for. |
+| `mobile_data_unavailable` | NetworkManager has not taken up the modem yet. Try again in a moment. |
+| `wifi_refused`, `bluetooth_refused`, `mobile_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
+| `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable` | The service does not answer. Try once more, then tell the person. |
