@@ -219,6 +219,124 @@
       }
     }
   },
+  "contacts_list_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "list"
+      }
+    }
+  },
+  "contacts_list_query_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "list",
+        "query": "García",
+        "limit": 20
+      }
+    }
+  },
+  "contacts_get_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "get",
+        "id": "pas-id-675F1A2B00000001"
+      }
+    }
+  },
+  "contacts_create_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "create",
+        "name": "Ana García",
+        "phones": [
+          {
+            "number": "+34 612 345 678",
+            "label": "mobile"
+          },
+          {
+            "number": "956 000 111",
+            "label": "home"
+          },
+          {
+            "number": "956 000 222",
+            "label": "work"
+          },
+          {
+            "number": "956 000 333",
+            "label": "other"
+          },
+          {
+            "number": "956 000 444"
+          }
+        ],
+        "emails": [
+          {
+            "address": "ana@example.org",
+            "label": "home"
+          },
+          {
+            "address": "ana@harbour.example",
+            "label": "work"
+          },
+          {
+            "address": "ana@club.example",
+            "label": "other"
+          },
+          {
+            "address": "ana@else.example"
+          }
+        ],
+        "note": "met at the harbour",
+        "organization": "Harbour Ltd"
+      }
+    }
+  },
+  "contacts_create_number_only_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "create",
+        "name": "",
+        "phones": [
+          {
+            "number": "+34 612 345 678"
+          }
+        ],
+        "emails": []
+      }
+    }
+  },
+  "contacts_update_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "update",
+        "id": "pas-id-675F1A2B00000001",
+        "name": "Ana García López",
+        "phones": [
+          {
+            "number": "+34 699 000 111",
+            "label": "mobile"
+          }
+        ],
+        "emails": [],
+        "note": "moved to Cádiz"
+      }
+    }
+  },
+  "contacts_delete_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "delete",
+        "id": "pas-id-675F1A2B00000001"
+      }
+    }
+  },
   "areas": {
     "Device": {
       "result": {
@@ -614,6 +732,168 @@
           "state": "unknown",
           "on_external_power": false,
           "warning": "shutdown_imminent"
+        }
+      }
+    }
+  },
+  "contacts_list": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "list",
+          "contacts": [
+            {
+              "id": "pas-id-675F1A2B00000001",
+              "name": "Ana García",
+              "phones": [
+                {
+                  "number": "+34 612 345 678",
+                  "label": "mobile"
+                },
+                {
+                  "number": "956 000 111",
+                  "label": "home"
+                },
+                {
+                  "number": "956 000 222",
+                  "label": "work"
+                },
+                {
+                  "number": "956 000 333",
+                  "label": "other"
+                },
+                {
+                  "number": "956 000 444"
+                }
+              ],
+              "emails": [
+                {
+                  "address": "ana@example.org",
+                  "label": "home"
+                },
+                {
+                  "address": "ana@harbour.example",
+                  "label": "work"
+                },
+                {
+                  "address": "ana@club.example",
+                  "label": "other"
+                },
+                {
+                  "address": "ana@else.example"
+                }
+              ]
+            },
+            {
+              "id": "pas-id-675F1A2B00000002",
+              "name": "",
+              "phones": [
+                {
+                  "number": "+34 600 000 004"
+                }
+              ],
+              "emails": []
+            }
+          ],
+          "total": 37
+        }
+      }
+    }
+  },
+  "contacts_list_empty": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "list",
+          "contacts": [],
+          "total": 0
+        }
+      }
+    }
+  },
+  "contacts_contact": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "contact",
+          "contact": {
+            "id": "pas-id-675F1A2B00000001",
+            "name": "Ana García",
+            "phones": [
+              {
+                "number": "+34 612 345 678",
+                "label": "mobile"
+              },
+              {
+                "number": "956 000 111",
+                "label": "home"
+              },
+              {
+                "number": "956 000 222",
+                "label": "work"
+              },
+              {
+                "number": "956 000 333",
+                "label": "other"
+              },
+              {
+                "number": "956 000 444"
+              }
+            ],
+            "emails": [
+              {
+                "address": "ana@example.org",
+                "label": "home"
+              },
+              {
+                "address": "ana@harbour.example",
+                "label": "work"
+              },
+              {
+                "address": "ana@club.example",
+                "label": "other"
+              },
+              {
+                "address": "ana@else.example"
+              }
+            ],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd"
+          }
+        }
+      }
+    }
+  },
+  "contacts_contact_number_only": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "contact",
+          "contact": {
+            "id": "pas-id-675F1A2B00000002",
+            "name": "",
+            "phones": [
+              {
+                "number": "+34 600 000 004"
+              }
+            ],
+            "emails": []
+          }
+        }
+      }
+    }
+  },
+  "contacts_deleted": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "deleted",
+          "id": "pas-id-675F1A2B00000001"
         }
       }
     }

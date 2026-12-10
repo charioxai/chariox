@@ -162,8 +162,8 @@ pub(crate) const METAAGENT_GUIDES: &[MetaagentGuide] = &[
     MetaagentGuide {
         id: "device/phone-settings",
         title: "Phone and machine settings",
-        summary: "Changes Wi-Fi, Bluetooth, mobile data, the SIM, the sound volume and the screen brightness of the machine a kernel runs on, reads its battery, and says what to do with each refusal.",
-        tags: &["device", "phone", "wifi", "bluetooth", "mobile", "sound", "brightness", "battery"],
+        summary: "Changes Wi-Fi, Bluetooth, mobile data, the SIM, the sound volume and the screen brightness of the machine a kernel runs on, reads its battery, looks up and changes the contacts in its address book, and says what to do with each refusal.",
+        tags: &["device", "phone", "wifi", "bluetooth", "mobile", "sound", "brightness", "battery", "contacts"],
         commands: &["chariox.kernel_request"],
         body: include_str!("metaagent_guides/device/phone-settings.md"),
     },
@@ -663,6 +663,7 @@ mod tests {
             "sound",
             "brightness",
             "battery",
+            "contacts",
         ] {
             let guides = search_guides(MetaagentGuideSearchArgs {
                 query: None,
@@ -694,6 +695,7 @@ mod tests {
             include_str!("../device/sound.rs"),
             include_str!("../device/display.rs"),
             include_str!("../device/power.rs"),
+            include_str!("../device/contacts.rs"),
             include_str!("../device/unsupported.rs"),
         ] {
             // A code is a whole string literal, so it stands alone between two quotes.
@@ -707,6 +709,7 @@ mod tests {
                     "sound_",
                     "display_",
                     "power_",
+                    "contacts_",
                 ]
                 .iter()
                 .any(|prefix| literal.starts_with(prefix))
@@ -718,7 +721,7 @@ mod tests {
                 }
             }
         }
-        assert!(codes.len() >= 45, "{codes:?}");
+        assert!(codes.len() >= 51, "{codes:?}");
         for code in codes {
             assert!(body.contains(&format!("`{code}`")), "{code}");
         }
