@@ -1,0 +1,10 @@
+Monitoring signals from all objects owned by org.freedesktop.ModemManager1
+The name org.freedesktop.ModemManager1 is owned by :1.24
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Modem.Voice', {'Calls': <[objectpath '/org/freedesktop/ModemManager1/Call/0']>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallAdded (objectpath '/org/freedesktop/ModemManager1/Call/0',)
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.ModemManager1.Call.StateChanged (0, 1, uint32 1)
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Call', {'StateReason': <1>, 'State': <1>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Modem', {'SignalQuality': <(uint32 68, true)>, 'AccessTechnologies': <uint32 10>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Modem.Modem3gpp', {'PacketServiceState': <uint32 1>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Modem.Voice', {'Calls': <@ao []>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallDeleted (objectpath '/org/freedesktop/ModemManager1/Call/0',)

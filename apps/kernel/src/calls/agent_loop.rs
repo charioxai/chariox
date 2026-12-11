@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use super::policy::DEFAULT_MAX_CALL_DURATION_SECS;
 use crate::dictation::streaming::{
     BargeInDetector, BargeInEvent, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES,
@@ -136,7 +136,7 @@ pub struct CallAgentTurn {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub caller_transcript: String,
 }
 
@@ -365,7 +365,7 @@ pub struct CallAgentConfig {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub max_call_duration_secs: u32,
     pub voice_dir: PathBuf,
     pub voice: VoiceSpec,
@@ -385,7 +385,7 @@ impl CallAgentConfig {
         call_id: impl Into<String>,
         modem_id: impl Into<String>,
         caller_number: impl Into<String>,
-        direction: CallDirection,
+        direction: ModemCallDirection,
         voice_dir: PathBuf,
     ) -> Self {
         Self {
@@ -977,11 +977,30 @@ pub struct DuplexCallRunSummary {
 /// Drives a full-duplex cellular call voice loop from a [`CallAudioCapture`] stream through
 /// [`CallAgentSession`] (VAD, barge-in, streaming Whisper, responder, sentence-chunked Piper)
 /// and out to the session's [`CallAudioSink`], tearing down both capture and playback cleanly.
+/// What a call loop asks of the conversation it runs for: words to say that no caller turn produced (an agent's
+/// `speak`), and the loop's events (barge-in, turns).
+pub trait DuplexConversation: Send {
+    fn next_speech(&mut self) -> Option<String>;
+    /// After each caller frame: what it led to, and whether the agent's voice is still playing.
+    fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
+}
+
+/// A loop whose replies come only from its responder.
+pub struct ResponderOnly;
+
+impl DuplexConversation for ResponderOnly {
+    fn next_speech(&mut self) -> Option<String> {
+        None
+    }
+    fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
+}
+
 pub async fn run_call_voice_duplex(
     session: &mut CallAgentSession,
     capture: &mut dyn CallAudioCapture,
     cancel: &AtomicBool,
     initial_greeting: Option<&str>,
+    conversation: &mut dyn DuplexConversation,
 ) -> Result<DuplexCallRunSummary, DaemonError> {
     let mut summary = DuplexCallRunSummary {
         frames_processed: 0,
@@ -1010,6 +1029,12 @@ pub async fn run_call_voice_duplex(
         }
         summary.frames_processed += 1;
         let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
+        // What is playing plays to its end (the disclosure first of all); a caller who talks over it stops it.
+        if !session.is_agent_speaking() {
+            if let Some(speech) = conversation.next_speech() {
+                session.start_reply_playback(&speech).await?;
+            }
+        }
 
         if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
             session.step_outbound_streaming().await?
@@ -1020,6 +1045,7 @@ pub async fn run_call_voice_duplex(
         let event = session
             .feed_caller_frame(&frame_buf[..read], elapsed_secs)
             .await?;
+        conversation.on_event(&event, session.is_agent_speaking());
         match event {
             CallLoopEvent::TurnCompleted { .. } => {
                 summary.turns_completed += 1;

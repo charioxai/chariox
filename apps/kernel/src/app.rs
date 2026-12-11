@@ -462,6 +462,12 @@ impl DaemonApp {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
                 })?,
+            // A test kernel has a simulated voice modem; tests drive its calls.
+            #[cfg(test)]
+            calls: crate::calls::CallService::with_test_modem(
+                config.private_runtime_state_root().join("calls"),
+            ),
+            #[cfg(not(test))]
             calls: crate::calls::CallService::new_with_mmcli(
                 config.private_runtime_state_root().join("calls"),
             ),

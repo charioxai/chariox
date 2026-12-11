@@ -28,6 +28,8 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "kernel_access_grant": "person action or answer",
   "kernel_enrollment": "person action or answer",
   "machine_acquisition": "person action or answer",
+  "incoming_call": "person action or answer",
+  "call_hand_over": "person action or answer",
   "app_binding_permission": "person action or answer",
   "workspace_live_sync_permission": "person action or answer",
   "extension_registration_permission": "person action or answer",
@@ -57,6 +59,8 @@ export function runtimeCardClass(type: string): string | undefined {
 }
 
 export const runtimeCardCopy = Object.freeze({
+  "incoming_call": Object.freeze({"title":"Incoming call on {phone}","message":"{caller} is calling {phone}.","unknown_caller":"Unknown caller","answer":"Answer","decline":"Decline","agent_answers":"Agent answers","instruction_label":"Instruction for the agent","instruction_placeholder":"Screen it, Take a message, Say I'm busy, or your own words","chip_screen":"Screen it","chip_message":"Take a message","chip_busy":"Say I'm busy","this_phone":"this phone"}),
+  "call_hand_over": Object.freeze({"title":"Take over the call?","message":"The agent on your call with {caller} asks you to take over: {reason}","unknown_caller":"Unknown caller","take_over":"Take over","decline":"Decline"}),
   "app_view_confirmation": Object.freeze({"inspect_full_input":"Inspect full input"}),
   "popup_browser_region": Object.freeze({"show_page":"Show page"}),
   "notify_person_notice_origin_agent": Object.freeze({"machine_copy_failed_title":"Copying to {name} failed","machine_copy_failed_body":"{name} is stopped. Open Machines to retry the copy, start fresh or delete it.","machine_hard_stop_title":"{name} was stopped at its time limit","machine_hard_stop_body":"Chariox stopped {name} at the limit set when it was acquired. Open Machines to start it again.","machine_failed_title":"{name} failed","machine_failed_body":"{name} is not usable. Open Machines to see why, try again or delete it."})

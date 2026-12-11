@@ -80,6 +80,7 @@ mod owner;
 pub(crate) mod owner_handoff;
 mod retired_sessions;
 pub(crate) use retired_sessions::PROJECT_ARCHIVE_END_REASON;
+pub(crate) mod calls;
 pub(crate) mod room_environment;
 pub(crate) mod room_setup;
 pub(crate) mod skill_reset;
@@ -293,6 +294,7 @@ enum DurableWriteOperation {
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
     RoomEnvironment(room_environment::RoomEnvironmentWrite),
+    Call(calls::CallWrite),
     RoomSetup(room_setup::RoomSetupWrite),
     RoomSetupStorageFailure {
         owner_id: String,
@@ -653,6 +655,10 @@ impl DurableKernelStateStore {
                 operation: "durable_state.remote_prompt_settlements",
                 message: error.to_string(),
             }
+        })?;
+        calls::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.calls",
+            message: error.to_string(),
         })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
@@ -2148,6 +2154,7 @@ fn commit_durable_write_batch(
             DurableWriteOperation::RoomEnvironment(write) => {
                 room_environment::apply(&transaction, write)
             }
+            DurableWriteOperation::Call(write) => calls::apply(&transaction, write),
             DurableWriteOperation::BrowserImport(write) => {
                 browser_import::apply(&transaction, write)
             }

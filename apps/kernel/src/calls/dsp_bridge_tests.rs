@@ -167,7 +167,11 @@ async fn answered_call_owns_the_dsp_routes_and_callaudiod_mode_and_hangup_gives_
     let before = phone.mixer();
     let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
 
-    let (_, handle) = service.answer_call("0", &call.id).await.expect("answer");
+    let (_, handle) = service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect("answer");
+    let handle = handle.expect("call audio");
 
     assert_eq!(handle.capture_source, CALLER_CAPTURE_PCM);
     assert_eq!(handle.playback_target, CALL_PLAYBACK_PCM);
@@ -225,7 +229,7 @@ async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
     let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
 
     let error = service
-        .answer_call("0", &call.id)
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
         .await
         .expect_err("no in-call path");
 
@@ -236,7 +240,7 @@ async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
     assert!(phone.log("busctl.log").is_empty(), "callaudiod untouched");
     assert_eq!(
         backend.get_call("0", &call.id).unwrap().state,
-        CallState::Terminated,
+        ModemCallState::Terminated,
         "a call without audio is not left answered"
     );
 }
@@ -249,11 +253,12 @@ async fn callaudiod_refusing_call_mode_leaves_the_call_on_with_the_refusal_visib
     let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
 
     let (answered, handle) = service
-        .answer_call("0", &call.id)
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
         .await
         .expect("the agent's audio does not depend on callaudiod");
+    let handle = handle.expect("call audio");
 
-    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.state, ModemCallState::Active);
     let CallAudioModeState::AudioModeRefused { reason } = &handle.call_audio_mode else {
         panic!("refusal not recorded: {:?}", handle.call_audio_mode);
     };
@@ -292,18 +297,68 @@ async fn a_second_call_does_not_take_the_audio_of_the_first() {
     let phone = Phone::new("calls-dsp-bridge-second", PATCHED_CARD, "b true\n");
     let (service, backend) = phone.service();
     let first = backend.simulate_incoming_call("0", "+14155550101").unwrap();
-    service.answer_call("0", &first.id).await.expect("first");
+    service
+        .answer_call("0", &first.id, CallAudioUse::KernelVoice)
+        .await
+        .expect("first");
     let during = phone.mixer();
     let second = backend.simulate_incoming_call("0", "+14155550102").unwrap();
 
     let error = service
-        .answer_call("0", &second.id)
+        .answer_call("0", &second.id, CallAudioUse::KernelVoice)
         .await
         .expect_err("audio in use");
 
     assert_eq!(error_code(&error), "calls_bridge_already_active");
     assert_eq!(phone.mixer(), during, "the first call keeps its routes");
     service.hangup_call("0", &first.id).await.expect("hang up");
+}
+
+#[tokio::test]
+async fn a_person_answers_with_the_phone_microphone_and_sets_mute_and_speaker_through_callaudiod() {
+    let phone = Phone::new("calls-dsp-bridge-person", PATCHED_CARD, "b true\n");
+    let (service, backend) = phone.service();
+    let before = phone.mixer();
+    let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    let (_, handle) = service
+        .answer_call("0", &call.id, CallAudioUse::Person)
+        .await
+        .expect("answer");
+
+    assert_eq!(handle.expect("call audio").audio_use, CallAudioUse::Person);
+    let during = phone.mixer();
+    assert_eq!(
+        during[MIC_MUX], before[MIC_MUX],
+        "the person's microphone stays live"
+    );
+    assert_eq!(during["VoiceMMode1 Incall Playback Switch"], "on");
+    service
+        .bridge
+        .set_audio_route(&call.id, true, true)
+        .expect("mute and speaker");
+    let route = |method: &str, value: &str| {
+        format!(
+            "--user --timeout=10 call org.mobian_project.CallAudio /org/mobian_project/CallAudio \
+             org.mobian_project.CallAudio {method} b {value}"
+        )
+    };
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![
+            select_mode(1),
+            route("MuteMic", "true"),
+            route("EnableSpeaker", "true")
+        ]
+    );
+    let other = service
+        .bridge
+        .set_audio_route("99", false, false)
+        .expect_err("not this phone's call");
+    assert_eq!(error_code(&other), "calls_bridge_inactive");
+
+    service.hangup_call("0", &call.id).await.expect("hang up");
+    assert_eq!(phone.mixer(), before);
 }
 
 #[test]

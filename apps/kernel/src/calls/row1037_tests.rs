@@ -169,7 +169,7 @@ async fn sentence_streaming_synthesizes_first_sentence_only_and_barge_in_drops_r
         "7",
         "0",
         "+491701234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         dir.path().to_path_buf(),
     );
     let mut session =
@@ -254,7 +254,7 @@ async fn streaming_partials_and_offline_fallback_work_through_duplex_runner() {
         "9",
         "0",
         "+491701234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         dir.path().to_path_buf(),
     );
     config.streaming_partials = true;
@@ -278,9 +278,15 @@ async fn streaming_partials_and_offline_fallback_work_through_duplex_runner() {
 
     let mut capture = SliceCallAudioCapture::new(rx_pcm);
     let cancel = AtomicBool::new(false);
-    let summary = run_call_voice_duplex(&mut session, &mut capture, &cancel, None)
-        .await
-        .expect("duplex run");
+    let summary = run_call_voice_duplex(
+        &mut session,
+        &mut capture,
+        &cancel,
+        None,
+        &mut ResponderOnly,
+    )
+    .await
+    .expect("duplex run");
 
     assert_eq!(summary.turns_completed, 1);
     assert_eq!(capture.stop_count(), 1);
@@ -349,6 +355,7 @@ fn alsa_call_streams_open_on_the_pcms_of_the_dsp_bridge_handle_and_stop_cleanly(
         sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
         channels: 1,
         call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
     };
     let streams = AlsaCallBridge::with_binaries(
         arecord.to_string_lossy().to_string(),
@@ -437,7 +444,7 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
         "1037",
         "0",
         "+491701234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         voice_dir.clone(),
     );
     config.streaming_partials = true;
@@ -485,9 +492,15 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
     }
     let mut capture = SliceCallAudioCapture::new(turn_pcm);
     let cancel = AtomicBool::new(false);
-    let summary = run_call_voice_duplex(&mut session, &mut capture, &cancel, None)
-        .await
-        .expect("duplex on real caller audio");
+    let summary = run_call_voice_duplex(
+        &mut session,
+        &mut capture,
+        &cancel,
+        None,
+        &mut ResponderOnly,
+    )
+    .await
+    .expect("duplex on real caller audio");
     assert_eq!(summary.turns_completed, 1);
 
     let events = observer.events();

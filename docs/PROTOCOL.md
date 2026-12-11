@@ -3123,7 +3123,8 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
+`project_environment`, `person_inbox`, `person_doc` (section "The person document"), `calls` (the phone's
+modem and open calls, `Call` `status`; docs/VOICE.md) and `pane_feed`
 (`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the

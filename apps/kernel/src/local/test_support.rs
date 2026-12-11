@@ -121,6 +121,32 @@ impl LocalRouterTestHarness {
         self.dispatch_with_caller(request, caller)
     }
 
+    /// A terminal of the owner on another machine, through the relay (not the kernel's own computer).
+    pub(crate) fn dispatch_from_another_machine(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let command_id = format!(
+            "local-router-test-{}",
+            LOCAL_ROUTER_TEST_COMMAND_ID.fetch_add(1, Ordering::SeqCst)
+        );
+        let command = KernelCommand::from_local_request_with_caller(
+            &command_id,
+            crate::runtime::command::KernelCommandSource::RelayClient,
+            KernelCaller::default()
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            None,
+            None,
+            &request,
+        );
+        let router = self.router.clone();
+        self.runtime.block_on(async move {
+            tokio::spawn(async move { router.dispatch(command, request).await })
+                .await
+                .expect("test dispatch task should join")
+        })
+    }
+
     pub(crate) fn dispatch_with_caller(
         &self,
         request: LocalDaemonRequest,

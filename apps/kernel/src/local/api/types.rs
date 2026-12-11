@@ -20,6 +20,7 @@ mod agent_triggers;
 mod agent_utility;
 mod apps;
 mod browser_import;
+mod calls;
 mod capability;
 mod cloud_relay;
 mod config_capabilities;
@@ -87,6 +88,7 @@ pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
 pub use browser_import::*;
+pub use calls::*;
 pub use capability::*;
 pub use cloud_relay::*;
 pub use config_capabilities::*;
@@ -751,4 +753,6 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
+/// history) for the modem of this kernel, the `incoming_call` card and the `calls` kernel resource.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;

@@ -232,6 +232,7 @@ impl KernelRuntimeState {
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
+            specs.extend(self.call_tool_specs(&provider_runs));
             if matches!(provider_runs.as_slice(), [run] if self.appearance_tools_listed(run)) {
                 specs.extend(super::appearance_tools::appearance_tool_specs());
             }
@@ -529,6 +530,9 @@ impl KernelRuntimeState {
         }
         if super::file_copy_tool::is_file_copy_tool(tool_name) {
             return Box::pin(self.file_copy_tool(auth_token, arguments)).await;
+        }
+        if super::call_tools::is_call_tool(tool_name) {
+            return Box::pin(self.call_tool(auth_token, tool_name, arguments)).await;
         }
         if super::visual::is_visual_tool(tool_name) {
             return Box::pin(self.visual_tool(auth_token, tool_name, arguments)).await;

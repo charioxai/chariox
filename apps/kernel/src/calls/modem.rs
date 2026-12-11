@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::policy::normalize_phone_number;
+use super::emergency::normalize_dial_number;
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
@@ -21,12 +21,12 @@ pub type ModemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DaemonError>
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CallDirection {
+pub enum ModemCallDirection {
     Incoming,
     Outgoing,
 }
 
-impl CallDirection {
+impl ModemCallDirection {
     fn from_mmcli_str(raw: &str) -> Result<Self, DaemonError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "incoming" => Ok(Self::Incoming),
@@ -42,7 +42,7 @@ impl CallDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CallState {
+pub enum ModemCallState {
     Unknown,
     Dialing,
     RingingOut,
@@ -53,7 +53,7 @@ pub enum CallState {
     Terminated,
 }
 
-impl CallState {
+impl ModemCallState {
     pub fn from_mmcli_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "dialing" => Self::Dialing,
@@ -80,13 +80,13 @@ pub struct ModemInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallRecord {
+pub struct ModemCall {
     pub id: String,
     pub modem_id: String,
     pub dbus_path: String,
     pub number: String,
-    pub direction: CallDirection,
-    pub state: CallState,
+    pub direction: ModemCallDirection,
+    pub state: ModemCallState,
     pub state_reason: Option<String>,
     pub audio_port: Option<String>,
     pub audio_format: Option<String>,
@@ -95,9 +95,9 @@ pub struct CallRecord {
 
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
-    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<CallRecord>>;
-    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, CallRecord>;
-    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, CallRecord>;
+    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
+    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
+    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
     fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
     fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()>;
 }
@@ -227,7 +227,7 @@ impl MmcliModemBackend {
         &self,
         modem_id: &str,
         call_id: &str,
-    ) -> Result<CallRecord, DaemonError> {
+    ) -> Result<ModemCall, DaemonError> {
         let stdout = self
             .run_mmcli(vec![
                 "-J".to_string(),
@@ -255,9 +255,10 @@ impl ModemBackend for MmcliModemBackend {
                     .await?;
                 let mut info = parse_modem_detail_json(&detail_stdout)?;
                 if !info.voice_capable {
-                    // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object
-                    // even on voice-capable modems; probe `--voice-list-calls` to confirm.
-                    if let Ok(calls_stdout) = self
+                    // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object even on
+                    // voice-capable modems (the OnePlus 6 does). Listing its calls succeeds exactly on a modem
+                    // with voice, also when there are no calls and whatever the idle list prints.
+                    info.voice_capable = self
                         .run_mmcli(vec![
                             "-J".to_string(),
                             "-m".to_string(),
@@ -265,11 +266,7 @@ impl ModemBackend for MmcliModemBackend {
                             "--voice-list-calls".to_string(),
                         ])
                         .await
-                    {
-                        if parse_call_list_json(&calls_stdout).is_ok() {
-                            info.voice_capable = true;
-                        }
-                    }
+                        .is_ok();
                 }
                 modems.push(info);
             }
@@ -277,7 +274,7 @@ impl ModemBackend for MmcliModemBackend {
         })
     }
 
-    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<CallRecord>> {
+    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
         let modem_id = modem_id.to_string();
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
@@ -292,18 +289,23 @@ impl ModemBackend for MmcliModemBackend {
             let call_ids = parse_call_list_json(&list_stdout)?;
             let mut calls = Vec::with_capacity(call_ids.len());
             for call_id in call_ids {
-                calls.push(self.fetch_call_detail(&modem_id, &call_id).await?);
+                match self.fetch_call_detail(&modem_id, &call_id).await {
+                    Ok(call) => calls.push(call),
+                    // A call that ended between the list and its read is gone: the others are still read.
+                    Err(error) if super::is_call_already_gone_error(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
             Ok(calls)
         })
     }
 
-    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, CallRecord> {
+    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
-            let normalized = normalize_phone_number(&number).map_err(|error| {
+            let normalized = normalize_dial_number(&number).map_err(|error| {
                 super::refuse(
                     "calls_invalid_number",
                     format!("Invalid phone number: {error}."),
@@ -355,7 +357,7 @@ impl ModemBackend for MmcliModemBackend {
         })
     }
 
-    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, CallRecord> {
+    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let call_id = call_id.to_string();
         Box::pin(async move {
@@ -543,8 +545,8 @@ pub fn parse_call_list_json(json: &str) -> Result<Vec<String>, DaemonError> {
     Ok(ids)
 }
 
-/// Parses `mmcli -J -o <id>` output into [`CallRecord`].
-pub fn parse_call_detail_json(modem_id: &str, json: &str) -> Result<CallRecord, DaemonError> {
+/// Parses `mmcli -J -o <id>` output into [`ModemCall`].
+pub fn parse_call_detail_json(modem_id: &str, json: &str) -> Result<ModemCall, DaemonError> {
     validate_modem_id(modem_id)?;
     let value = parse_json(json)?;
     let call = value.get("call").ok_or_else(|| {
@@ -588,12 +590,12 @@ pub fn parse_call_detail_json(modem_id: &str, json: &str) -> Result<CallRecord, 
                 false,
             )
         })?;
-    let direction = CallDirection::from_mmcli_str(direction_raw)?;
+    let direction = ModemCallDirection::from_mmcli_str(direction_raw)?;
     let state = props
         .get("state")
         .and_then(Value::as_str)
-        .map(CallState::from_mmcli_str)
-        .unwrap_or(CallState::Unknown);
+        .map(ModemCallState::from_mmcli_str)
+        .unwrap_or(ModemCallState::Unknown);
     let state_reason = props
         .get("state-reason")
         .and_then(Value::as_str)
@@ -611,7 +613,7 @@ pub fn parse_call_detail_json(modem_id: &str, json: &str) -> Result<CallRecord, 
         .or_else(|| audio.and_then(|node| node.get("format")))
         .and_then(parse_audio_format);
 
-    Ok(CallRecord {
+    Ok(ModemCall {
         id,
         modem_id: modem_id.to_string(),
         dbus_path,
@@ -701,7 +703,7 @@ fn parse_created_call_id(stdout: &str) -> Result<String, DaemonError> {
 #[derive(Debug)]
 struct MockModemState {
     modems: Vec<ModemInfo>,
-    calls: BTreeMap<(String, String), CallRecord>,
+    calls: BTreeMap<(String, String), ModemCall>,
     next_call_id: u64,
     dtmf_log: Vec<(String, String, String)>,
 }
@@ -765,19 +767,19 @@ impl MockModemBackend {
         &self,
         modem_id: &str,
         raw_number: &str,
-    ) -> Result<CallRecord, DaemonError> {
+    ) -> Result<ModemCall, DaemonError> {
         validate_modem_id(modem_id)?;
         let mut state = self.lock();
         Self::ensure_modem_exists(&state, modem_id)?;
         let call_id = state.next_call_id.to_string();
         state.next_call_id += 1;
-        let record = CallRecord {
+        let record = ModemCall {
             id: call_id.clone(),
             modem_id: modem_id.to_string(),
             dbus_path: format!("/org/freedesktop/ModemManager1/Call/{call_id}"),
             number: raw_number.to_string(),
-            direction: CallDirection::Incoming,
-            state: CallState::RingingIn,
+            direction: ModemCallDirection::Incoming,
+            state: ModemCallState::RingingIn,
             state_reason: Some("incoming-new".to_string()),
             audio_port: Some("pcm".to_string()),
             audio_format: Some("pcm/s16le/16000".to_string()),
@@ -790,7 +792,7 @@ impl MockModemBackend {
     }
 
     /// Simulates the remote party answering an outgoing call.
-    pub fn remote_answer(&self, modem_id: &str, call_id: &str) -> Result<CallRecord, DaemonError> {
+    pub fn remote_answer(&self, modem_id: &str, call_id: &str) -> Result<ModemCall, DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         let mut state = self.lock();
@@ -804,14 +806,17 @@ impl MockModemBackend {
                     false,
                 )
             })?;
-        if record.direction != CallDirection::Outgoing {
+        if record.direction != ModemCallDirection::Outgoing {
             return Err(super::refuse(
                 "calls_invalid_state",
                 format!("Call `{call_id}` is not an outgoing call."),
                 false,
             ));
         }
-        if !matches!(record.state, CallState::Dialing | CallState::RingingOut) {
+        if !matches!(
+            record.state,
+            ModemCallState::Dialing | ModemCallState::RingingOut
+        ) {
             return Err(super::refuse(
                 "calls_invalid_state",
                 format!(
@@ -821,13 +826,13 @@ impl MockModemBackend {
                 false,
             ));
         }
-        record.state = CallState::Active;
+        record.state = ModemCallState::Active;
         record.state_reason = Some("accepted".to_string());
         Ok(record.clone())
     }
 
     /// Simulates the remote party hanging up a call.
-    pub fn remote_hangup(&self, modem_id: &str, call_id: &str) -> Result<CallRecord, DaemonError> {
+    pub fn remote_hangup(&self, modem_id: &str, call_id: &str) -> Result<ModemCall, DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         let mut state = self.lock();
@@ -841,7 +846,7 @@ impl MockModemBackend {
                     false,
                 )
             })?;
-        record.state = CallState::Terminated;
+        record.state = ModemCallState::Terminated;
         record.state_reason = Some("terminated".to_string());
         Ok(record.clone())
     }
@@ -856,7 +861,7 @@ impl MockModemBackend {
             .collect()
     }
 
-    pub fn get_call(&self, modem_id: &str, call_id: &str) -> Option<CallRecord> {
+    pub fn get_call(&self, modem_id: &str, call_id: &str) -> Option<ModemCall> {
         self.lock()
             .calls
             .get(&(modem_id.to_string(), call_id.to_string()))
@@ -870,7 +875,7 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move { Ok(modems) })
     }
 
-    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<CallRecord>> {
+    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
         let modem_id = modem_id.to_string();
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
@@ -886,12 +891,12 @@ impl ModemBackend for MockModemBackend {
         })
     }
 
-    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, CallRecord> {
+    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
-            let normalized = normalize_phone_number(&number).map_err(|error| {
+            let normalized = normalize_dial_number(&number).map_err(|error| {
                 super::refuse(
                     "calls_invalid_number",
                     format!("Invalid phone number: {error}."),
@@ -902,13 +907,13 @@ impl ModemBackend for MockModemBackend {
             Self::ensure_modem_exists(&state, &modem_id)?;
             let call_id = state.next_call_id.to_string();
             state.next_call_id += 1;
-            let record = CallRecord {
+            let record = ModemCall {
                 id: call_id.clone(),
                 modem_id: modem_id.clone(),
                 dbus_path: format!("/org/freedesktop/ModemManager1/Call/{call_id}"),
                 number: normalized,
-                direction: CallDirection::Outgoing,
-                state: CallState::Dialing,
+                direction: ModemCallDirection::Outgoing,
+                state: ModemCallState::Dialing,
                 state_reason: Some("outgoing-started".to_string()),
                 audio_port: Some("pcm".to_string()),
                 audio_format: Some("pcm/s16le/16000".to_string()),
@@ -919,7 +924,7 @@ impl ModemBackend for MockModemBackend {
         })
     }
 
-    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, CallRecord> {
+    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let call_id = call_id.to_string();
         Box::pin(async move {
@@ -937,8 +942,11 @@ impl ModemBackend for MockModemBackend {
                         false,
                     )
                 })?;
-            if record.direction != CallDirection::Incoming
-                || !matches!(record.state, CallState::RingingIn | CallState::Waiting)
+            if record.direction != ModemCallDirection::Incoming
+                || !matches!(
+                    record.state,
+                    ModemCallState::RingingIn | ModemCallState::Waiting
+                )
             {
                 return Err(super::refuse(
                     "calls_invalid_state",
@@ -949,7 +957,7 @@ impl ModemBackend for MockModemBackend {
                     false,
                 ));
             }
-            record.state = CallState::Active;
+            record.state = ModemCallState::Active;
             record.state_reason = Some("accepted".to_string());
             record.started_at_ms = Some(crate::session::unix_epoch_ms());
             Ok(record.clone())
@@ -974,7 +982,7 @@ impl ModemBackend for MockModemBackend {
                         false,
                     )
                 })?;
-            record.state = CallState::Terminated;
+            record.state = ModemCallState::Terminated;
             record.state_reason = Some("terminated".to_string());
             Ok(())
         })
@@ -1000,7 +1008,7 @@ impl ModemBackend for MockModemBackend {
                         false,
                     )
                 })?;
-            if record.state != CallState::Active {
+            if record.state != ModemCallState::Active {
                 return Err(super::refuse(
                     "calls_invalid_state",
                     format!(
