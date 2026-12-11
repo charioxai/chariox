@@ -1,0 +1,30 @@
+{
+  "ProviderCommandCatalogs": {
+    "catalogs": {
+      "antigravity": {
+        "commands": [],
+        "discovery": "none",
+        "provider": "antigravity",
+        "source": "shipped"
+      },
+      "claude": {
+        "commands": [],
+        "discovery": "none",
+        "provider": "claude",
+        "source": "shipped"
+      },
+      "codex": {
+        "commands": [],
+        "discovery": "none",
+        "provider": "codex",
+        "source": "shipped"
+      },
+      "opencode": {
+        "commands": [],
+        "discovery": "none",
+        "provider": "opencode",
+        "source": "shipped"
+      }
+    }
+  }
+}

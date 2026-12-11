@@ -1,0 +1,103 @@
+{
+  "files": {
+    "client-catalog-snapshot-codex-signed-in.json": {
+      "kernel": "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)",
+      "request": {
+        "GetClientCatalogSnapshot": {
+          "known": null,
+          "scope": {
+            "account_profiles": {},
+            "execution_location": {
+              "kind": "local"
+            },
+            "provider": null
+          }
+        }
+      },
+      "sha256": "e9e23c2913d9bd47bfb3826832565bea7f5ed54fbe5a8906f9d7dd99f4c7a740"
+    },
+    "client-catalog-snapshot.json": {
+      "kernel": "a kernel with no provider CLI",
+      "request": {
+        "GetClientCatalogSnapshot": {
+          "known": null,
+          "scope": {
+            "account_profiles": {},
+            "execution_location": {
+              "kind": "local"
+            },
+            "provider": null
+          }
+        }
+      },
+      "sha256": "f0fbf3f13c322f2807293098c806eb6949632a117a063112824e234a3980283c"
+    },
+    "provider-catalog.json": {
+      "kernel": "a kernel with no provider CLI",
+      "request": {
+        "GetProviderCatalog": {}
+      },
+      "sha256": "25f866767503eacc57364a9c76fa827f804e12c14fc59b87b9e28f0845a67c21"
+    },
+    "provider-command-catalogs.json": {
+      "kernel": "a kernel with no provider CLI",
+      "request": {
+        "GetProviderCommandCatalogs": null
+      },
+      "sha256": "63a819661e88c323d2bd37510eb3214f5831736d0195baedcf7ab7e8e38bbc15"
+    },
+    "session-state.json": {
+      "kernel": "a kernel with no provider CLI",
+      "request": {
+        "GetSessionState": {
+          "session_id": "<session-id>"
+        }
+      },
+      "sha256": "b276fad02c3355c490efc8b19aec733278967f370dfaa3825b98f4373268c242"
+    }
+  },
+  "local_protocol": 1025,
+  "placeholders": {
+    "1767225600000": [
+      "session-state /SessionState/session/created_at_ms",
+      "session-state /SessionState/session/last_activity_at_ms",
+      "session-state /SessionState/session/last_used_at_ms",
+      "session-state /SessionState/session/agents/0/created_at_ms",
+      "session-state /SessionState/session/agents/0/last_activity_at_ms",
+      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/provider_accounts/0/last_validated_at_ms"
+    ],
+    "<agent-id>": [
+      "session-state /SessionState/session/agents/0/id"
+    ],
+    "<agent-ref>": [
+      "session-state /SessionState/session/agents/0/agent_ref"
+    ],
+    "<kernel-id>": [
+      "session-state /SessionState/session/host_daemon_id"
+    ],
+    "<machine-id>": [
+      "session-state /SessionState/session/host_machine_id"
+    ],
+    "<project-dir>": [
+      "session-state /SessionState/session/workspace_id"
+    ],
+    "<project-id>": [
+      "session-state /SessionState/session/project_id"
+    ],
+    "<provider-accounts-revision>": [
+      "client-catalog-snapshot /ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/revisions/provider_accounts"
+    ],
+    "<room-workflows-revision>": [
+      "session-state /SessionState/room_workflows/revision"
+    ],
+    "<session-id>": [
+      "session-state /SessionState/session/id"
+    ],
+    "<{provider}-profile-id>": [
+      "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/profile_id"
+    ]
+  },
+  "record_again": "CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test -p chariox-kernel --test client_wire",
+  "recorded_by": "apps/kernel/tests/client_wire.rs"
+}
