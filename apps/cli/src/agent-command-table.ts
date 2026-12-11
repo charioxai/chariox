@@ -40,12 +40,6 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["EXEC_ID"],
     summary: "run a command exec still holds (queued) on another of your kernels; a started command cannot move",
   },
-  {
-    name: "call", brief: "Answer, decline, hang up or place a phone call on this kernel's phone",
-    flags: [{ name: "--muted" }, { name: "--speaker" }, { name: "--limit", value: "N" }, { name: "--before", value: "MS" }, KERNEL, SOCKET],
-    args: ["ACTION", "[CALL_ID|NUMBER]"],
-    summary: "the person's phone calls on a kernel with a phone modem: status (modem and open calls); answer, decline or hangup CALL_ID; route CALL_ID [--muted] [--speaker] sets the microphone mute and loudspeaker (the full new state); read CALL_ID; history [--limit N] [--before MS] (newest first, default 20); place NUMBER dials it for the person. A ringing call is also a card in every client and the Inbox",
-  },
   { name: "whats-new", flags: [KERNEL, SOCKET], summary: "Read this kernel’s agent release note" },
   { name: "guide", brief: "Read the full agent command guide", flags: [], summary: "print this guide" },
   {

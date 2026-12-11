@@ -565,10 +565,19 @@ fn ask_owner_mode_asks_owner_for_withheld_or_non_e164_caller_ids() {
     ));
 
     // RejectAll and AutoAnswerAllowed still decline withheld callers.
-    assert!(matches!(
-        CallPolicy::default().evaluate_inbound("", 12 * 60),
-        InboundDecision::Decline { .. }
-    ));
+    for inbound_mode in [
+        InboundCallMode::RejectAll,
+        InboundCallMode::AutoAnswerAllowed,
+    ] {
+        assert!(matches!(
+            CallPolicy {
+                inbound_mode,
+                ..CallPolicy::default()
+            }
+            .evaluate_inbound("", 12 * 60),
+            InboundDecision::Decline { .. }
+        ));
+    }
 }
 
 #[tokio::test]

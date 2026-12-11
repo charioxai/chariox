@@ -5,6 +5,7 @@ import { runContextCommand } from "./context-command.js"
 import { runCloudClientCommand } from "./cloud-client-command.js"
 import { TUI_MOUSE_ENABLED } from "./terminal-mouse-policy.js"
 import { runSudoCommand } from "./sudo-command.js"
+import { runCallCommand } from "./call-command.js"
 import { runAccessCommand } from "./access-command.js"
 import { runKernelsCommand } from "./kernels-command.js"
 import { runTerminalCommand } from "./terminal-command.js"
@@ -36,6 +37,7 @@ async function main() {
   if (await runContextCommand(argv)) return
   if (await runCloudClientCommand(argv)) return
   if (await runSudoCommand(argv)) return
+  if (await runCallCommand(argv)) return
   if (await runAccessCommand(argv)) return
   if (await runKernelsCommand(argv)) return
   if (await runTerminalCommand(argv)) return

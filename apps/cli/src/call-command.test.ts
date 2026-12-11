@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { parseArguments, CommandFailure } from "./agent-command-table.js"
-import { callCommandOf, runCall } from "./call-command.js"
+import { CommandFailure } from "./agent-command-table.js"
+import { callCommandOf, parseCallArguments, runCall } from "./call-command.js"
 
-const command = (...argv: string[]) => callCommandOf(parseArguments("call", argv))
+const command = (...argv: string[]) => callCommandOf(parseCallArguments(argv))
 
 test("call actions are the kernel's Call commands with the person as handler", () => {
   assert.deepEqual(command("status"), { op: "status" })
@@ -19,14 +19,14 @@ test("call actions are the kernel's Call commands with the person as handler", (
 })
 
 test("call refuses a missing call id, misplaced flags and unknown actions before sending", () => {
-  for (const argv of [["answer"], ["route"], ["place"], ["status", "call-1"], ["status", "--muted"], ["answer", "call-1", "--limit", "3"], ["history", "--limit", "0"], ["dial", "112"]]) {
+  for (const argv of [["answer"], ["route"], ["place"], ["status", "call-1"], ["status", "--muted"], ["answer", "call-1", "--limit", "3"], ["history", "--limit", "0"], ["dial", "112"], [], ["route", "call-1", "--muted", "--muted"], ["history", "--limit"], ["status", "--bogus"], ["answer", "a", "b"]]) {
     assert.throws(() => command(...argv), CommandFailure, argv.join(" "))
   }
 })
 
 test("call sends one Call request and prints its result", async () => {
   const sent: unknown[] = []
-  const result = await runCall(parseArguments("call", ["decline", "call-1"]), async body => {
+  const result = await runCall(parseCallArguments(["decline", "call-1"]), async body => {
     sent.push(body)
     return { Call: { result: { event: "call", call: { call_id: "call-1" }, lines: [], next_seq: 0 } } }
   })
