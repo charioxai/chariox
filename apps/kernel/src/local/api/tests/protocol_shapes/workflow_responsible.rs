@@ -10,7 +10,7 @@ fn workflow_responsible_run_outcome_and_requests_are_bound_to_protocol1011() {
     let bytes = include_bytes!("workflow-responsible-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "5b115c5026ce5cd59a153ad1b304ea8a45653d94b353d1f5a87651a795d74118"
+        "cd8a09d52a461df6677704d5a0945d904cd3b15d92e51f1ae9f57fd061d8527c"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

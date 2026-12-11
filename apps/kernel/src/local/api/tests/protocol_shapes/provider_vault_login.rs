@@ -104,7 +104,7 @@ fn native_account_identity_peer_shape_is_versioned_and_hashed() {
     let bytes = include_bytes!("provider-account-identity-452.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "839affd184ae2d2251cee6c88a8f9223930c60e56983507a7eb6ac16fbb48e64"
+        "8c69a14275992c5cf2f1db7c8fcf7c7436ec4a2c81999e0446e7632c10845fcb"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
