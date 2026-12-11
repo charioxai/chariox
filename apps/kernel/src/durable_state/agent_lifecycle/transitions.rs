@@ -682,6 +682,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 // A question asked again with another label or hint is a change the card must show.
                 && (!question || t.question_reply == question_reply)
                 && super::supervision::is_interrupted_block(tx, &t)? == interrupted
+                && super::working_questions::is_asked_block(tx, &t)? == may_keep_working
             {
                 return Ok(Outcome::Task(t));
             }
@@ -712,6 +713,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, interrupted)?;
+            super::working_questions::record_block(tx, &t, may_keep_working)?;
             Ok(Outcome::Task(t))
         }
         Operation::EndFailedTurn {
