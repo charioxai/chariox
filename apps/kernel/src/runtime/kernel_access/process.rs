@@ -101,6 +101,7 @@ impl ProcessIdentity {
 pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity>> {
     let mut chain = Vec::new();
     let mut current = peer.clone();
+    let mut stopped_parent = None;
     for _ in 0..128 {
         let (checked, parent) = inspect(current.pid)?;
         if checked != current || chain.iter().any(|p: &ProcessIdentity| p.pid == current.pid) {
@@ -110,13 +111,13 @@ pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity
         if parent <= 1 || parent == current.pid {
             break;
         }
-        current = match inspect(parent) {
-            Ok((parent, _)) => parent,
-            // A user's kernel can't inspect another user's process (an sshd or login
-            // above the user's shell): the chain the kernel's user owns ends there.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => break,
-            Err(error) => return Err(error),
-        };
+        match inspect_parent(parent)? {
+            Some(next) => current = next,
+            None => {
+                stopped_parent = Some(parent);
+                break;
+            }
+        }
     }
     // Recheck the whole chain so PID reuse/reparenting during traversal fails closed.
     for pair in chain.windows(2) {
@@ -125,7 +126,110 @@ pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity
             return Err(invalid());
         }
     }
+    if let (Some(last), Some(expected_parent)) = (chain.last(), stopped_parent) {
+        let (checked, parent) = inspect(last.pid)?;
+        if checked != *last || parent != expected_parent {
+            return Err(invalid());
+        }
+    }
     Ok(chain)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_parent(parent: u32) -> io::Result<Option<ProcessIdentity>> {
+    match inspect(parent) {
+        Ok((identity, _)) => Ok(Some(identity)),
+        // A user's kernel can't inspect another user's process (an sshd or login
+        // above the user's shell): the chain the kernel's user owns ends there.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(invalid()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_parent(parent: u32) -> io::Result<Option<ProcessIdentity>> {
+    match inspect_linux(parent) {
+        Ok(Inspected::Full(identity, _)) => Ok(Some(identity)),
+        // A user's kernel can't inspect another user's process (an sshd or login
+        // above the user's shell): the chain the kernel's user owns ends there.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        // A privilege-separated session daemon (e.g. `sshd-session: user@pts/N`)
+        // runs as the user's UID with `PR_SET_DUMPABLE(0)`, so `/proc/{pid}/exe`
+        // answers EACCES even though `/proc/{pid}` has our UID. End the chain below
+        // it only when no inspectable process of this user sits above it, so a process
+        // under the kernel cannot hide the kernel by clearing its dumpable flag.
+        Ok(Inspected::UnreadableExe {
+            parent: next_parent,
+            start,
+        }) => unreadable_boundary(parent, next_parent, start).and_then(|boundary| {
+            if boundary {
+                Ok(None)
+            } else {
+                Err(invalid())
+            }
+        }),
+        // An absent `/proc/{parent}` must fail closed as unconfirmed rather than
+        // truncating the chain or reporting the live peer as gone: under `/proc`
+        // `hidepid=2`, same-UID non-dumpable children of the kernel also answer ENOENT.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(invalid()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unreadable_boundary(first_pid: u32, first_parent: u32, first_start: u64) -> io::Result<bool> {
+    let mut seen = vec![(first_pid, first_start, first_parent)];
+    let mut pid = first_parent;
+    let mut reached_boundary = false;
+    for _ in 0..128 {
+        if pid <= 1 {
+            reached_boundary = true;
+            break;
+        }
+        if seen.iter().any(|(known, _, _)| *known == pid) {
+            return Err(invalid());
+        }
+        match inspect_linux(pid) {
+            Ok(Inspected::Full(identity, _)) => {
+                if identity.uid != unsafe { libc::geteuid() } {
+                    reached_boundary = true;
+                    break;
+                }
+                return Ok(false);
+            }
+            Ok(Inspected::UnreadableExe { parent, start }) => {
+                seen.push((pid, start, parent));
+                pid = parent;
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                reached_boundary = true;
+                break;
+            }
+            // Do not treat ENOENT as an external boundary: under `/proc` `hidepid=2`,
+            // same-UID non-dumpable processes also disappear with ENOENT. Map it to
+            // `invalid()` so callers report `Unconfirmed` rather than peer-exited.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(invalid()),
+            Err(error) => return Err(error),
+        }
+    }
+    if !reached_boundary {
+        return Err(invalid());
+    }
+    // Recheck every non-dumpable link so PID reuse or reparenting during traversal
+    // fails closed.
+    for &(pid, start, expected_parent) in &seen {
+        match inspect_linux(pid) {
+            Ok(Inspected::UnreadableExe {
+                parent,
+                start: current_start,
+            }) if current_start == start && parent == expected_parent => {}
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(invalid()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// The processes running now that sit below `root` in the OS process tree, nearest first,
@@ -196,12 +300,18 @@ pub(crate) fn holder(peer: &ProcessIdentity, pid: u32) -> io::Result<ProcessIden
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(test)]
-    fault::check(pid)?;
-    let path = format!("/proc/{pid}");
-    let stat = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+enum Inspected {
+    Full(ProcessIdentity, u32),
+    /// Live process of the kernel's user whose `/proc/{pid}/exe` the OS refused with
+    /// `EACCES`/`EPERM` (non-dumpable, such as OpenSSH's `sshd-session: user@pts/N`).
+    UnreadableExe {
+        parent: u32,
+        start: u64,
+    },
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat(stat: &str) -> io::Result<(u32, u64)> {
     let fields: Vec<_> = stat
         .rsplit_once(')')
         .ok_or_else(invalid)?
@@ -223,42 +333,73 @@ pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
         .ok_or_else(invalid)?
         .parse()
         .map_err(|_| invalid())?;
+    Ok((parent, start))
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux(pid: u32) -> io::Result<Inspected> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    fault::check(pid)?;
+    let path = format!("/proc/{pid}");
+    let stat = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+    let (parent, start) = parse_stat(&stat)?;
     let uid = std::fs::metadata(&path).map_err(classify)?.uid();
+    let exe_result = {
+        #[cfg(test)]
+        {
+            match fault::check_exe(pid) {
+                Ok(()) => std::fs::read_link(format!("{path}/exe")),
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            std::fs::read_link(format!("{path}/exe"))
+        }
+    };
     // A process without an executable is exiting. Only another user's process may answer
-    // PermissionDenied; the kernel user's own unreadable process is an identity the
-    // kernel can't confirm.
-    let executable = std::fs::read_link(format!("{path}/exe"))
-        .map_err(|error| {
+    // PermissionDenied directly; a non-dumpable process of our own UID is reported as
+    // `UnreadableExe` so `ancestry` can distinguish a login boundary from a hidden child.
+    let executable = match exe_result {
+        Ok(target) => Some(target.to_string_lossy().into_owned()),
+        Err(error) => {
             let error = classify(error);
             if error.kind() == io::ErrorKind::NotFound || uid != unsafe { libc::geteuid() } {
-                error
-            } else {
-                invalid()
+                return Err(error);
             }
-        })?
-        .to_string_lossy()
-        .into_owned();
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                None
+            } else {
+                return Err(invalid());
+            }
+        }
+    };
     let after = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
-    if after
-        .rsplit_once(')')
-        .ok_or_else(invalid)?
-        .1
-        .split_whitespace()
-        .nth(19)
-        != fields.get(19).copied()
-    {
+    if parse_stat(&after)?.1 != start {
         return Err(gone());
     }
-    Ok((
-        ProcessIdentity {
-            pid,
-            uid,
-            start,
-            version: 0,
-            executable,
-        },
-        parent,
-    ))
+    Ok(match executable {
+        Some(executable) => Inspected::Full(
+            ProcessIdentity {
+                pid,
+                uid,
+                start,
+                version: 0,
+                executable,
+            },
+            parent,
+        ),
+        None => Inspected::UnreadableExe { parent, start },
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect(pid: u32) -> io::Result<(ProcessIdentity, u32)> {
+    match inspect_linux(pid)? {
+        Inspected::Full(identity, parent) => Ok((identity, parent)),
+        Inspected::UnreadableExe { .. } => Err(invalid()),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -474,6 +615,8 @@ pub(crate) fn born_after(_: &ProcessIdentity, _: u64) -> bool {
 pub(crate) mod fault {
     use super::*;
     static FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+    #[cfg(target_os = "linux")]
+    static EXE_FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
 
     pub(crate) struct Fault(u32);
 
@@ -496,6 +639,35 @@ pub(crate) mod fault {
             .find(|(faulted, _)| *faulted == pid)
         {
             Some((_, errno)) => Err(classify(io::Error::from_raw_os_error(*errno))),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) struct ExeFault(u32);
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inject_exe(pid: u32, errno: i32) -> ExeFault {
+        EXE_FAULTS.lock().unwrap().push((pid, errno));
+        ExeFault(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ExeFault {
+        fn drop(&mut self) {
+            EXE_FAULTS.lock().unwrap().retain(|(pid, _)| *pid != self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_exe(pid: u32) -> io::Result<()> {
+        match EXE_FAULTS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(faulted, _)| *faulted == pid)
+        {
+            Some((_, errno)) => Err(io::Error::from_raw_os_error(*errno)),
             None => Ok(()),
         }
     }
@@ -621,5 +793,220 @@ mod tests {
         let me = inspect(std::process::id()).unwrap().0;
         let chain = ancestry(&me).unwrap();
         assert_eq!(chain[0], me);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess helper: marks itself non-dumpable and spawns a shell and child"]
+    fn non_dumpable_ancestor_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("KA_PROBE_DIR").unwrap());
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        std::fs::write(dir.join("session"), format!("{}\n", std::process::id())).unwrap();
+        let mut shell = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"echo $$ >"$0/shell"; sleep 60 & echo $! >"$0/child"; wait"#,
+            ])
+            .arg(&dir)
+            .spawn()
+            .unwrap();
+        let _ = shell.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_ends_below_non_dumpable_ssh_session_ancestor() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = NonDumpableTree::start("ssh-boundary");
+        let _exe_guard = tree.ensure_unreadable_exe();
+        let uid = std::fs::metadata(format!("/proc/{}", tree.session))
+            .unwrap()
+            .uid();
+        assert_eq!(uid, unsafe { libc::geteuid() });
+        assert!(
+            inspect(tree.session).is_err(),
+            "a non-dumpable process must still not be directly inspectable"
+        );
+
+        let shell = inspect(tree.shell).unwrap().0;
+        let child = inspect(tree.child).unwrap().0;
+
+        // Simulate root-owned `sshd-session [priv]` above the user-owned non-dumpable
+        // `sshd-session: user@pts/N`.
+        {
+            let _root_parent = fault::inject(tree.priv_parent, libc::EPERM);
+            let chain = ancestry(&child)
+                .expect("ancestry must end cleanly below a non-dumpable SSH session ancestor");
+            assert_eq!(chain, vec![child.clone(), shell.clone()]);
+        }
+
+        // A transient OS error above the non-dumpable ancestor must still fail closed.
+        {
+            let _transient = fault::inject(tree.priv_parent, libc::ENOMEM);
+            assert!(ancestry(&child).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_fails_closed_when_non_dumpable_process_hides_user_ancestor() {
+        let tree = NonDumpableTree::start("hide-ancestor");
+        let _exe_guard = tree.ensure_unreadable_exe();
+        let child = inspect(tree.child).unwrap().0;
+        // Without a root boundary above `tree.session`, `tree.priv_parent` (same UID,
+        // inspectable) sits above it: a child must not be able to hide its parent or the
+        // kernel from `ancestry` by clearing `PR_SET_DUMPABLE`.
+        assert!(
+            ancestry(&child).is_err(),
+            "a non-dumpable process with an inspectable user ancestor above it must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_fails_closed_when_parent_proc_entry_is_absent_under_hidepid2() {
+        // A genuinely absent `/proc/<pid>` must never truncate ancestry as an external
+        // boundary: under `/proc` `hidepid=2`, same-UID non-dumpable children of the
+        // kernel also disappear with ENOENT.
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let absent_pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        let err = inspect_parent(absent_pid)
+            .expect_err("absent /proc/<parent> must fail closed, never return Ok(None)");
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::NotFound,
+            "absent parent must report unconfirmed rather than peer-exited"
+        );
+
+        let tree = NonDumpableTree::start("hidepid2-hidden-parent");
+        let child = inspect(tree.child).unwrap().0;
+
+        // Simulate `/proc` `hidepid=2` returning ENOENT for the same-UID non-dumpable
+        // `tree.session` sitting between `tree.priv_parent` (under the kernel) and `child`.
+        {
+            let _hidden_session = fault::inject(tree.session, libc::ENOENT);
+            let err = ancestry(&child)
+                .expect_err("hidepid=2 hidden non-dumpable parent must fail closed");
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "hidden parent must fail closed as unconfirmed, not NotFound"
+            );
+        }
+
+        // Simulate `/proc` `hidepid=2` returning ENOENT for an ancestor above a
+        // non-dumpable session process.
+        {
+            let _exe_guard = tree.ensure_unreadable_exe();
+            let _hidden_parent = fault::inject(tree.priv_parent, libc::ENOENT);
+            let err = ancestry(&child).expect_err(
+                "hidepid=2 hidden ancestor above non-dumpable process must fail closed",
+            );
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "hidden ancestor above non-dumpable process must fail closed as unconfirmed"
+            );
+        }
+    }
+}
+
+/// Spawns `current_process -> priv_parent (sh) -> session (PR_SET_DUMPABLE=0) -> shell (sh) -> child (sleep)`
+/// on Linux so tests can exercise `/proc/<pid>/exe` EACCES on a same-UID non-dumpable ancestor
+/// without faulting `std::process::id()`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct NonDumpableTree {
+    _dir: crate::test_temp_dir::TestTempDir,
+    priv_child: std::process::Child,
+    pub(crate) priv_parent: u32,
+    pub(crate) session: u32,
+    pub(crate) shell: u32,
+    pub(crate) child: u32,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl NonDumpableTree {
+    pub(crate) fn start(label: &str) -> Self {
+        let dir = crate::test_temp_dir::TestTempDir::new(label);
+        let exe = std::env::current_exe().unwrap();
+        let priv_child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#""$0" --exact runtime::kernel_access::process::tests::non_dumpable_ancestor_probe --ignored >/dev/null 2>&1; true"#,
+            ])
+            .arg(&exe)
+            .env("KA_PROBE_DIR", dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let priv_parent = priv_child.id();
+        let read_pid = |name: &str| -> u32 {
+            let path = dir.path().join(name);
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    return pid;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "{name} pid file not written"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let session = read_pid("session");
+        assert_ne!(
+            priv_parent, session,
+            "priv_parent wrapper must stay a distinct process above session"
+        );
+        let shell = read_pid("shell");
+        let child = read_pid("child");
+        // Wait for `sleep` to finish exec so its identity is stable.
+        let started = std::time::Instant::now();
+        while !inspect(child).is_ok_and(|(id, _)| id.executable.ends_with("/sleep")) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "child did not exec sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self {
+            _dir: dir,
+            priv_child,
+            priv_parent,
+            session,
+            shell,
+            child,
+        }
+    }
+
+    /// On an unprivileged Linux host, `PR_SET_DUMPABLE(0)` causes the kernel itself to return
+    /// `EACCES` on `/proc/<session>/exe`. If the test runner holds `CAP_SYS_PTRACE` (e.g. a
+    /// privileged root container), inject that exact `EACCES` on `/proc/<session>/exe` so the
+    /// non-dumpable boundary logic is still exercised.
+    pub(crate) fn ensure_unreadable_exe(&self) -> Option<fault::ExeFault> {
+        if std::fs::read_link(format!("/proc/{}/exe", self.session)).is_ok() {
+            Some(fault::inject_exe(self.session, libc::EACCES))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for NonDumpableTree {
+    fn drop(&mut self) {
+        for pid in [self.child, self.shell, self.session] {
+            if pid > 1 {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+        let _ = self.priv_child.kill();
+        let _ = self.priv_child.wait();
     }
 }
