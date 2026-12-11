@@ -501,7 +501,15 @@ impl Phone {
             !self.bridge.is_bridged(modem_call),
             "microphone cut and routes given back"
         );
-        let ended = self.service.take_unpublished();
+        // The hang-up reaches the modem a moment before its record is queued for the next publish.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            let ended = self.service.take_unpublished();
+            if !ended.is_empty() || Instant::now() >= deadline {
+                break ended;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(ended.len(), 1, "{ended:?}");
         assert_eq!(ended[0].call_id, call_id);
         assert_eq!(
