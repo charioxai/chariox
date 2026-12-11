@@ -49,12 +49,16 @@ impl ProviderUpdates {
         self.check_requested.notified().await;
     }
 
-    /// Keeps the rows a change event carries; only a change of the shared records wakes feeds.
+    /// Keeps the rows a change event carries and wakes feeds whenever this kernel's published
+    /// rows differ from what it last published.
     pub(crate) fn publish(&self, outcome: Outcome) -> Vec<ComponentUpdateEntry> {
-        let Outcome { entries, changed } = outcome;
+        let Outcome { entries, .. } = outcome;
         self.rows.send_if_modified(|rows| {
+            if *rows == entries {
+                return false;
+            }
             rows.clone_from(&entries);
-            changed
+            true
         });
         entries
     }
@@ -101,6 +105,14 @@ impl ServingKernel {
             machine_id: machine_id.to_string(),
             kernel_id: kernel_id.to_string(),
         }
+    }
+
+    pub(crate) fn records_dir(&self) -> PathBuf {
+        self.home.join(machine_records::RECORDS_DIR)
+    }
+
+    pub(crate) fn records_file_name() -> &'static str {
+        machine_records::RECORDS_FILE_NAME
     }
 
     pub(crate) fn list(&self) -> Result<Outcome, DaemonError> {

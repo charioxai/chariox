@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 use crate::local::ComponentId;
 
+pub(super) const RECORDS_DIR: &str = ".config/chariox";
+pub(super) const RECORDS_FILE_NAME: &str = "provider-updates.json";
 const RECORDS_FILE: &str = ".config/chariox/provider-updates.json";
 const LOCK_FILE: &str = ".config/chariox/provider-updates.lock";
 

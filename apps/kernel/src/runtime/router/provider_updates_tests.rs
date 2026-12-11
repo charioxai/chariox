@@ -106,6 +106,19 @@ fn the_owner_lists_skips_and_follows_provider_update_rows() {
     assert_eq!(offered[1].status, ComponentUpdateStatus::Available);
     assert_eq!(offered[1].available_version.as_deref(), Some("0.177.1"));
     assert!(
+        matches!(owner.next_event(), Some(KernelEvent::ComponentUpdatesChanged { entries }) if entries == offered),
+        "a list that observes newer sibling-kernel rows wakes this kernel's subscribers"
+    );
+
+    let repeated = rows(
+        harness
+            .dispatch(request(
+                serde_json::json!({ "ListComponentUpdates": { "check_now": false } }),
+            ))
+            .unwrap(),
+    );
+    assert_eq!(repeated, offered);
+    assert!(
         owner.next_event().is_none(),
         "a list that changes nothing sends nothing"
     );
@@ -384,4 +397,86 @@ ln -sfn "$versions/$2" "$HOME/.local/bin/claude"
         std::fs::read_to_string(home.join("claude-args")).unwrap(),
         "install\n2.1.341\n"
     );
+}
+
+#[test]
+fn sibling_kernel_changes_reach_owner_feed_without_a_new_list() {
+    crate::test_support::isolated_env_test!();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    install_codex(&home);
+    let harness = LocalRouterTestHarness::new();
+    let mut owner = harness.component_update_feed(true);
+    let initial = list(&harness);
+    let codex_id = component(&initial, "codex")["install_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Drain the initial registration event from the feed.
+    assert!(owner.next_event().is_some());
+
+    let (stop_watcher, watcher_task) = harness.start_provider_update_records_watcher();
+    // Give notify watcher a brief moment to attach before the sibling writes.
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Sibling kernel discovers a newer Codex release and writes the shared file.
+    another_kernel_checked(&home, &codex_id, "0.177.1");
+    let pushed = harness.block_on_test_task(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(KernelEvent::ComponentUpdatesChanged { entries }) = owner.next_event() {
+                    if entries.iter().any(|entry| {
+                        entry.install_id == codex_id
+                            && entry.status == ComponentUpdateStatus::Available
+                    }) {
+                        return entries;
+                    }
+                }
+                owner.changed().await;
+            }
+        })
+        .await
+        .expect("sibling-kernel update must reach this kernel's feed without another List")
+    });
+    assert_eq!(
+        pushed
+            .iter()
+            .find(|entry| entry.install_id == codex_id)
+            .and_then(|entry| entry.available_version.as_deref()),
+        Some("0.177.1")
+    );
+
+    // Sibling kernel on the same machine skips the release; this kernel's feed sees Current without List.
+    let machine_id = component(&initial, "codex")["machine_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sibling = crate::provider_updates::ServingKernel::new(&home, &machine_id, "kernel-sibling");
+    sibling.skip(&codex_id, "0.177.1").unwrap();
+    let after_skip = harness.block_on_test_task(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(KernelEvent::ComponentUpdatesChanged { entries }) = owner.next_event() {
+                    if entries.iter().any(|entry| {
+                        entry.install_id == codex_id
+                            && entry.status == ComponentUpdateStatus::Current
+                    }) {
+                        return entries;
+                    }
+                }
+                owner.changed().await;
+            }
+        })
+        .await
+        .expect("sibling-kernel skip must reach this kernel's feed without another List")
+    });
+    assert_eq!(
+        after_skip
+            .iter()
+            .find(|entry| entry.install_id == codex_id)
+            .map(|entry| entry.status),
+        Some(ComponentUpdateStatus::Current)
+    );
+
+    let _ = stop_watcher.send(true);
+    let _ = harness.block_on_test_task(watcher_task);
 }

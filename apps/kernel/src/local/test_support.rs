@@ -195,6 +195,20 @@ impl LocalRouterTestHarness {
         crate::transport::component_update_feed::ComponentUpdateFeed::new(&self.router, owner)
     }
 
+    pub(crate) fn start_provider_update_records_watcher(
+        &self,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let router = self.router.clone();
+        let task = self
+            .runtime
+            .spawn(async move { router.run_provider_update_records_watcher(shutdown).await });
+        (stop, task)
+    }
+
     pub(crate) fn client_catalog_change_sequence(&self) -> u64 {
         self.router.client_catalog_change_sequence()
     }

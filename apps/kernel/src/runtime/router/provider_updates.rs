@@ -1,12 +1,14 @@
 //! Row 989: the release checks of the provider CLI installs this kernel launches, at start,
 //! every six hours and when a client asks, and the owner's list, skip and apply requests.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rand::Rng as _;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::DaemonError;
 use crate::local::{
@@ -26,20 +28,136 @@ const SCHEDULED_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 /// Every client of every kernel opening the panel costs at most one check a minute per install.
 const REQUESTED_MIN_AGE: Duration = Duration::from_secs(60);
 
+struct RecordsWatcher {
+    _watcher: RecommendedWatcher,
+    changed: mpsc::Receiver<()>,
+}
+
+async fn next_records_change(watcher: &mut Option<RecordsWatcher>) -> Option<()> {
+    match watcher {
+        Some(active) => active.changed.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl CommandRouter {
     pub(crate) async fn run_provider_update_checks(&self, mut shutdown: watch::Receiver<bool>) {
         let mut min_age = SCHEDULED_MIN_AGE;
+        let mut records_watcher = self.start_records_watcher();
         loop {
             tokio::select! {
                 _ = stopped(&mut shutdown) => return,
                 () = self.check_provider_releases(min_age) => {}
             }
+            if records_watcher.is_none() {
+                records_watcher = self.start_records_watcher();
+            }
             let jitter = rand::thread_rng().gen_range(Duration::ZERO..=CHECK_JITTER);
+            let next_check = tokio::time::sleep(CHECK_INTERVAL + jitter);
+            tokio::pin!(next_check);
+            loop {
+                tokio::select! {
+                    _ = stopped(&mut shutdown) => return,
+                    () = &mut next_check => {
+                        min_age = SCHEDULED_MIN_AGE;
+                        break;
+                    }
+                    () = self.provider_updates.check_requested() => {
+                        min_age = REQUESTED_MIN_AGE;
+                        break;
+                    }
+                    Some(()) = next_records_change(&mut records_watcher) => {
+                        self.reload_provider_updates().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_provider_update_records_watcher(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let mut records_watcher = self.start_records_watcher();
+        loop {
             tokio::select! {
                 _ = stopped(&mut shutdown) => return,
-                () = tokio::time::sleep(CHECK_INTERVAL + jitter) => min_age = SCHEDULED_MIN_AGE,
-                () = self.provider_updates.check_requested() => min_age = REQUESTED_MIN_AGE,
+                Some(()) = next_records_change(&mut records_watcher) => {
+                    self.reload_provider_updates().await;
+                }
             }
+        }
+    }
+
+    fn start_records_watcher(&self) -> Option<RecordsWatcher> {
+        let kernel = self.serving_kernel().ok()?;
+        let dir = kernel.records_dir();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        if let Err(error) = builder.create(&dir) {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "provider update records directory could not be prepared for watching",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            return None;
+        }
+        let target_name = OsStr::new(ServingKernel::records_file_name()).to_os_string();
+        let (tx, changed) = mpsc::channel(1);
+        let mut watcher =
+            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let relevant = match event {
+                    Ok(event) if matches!(event.kind, EventKind::Access(_)) => false,
+                    Ok(event) => {
+                        event.need_rescan()
+                            || event
+                                .paths
+                                .iter()
+                                .any(|path| path.file_name() == Some(target_name.as_os_str()))
+                    }
+                    Err(_) => true,
+                };
+                if relevant {
+                    let _ = tx.try_send(());
+                }
+            }) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider_updates",
+                        "provider update records watcher could not start",
+                        serde_json::json!({ "error": error.to_string() }),
+                    );
+                    return None;
+                }
+            };
+        if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "provider update records directory could not be watched",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            return None;
+        }
+        Some(RecordsWatcher {
+            _watcher: watcher,
+            changed,
+        })
+    }
+
+    async fn reload_provider_updates(&self) {
+        if let Err(error) = self
+            .component_update_operation("reload shared provider updates", |kernel| kernel.list())
+            .await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "shared provider updates reload failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
         }
     }
 
