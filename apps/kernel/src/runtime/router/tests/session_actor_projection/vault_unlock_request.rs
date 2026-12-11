@@ -1522,3 +1522,207 @@ fn owner_vault_response_is_withheld_from_every_model_bound_projection() {
         .unwrap()
         .contains(SENTINEL));
 }
+
+#[tokio::test]
+async fn an_owner_unlock_with_a_longer_lease_extends_an_already_unlocked_vault() {
+    let f = Fixture::locked();
+    let LocalDaemonResponse::CredentialVaultUnlocked {
+        status: initial,
+        action,
+    } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 15 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "unlocked");
+    let initial_expiry = initial.expires_at_ms.expect("15m lease has expiry");
+
+    let LocalDaemonResponse::CredentialVaultUnlocked {
+        status: extended,
+        action,
+    } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 60 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "extended");
+    let extended_expiry = extended.expires_at_ms.expect("60m lease has expiry");
+    assert!(
+        extended_expiry >= initial_expiry + 30 * 60_000,
+        "longer TTL must extend expiry ({initial_expiry} -> {extended_expiry})"
+    );
+
+    // Asking for a shorter lease never shortens the existing longer unlock.
+    let LocalDaemonResponse::CredentialVaultUnlocked {
+        status: kept,
+        action,
+    } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 15 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "already_unlocked");
+    assert_eq!(kept.expires_at_ms, Some(extended_expiry));
+
+    // Upgrading from TTL to UntilKernelStops removes the expiry.
+    let LocalDaemonResponse::CredentialVaultUnlocked {
+        status: persistent,
+        action,
+    } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::UntilKernelStops)
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "extended");
+    assert_eq!(persistent.expires_at_ms, None);
+    assert!(!persistent.single_use);
+
+    // Once persistent, a timed request stays already_unlocked and keeps no expiry.
+    let LocalDaemonResponse::CredentialVaultUnlocked {
+        status: still_persistent,
+        action,
+    } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 60 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "already_unlocked");
+    assert_eq!(still_persistent.expires_at_ms, None);
+}
+
+#[tokio::test]
+async fn an_owner_unlock_upgrades_a_single_use_lease_and_rejects_a_wrong_passphrase() {
+    let f = Fixture::locked();
+    let LocalDaemonResponse::CredentialVaultUnlocked { status, action } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Once)
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "unlocked");
+    assert!(status.single_use);
+
+    // A wrong passphrase cannot extend an already-unlocked Vault and leaves single-use intact.
+    let (code, _) = code_of(
+        f.unlock_for(WRONG, VaultUnlockDuration::UntilKernelStops)
+            .await,
+    );
+    assert_eq!(code, "vault_passphrase_wrong");
+    assert!(f.status().await.single_use);
+
+    // The right passphrase upgrades single-use to persistent.
+    let LocalDaemonResponse::CredentialVaultUnlocked { status, action } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::UntilKernelStops)
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "extended");
+    assert!(!status.single_use);
+    assert_eq!(status.expires_at_ms, None);
+}
+
+#[tokio::test]
+async fn an_owner_unlock_upgrades_a_claimed_single_use_lease_and_prevents_guard_relock() {
+    let f = Fixture::locked();
+    f.unlock_for(PASSPHRASE, VaultUnlockDuration::Once)
+        .await
+        .unwrap();
+    let crate::secret::VaultGuardClaim::SingleUse(generation) =
+        crate::secret::claim_chariox_vault_unlock_for_guard(&f.vault, "holder-a").unwrap()
+    else {
+        panic!("expected single-use guard claim");
+    };
+    // Simulate a carry-hold extending the claimed single-use lease to 10 minutes.
+    let carry_until_ms = crate::session::unix_epoch_ms().saturating_add(10 * 60_000);
+    crate::secret::hold_chariox_vault_unlock_until(&f.vault, carry_until_ms).unwrap();
+
+    // Once claimed, public status reports single_use=false, yet another holder cannot use it.
+    let claimed_status = f.status().await;
+    assert!(claimed_status.unlocked);
+    assert!(!claimed_status.single_use);
+    assert!(crate::secret::chariox_vault_held_for_another(&f.vault, Some("holder-b")).unwrap());
+
+    // Even a 1-minute timed unlock (shorter than the 10m carry-hold expiry) must upgrade the
+    // claimed single-use lease so other callers can proceed and dropping the guard won't relock.
+    let LocalDaemonResponse::CredentialVaultUnlocked { status, action } = f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 1 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected CredentialVaultUnlocked");
+    };
+    assert_eq!(action, "extended");
+    assert!(status.unlocked);
+    assert!(!status.single_use);
+    assert!(!crate::secret::chariox_vault_held_for_another(&f.vault, Some("holder-b")).unwrap());
+
+    // Dropping the old single-use guard must not relock the upgraded timed lease.
+    assert!(
+        !crate::secret::lock_chariox_encrypted_vault_if_generation(&f.vault, generation).unwrap()
+    );
+    assert!(f.status().await.unlocked);
+}
+
+#[tokio::test]
+async fn a_vault_locked_refusal_names_why_the_vault_locked_after_expiry_or_manual_lock() {
+    let f = Fixture::locked();
+    f.unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 15 })
+        .await
+        .unwrap();
+    crate::secret::expire_chariox_encrypted_vault_for_test(&f.vault);
+
+    let (code, message) = code_of(
+        f.send(LocalDaemonRequest::SetCredentialSecret(
+            crate::local::SetCredentialSecretRequest {
+                session_id: None,
+                agent_id: None,
+                key: "login".into(),
+                value: "value".into(),
+            },
+        ))
+        .await,
+    );
+    assert_eq!(code, "vault_locked");
+    assert!(
+        message.contains("expired"),
+        "expected expired lock reason in vault_locked refusal, got: {message}"
+    );
+
+    f.unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 15 })
+        .await
+        .unwrap();
+    f.send(LocalDaemonRequest::LockCredentialVault(
+        crate::local::LockCredentialVaultRequest,
+    ))
+    .await
+    .unwrap();
+    let (code, message) = code_of(
+        f.send(LocalDaemonRequest::SetCredentialSecret(
+            crate::local::SetCredentialSecretRequest {
+                session_id: None,
+                agent_id: None,
+                key: "login".into(),
+                value: "value".into(),
+            },
+        ))
+        .await,
+    );
+    assert_eq!(code, "vault_locked");
+    assert!(
+        message.contains("locked manually"),
+        "expected manual lock reason in vault_locked refusal, got: {message}"
+    );
+}

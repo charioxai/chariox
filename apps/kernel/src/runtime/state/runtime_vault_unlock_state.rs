@@ -598,13 +598,15 @@ impl KernelRuntimeState {
         let claim_holder =
             next_export_claim_holder(launch_id, command.agent_id.as_deref().unwrap_or_default());
         let vault_path = expand_vault_path(&vault.path);
-        if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, &claim_holder)? {
+        if let Some(guard) =
+            VaultUnlockGuard::for_existing_unlock(vault_path.clone(), &claim_holder)?
+        {
             return Ok(guard);
         }
         let session_id = command
             .session_id
             .as_deref()
-            .ok_or_else(super::vault_unlock_request::vault_locked_error)?;
+            .ok_or_else(|| super::vault_unlock_request::vault_locked_error_for_path(&vault_path))?;
         let agent_id = self
             .vault_prompt_agent(session_id, command.agent_id.as_deref(), operation)
             .await?;
@@ -653,7 +655,7 @@ impl KernelRuntimeState {
         }
         let session_id = session_id
             .or(command.session_id.as_deref())
-            .ok_or_else(super::vault_unlock_request::vault_locked_error)?;
+            .ok_or_else(|| super::vault_unlock_request::vault_locked_error_for_path(&vault_path))?;
         let agent_id = self
             .vault_prompt_agent(
                 session_id,
