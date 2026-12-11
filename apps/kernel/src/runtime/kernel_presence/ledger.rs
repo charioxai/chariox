@@ -270,14 +270,14 @@ mod tests {
         let mut ledger = KernelPresenceLedger::default();
         let (b, c) = (kernel("b", "studio"), kernel("c", "laptop"));
         // Nothing was told yet, and a kernel no list held before joins silently.
-        assert!(list(&mut ledger, &[b.clone()], 10).is_empty());
+        assert!(list(&mut ledger, std::slice::from_ref(&b), 10).is_empty());
         assert!(list(&mut ledger, &[b.clone(), c.clone()], 20).is_empty());
         // Gone: offline since the last list that held it, told once however long it stays away.
         assert_eq!(
-            list(&mut ledger, &[c.clone()], 30),
+            list(&mut ledger, std::slice::from_ref(&c), 30),
             [(KernelPresenceEvent::Offline, "studio".to_string(), 30, 20)]
         );
-        assert!(list(&mut ledger, &[c.clone()], 40).is_empty());
+        assert!(list(&mut ledger, std::slice::from_ref(&c), 40).is_empty());
         assert_eq!(
             list(&mut ledger, &[b.clone(), c.clone()], 50),
             [(KernelPresenceEvent::Online, "studio".to_string(), 50, 50)]
@@ -320,7 +320,7 @@ mod tests {
             )]
         );
         // A kernel told offline that returns as a new process is online: its absence was told.
-        list(&mut ledger, &[c.clone()], 70);
+        list(&mut ledger, std::slice::from_ref(&c), 70);
         assert_eq!(
             list(&mut ledger, &[started(b, 400), c], 80),
             [(KernelPresenceEvent::Online, "studio".to_string(), 80, 80)]
@@ -337,7 +337,7 @@ mod tests {
         // The kernel that really went away meanwhile is told once, the one still there is not
         // told at all.
         assert_eq!(
-            list(&mut ledger, &[b.clone()], 50),
+            list(&mut ledger, std::slice::from_ref(&b), 50),
             [(KernelPresenceEvent::Offline, "laptop".to_string(), 50, 10)]
         );
         assert!(list(&mut ledger, &[b], 60).is_empty());
@@ -350,10 +350,10 @@ mod tests {
         list(&mut ledger, &[b.clone(), c.clone()], 10);
         ledger.apply(OWN, &KernelPresenceSeen::Remembered);
         ledger.apply(OWN, &KernelPresenceSeen::Remembered);
-        assert!(list(&mut ledger, &[b.clone()], 20).is_empty());
+        assert!(list(&mut ledger, std::slice::from_ref(&b), 20).is_empty());
         // Still away at the next list: offline since the last list that held it.
         assert_eq!(
-            list(&mut ledger, &[b.clone()], 30),
+            list(&mut ledger, std::slice::from_ref(&b), 30),
             [(KernelPresenceEvent::Offline, "laptop".to_string(), 30, 10)]
         );
         // A return is told by the first list all the same.
