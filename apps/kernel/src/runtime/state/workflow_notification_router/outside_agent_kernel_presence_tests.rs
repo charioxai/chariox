@@ -797,3 +797,58 @@ async fn a_kernel_not_listed_again_yet_after_this_kernels_link_returned_is_not_t
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+/// The titles of the person's Inbox notices once `wanted` holds for them.
+async fn inbox_titles(
+    router: &crate::runtime::router::CommandRouter,
+    wanted: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let read = async {
+        loop {
+            let request = LocalDaemonRequest::GetPersonInbox(crate::local::GetPersonInboxRequest);
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "inbox", None, None, &request,
+            );
+            let LocalDaemonResponse::PersonInbox { cards, .. } =
+                router.dispatch(command, request).await.unwrap()
+            else {
+                panic!("expected the Inbox")
+            };
+            let titles = cards
+                .into_iter()
+                .filter_map(|card| match card.body {
+                    crate::local::PersonInboxCardBody::Notice(notice) => Some(notice.title),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if wanted(&titles) {
+                return titles;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("the Inbox shows it")
+}
+
+#[tokio::test]
+async fn the_person_sees_a_kernel_offline_in_the_inbox_until_it_is_back() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    // Nobody follows the source: the person is told all the same.
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let studio = listed_kernel("kernel-b", "studio");
+    projection.update(Default::default(), vec![studio.clone()]);
+    projection.update(Default::default(), Vec::new());
+    assert_eq!(
+        inbox_titles(&router, |titles| !titles.is_empty()).await,
+        ["studio is offline"]
+    );
+    projection.update(Default::default(), vec![studio]);
+    inbox_titles(&router, <[String]>::is_empty).await;
+    drop((follower, router, kernel));
+    cleanup(f);
+}

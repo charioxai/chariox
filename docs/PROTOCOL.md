@@ -8300,7 +8300,13 @@ it, and the first list after this kernel starts again is compared with what was 
 a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
 silently. What is told is kept for the account the kernel is enrolled with: enrolled with another one,
 it starts again from nothing, so the first account's kernels are never told to the second. A source
-nobody follows gets no record; what it tells is kept current all the same.
+nobody follows gets no record; what it tells is kept current all the same. What it tells and has not
+ended also stands in the owner's Person Inbox as a notice of the kernel (card type
+`notify_person_notice_origin_agent`, origin kernel, id `kernel-presence:<occurrence id>`): another kernel
+`offline`, this kernel's relay link lost, this kernel `degraded`. It is raised when the change is recorded,
+whether or not anybody follows the source, and goes when its end is (`online` or `restarted`,
+`relay_link_restored`, `recovered`) or past the notice retention. Their words are the card type's
+registered copy (`kernel_offline_*`, `kernel_relay_link_lost_*`, `kernel_degraded_*`).
 
 The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
 Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,

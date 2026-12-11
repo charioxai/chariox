@@ -564,7 +564,6 @@ impl DurableKernelStateStore {
     }
     /// What the kernel's presence source last told (`RecordKernelPresence`); none before it
     /// told anything.
-    #[cfg(test)]
     pub(crate) fn kernel_presence_ledger(&self) -> Result<Option<String>, DaemonError> {
         let db = self.lock_connection("workflow.notifications.kernel_presence")?;
         db.query_row(

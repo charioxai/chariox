@@ -200,6 +200,13 @@ impl KernelRuntimeState {
                     })
                     .count();
                 seen.drain(..recorded);
+                // The person's Inbox shows what is told now, also when nobody follows the source.
+                if recorded > 0 {
+                    let kernel_id = runtime.owned.config_projection.snapshot().daemon_id;
+                    if let Err(error) = runtime.reconcile_kernel_presence_notices(&kernel_id) {
+                        tracing::warn!(%error, "kernel presence notices not updated yet");
+                    }
+                }
                 seen.drain(..seen.len().saturating_sub(MAX_PENDING));
                 runtime.owned.sync_kernel_presence_watch();
                 tokio::select! {

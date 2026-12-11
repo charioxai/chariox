@@ -31,8 +31,8 @@ pub(crate) struct KernelPresenceLedger {
     /// Since when this kernel's relay link is down, once that was told. No list comes meanwhile:
     /// the projection publishes no live list after the link dropped (`retain_remembered`).
     link_lost_at_ms: Option<u64>,
-    /// Whether this kernel was told degraded.
-    degraded: bool,
+    /// Since when this kernel is degraded, once that was told.
+    degraded_since_ms: Option<u64>,
     /// The projection gave up its live list since the last list: the next one tells no absence.
     settling: bool,
 }
@@ -114,10 +114,10 @@ impl KernelPresenceLedger {
                 since_ms,
                 at_ms,
             } => {
-                if self.degraded == degraded {
+                if self.degraded_since_ms.is_some() == degraded {
                     return Vec::new();
                 }
-                self.degraded = degraded;
+                self.degraded_since_ms = degraded.then_some(since_ms);
                 let event = if degraded {
                     KernelPresenceEvent::Degraded
                 } else {
@@ -126,6 +126,37 @@ impl KernelPresenceLedger {
                 vec![own(event, at_ms, since_ms)]
             }
         }
+    }
+
+    /// What was told and has not ended: each kernel told offline, this kernel's lost link, this
+    /// kernel degraded; each as the change that told it. `kernel_id` is this kernel.
+    pub(crate) fn standing(&self, kernel_id: &str) -> Vec<KernelPresenceChange> {
+        let own = |event, since_ms| KernelPresenceChange {
+            event,
+            kernel_id: kernel_id.into(),
+            kernel_name: None,
+            at_ms: since_ms,
+            since_ms,
+        };
+        self.kernels
+            .iter()
+            .filter(|(_, told)| !told.online)
+            .map(|(id, told)| KernelPresenceChange {
+                event: KernelPresenceEvent::Offline,
+                kernel_id: id.clone(),
+                kernel_name: told.name.clone(),
+                at_ms: told.last_seen_ms,
+                since_ms: told.last_seen_ms,
+            })
+            .chain(
+                self.link_lost_at_ms
+                    .map(|since| own(KernelPresenceEvent::RelayLinkLost, since)),
+            )
+            .chain(
+                self.degraded_since_ms
+                    .map(|since| own(KernelPresenceEvent::Degraded, since)),
+            )
+            .collect()
     }
 
     fn listed(&mut self, listed: &[ListedKernel], now_ms: u64) -> Vec<KernelPresenceChange> {
@@ -371,6 +402,40 @@ mod tests {
         let lost = link(&mut ledger, false, 7).remove(0);
         assert_eq!(lost.occurrence_id(), "kernel-a:relay_link_lost:7");
         assert_eq!((lost.at_ms, lost.since_ms), (7, 7));
+    }
+
+    #[test]
+    fn what_stands_is_what_was_told_and_has_not_ended() {
+        let mut ledger = KernelPresenceLedger::default();
+        let degraded = |degraded, since_ms| KernelPresenceSeen::Degraded {
+            degraded,
+            since_ms,
+            at_ms: since_ms,
+        };
+        let standing = |ledger: &KernelPresenceLedger| {
+            ledger
+                .standing(OWN)
+                .iter()
+                .map(KernelPresenceChange::occurrence_id)
+                .collect::<Vec<_>>()
+        };
+        list(&mut ledger, &[kernel("b", "studio")], 10);
+        list(&mut ledger, &[], 20);
+        link(&mut ledger, false, 30);
+        ledger.apply(OWN, &degraded(true, 5));
+        // Each as the occurrence that told it.
+        assert_eq!(
+            standing(&ledger),
+            [
+                "b:offline:10",
+                "kernel-a:relay_link_lost:30",
+                "kernel-a:degraded:5"
+            ]
+        );
+        list(&mut ledger, &[kernel("b", "studio")], 40);
+        link(&mut ledger, true, 50);
+        ledger.apply(OWN, &degraded(false, 60));
+        assert!(standing(&ledger).is_empty());
     }
 
     #[test]

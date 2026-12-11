@@ -18,6 +18,8 @@ pub(crate) const WORKFLOW_START_NOTICE_PREFIX: &str = "workflow-start:";
 pub(crate) const WORKFLOW_RELINK_ORIGIN: &str = "kernel";
 /// Origin prefix of the notices the kernel raises from the connected service's machine events.
 pub(crate) const CLOUD_MACHINE_NOTICE_PREFIX: &str = "cloud-machine:";
+/// Origin prefix of the notices the kernel raises from what its presence source tells (row 682).
+pub(crate) const KERNEL_PRESENCE_NOTICE_PREFIX: &str = "kernel-presence:";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
 const CARD_STATE: &str = "person_inbox.card_state";
 const MUTE: &str = "person_inbox.mute";
@@ -54,6 +56,10 @@ impl StoredNotice {
 
     pub(crate) fn is_cloud_machine(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(CLOUD_MACHINE_NOTICE_PREFIX)
+    }
+
+    pub(crate) fn is_kernel_presence(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(KERNEL_PRESENCE_NOTICE_PREFIX)
     }
 
     pub(crate) fn is_workflow_relink(&self) -> bool {
