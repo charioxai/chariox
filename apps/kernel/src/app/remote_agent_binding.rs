@@ -180,7 +180,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
     }
     let lease_id = lease.id.clone();
     let mut materialized_account = None;
-    if crate::provider::canonical_provider_family(plan.agent.provider()).is_some() {
+    if remote_binding_uses_account_materialization(plan.agent.provider()) {
         let materialization_target_kind = if plan.slice_recovery.is_some() {
             crate::account_profile::ProviderAccountMaterializationTargetKind::Slice
         } else {
@@ -843,7 +843,7 @@ impl DaemonApp {
             return Err(error);
         }
         let mut materialized_account = None;
-        if crate::provider::canonical_provider_family(agent.provider()).is_some() {
+        if remote_binding_uses_account_materialization(agent.provider()) {
             let materialization_target_kind =
                 self.remote_account_materialization_target_kind(&worker_kernel.kernel_id);
             let materialization_target_ref = worker_kernel.kernel_id.clone();
@@ -1937,6 +1937,14 @@ fn installed_remote_account_metadata(
     })
 }
 
+/// Row 577 / Row 636: a leased Claude agent runs only from the worker's own tracked
+/// copy installed via `CopyProviderAccountToKernel`, never from an empty replica
+/// materialized under the home profile id during spawn.
+fn remote_binding_uses_account_materialization(provider: &str) -> bool {
+    crate::provider::canonical_provider_family(provider)
+        .is_some_and(|provider| provider != "claude")
+}
+
 fn worker_account_profile_for_spawn(
     requested_account_profile: &str,
     materialized_account: Option<&crate::account_profile::ProviderAccountReplicaMetadata>,
@@ -2171,6 +2179,25 @@ mod tests {
             &expected
         )
         .is_none());
+    }
+
+    #[test]
+    fn remote_binding_skips_legacy_account_materialization_for_claude() {
+        for claude in ["claude", "claude-p", "claude-headless"] {
+            assert!(
+                !super::remote_binding_uses_account_materialization(claude),
+                "{claude} must rely on its tracked worker copy instead of materializing a duplicate replica"
+            );
+        }
+        for materialized in ["codex", "opencode", "antigravity"] {
+            assert!(
+                super::remote_binding_uses_account_materialization(materialized),
+                "{materialized} keeps remote binding account materialization"
+            );
+        }
+        assert!(!super::remote_binding_uses_account_materialization(
+            "dev-stub"
+        ));
     }
 
     #[test]
