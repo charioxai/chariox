@@ -363,7 +363,7 @@ pub(super) async fn admit_frame(
         tokio::spawn(async move {
             let _permit = permit;
             let result = if request.no_wait {
-                submit_without_waiting(&runtime_state, &peer, &request)
+                submit_without_waiting(&runtime_state, &peer, &request).await
             } else {
                 runtime_state
                     .request_kernel_access(peer.clone(), request)
@@ -496,7 +496,7 @@ pub(crate) fn access_transport_error(
 /// `--no-wait`: the kernel records the request, raises the popup and answers at once. The
 /// owner's decision binds to the holder, so the requester may exit (and a sandbox may tear
 /// down its namespace) before it; status reports the outcome by holder identity.
-fn submit_without_waiting(
+async fn submit_without_waiting(
     runtime_state: &crate::runtime::state::KernelRuntimeState,
     peer: &ProcessIdentity,
     request: &crate::local::RequestKernelAccessRequest,
@@ -528,10 +528,18 @@ fn submit_without_waiting(
     {
         AccessSubmission::Granted(_) => status(runtime_state),
         AccessSubmission::Pending(pending) => {
+            let opened = runtime_state
+                .open_kernel_access_decision(&pending)
+                .await
+                .map_err(|e| access_transport_error(&e))?;
             let answer = status(runtime_state);
             let runtime_state = runtime_state.clone();
             tokio::spawn(async move {
-                let _ = runtime_state.decide_kernel_access(pending, None).await;
+                // Denial, expiry, and holder exit are audited and recorded in
+                // request_outcome inside complete_kernel_access_decision.
+                let _ = runtime_state
+                    .complete_kernel_access_decision(pending, None, opened)
+                    .await;
             });
             answer
         }
@@ -900,4 +908,114 @@ pub(super) fn serve_gateway(
             None,
         );
     });
+}
+
+#[cfg(test)]
+mod no_wait_tests {
+    use super::*;
+
+    fn parent_peer_identity() -> ProcessIdentity {
+        let parent_pid = unsafe { libc::getppid() as u32 };
+        assert!(parent_pid > 1, "expected a live parent process");
+        crate::runtime::kernel_access::process::inspect(parent_pid)
+            .expect("inspect live parent process")
+            .0
+    }
+
+    fn test_runtime_state(
+        label: &str,
+    ) -> (
+        crate::test_temp_dir::TestTempDir,
+        crate::runtime::state::KernelRuntimeState,
+    ) {
+        let temp = crate::test_temp_dir::TestTempDir::new(label);
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config_path = temp.path().join("config.toml");
+        config.user_config.credential_vault.path = temp
+            .path()
+            .join("vault.json")
+            .to_string_lossy()
+            .into_owned();
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let state = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            32,
+        )
+        .runtime_state();
+        (temp, state)
+    }
+
+    #[tokio::test]
+    async fn no_wait_registers_card_before_returning_pending() {
+        let (_temp, state) = test_runtime_state("no-wait-registers-card");
+        let peer = parent_peer_identity();
+        let request = crate::local::RequestKernelAccessRequest {
+            reason: None,
+            holder_pid: Some(peer.pid),
+            term: Some(crate::local::KernelAccessTerm::Minutes(15)),
+            no_wait: true,
+        };
+        let seq_before = state.person_inbox_change_sequence();
+        let response = submit_without_waiting(&state, &peer, &request)
+            .await
+            .expect("no-wait request should return pending status");
+        match response {
+            crate::local::LocalDaemonResponse::KernelAccessStatus { status } => {
+                assert_eq!(status.state, crate::local::KernelAccessHolderState::Pending);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        // Without yielding to any background task, the access card must already be registered
+        // in PersonInbox and have advanced the inbox change sequence.
+        assert!(
+            state.person_inbox_change_sequence() > seq_before,
+            "person_inbox_change_sequence must advance before --no-wait returns pending"
+        );
+        let owner = state.kernel_owner_user_id();
+        let caller = KernelCaller {
+            user_id: Some(owner),
+            ..KernelCaller::for_source(&KernelCommandSource::LocalIpc)
+        };
+        let inbox = crate::runtime::person_inbox::execute_person_inbox_request(&state, &caller)
+            .expect("GetPersonInbox should succeed");
+        let cards = match inbox {
+            crate::local::LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+            other => panic!("unexpected inbox response: {other:?}"),
+        };
+        assert!(
+            cards.iter().any(|card| card.card_id.ends_with("-grant")),
+            "access card must already be present in PersonInbox when --no-wait returns pending: {cards:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_wait_surfaces_card_registration_error_and_clears_pending() {
+        let (_temp, state) = test_runtime_state("no-wait-surfaces-error");
+        let peer = parent_peer_identity();
+        let request = crate::local::RequestKernelAccessRequest {
+            reason: None,
+            holder_pid: Some(peer.pid),
+            term: Some(crate::local::KernelAccessTerm::Minutes(15)),
+            no_wait: true,
+        };
+        crate::runtime::state::force_open_access_decision_error_for_test(
+            "simulated access card registration failure",
+        );
+        let err = submit_without_waiting(&state, &peer, &request)
+            .await
+            .expect_err("card registration failure must be returned to --no-wait caller");
+        assert!(
+            err.message
+                .contains("simulated access card registration failure"),
+            "unexpected error: {err:?}"
+        );
+        let status = state
+            .kernel_access_status(&peer, Some(peer.pid))
+            .expect("status lookup after failed registration");
+        assert_eq!(
+            status.state,
+            crate::local::KernelAccessHolderState::Ended,
+            "failed --no-wait registration must not leave a stuck pending state: {status:?}"
+        );
+    }
 }

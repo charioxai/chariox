@@ -29,6 +29,34 @@ pub(crate) struct PendingAccess {
     extend_notice_minutes: u32,
 }
 
+/// An owner access card that has already been audited and registered in `pending_interactions`.
+pub(crate) struct OpenedAccessDecision {
+    rx: tokio::sync::oneshot::Receiver<super::PendingInteractionResolution>,
+    deadline: tokio::time::Instant,
+}
+
+#[cfg(test)]
+fn forced_open_access_decision_error() -> &'static std::sync::Mutex<Option<String>> {
+    static FORCED: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    FORCED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub(crate) fn force_open_access_decision_error_for_test(message: impl Into<String>) {
+    *forced_open_access_decision_error()
+        .lock()
+        .expect("forced access error lock") = Some(message.into());
+}
+
+#[cfg(test)]
+fn take_forced_open_access_decision_error() -> Option<String> {
+    forced_open_access_decision_error()
+        .lock()
+        .expect("forced access error lock")
+        .take()
+}
+
 mod holder_exit;
 
 #[derive(Default)]
@@ -865,6 +893,72 @@ impl KernelRuntimeState {
         }))
     }
 
+    /// Opens the owner access card for `pending` before returning to a caller. If opening fails,
+    /// clears `pending` and records the refusal outcome so `--no-wait` never leaves a phantom
+    /// pending entry or drops the error.
+    pub(crate) async fn open_kernel_access_decision(
+        &self,
+        pending: &PendingAccess,
+    ) -> Result<OpenedAccessDecision, DaemonError> {
+        match self
+            .open_access_decision(
+                &pending.summary,
+                &pending.holder,
+                "grant",
+                pending.deadline_ms,
+                AccessDecisionContext {
+                    description: pending.description.clone(),
+                    agent_id: pending.agent_id.as_deref(),
+                    asker_name: pending.asker_name.as_deref(),
+                },
+            )
+            .await
+        {
+            Ok(opened) => {
+                let still_pending = {
+                    let state = self
+                        .owned
+                        .kernel_access
+                        .lock()
+                        .expect("access state poisoned");
+                    state.generation == pending.generation
+                        && state
+                            .pending
+                            .get(&pending.key)
+                            .is_some_and(|entry| entry.summary.grant_id == pending.summary.grant_id)
+                };
+                if !still_pending {
+                    self.cancel_access_prompt(&pending.summary, "grant");
+                    return Err(Refusal::Ended.error());
+                }
+                Ok(opened)
+            }
+            Err(error) => {
+                let mut state = self
+                    .owned
+                    .kernel_access
+                    .lock()
+                    .expect("access state poisoned");
+                let admitted = state
+                    .pending
+                    .get(&pending.key)
+                    .is_some_and(|entry| entry.summary.grant_id == pending.summary.grant_id);
+                if admitted && state.generation == pending.generation {
+                    state.pending.remove(&pending.key);
+                    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                    state.remember_request_outcome(
+                        &pending.holder,
+                        KernelAccessStatusReason {
+                            code: mapped.code,
+                            message: mapped.message,
+                        },
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Asks the owner and admits the grant. `requester` is the blocking caller, which must
     /// still be there; a `--no-wait` request binds to the holder alone.
     pub(crate) async fn decide_kernel_access(
@@ -872,29 +966,30 @@ impl KernelRuntimeState {
         pending: PendingAccess,
         requester: Option<&ProcessIdentity>,
     ) -> Result<KernelAccessGrant, DaemonError> {
+        let opened = self.open_kernel_access_decision(&pending).await?;
+        self.complete_kernel_access_decision(pending, requester, opened)
+            .await
+    }
+
+    /// Awaits an already-opened owner access card and settles the pending grant.
+    pub(crate) async fn complete_kernel_access_decision(
+        &self,
+        pending: PendingAccess,
+        requester: Option<&ProcessIdentity>,
+        opened: OpenedAccessDecision,
+    ) -> Result<KernelAccessGrant, DaemonError> {
         let PendingAccess {
             generation,
             summary,
             holder,
             key,
             deadline_ms,
-            description,
             agent_id,
-            asker_name,
             extend_notice_minutes,
+            ..
         } = pending;
         let result = self
-            .access_decision(
-                &summary,
-                &holder,
-                "grant",
-                deadline_ms,
-                AccessDecisionContext {
-                    description,
-                    agent_id: agent_id.as_deref(),
-                    asker_name: asker_name.as_deref(),
-                },
-            )
+            .await_access_decision(&summary, &holder, "grant", deadline_ms, opened)
             .await;
         let same_agent = agent_id.is_none_or(|id| {
             self.access_requester(&holder, Some(holder.pid))
@@ -1096,6 +1191,25 @@ impl KernelRuntimeState {
         deadline_ms: u64,
         context: AccessDecisionContext<'_>,
     ) -> Result<KernelAccessTerm, DaemonError> {
+        let opened = self
+            .open_access_decision(grant, holder, action, deadline_ms, context)
+            .await?;
+        self.await_access_decision(grant, holder, action, deadline_ms, opened)
+            .await
+    }
+
+    async fn open_access_decision(
+        &self,
+        grant: &KernelAccessGrant,
+        holder: &ProcessIdentity,
+        action: &str,
+        deadline_ms: u64,
+        context: AccessDecisionContext<'_>,
+    ) -> Result<OpenedAccessDecision, DaemonError> {
+        #[cfg(test)]
+        if let Some(message) = take_forced_open_access_decision_error() {
+            return Err(error(&message));
+        }
         let AccessDecisionContext {
             description,
             agent_id,
@@ -1156,7 +1270,18 @@ impl KernelRuntimeState {
                 interaction,
             )
             .await?;
-        let mut rx = rx;
+        Ok(OpenedAccessDecision { rx, deadline })
+    }
+
+    async fn await_access_decision(
+        &self,
+        grant: &KernelAccessGrant,
+        holder: &ProcessIdentity,
+        action: &str,
+        deadline_ms: u64,
+        opened: OpenedAccessDecision,
+    ) -> Result<KernelAccessTerm, DaemonError> {
+        let OpenedAccessDecision { mut rx, deadline } = opened;
         let answer = tokio::time::timeout_at(deadline, async {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
