@@ -6,6 +6,7 @@ pub(super) fn adopt(
     task: &mut AgentTaskExecution,
     ids: &[String],
     own: &mut Vec<Registration>,
+    had_own_live: bool,
 ) -> Result<(), DaemonError> {
     let mut claims = Vec::new();
     let mut retry = Vec::new();
@@ -43,7 +44,7 @@ pub(super) fn adopt(
     if !refusals.is_empty() {
         let next = if !retry.is_empty() {
             format!("Retry with registration_ids {}.", encode(&retry)?)
-        } else if own.iter().any(|r| r.live) {
+        } else if had_own_live {
             "Use only this turn's live registrations from chariox.events.subscriptions if you have work to wait on.".into()
         } else {
             "If you were only waiting on the earlier watches, finish this turn. They keep their owners.".into()
