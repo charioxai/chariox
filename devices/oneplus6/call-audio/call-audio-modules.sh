@@ -98,7 +98,7 @@ install)
 	src=${2:?usage: call-audio-modules.sh install DIR}
 	src=$(cd "$src" && pwd)
 	check_modules "$src"
-	if [ -d "$UPD" ] && (cd "$UPD" && sha256sum --quiet -c "$src/SHA256SUMS" 2>/dev/null) && [ -x "$HOOK" ]; then
+	if [ -d "$UPD" ] && (cd "$UPD" && sha256sum --quiet -c "$src/SHA256SUMS" >/dev/null 2>&1) && [ -x "$HOOK" ]; then
 		say "already installed: $UPD matches $src"
 		exit 0
 	fi
