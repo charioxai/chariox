@@ -2,7 +2,7 @@
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #
-#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--lockdown product|dev [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
+#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--lockdown product|dev|off [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
 #
 # Image layout (next to this script): bin/{chariox-kernel,chariox-app-wasm-worker,chariox-app-node-worker,chariox},
 # lib/chariox/display-codecs/ (product build-ffmpeg.sh), lib/chariox/call-audio/ (build-modules.sh output: the
@@ -22,8 +22,9 @@
 # chariox-app.service (Chromium --app window; starts with the graphical session, starts again after a crash) and
 # an app grid entry. --lockdown product|dev (lockdown.sh) makes the phone boot from the Chariox boot screen straight
 # into full-screen Chariox (phoc + on-screen keyboard + Chromium kiosk) with no phone shell, consoles or password
-# login; product turns SSH off, dev keeps it with keys only. The way back is physical: fastboot. --dry-run makes no
-# change and prints every change it would make.
+# login; product turns SSH off, dev keeps it with keys only. --lockdown off takes a dev phone back to the phone shell
+# exactly as it was before (lockdown.sh); a product phone goes back by fastboot. --dry-run makes no change and prints
+# every change it would make.
 # --enroll URL links the kernel to the owner's Chariox account the way Setup does: the kernel's own
 # device enrollment (chariox-kernel --owner-managed-device-enroll-stdin) prints an approval link and code
 # for the owner, waits for the approval and stores the relay profile; the unit then restarts linked.
@@ -42,11 +43,13 @@ while [[ $# -gt 0 ]]; do
     --app-url) APP_URL=${2:?--app-url needs the address of the Chariox web app}; shift 2 ;;
     --enroll) ENROLL=${2:?--enroll needs the address of the Chariox web app}; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--lockdown product|dev [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
+    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--lockdown product|dev|off [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
   esac
 done
 [[ $APP_URL == https://?* ]] || { echo "provision-phone.sh: --app-url https://... (the Chariox web app the phone opens) is required" >&2; exit 2; }
-[[ -z $LOCKDOWN || $LOCKDOWN == product || $LOCKDOWN == dev ]] || { echo "provision-phone.sh: --lockdown product or dev" >&2; exit 2; }
+[[ -z $LOCKDOWN || $LOCKDOWN == product || $LOCKDOWN == dev || $LOCKDOWN == off ]] || { echo "provision-phone.sh: --lockdown product, dev or off" >&2; exit 2; }
+# off: undo the lockdown, then provision the phone shell as without --lockdown.
+UNDO=0; if [[ $LOCKDOWN == off ]]; then UNDO=1; LOCKDOWN=; fi
 
 say() { printf '[provision-phone] %s\n' "$*"; }
 err() { printf '[provision-phone] error: %s\n' "$*" >&2; }
@@ -103,8 +106,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
-if [[ -z $LOCKDOWN && -f /etc/chariox/lockdown ]]; then
-  die "this phone is locked down ($(cat /etc/chariox/lockdown)); run with --lockdown, or reflash it (fastboot) for the phone shell"
+if [[ -z $LOCKDOWN && $UNDO == 0 && -f /etc/chariox/lockdown ]]; then
+  die "this phone is locked down ($(cat /etc/chariox/lockdown)); run with --lockdown (off takes a dev phone back to the phone shell), or reflash it (fastboot)"
 fi
 ok "bundle verified ($(cd "$here" && sha256sum bin/chariox-kernel | cut -c1-16)… chariox-kernel)"
 
@@ -331,6 +334,11 @@ fi
 
 # --- 6. Screen: the Chariox web app as an app of the phone shell (default), or full screen (--lockdown) ----------
 app_started=0
+if (( UNDO )); then
+  undo=(bash "$here/lockdown.sh" --profile off --user "$U")
+  (( DRY )) && undo+=(--dry-run)
+  "${undo[@]}"
+fi
 if [[ -z $LOCKDOWN ]]; then
   desktop=$(sed -e "s#@APP_HOME@#$HOME_#g" -e "s#@APP_URL@#$APP_URL#g" "$here/app/chariox.desktop")
   # The app grid entry (root's) only lists the app; the owner's unit below starts it and keeps it running.
