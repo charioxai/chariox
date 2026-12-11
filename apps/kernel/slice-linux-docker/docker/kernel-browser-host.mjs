@@ -251,7 +251,7 @@ export class KernelBrowserHost {
     const name = path.join(this.root, "tabs.json");
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     const data = { generation: this.generation, active_tab_id: active?.tab_id ?? null, groups: this.savedGroups,
-      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
+      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id, muted }) => {
         const live = [...this.tabs.values()];
         const opener = live.find(other => other.target_id === opener_target_id)?.tab_id;
         const quarantinedUrl = this.quarantinedRestoreUrls.get(tab_id);
@@ -266,6 +266,7 @@ export class KernelBrowserHost {
           ...(serializedHistory.back.length ? { history_back: serializedHistory.back } : {}),
           ...(serializedHistory.forward.length ? { history_forward: serializedHistory.forward } : {}),
           ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}),
+          ...(muted ? { muted: true } : {}),
           ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}),
         };
       }) };
@@ -468,6 +469,7 @@ export class KernelBrowserHost {
         await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
+          ...(tab.muted === true ? { muted: true } : {}),
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
         });
       }
@@ -877,8 +879,9 @@ export class KernelBrowserHost {
     // can tell its own page's popup from one another window's page opened.
     const tabIds = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
     return redactBrowserState({ state: "ready", generation: this.generation, _observation: this.observed, _tab_creation_actions,
-      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, ...tab }) => ({
+      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, ...tab }) => ({
         ...tab,
+        muted: Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
@@ -992,7 +995,12 @@ export class KernelBrowserHost {
         continue;
       }
       const old = byTarget.get(tab.target_id);
-      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null });
+      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted) });
+    }
+    const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
+    if (Array.isArray(nativeMuted)) {
+      const mutedSet = new Set(nativeMuted);
+      for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
     }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;
@@ -1115,7 +1123,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
-  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1126,7 +1134,8 @@ export class KernelBrowserHost {
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
+    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted) });
+    if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
@@ -1672,7 +1681,8 @@ export class KernelBrowserHost {
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
     let tab = command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
       ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
-      : command.op === 'show_tab' ? this.ownedTab(command) : await this.target(command);
+      // Show tab and native mute need only the owned Tab under its generation, never a read of every page's renderer.
+      : ['show_tab', 'mute'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
@@ -1733,6 +1743,19 @@ export class KernelBrowserHost {
       const state = await this.reconcile();
       await this.rebindWindows();
       return state;
+    }
+    // Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
+    if (command.op === "mute") {
+      if (typeof command.muted !== "boolean") throw new Error("MD-2: mute requires boolean muted");
+      if (typeof this.tabGroups?.setMuted !== "function") {
+        throw new BrowserActionError("browser_action_failed", "Tab muting requires the kernel browser tab extension; restart the browser and retry");
+      }
+      const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
+      if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
+      tab.muted = Boolean(applied);
+      this.stateSignal.notify();
+      void this.save().catch(() => {});
+      return this.observe(this.tabState(), null, scope);
     }
     // Protocol 986: a person's "Show tab" (a card's button, Follow agent) makes Chrome itself show the Tab. An agent never may.
     if (command.op === "show_tab") {
