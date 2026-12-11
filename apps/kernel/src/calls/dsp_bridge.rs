@@ -306,7 +306,12 @@ impl CallAudioBridge for DspCallBridge {
         restored
     }
 
-    fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool) -> Result<(), DaemonError> {
+    fn set_audio_route(
+        &self,
+        call_id: &str,
+        muted: bool,
+        speaker: bool,
+    ) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
         if self
             .lock()

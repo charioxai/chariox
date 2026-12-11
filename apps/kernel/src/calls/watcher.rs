@@ -95,7 +95,8 @@ where
             serde_json::json!({ "pid": child.id() }),
         );
         on_signal(ModemSignal::Modems).await;
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let mut lines =
+            tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {

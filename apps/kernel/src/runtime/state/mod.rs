@@ -857,8 +857,8 @@ mod kernel_browser_vault_capture;
 mod kernel_browser_wait;
 mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
-mod declined_workspace_trust_runtime;
 pub(crate) mod calls_runtime;
+mod declined_workspace_trust_runtime;
 mod dictation_runtime;
 #[cfg(test)]
 mod file_copy_tool_tests;

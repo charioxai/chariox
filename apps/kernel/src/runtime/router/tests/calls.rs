@@ -1,0 +1,417 @@
+//! Row 1029 cells 1, 16 and 18 through the kernel's entry points: the watcher's reconcile after a ModemManager
+//! signal, the ringing card on the Inbox every client of the owner reads, `Call` requests and the call history.
+use std::time::{Duration, Instant};
+
+use crate::calls::watcher::ModemSignal;
+use crate::local::test_support::LocalRouterTestHarness;
+use crate::local::{
+    CallActor, CallCommand, CallEndReason, CallHandler, CallHandlerChoice, CallModemState,
+    CallRequest, CallResult, CallSnapshot, CallState, CallVoiceMode, GetPersonInboxRequest,
+    LocalDaemonRequest, LocalDaemonResponse, PersonInboxCardBody, RespondToInteractionRequest,
+};
+use crate::runtime::command::KernelCaller;
+use crate::session::RuntimeInteraction;
+
+fn client(name: &str) -> KernelCaller {
+    let mut caller = KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    caller.client_id = Some(name.into());
+    caller
+}
+
+fn call(harness: &LocalRouterTestHarness, client_name: &str, command: CallCommand) -> CallResult {
+    try_call(harness, client_name, command).expect("call request")
+}
+
+fn try_call(
+    harness: &LocalRouterTestHarness,
+    client_name: &str,
+    command: CallCommand,
+) -> Result<CallResult, crate::error::DaemonError> {
+    match harness.dispatch_with_caller(
+        LocalDaemonRequest::Call(CallRequest { command }),
+        client(client_name),
+    )? {
+        LocalDaemonResponse::Call { result } => Ok(result),
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+fn open_calls(harness: &LocalRouterTestHarness) -> Vec<CallSnapshot> {
+    match call(harness, "laptop", CallCommand::Status) {
+        CallResult::Status { status } => status.open_calls,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn ringing_cards(
+    harness: &LocalRouterTestHarness,
+    client_name: &str,
+) -> Vec<(String, RuntimeInteraction)> {
+    let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            client(client_name),
+        )
+        .expect("inbox")
+    else {
+        panic!("unexpected inbox response");
+    };
+    cards
+        .into_iter()
+        .filter_map(|card| match card.body {
+            PersonInboxCardBody::NeedsYou { interaction }
+                if interaction.card_type() == "incoming_call" =>
+            {
+                Some((card.session_id, *interaction))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_until(harness: &LocalRouterTestHarness, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        harness.block_on_test_task(tokio::time::sleep(Duration::from_millis(20)));
+    }
+}
+
+fn signal(harness: &LocalRouterTestHarness, signal: ModemSignal) {
+    let state = harness.runtime_state();
+    harness.block_on_test_task(async move { state.reconcile_calls(signal).await });
+}
+
+fn audio_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "wav" | "pcm" | "raw" | "ogg" | "opus" | "mp3"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
+) {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, bridge) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let CallResult::Status { status } = call(&harness, "phone", CallCommand::Status) else {
+        panic!("status");
+    };
+    assert!(
+        matches!(status.modem, CallModemState::Watching { ref modem_id, .. } if modem_id == "0")
+    );
+    assert!(status.open_calls.is_empty());
+
+    // B calls: the card is on the phone's and the laptop's Inbox.
+    let first = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    let (scope, card) = ringing_cards(&harness, "laptop").remove(0);
+    assert_eq!(ringing_cards(&harness, "phone").len(), 1);
+    assert_eq!(card.title(), Some("Incoming call"));
+    assert!(
+        card.message().contains("+491701234567"),
+        "{}",
+        card.message()
+    );
+    let choices: Vec<&str> = card.choices().iter().map(|choice| choice.id()).collect();
+    assert_eq!(choices, ["answer", "decline"]);
+    let ringing = open_calls(&harness).remove(0);
+    assert_eq!(ringing.state, CallState::RingingIn);
+
+    // The person answers on the phone's card: the card closes on every client, the phone carries the call.
+    harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope,
+                interaction_id: card.id().into(),
+                choice_id: "answer".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            client("phone"),
+        )
+        .expect("answer on the card");
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .first()
+            .is_some_and(|call| call.state == CallState::Active)
+    });
+    assert!(ringing_cards(&harness, "laptop").is_empty());
+    assert!(ringing_cards(&harness, "phone").is_empty());
+    assert!(bridge.is_bridged(&first.id), "the call's audio path is on");
+    let error = try_call(
+        &harness,
+        "laptop",
+        CallCommand::Answer {
+            call_id: ringing.call_id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no longer ringing"), "{error}");
+
+    // B hangs up.
+    modem.remote_hangup("0", &first.id).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    assert!(open_calls(&harness).is_empty());
+    assert!(!bridge.is_bridged(&first.id));
+
+    // A second call: Decline on the laptop ends it, and its card closes everywhere.
+    let second = modem.simulate_incoming_call("0", "+491707654321").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the second ringing card", || {
+        !ringing_cards(&harness, "laptop").is_empty()
+    });
+    let second_call = open_calls(&harness).remove(0);
+    let CallResult::Call { call: declined, .. } = call(
+        &harness,
+        "laptop",
+        CallCommand::Decline {
+            call_id: second_call.call_id.clone(),
+        },
+    ) else {
+        panic!("declined call");
+    };
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        modem.get_call("0", &second.id).unwrap().state,
+        crate::calls::ModemCallState::Terminated
+    );
+    wait_until(&harness, "the second card to close", || {
+        ringing_cards(&harness, "phone").is_empty()
+    });
+
+    // History, newest first.
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("history");
+    };
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].call_id, second_call.call_id);
+    assert_eq!(calls[0].number.as_deref(), Some("+491707654321"));
+    assert_eq!(calls[0].handler, CallHandler::None);
+    assert_eq!(
+        calls[0].audit.ended_by,
+        Some(CallActor::Person {
+            client: "laptop".into()
+        })
+    );
+    assert_eq!(calls[1].call_id, ringing.call_id);
+    assert_eq!(
+        calls[1].state,
+        CallState::Ended {
+            reason: CallEndReason::RemoteEnded
+        }
+    );
+    assert_eq!(calls[1].handler, CallHandler::Person);
+    assert_eq!(
+        calls[1].audit.handler_chosen_by,
+        Some(CallActor::Person {
+            client: "ringing card".into()
+        })
+    );
+    assert!(calls[1].answered_at_ms.is_some() && calls[1].ended_at_ms.is_some());
+    let CallResult::Call { call: read, .. } = call(
+        &harness,
+        "laptop",
+        CallCommand::Read {
+            call_id: ringing.call_id.clone(),
+            after_seq: 0,
+        },
+    ) else {
+        panic!("read");
+    };
+    assert_eq!(read, calls[1], "an ended call reads from the history");
+}
+
+#[test]
+fn cell_16_an_agent_call_to_an_emergency_number_is_refused_with_the_call_offer_and_no_call_appears()
+{
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+
+    for number in ["112", "911", "999", "110", "000"] {
+        let result = call(
+            &harness,
+            "phone",
+            CallCommand::Place {
+                number: number.into(),
+                handler: CallHandlerChoice::Agent {
+                    session_id: "room-1".into(),
+                    agent_id: Some("agent-1".into()),
+                    instruction: "call for help".into(),
+                },
+            },
+        );
+        assert_eq!(
+            result,
+            CallResult::EmergencyNumber {
+                number: number.into()
+            }
+        );
+    }
+
+    assert!(open_calls(&harness).is_empty());
+    assert!(harness
+        .block_on_test_task(crate::calls::ModemBackend::list_calls(modem.as_ref(), "0"))
+        .unwrap()
+        .is_empty());
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("history");
+    };
+    assert!(calls.is_empty(), "no call object appears");
+}
+
+#[test]
+fn cell_18_every_call_has_its_audit_fields_and_no_audio_reaches_the_disk() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, bridge) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let incoming = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let ringing = open_calls(&harness).remove(0);
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: ringing.call_id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+    // Audio moves through the call's bridge in memory only.
+    bridge.push_rx_audio(&incoming.id, &[7; 3200]).unwrap();
+    bridge.push_tx_audio(&incoming.id, &[9; 3200]).unwrap();
+    call(
+        &harness,
+        "phone",
+        CallCommand::SetAudioRoute {
+            call_id: ringing.call_id.clone(),
+            muted: true,
+            speaker: true,
+        },
+    );
+    call(
+        &harness,
+        "phone",
+        CallCommand::Hangup {
+            call_id: ringing.call_id.clone(),
+        },
+    );
+
+    let CallResult::History { calls } = call(
+        &harness,
+        "laptop",
+        CallCommand::History {
+            before_ms: None,
+            limit: 1,
+        },
+    ) else {
+        panic!("history");
+    };
+    let row = serde_json::to_value(&calls[0]).unwrap();
+    for field in [
+        "number",
+        "contact_name",
+        "direction",
+        "started_at_ms",
+        "answered_at_ms",
+        "ended_at_ms",
+        "handler",
+        "state",
+    ] {
+        assert!(row.get(field).is_some(), "{field} in {row}");
+    }
+    let audit = &row["audit"];
+    assert_eq!(
+        audit["handler_chosen_by"],
+        serde_json::json!({"by": "person", "client": "phone"})
+    );
+    assert_eq!(
+        audit["ended_by"],
+        serde_json::json!({"by": "person", "client": "phone"})
+    );
+    assert_eq!(audit["voice_mode"], "none");
+    assert_eq!(audit["voice_services"], serde_json::json!([]));
+    assert_eq!(audit["disclosure_played"], false);
+    assert_eq!(audit["tools_used"], serde_json::json!([]));
+    assert_eq!(audit["audio_kept"], false);
+    assert_eq!(calls[0].audit.voice_mode, CallVoiceMode::None);
+    assert_eq!(
+        calls[0].audio,
+        crate::local::CallAudioRoute {
+            muted: true,
+            speaker: true
+        }
+    );
+    assert_eq!(
+        calls[0].state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    );
+
+    assert!(
+        bridge.take_rx_audio(&incoming.id).is_empty(),
+        "call audio dropped at the end"
+    );
+    assert!(bridge.take_tx_audio(&incoming.id).is_empty());
+    let root = harness.with_app(|app| app.config().private_runtime_state_root());
+    let state_root = root.parent().unwrap_or(&root).to_path_buf();
+    assert_eq!(audio_files(&state_root), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn only_the_kernel_owner_uses_the_phone() {
+    let harness = LocalRouterTestHarness::new();
+    signal(&harness, ModemSignal::Modems);
+    let error = harness
+        .dispatch_as_user(
+            "mallory",
+            LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::Status,
+            }),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("owner"), "{error}");
+}

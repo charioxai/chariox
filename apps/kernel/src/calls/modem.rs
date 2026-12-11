@@ -811,7 +811,10 @@ impl MockModemBackend {
                 false,
             ));
         }
-        if !matches!(record.state, ModemCallState::Dialing | ModemCallState::RingingOut) {
+        if !matches!(
+            record.state,
+            ModemCallState::Dialing | ModemCallState::RingingOut
+        ) {
             return Err(super::refuse(
                 "calls_invalid_state",
                 format!(
@@ -938,7 +941,10 @@ impl ModemBackend for MockModemBackend {
                     )
                 })?;
             if record.direction != ModemCallDirection::Incoming
-                || !matches!(record.state, ModemCallState::RingingIn | ModemCallState::Waiting)
+                || !matches!(
+                    record.state,
+                    ModemCallState::RingingIn | ModemCallState::Waiting
+                )
             {
                 return Err(super::refuse(
                     "calls_invalid_state",

@@ -51,9 +51,15 @@ mod tests {
             "+491701234567"
         );
         assert_eq!(normalize_dial_number("*100#").unwrap(), "*100#");
-        assert_eq!(normalize_dial_number("0170.1234567").unwrap(), "01701234567");
+        assert_eq!(
+            normalize_dial_number("0170.1234567").unwrap(),
+            "01701234567"
+        );
         for bad in ["", "+", "1+2", "12a", "--x", "1;2", "1\n2", &"1".repeat(33)] {
-            assert!(normalize_dial_number(bad).is_err(), "`{bad}` must be refused");
+            assert!(
+                normalize_dial_number(bad).is_err(),
+                "`{bad}` must be refused"
+            );
         }
     }
 

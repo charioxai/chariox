@@ -5,8 +5,8 @@
 
 use crate::error::DaemonError;
 use crate::local::{
-    CallActor, CallAudioRoute, CallAudit, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
-    CallModemState, CallSnapshot, CallState, CallVoiceMode,
+    CallActor, CallAudioRoute, CallAudit, CallDirection, CallEndReason, CallHandler,
+    CallHandlerChoice, CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
 use super::bridge::CallAudioUse;
@@ -321,7 +321,10 @@ impl CallService {
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
         let mut state = self.lock();
-        let tracked = state.calls.get_mut(call_id).ok_or_else(|| not_found(call_id))?;
+        let tracked = state
+            .calls
+            .get_mut(call_id)
+            .ok_or_else(|| not_found(call_id))?;
         if tracked.acting {
             return Err(refuse(
                 "call_busy",
@@ -372,7 +375,11 @@ impl CallService {
             )),
         })?;
         let answered = self
-            .answer_call(&tracked.modem_id, &tracked.modem_call_id, CallAudioUse::Person)
+            .answer_call(
+                &tracked.modem_id,
+                &tracked.modem_call_id,
+                CallAudioUse::Person,
+            )
             .await;
         let mut snapshot = tracked.snapshot;
         match answered {
@@ -393,7 +400,11 @@ impl CallService {
     }
 
     /// The person declines a ringing call.
-    pub async fn decline(&self, call_id: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+    pub async fn decline(
+        &self,
+        call_id: &str,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match call.state {
             CallState::RingingIn => Ok(()),
             _ => Err(refuse(
@@ -407,7 +418,11 @@ impl CallService {
     }
 
     /// The person ends a call that is dialling, ringing out or active.
-    pub async fn hangup(&self, call_id: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+    pub async fn hangup(
+        &self,
+        call_id: &str,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match call.state {
             CallState::Active | CallState::Dialing | CallState::RingingOut => Ok(()),
             CallState::RingingIn => Err(refuse(
@@ -434,7 +449,12 @@ impl CallService {
         let mut snapshot = tracked.snapshot;
         match result {
             Ok(()) => {
-                end(&mut snapshot, reason, Some(actor), crate::session::unix_epoch_ms());
+                end(
+                    &mut snapshot,
+                    reason,
+                    Some(actor),
+                    crate::session::unix_epoch_ms(),
+                );
                 Ok(self
                     .finish_action(call_id, Some(snapshot))
                     .ok_or_else(|| not_found(call_id))?)
@@ -442,11 +462,7 @@ impl CallService {
             Err(error) if super::is_call_already_gone_error(&error) => {
                 // It ended on its own meanwhile; the next reconcile names how.
                 self.finish_action(call_id, None);
-                Err(refuse(
-                    "call_not_found",
-                    "The call already ended.",
-                    false,
-                ))
+                Err(refuse("call_not_found", "The call already ended.", false))
             }
             Err(error) => {
                 self.finish_action(call_id, None);
@@ -550,7 +566,10 @@ impl CallService {
             .await?;
         let now_ms = crate::session::unix_epoch_ms();
         // The person's call never waits on the kernel's call audio: without it the phone still carries the call.
-        match self.start_bridge_blocking(&call.id, CallAudioUse::Person).await {
+        match self
+            .start_bridge_blocking(&call.id, CallAudioUse::Person)
+            .await
+        {
             Ok(handle) => {
                 self.lock().active_calls.insert(
                     (modem_id.clone(), call.id.clone()),

@@ -53,7 +53,9 @@ impl DurableKernelStateStore {
             .map_err(|_| state_error())?;
         let before = i64::try_from(before_ms.unwrap_or(u64::MAX)).unwrap_or(i64::MAX);
         let rows = statement
-            .query_map(params![before, i64::from(limit)], |row| row.get::<_, String>(0))
+            .query_map(params![before, i64::from(limit)], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(|_| state_error())?;
         rows.map(|row| {
             let json = row.map_err(|_| state_error())?;
@@ -88,7 +90,8 @@ pub(super) fn apply(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlit
          ON CONFLICT(call_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
         params![write.call_id, started, write.snapshot_json],
     )?;
-    let oldest_kept = i64::try_from(write.started_at_ms.saturating_sub(CALL_RETENTION_MS)).unwrap_or(0);
+    let oldest_kept =
+        i64::try_from(write.started_at_ms.saturating_sub(CALL_RETENTION_MS)).unwrap_or(0);
     transaction.execute(
         "DELETE FROM durable_calls WHERE started_at_ms < ?1",
         params![oldest_kept],
@@ -99,6 +102,7 @@ pub(super) fn apply(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlit
 fn state_error() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "calls.durable_state",
-        message: "The call history is unavailable; repair kernel durable state before retrying".into(),
+        message: "The call history is unavailable; repair kernel durable state before retrying"
+            .into(),
     }
 }

@@ -45,8 +45,11 @@ pub enum CallAudioUse {
 }
 
 pub trait CallAudioBridge: Send + Sync {
-    fn start_bridge(&self, call_id: &str, audio_use: CallAudioUse)
-        -> Result<BridgeHandle, DaemonError>;
+    fn start_bridge(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError>;
     fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError>;
     /// The person's microphone mute and loudspeaker on a bridged call.
     fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool)
@@ -98,7 +101,10 @@ impl LoopbackCallBridge {
     }
 
     pub fn audio_use(&self, call_id: &str) -> Option<CallAudioUse> {
-        self.lock().active.get(call_id).map(|handle| handle.audio_use)
+        self.lock()
+            .active
+            .get(call_id)
+            .map(|handle| handle.audio_use)
     }
 
     pub fn stopped_history(&self) -> Vec<String> {
@@ -190,7 +196,12 @@ impl CallAudioBridge for LoopbackCallBridge {
         Ok(())
     }
 
-    fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool) -> Result<(), DaemonError> {
+    fn set_audio_route(
+        &self,
+        call_id: &str,
+        muted: bool,
+        speaker: bool,
+    ) -> Result<(), DaemonError> {
         let mut state = self.lock();
         if !state.active.contains_key(call_id) {
             return Err(super::refuse(

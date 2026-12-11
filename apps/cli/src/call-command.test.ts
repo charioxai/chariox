@@ -1,0 +1,35 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { parseArguments, CommandFailure } from "./agent-command-table.js"
+import { callCommandOf, runCall } from "./call-command.js"
+
+const command = (...argv: string[]) => callCommandOf(parseArguments("call", argv))
+
+test("call actions are the kernel's Call commands with the person as handler", () => {
+  assert.deepEqual(command("status"), { op: "status" })
+  assert.deepEqual(command("answer", "call-1"), { op: "answer", call_id: "call-1", handler: { kind: "person" } })
+  assert.deepEqual(command("decline", "call-1"), { op: "decline", call_id: "call-1" })
+  assert.deepEqual(command("hangup", "call-1"), { op: "hangup", call_id: "call-1" })
+  assert.deepEqual(command("route", "call-1", "--muted"), { op: "set_audio_route", call_id: "call-1", muted: true, speaker: false })
+  assert.deepEqual(command("route", "call-1"), { op: "set_audio_route", call_id: "call-1", muted: false, speaker: false })
+  assert.deepEqual(command("read", "call-1"), { op: "read", call_id: "call-1", after_seq: 0 })
+  assert.deepEqual(command("history"), { op: "history", limit: 20 })
+  assert.deepEqual(command("history", "--limit", "5", "--before", "1765450000000"), { op: "history", limit: 5, before_ms: 1765450000000 })
+  assert.deepEqual(command("place", "+49 170 1234567"), { op: "place", number: "+49 170 1234567", handler: { kind: "person" } })
+})
+
+test("call refuses a missing call id, misplaced flags and unknown actions before sending", () => {
+  for (const argv of [["answer"], ["route"], ["place"], ["status", "call-1"], ["status", "--muted"], ["answer", "call-1", "--limit", "3"], ["history", "--limit", "0"], ["dial", "112"]]) {
+    assert.throws(() => command(...argv), CommandFailure, argv.join(" "))
+  }
+})
+
+test("call sends one Call request and prints its result", async () => {
+  const sent: unknown[] = []
+  const result = await runCall(parseArguments("call", ["decline", "call-1"]), async body => {
+    sent.push(body)
+    return { Call: { result: { event: "call", call: { call_id: "call-1" }, lines: [], next_seq: 0 } } }
+  })
+  assert.deepEqual(sent, [{ Call: { command: { op: "decline", call_id: "call-1" } } }])
+  assert.deepEqual(result, { event: "call", call: { call_id: "call-1" }, lines: [], next_seq: 0 })
+})

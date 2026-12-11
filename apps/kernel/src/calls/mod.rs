@@ -14,9 +14,9 @@ pub mod policy;
 pub mod watcher;
 
 #[cfg(test)]
-mod book_tests;
-#[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod book_tests;
 #[cfg(test)]
 mod dsp_bridge_tests;
 #[cfg(test)]
@@ -50,8 +50,8 @@ pub use bridge::{
 pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
-    validate_call_id, validate_dtmf_tones, validate_modem_id, ModemCallDirection, ModemCall, ModemCallState,
-    MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
+    validate_call_id, validate_dtmf_tones, validate_modem_id, MmcliModemBackend, MockModemBackend,
+    ModemBackend, ModemCall, ModemCallDirection, ModemCallState, ModemFuture, ModemInfo,
 };
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
@@ -165,7 +165,9 @@ impl CallService {
 
     #[cfg(test)]
     pub fn test_parts(&self) -> (Arc<MockModemBackend>, Arc<LoopbackCallBridge>) {
-        self.test_parts.clone().expect("a test kernel's calls service")
+        self.test_parts
+            .clone()
+            .expect("a test kernel's calls service")
     }
 
     pub fn with_parts(
@@ -176,7 +178,11 @@ impl CallService {
         Arc::new(Self::build(dir, backend, bridge))
     }
 
-    fn build(dir: PathBuf, backend: Arc<dyn ModemBackend>, bridge: Arc<dyn CallAudioBridge>) -> Self {
+    fn build(
+        dir: PathBuf,
+        backend: Arc<dyn ModemBackend>,
+        bridge: Arc<dyn CallAudioBridge>,
+    ) -> Self {
         let policy = match policy::load_policy(&dir) {
             Ok(policy) => policy,
             Err(error) => {
@@ -346,7 +352,10 @@ impl CallService {
         validate_call_id(call_id)?;
 
         let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
-        let bridge = match (self.start_bridge_blocking(call_id, audio_use).await, audio_use) {
+        let bridge = match (
+            self.start_bridge_blocking(call_id, audio_use).await,
+            audio_use,
+        ) {
             (Ok(handle), _) => Some(handle),
             (Err(error), CallAudioUse::Person) => {
                 crate::logging::warn_with_fields(

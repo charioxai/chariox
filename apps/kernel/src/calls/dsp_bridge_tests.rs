@@ -328,7 +328,10 @@ async fn a_person_answers_with_the_phone_microphone_and_sets_mute_and_speaker_th
 
     assert_eq!(handle.expect("call audio").audio_use, CallAudioUse::Person);
     let during = phone.mixer();
-    assert_eq!(during[MIC_MUX], before[MIC_MUX], "the person's microphone stays live");
+    assert_eq!(
+        during[MIC_MUX], before[MIC_MUX],
+        "the person's microphone stays live"
+    );
     assert_eq!(during["VoiceMMode1 Incall Playback Switch"], "on");
     service
         .bridge

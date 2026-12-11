@@ -223,6 +223,22 @@ concise speech:
   the owner first, quiet hours, maximum call duration, and outbound call
   confirmation—tested deterministically against `MockModemBackend` and on the
   Debian VM (`lima-phone1-vm`).
+- **Calls on the kernel (protocol 1026, row 1029)**: a `gdbus monitor` child follows ModemManager on the
+  system bus (it moves to zbus with the device services); after each call or modem signal the kernel reads
+  ModemManager's calls (`mmcli`) and brings its calls in line, so a call answered or ended in the phone shell shows
+  too. A new incoming call goes through `CallPolicy`: blocked numbers (or `reject_all`) are declined, the default
+  (`ask_owner`) rings, allow-listed numbers under `auto_answer_allowed` are answered for the kernel's call voice.
+  A ringing call is one `incoming_call` card on the kernel-wide board (every client of the owner and the Inbox,
+  operation `call:<modem>:<call>`, no passkey): Answer or Decline, first answer wins, it closes when the call
+  stops ringing. `LocalDaemonRequest::Call(CallRequest { command })` (owner only):
+  `status | place {number, handler} | answer {call_id, handler} | decline | hangup {call_id} |
+  set_audio_route {call_id, muted, speaker} | read {call_id, after_seq} | history {before_ms?, limit}`; replies
+  `status | call {call, lines, next_seq} | history {calls} | emergency_number {number}`. An agent never calls an
+  emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
+  `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
+  `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
+  The person's answer keeps the phone's microphone (`CallAudioUse::Person`); only the kernel's call voice cuts it.
+  CLI: `chariox call ACTION [CALL_ID|NUMBER]`.
 - Hardware-only cells (`AP-11` VoLTE/call audio on O2 & Vodafone, `AP-12`
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.
@@ -287,7 +303,7 @@ VoiceResult (serde tag = "event", snake_case, deny_unknown_fields):
 
 - `VoiceCommand::Capabilities` → lists registered providers with `{ id, display_name, capabilities: [listen | speak | duplex], configured, ready }`.
 - `VoiceCommand::StartDuplex` / `StopDuplex` / `DuplexAudio` for P3.
-- `CallCommand::{Status, SetPolicy, PlaceCall, AnswerCall, HangupCall, ListCalls}` for P4.
+- Calls are `LocalDaemonRequest::Call` (protocol 1026, Phase 4 above).
 
 ## Acceptance cells
 

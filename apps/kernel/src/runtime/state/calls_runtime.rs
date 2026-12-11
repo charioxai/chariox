@@ -159,7 +159,10 @@ impl KernelRuntimeState {
         let Some((modem_id, modem_call_id)) = self.owned.calls.modem_identity(&call.call_id) else {
             return;
         };
-        let caller = call.number.clone().unwrap_or_else(|| "Unknown caller".into());
+        let caller = call
+            .number
+            .clone()
+            .unwrap_or_else(|| "Unknown caller".into());
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!("{CALL_OPERATION_PREFIX}{modem_id}:{modem_call_id}"),
