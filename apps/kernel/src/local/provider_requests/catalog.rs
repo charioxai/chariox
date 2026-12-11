@@ -1125,7 +1125,10 @@ pub(crate) enum OpenCodeCopyCheck {
 /// Checks a copied OpenCode login in a staging profile. It must hold a usable
 /// credential and the official CLI must accept it. OpenCode has no login-check
 /// command and the kernel knows one authenticated provider call, the OpenCode Go
-/// usage request; that call runs whenever the login holds a Go key.
+/// usage request; that call runs whenever the login holds a Go key. An explicit
+/// rejection (`401` or `403` entitlement) still refuses the copy, while an
+/// inconclusive usage probe (`Unavailable`) does not block a login the official
+/// CLI accepted.
 pub(crate) fn check_copied_opencode_login(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), OpenCodeCopyCheck> {
@@ -1143,9 +1146,9 @@ pub(crate) fn check_copied_opencode_login(
         OpenCodeGoUsage::Rejected | OpenCodeGoUsage::NotEntitled => {
             Err(OpenCodeCopyCheck::Rejected)
         }
-        OpenCodeGoUsage::Unavailable => Err(OpenCodeCopyCheck::Inconclusive),
         OpenCodeGoUsage::Available(_)
         | OpenCodeGoUsage::VerifiedWithoutMeters
+        | OpenCodeGoUsage::Unavailable
         | OpenCodeGoUsage::MissingKey => Ok(()),
     }
 }
@@ -3203,6 +3206,92 @@ exit 2
             OpenCodeCredentialInspection::Malformed
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_opencode_go_login_allows_inconclusive_usage_check_while_rejecting_explicit_denials() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(vec![
+            (
+                "CHARIOX_OPENCODE_BIN",
+                std::env::var_os("CHARIOX_OPENCODE_BIN"),
+            ),
+            (
+                "CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS",
+                std::env::var_os("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS"),
+            ),
+        ]);
+
+        let root = crate::test_support::TestTempDir::new("opencode-go-copy-check");
+        let data_home = root.path().join("data");
+        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+        fs::write(
+            data_home.join("opencode/auth.json"),
+            r#"{"opencode-go":{"type":"api","key":"synthetic-go-key"}}"#,
+        )
+        .expect("auth file should write");
+        let environment =
+            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+
+        let ok_cli = root.path().join("opencode-ok");
+        fs::write(
+            &ok_cli,
+            "#!/bin/sh\n[ \"$1 $2\" = 'auth list' ] || exit 2\n[ -s \"$XDG_DATA_HOME/opencode/auth.json\" ] || exit 1\n",
+        )
+        .expect("fixture CLI should write");
+        fs::set_permissions(&ok_cli, fs::Permissions::from_mode(0o700))
+            .expect("fixture CLI should be executable");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &ok_cli);
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Rejected)
+        );
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "403");
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Rejected)
+        );
+
+        // An inconclusive usage check (e.g. 5xx, rate limit, timeout, or non-entitlement 403)
+        // must not block copying a login the official CLI accepted.
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "500");
+        assert_eq!(check_copied_opencode_login(&environment), Ok(()));
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
+        assert_eq!(check_copied_opencode_login(&environment), Ok(()));
+
+        // Official CLI failures still fail closed even when usage would succeed.
+        let failing_cli = root.path().join("opencode-fail");
+        fs::write(&failing_cli, "#!/bin/sh\nexit 2\n").expect("failing CLI should write");
+        fs::set_permissions(&failing_cli, fs::Permissions::from_mode(0o700))
+            .expect("failing CLI should be executable");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &failing_cli);
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Inconclusive)
+        );
+
+        std::env::set_var("CHARIOX_OPENCODE_BIN", root.path().join("missing-opencode"));
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::CliMissing)
+        );
     }
 }
 
