@@ -179,7 +179,10 @@ impl KernelRuntimeState {
             let mut link = None;
             loop {
                 let connected = *relay_connection.borrow_and_update();
-                if link != Some(connected) && (connected || link.is_some()) {
+                // A kernel that stops or reloads drops its link on the way out (the stop is
+                // marked before the connector is told to close): that is no loss to tell.
+                let stopping = !connected && crate::shutdown::in_progress();
+                if link != Some(connected) && (connected || link.is_some()) && !stopping {
                     link = Some(connected);
                     seen.push(KernelPresenceSeen::RelayLink {
                         connected,

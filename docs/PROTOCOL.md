@@ -8273,7 +8273,7 @@ again is delivered once. An outside event's `summary` is the `title`. Snapshot:
 
 `relay_link_lost` and `relay_link_restored` follow the relay client's own connection state: one record
 per loss and one when the link is back; a kernel that has not connected since it started is not told to
-have lost its link. While its link is down a kernel tells no other kernel `offline`: once its live list
+have lost its link. A kernel that stops or reloads closes its link without telling a loss. While its link is down a kernel tells no other kernel `offline`: once its live list
 was given up (its link dropped, or it just started), the lists it reads, over a socket of its own while
 the link is down and the first one over the link once it is back, tell returns and restarts only, since a
 relay that restarted lists each kernel as it registers again. A kernel those lists lack is told `offline`

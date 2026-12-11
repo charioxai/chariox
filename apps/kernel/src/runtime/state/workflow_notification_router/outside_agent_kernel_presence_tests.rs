@@ -887,3 +887,31 @@ async fn a_list_asked_over_a_socket_of_its_own_while_the_link_is_down_tells_no_a
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn a_kernel_that_stops_does_not_tell_its_relay_link_lost() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let before = writes(&kernel);
+    set_relay_link(&kernel, true).await;
+    until(|| writes(&kernel) > before).await;
+    // The kernel begins to stop, then its connector closes the link.
+    crate::shutdown::stop_begins_on_this_thread();
+    set_relay_link(&kernel, false).await;
+    // What is still told before the follower goes comes first: no loss before it.
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    projection.update(
+        Default::default(),
+        vec![listed_kernel("kernel-b", "studio")],
+    );
+    projection.update(Default::default(), Vec::new());
+    assert_eq!(
+        told(&delivered(&router, &grant, 1).await),
+        [("offline", "studio")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
