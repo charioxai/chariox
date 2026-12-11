@@ -3,12 +3,17 @@
 pub mod agent_loop;
 pub mod alsa_bridge;
 pub mod bridge;
+pub mod callaudiod;
+pub mod dsp_bridge;
+pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
 
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod dsp_bridge_tests;
 #[cfg(test)]
 mod row1037_tests;
 #[cfg(test)]
@@ -29,14 +34,14 @@ pub use agent_loop::{
     DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use alsa_bridge::{
-    AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, AlsaMixerSetting,
-    CallAudioCapture, SliceCallAudioCapture, DEFAULT_ALSA_CALL_CARD, DEFAULT_ALSA_CAPTURE_DEVICE,
-    DEFAULT_ALSA_PLAYBACK_BUFFER_US, DEFAULT_ALSA_PLAYBACK_DEVICE,
+    AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,
+    SliceCallAudioCapture, DEFAULT_ALSA_PLAYBACK_BUFFER_US,
 };
 pub use bridge::{
-    BridgeHandle, CallAudioBridge, LoopbackCallBridge, PipeWireCallBridge,
-    DEFAULT_CALL_SAMPLE_RATE_HZ, DEFAULT_MODEM_CAPTURE_NODE, DEFAULT_MODEM_PLAYBACK_NODE,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, LoopbackCallBridge,
+    DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
+pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
     validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
@@ -119,17 +124,7 @@ impl CallService {
         Self::with_parts(
             dir,
             Arc::new(MmcliModemBackend::new()),
-            Arc::new(PipeWireCallBridge::new()),
-        )
-    }
-
-    /// Creates a call service wired to ModemManager and the real ALSA DSP call-audio bridge
-    /// (OnePlus 6 sdm845 q6voice pseudo-ports).
-    pub fn new_with_mmcli_alsa(dir: PathBuf, alsa_config: AlsaCallConfig) -> Arc<Self> {
-        Self::with_parts(
-            dir,
-            Arc::new(MmcliModemBackend::new()),
-            Arc::new(AlsaCallBridge::new(alsa_config)),
+            Arc::new(DspCallBridge::new()),
         )
     }
 

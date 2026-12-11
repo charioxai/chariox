@@ -311,28 +311,20 @@ async fn streaming_partials_and_offline_fallback_work_through_duplex_runner() {
 
 #[cfg(unix)]
 #[test]
-fn alsa_call_bridge_applies_routes_mutes_mic_streams_audio_and_restores_on_stop() {
+fn alsa_call_streams_open_on_the_pcms_of_the_dsp_bridge_handle_and_stop_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = TestTempDir::new("calls-r1037-alsa-bridge");
+    let dir = TestTempDir::new("calls-r1037-alsa-streams");
     let log_path = dir.path().join("alsa.log");
     let playback_dump = dir.path().join("played.pcm");
-
-    let amixer = dir.path().join("fake-amixer.sh");
-    std::fs::write(
-        &amixer,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo amixer 1.2.12; exit 0; fi\necho \"amixer $*\" >> \"{}\"\n",
-            log_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let arecord = dir.path().join("fake-arecord.sh");
     std::fs::write(
         &arecord,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo arecord 1.2.12; exit 0; fi\nhead -c 1280 /dev/zero\n",
+        format!(
+            "#!/bin/sh\necho \"arecord $*\" >> \"{}\"\nhead -c 1280 /dev/zero\n",
+            log_path.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -341,28 +333,30 @@ fn alsa_call_bridge_applies_routes_mutes_mic_streams_audio_and_restores_on_stop(
     std::fs::write(
         &aplay,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo aplay 1.2.12; exit 0; fi\ncat >> \"{}\"\n",
+            "#!/bin/sh\necho \"aplay $*\" >> \"{}\"\ncat >> \"{}\"\n",
+            log_path.display(),
             playback_dump.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut cfg = AlsaCallConfig::oneplus6_sdm845();
-    cfg.amixer_binary = amixer.to_string_lossy().to_string();
-    cfg.arecord_binary = arecord.to_string_lossy().to_string();
-    cfg.aplay_binary = aplay.to_string_lossy().to_string();
-
-    let bridge = AlsaCallBridge::new(cfg);
-    let handle = bridge.start_bridge("4").expect("start ALSA bridge");
-    assert_eq!(handle.capture_source, "alsa://hw:0,5");
-    assert_eq!(handle.playback_target, "alsa://hw:0,3");
-    assert!(bridge.is_bridged("4"));
-    // Second concurrent call is refused while the bridge is held.
-    assert!(bridge.start_bridge("5").is_err());
+    // The handle a DspCallBridge returns once it holds the call's audio path.
+    let handle = BridgeHandle {
+        call_id: "4".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
 
     // Capture 2 frames (1280 bytes) from fake arecord and stop cleanly.
-    let mut capture = bridge.open_capture().expect("open capture");
+    let mut capture = streams.open_capture(&handle).expect("open capture");
     let mut frame = vec![0u8; VAD_FRAME_BYTES];
     assert_eq!(
         capture.read_16khz_frame(&mut frame).unwrap(),
@@ -375,61 +369,17 @@ fn alsa_call_bridge_applies_routes_mutes_mic_streams_audio_and_restores_on_stop(
     capture.stop_capture().unwrap();
 
     // Stream PCM to fake aplay, stop (barge-in), and start a fresh utterance cleanly.
-    let sink = bridge.open_sink().expect("open sink");
+    let sink = streams.open_sink(&handle).expect("open sink");
     let chunk = speech_frame_20ms(4_000);
     sink.write_16khz_pcm(&chunk).unwrap();
     sink.stop_playback().unwrap();
     sink.write_16khz_pcm(&chunk).unwrap();
     sink.stop_playback().unwrap();
 
-    bridge.stop_bridge("4").expect("stop ALSA bridge");
-    assert!(!bridge.is_bridged("4"));
-
     let log = std::fs::read_to_string(&log_path).unwrap();
-    assert!(log.contains("name=MultiMedia6 Mixer VOICE_RECORD_RX 1"));
-    assert!(log.contains("name=VOICE_PLAYBACK_TX Audio Mixer MultiMedia4 1"));
-    assert!(log.contains("name=VoiceMMode1 Incall Record Downlink Switch 1"));
-    assert!(log.contains("name=VoiceMMode1 Incall Playback Switch 1"));
-    assert!(log.contains("name=CDC_IF TX7 MUX ZERO"));
-    assert!(log.contains("name=CDC_IF TX7 MUX DEC7"));
-    assert!(log.contains("name=VoiceMMode1 Incall Playback Switch 0"));
-    assert!(log.contains("name=VoiceMMode1 Incall Record Downlink Switch 0"));
-}
-
-#[cfg(unix)]
-#[test]
-fn alsa_call_bridge_rolls_back_mixer_controls_on_partial_failure() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = TestTempDir::new("calls-r1037-alsa-rollback");
-    let log_path = dir.path().join("amixer.log");
-    let amixer = dir.path().join("fail-third-amixer.sh");
-    std::fs::write(
-        &amixer,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo amixer 1.2.12; exit 0; fi\necho \"$*\" >> \"{}\"\ncase \"$*\" in\n  *\"Incall Record Downlink Switch 1\"*) echo \"control failed\" >&2; exit 1 ;;\nesac\n",
-            log_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let ok_tool = dir.path().join("ok-tool.sh");
-    std::fs::write(&ok_tool, "#!/bin/sh\necho ok\n").unwrap();
-    std::fs::set_permissions(&ok_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut cfg = AlsaCallConfig::oneplus6_sdm845();
-    cfg.amixer_binary = amixer.to_string_lossy().to_string();
-    cfg.arecord_binary = ok_tool.to_string_lossy().to_string();
-    cfg.aplay_binary = ok_tool.to_string_lossy().to_string();
-
-    let bridge = AlsaCallBridge::new(cfg);
-    assert!(bridge.start_bridge("1").is_err());
-    assert!(!bridge.is_bridged("1"));
-
-    let log = std::fs::read_to_string(&log_path).unwrap();
-    assert!(log.contains("MultiMedia6 Mixer VOICE_RECORD_RX 0"));
-    assert!(log.contains("VOICE_PLAYBACK_TX Audio Mixer MultiMedia4 0"));
+    assert!(log.contains("arecord -D hw:0,5 "), "{log}");
+    assert_eq!(log.matches("aplay -D hw:0,3 ").count(), 2, "{log}");
+    assert!(!log.contains("amixer"), "the streams never touch the mixer");
 }
 
 #[ignore = "uses real Piper, Whisper, and OnePlus 6 12-11 cellular call WAVs"]

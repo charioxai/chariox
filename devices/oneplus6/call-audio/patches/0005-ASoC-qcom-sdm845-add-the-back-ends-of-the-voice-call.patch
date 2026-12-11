@@ -1,0 +1,189 @@
+From e908ce21303889ec4d09e570f001b38b64db7550 Mon Sep 17 00:00:00 2001
+From: Chariox-call-audio-lane <call-audio@chariox.invalid>
+Date: Thu, 10 Dec 2026 21:22:19 +0000
+Subject: [PATCH 5/6] ASoC: qcom: sdm845: add the back ends of the voice call
+ pseudo ports
+
+VOICE_RECORD_RX, VOICE_RECORD_TX and VOICE_PLAYBACK_TX exist in the DSP
+only: no codec, no pins, nothing board specific. Add their back end links
+in the card when the device tree does not name them, so in-call record and
+playback work with existing device trees. They run at 48 kHz S16 (the DSP
+resamples to the rate of the call) with the channel count of the front
+end.
+---
+ sound/soc/qcom/sdm845.c | 119 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 118 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index 314ff68..216221b 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -219,6 +219,7 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
+ 		ret = sdm845_slim_snd_hw_params(substream, params);
+ 		break;
+ 	case QUATERNARY_MI2S_RX:
++	case VOICE_RECORD_RX...VOICE_PLAYBACK_TX:
+ 		break;
+ 	default:
+ 		pr_err("%s: invalid dai id 0x%x\n", __func__, cpu_dai->id);
+@@ -415,6 +416,7 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
+ 		}
+ 		break;
+ 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
++	case VOICE_RECORD_RX...VOICE_PLAYBACK_TX:
+ 		break;
+ 
+ 	default:
+@@ -463,6 +465,7 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
+ 		break;
+ 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+ 	case QUATERNARY_MI2S_RX:
++	case VOICE_RECORD_RX...VOICE_PLAYBACK_TX:
+ 		break;
+ 
+ 	default:
+@@ -553,6 +556,23 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	return 0;
+ }
+ 
++/*
++ * The DSP resamples between the rate of the call and the rate of the voice
++ * pseudo ports. The number of channels is the front end's choice.
++ */
++static int sdm845_voice_pseudo_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++					       struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params,
++					SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++
++	return 0;
++}
++
+ static const struct snd_soc_dapm_widget sdm845_snd_widgets[] = {
+ 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
+ 	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+@@ -574,12 +594,105 @@ static void sdm845_add_ops(struct snd_soc_card *card)
+ 	for_each_card_prelinks(card, i, link) {
+ 		if (link->no_pcm == 1) {
+ 			link->ops = &sdm845_be_ops;
+-			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
++			if (link->id >= VOICE_RECORD_RX &&
++			    link->id <= VOICE_PLAYBACK_TX)
++				link->be_hw_params_fixup =
++					sdm845_voice_pseudo_hw_params_fixup;
++			else
++				link->be_hw_params_fixup =
++					sdm845_be_hw_params_fixup;
+ 		}
+ 		link->init = sdm845_dai_init;
+ 	}
+ }
+ 
++/*
++ * Back ends of the voice call pseudo ports: in-call record and in-call
++ * playback. They exist in the DSP only, with no codec and no pins behind
++ * them, so there is nothing board specific to describe. The card adds the
++ * ones the device tree does not name.
++ */
++static const struct {
++	const char *name;
++	const char *dai_name;
++	int id;
++} sdm845_voice_pseudo_links[] = {
++	{ "Voice Record RX", "VOICE_RECORD_RX", VOICE_RECORD_RX },
++	{ "Voice Record TX", "VOICE_RECORD_TX", VOICE_RECORD_TX },
++	{ "Voice Playback TX", "VOICE_PLAYBACK_TX", VOICE_PLAYBACK_TX },
++};
++
++static int sdm845_add_voice_pseudo_links(struct snd_soc_card *card)
++{
++	bool have[ARRAY_SIZE(sdm845_voice_pseudo_links)] = {};
++	struct snd_soc_dai_link *links, *link, *be = NULL;
++	struct snd_soc_dai_link_component *dlc;
++	struct device *dev = card->dev;
++	int i, j, missing = 0;
++
++	for_each_card_prelinks(card, i, link) {
++		if (!link->no_pcm)
++			continue;
++
++		/* A back end of the DSP: an AFE port routed by q6routing */
++		if (!be && link->platforms->of_node != link->cpus->of_node)
++			be = link;
++
++		for (j = 0; j < ARRAY_SIZE(sdm845_voice_pseudo_links); j++)
++			if (link->id == sdm845_voice_pseudo_links[j].id)
++				have[j] = true;
++	}
++
++	for (j = 0; j < ARRAY_SIZE(sdm845_voice_pseudo_links); j++)
++		if (!have[j])
++			missing++;
++
++	if (!be || !missing)
++		return 0;
++
++	links = devm_kcalloc(dev, card->num_links + missing, sizeof(*links),
++			     GFP_KERNEL);
++	if (!links)
++		return -ENOMEM;
++
++	memcpy(links, card->dai_link, card->num_links * sizeof(*links));
++	link = links + card->num_links;
++
++	for (j = 0; j < ARRAY_SIZE(sdm845_voice_pseudo_links); j++) {
++		if (have[j])
++			continue;
++
++		dlc = devm_kcalloc(dev, 2, sizeof(*dlc), GFP_KERNEL);
++		if (!dlc)
++			return -ENOMEM;
++
++		dlc[0].of_node = be->cpus->of_node;
++		dlc[0].dai_name = sdm845_voice_pseudo_links[j].dai_name;
++		dlc[1].of_node = be->platforms->of_node;
++
++		link->cpus = &dlc[0];
++		link->num_cpus = 1;
++		link->platforms = &dlc[1];
++		link->num_platforms = 1;
++		link->codecs = &snd_soc_dummy_dlc;
++		link->num_codecs = 1;
++
++		link->name = sdm845_voice_pseudo_links[j].name;
++		link->stream_name = link->name;
++		link->id = sdm845_voice_pseudo_links[j].id;
++		link->no_pcm = 1;
++		link->ignore_pmdown_time = 1;
++		link->ignore_suspend = 1;
++		link->nonatomic = 1;
++		link++;
++	}
++
++	card->dai_link = links;
++	card->num_links += missing;
++
++	return 0;
++}
++
+ static int sdm845_snd_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+@@ -608,6 +721,10 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = sdm845_add_voice_pseudo_links(card);
++	if (ret)
++		return ret;
++
+ 	data->card = card;
+ 	snd_soc_card_set_drvdata(card, data);
+ 
+-- 
+2.53.0
+
