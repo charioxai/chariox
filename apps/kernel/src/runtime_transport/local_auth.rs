@@ -387,8 +387,18 @@ fn prepare_private_directory(directory: &Path) -> std::io::Result<()> {
                 "local auth token directory is not owned by the kernel user",
             ));
         }
-        if metadata.permissions().mode() & 0o077 != 0 {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        // Row 1028: a directory that was already there is used as it is or refused, never changed.
+        // Others who can write to it could replace a token, unless it is sticky like `/tmp`.
+        let mode = metadata.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "local auth token directory `{}` can be written by other users (mode {:o}) and the kernel does not change a directory it did not create; make it private yourself (chmod 700) or remove it",
+                    directory.display(),
+                    mode & 0o7777
+                ),
+            ));
         }
     }
     Ok(())

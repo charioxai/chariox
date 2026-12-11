@@ -79,7 +79,7 @@ pub(super) fn sha256_file(path: &Path) -> Result<String, DaemonError> {
 }
 
 pub(super) fn ensure_private_directory(path: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(path)
+    crate::private_directory::create(path)
         .map_err(|error| transfer_io_error("create managed context transfer directory", error))?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| transfer_io_error("inspect managed context transfer directory", error))?;
@@ -87,13 +87,6 @@ pub(super) fn ensure_private_directory(path: &Path) -> Result<(), DaemonError> {
         return Err(transfer_error(
             "managed context transfer root must be a real directory",
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            transfer_io_error("secure managed context transfer directory", error)
-        })?;
     }
     Ok(())
 }

@@ -740,6 +740,29 @@ fn a_trash_folder_of_another_owner_or_behind_a_link_is_refused_and_nothing_moves
     assert_eq!(std::fs::read(&file).unwrap(), b"keep");
 }
 
+/// Row 1028: the kernel once set a trash folder that was already there to mode 700.
+#[test]
+fn an_existing_trash_folder_open_to_others_is_refused_and_keeps_its_mode() {
+    let v = volume("open");
+    let trash = on_volume(&v, euid());
+    let file = v.top.join("sub/a.txt");
+    std::fs::write(&file, b"keep").unwrap();
+    let own = v.top.join(format!(".Trash-{}", euid()));
+    std::fs::create_dir(&own).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, message) = say(trash_on(&trash, &file));
+
+    assert_eq!(code, "file_trash_failed");
+    assert!(
+        message.contains("open to other users") && message.contains("Nothing was moved"),
+        "{message}"
+    );
+    assert_eq!(std::fs::metadata(&own).unwrap().mode() & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+}
+
 #[test]
 fn a_home_trash_that_is_a_link_is_passed_over_and_never_followed() {
     let v = volume("homelink");

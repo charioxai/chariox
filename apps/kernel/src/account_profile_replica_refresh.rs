@@ -156,7 +156,6 @@ fn ensure_regular_parents(root: &Path, destination: &Path) -> Result<(), DaemonE
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&current).map_err(registry_io("prepare account refresh"))?;
-                set_private_dir_permissions(&current)?;
                 fs::symlink_metadata(&current).map_err(registry_io("prepare account refresh"))?
             }
             Err(error) => return Err(registry_io("prepare account refresh")(error)),

@@ -157,6 +157,12 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         kernel_arguments::Command::Run => {}
     }
+    // Row 1028: before anything is created or tightened, and without a log file, which would be
+    // created under that same home.
+    if let Err(refusal) = chariox_kernel::config::refuse_system_directories() {
+        eprintln!("Cannot start kernel. {refusal}");
+        std::process::exit(1);
+    }
     let open_files_limit = chariox_kernel::open_files::configure();
     #[cfg(unix)]
     chariox_kernel::hot_reload::remember_start();
