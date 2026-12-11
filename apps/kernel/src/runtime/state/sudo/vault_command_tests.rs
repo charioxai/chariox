@@ -12,6 +12,8 @@ const USE_ENV: &str = "chariox.vault.use_env";
 const CAPTURE_FILE: &str = "chariox.vault.capture_file";
 const WRITE_FILE: &str = "chariox.vault.write_file";
 const COPY_FOR_USE: &str = "chariox.vault.copy_for_use";
+const REMOVE_CAPTURE: &str = "chariox.vault.remove_capture";
+const VAULT_GENERATE: &str = "chariox.vault.generate";
 const SECRET: &str = "sk_test_51CaptureValue9f8e7d";
 
 fn printing(text: &str) -> Value {
@@ -1829,5 +1831,226 @@ async fn use_env_bounds_cgroup_vanished_retries_and_surfaces_125_when_all_vanish
         4,
         "must retry vanished cgroup setup up to the bounded attempt limit before giving up"
     );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+async fn owner_create_command_secret(f: &Fixture, name: &str, value: &str) -> String {
+    use crate::local::{
+        LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest, OwnerVaultResult,
+        VaultPassphrase,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    let request = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: name.into(),
+        kind: "Command secret".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::CommandEnvironment {
+                name: "GH_TOKEN".into(),
+                origin: "https://github.com".into(),
+            },
+            value_kind: crate::config::VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new(value),
+    });
+    let caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    let command = KernelCommand::from_local_request_with_caller(
+        "owner-create-vault-entry",
+        KernelCommandSource::LocalCli,
+        caller,
+        None,
+        None,
+        &request,
+    );
+    match f.router.dispatch(command, request).await.unwrap() {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("expected owner vault Saved response, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn agent_removes_origin_bound_vault_copy_leaving_owner_entry_untouched() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let owner_id = owner_create_command_secret(&f, "Owner GitHub push token", SECRET).await;
+    let site = json!({"target":{"kind":"site","origin":"https://api.github.com"}});
+    let copied = call(
+        &f,
+        COPY_FOR_USE,
+        json!({
+            "request_id": "drill-api-copy",
+            "from": owner_id,
+            "use_binding": site,
+            "label": "Temporary drill API copy",
+        }),
+    )
+    .await
+    .unwrap();
+    let copy_id = copied["credential_id"].as_str().unwrap().to_string();
+    assert!(copy_id.starts_with("cpy-"), "{copied}");
+    assert_ne!(copy_id, owner_id);
+
+    // Confirm observation protection is active before removal.
+    assert_eq!(
+        f.state
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&f.request.session_id, &format!("token {SECRET}")),
+        "token [redacted]"
+    );
+
+    let removed = call(&f, REMOVE_CAPTURE, json!({"credential_id": copy_id}))
+        .await
+        .unwrap();
+    assert_eq!(removed["removed"][0]["credential_id"], copy_id.as_str());
+    assert_eq!(removed["removed"][0]["label"], "Temporary drill API copy");
+    assert_eq!(removed["removed"][0]["length"], SECRET.chars().count());
+    assert_eq!(
+        removed["protection_dropped"], false,
+        "owner entry still holds the identical secret bytes, so protection must remain active"
+    );
+    assert!(
+        !removed.to_string().contains(SECRET),
+        "secret value must never be returned in remove result"
+    );
+
+    // Copy handle and Vault slot are gone; removing again fails.
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let service = f.state.home_runtime_secret_service().unwrap();
+    assert!(registry.get(&copy_id).unwrap().is_none());
+    assert!(service
+        .vault_secret_for_dictation(&copy_id)
+        .unwrap()
+        .is_none());
+    assert!(
+        call(&f, REMOVE_CAPTURE, json!({"credential_id": copy_id}))
+            .await
+            .is_err(),
+        "already removed copy must fail"
+    );
+
+    // Owner entry, its secret bytes, and observation protection remain completely untouched.
+    let owner_entry = registry
+        .get(&owner_id)
+        .unwrap()
+        .expect("owner entry must remain in registry");
+    assert_eq!(
+        owner_entry.description.as_deref(),
+        Some("Owner GitHub push token")
+    );
+    assert_eq!(
+        service
+            .vault_secret_for_dictation(&owner_id)
+            .unwrap()
+            .expect("owner secret must remain in Vault")
+            .as_str(),
+        SECRET
+    );
+    assert_eq!(
+        f.state
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&f.request.session_id, &format!("token {SECRET}")),
+        "token [redacted]",
+        "observation masking for the owner's secret must not be dropped"
+    );
+    let activity = service.vault_activity(&copy_id).unwrap();
+    assert!(
+        activity
+            .iter()
+            .any(|event| event.event == "Removed by the agent that copied it"),
+        "expected copy-removal activity entry, got {activity:?}"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_capture_refuses_owner_generated_and_foreign_vault_copies() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let agent_id = f.request.target_agent_id.clone().unwrap();
+    let owner_id = owner_create_command_secret(&f, "Owner token", SECRET).await;
+    let generated = call(
+        &f,
+        VAULT_GENERATE,
+        json!({"request_id": "gen-pw", "origin": "https://login.example.com"}),
+    )
+    .await
+    .unwrap();
+    let generated_id = generated["credential_id"].as_str().unwrap().to_string();
+
+    // Seed two foreign vault_copy entries: one from another agent in the same session,
+    // and one from the same agent in another session.
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let service = f.state.home_runtime_secret_service().unwrap();
+    for (id, created_by_id, session_id) in [
+        (
+            "cpy-other-agent-copy",
+            "other-agent-id",
+            f.request.session_id.as_str(),
+        ),
+        ("cpy-other-session-copy", agent_id.as_str(), "other-session"),
+    ] {
+        service
+            .upsert_vault_backed_credential_with_secret(
+                &registry,
+                crate::config::UserCredentialConfig {
+                    id: id.into(),
+                    description: Some(format!("Copy {id}")),
+                    source: crate::config::UserCredentialSourceConfig::Vault { key: id.into() },
+                    allowed_hosts: vec!["api.github.com".into()],
+                    allowed_uses: vec![crate::config::UserCredentialUse::Http],
+                    injection: crate::config::UserCredentialInjectionConfig::Header {
+                        name: "Authorization".into(),
+                        value: "Bearer ${secret}".into(),
+                    },
+                    metadata: Some(crate::config::UserCredentialMetadataConfig {
+                        payment_card: None,
+                        use_binding: Some(crate::config::VaultUseBinding {
+                            target: crate::config::VaultUseTarget::Site {
+                                origin: "https://api.github.com".into(),
+                            },
+                            value_kind: crate::config::VaultValueKind::Secret,
+                        }),
+                        created_by_kind: Some("vault_copy".into()),
+                        created_by_id: Some(created_by_id.into()),
+                        session_id: Some(session_id.into()),
+                        provider: None,
+                        provider_run_id: None,
+                        vault_key: Some(id.into()),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        copied_from: Some(owner_id.clone()),
+                    }),
+                },
+                SECRET,
+                false,
+            )
+            .unwrap();
+    }
+
+    for refused_id in [
+        owner_id.as_str(),
+        generated_id.as_str(),
+        "cpy-other-agent-copy",
+        "cpy-other-session-copy",
+    ] {
+        let err = call(&f, REMOVE_CAPTURE, json!({"credential_id": refused_id}))
+            .await
+            .expect_err(&format!("{refused_id} must be refused"));
+        assert!(
+            err.to_string()
+                .contains("only a capture or copy that this agent made"),
+            "{refused_id}: {err}"
+        );
+        assert!(
+            registry.get(refused_id).unwrap().is_some(),
+            "{refused_id} must remain in registry after refusal"
+        );
+    }
     f.state.shutdown_cleanup().await.unwrap();
 }

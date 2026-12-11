@@ -44,8 +44,8 @@ impl KernelRuntimeState {
         .await
     }
 
-    /// Removes a capture `actor` made, from the Vault of this kernel: the owner's own, or the
-    /// home's for an agent on a leased worker.
+    /// Removes a capture or Vault copy `actor` made, from the Vault of this kernel: the owner's
+    /// own, or the home's for an agent on a leased worker.
     pub(in crate::runtime::state) async fn remove_from_vault(
         &self,
         actor: &VaultActor,
@@ -59,6 +59,10 @@ impl KernelRuntimeState {
         let entry = registry.get(&args.credential_id)?.ok_or_else(|| {
             error("no Vault entry has this credential_id; it may already be removed")
         })?;
+        let created_by_kind = entry
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.created_by_kind.as_deref());
         let own = entry.metadata.as_ref().is_some_and(|metadata| {
             matches!(
                 metadata.created_by_kind.as_deref(),
@@ -115,13 +119,18 @@ impl KernelRuntimeState {
             }
         }
         let length = value.chars().count();
+        let activity = if created_by_kind == Some(COPIED_KIND) {
+            "Removed by the agent that copied it"
+        } else {
+            "Removed by the agent that captured it"
+        };
         super::super::owner_vault::commit_entry(
             &service,
             &registry,
             Some(entry.clone()),
             entry.clone(),
             None,
-            "Removed by the agent that captured it",
+            activity,
             super::super::owner_vault::BindingChange::Keep,
         )?;
         let browser_user = self.provider_account_authority_owner_user_id(&actor.owner_user_id);
