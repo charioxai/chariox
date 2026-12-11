@@ -200,10 +200,10 @@ pub(crate) enum HandedOverProcess {
 impl HandedOverProcess {
     fn adapter_key(&self) -> &'static str {
         match self {
-            Self::Claude(_) => "claude",
-            Self::Codex { .. } => "codex",
-            Self::Antigravity(_) => "antigravity",
-            Self::OpenCode { .. } => "opencode",
+            Self::Claude(_) => crate::provider::CLAUDE.id,
+            Self::Codex { .. } => crate::provider::CODEX.id,
+            Self::Antigravity(_) => crate::provider::ANTIGRAVITY.id,
+            Self::OpenCode { .. } => crate::provider::OPENCODE.id,
         }
     }
 }

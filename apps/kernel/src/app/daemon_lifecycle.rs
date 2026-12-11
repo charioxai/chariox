@@ -74,8 +74,8 @@ impl DaemonApp {
         Ok(())
     }
 
-    /// While the kernel stops for a hot reload, the session's Codex and OpenCode
-    /// servers stay up for their running turns to be handed over.
+    /// While the kernel stops for a hot reload, the session's provider servers
+    /// that run in a kernel PTY stay up for their running turns to be handed over.
     fn offer_provider_ptys_for_hot_reload(&self, session_id: &str) -> Vec<String> {
         #[cfg(unix)]
         if crate::hot_reload::handing_over() {
@@ -85,7 +85,9 @@ impl DaemonApp {
                 .into_iter()
                 .filter(|run| {
                     run.session_id() == session_id
-                        && matches!(run.adapter_key(), "codex" | "opencode")
+                        && crate::provider::provider_descriptor(run.adapter_key()).is_some_and(
+                            |descriptor| descriptor.capabilities.hands_over_pty_on_hot_reload,
+                        )
                 })
                 .filter_map(|run| {
                     let pty = self.pty.handover(run.id()).ok()?;

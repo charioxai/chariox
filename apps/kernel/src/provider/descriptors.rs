@@ -26,8 +26,27 @@ pub(crate) struct ProviderCapabilities {
     pub(crate) reuses_run_for_mcp_continuation_reload: bool,
     /// Context handoff briefs can run as a blocking metadata-only utility prompt on this provider.
     pub(crate) blocking_handoff_brief_utility: bool,
+    /// The provider's server runs in a kernel PTY that a hot reload hands over to the next
+    /// program, so its running turn continues.
+    pub(crate) hands_over_pty_on_hot_reload: bool,
+    /// How the kernel reads the usage of this provider's accounts.
+    pub(crate) account_usage_read: AccountUsageRead,
+    /// A fresh account copy is verified by observing the provider's auth status, which also
+    /// records the services the login holds.
+    pub(crate) verifies_account_copy_by_auth_status: bool,
     /// How a lease on another kernel gets this provider's account login.
     pub(crate) lease_account_handoff: LeaseAccountHandoff,
+}
+
+/// How the kernel reads a provider's account usage through its official tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountUsageRead {
+    /// The provider has no account usage source.
+    Unavailable,
+    /// A read costs no model turn, so every account is kept current.
+    Free,
+    /// Every read costs a model turn, so only accounts with prompt work are read.
+    CostsATurn,
 }
 
 /// Row 577 / Row 713: how a lease on another kernel gets a provider's account login.
@@ -101,6 +120,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: false,
+            account_usage_read: AccountUsageRead::CostsATurn,
+            verifies_account_copy_by_auth_status: false,
             lease_account_handoff: LeaseAccountHandoff::TrackedCopy,
         },
     },
@@ -123,6 +145,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: true,
+            hands_over_pty_on_hot_reload: true,
+            account_usage_read: AccountUsageRead::Free,
+            verifies_account_copy_by_auth_status: false,
             lease_account_handoff: LeaseAccountHandoff::TrackedCopyOutsideManagedSlices,
         },
     },
@@ -145,6 +170,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: true,
             reuses_run_for_mcp_continuation_reload: true,
             blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: true,
+            account_usage_read: AccountUsageRead::Unavailable,
+            verifies_account_copy_by_auth_status: true,
             lease_account_handoff: LeaseAccountHandoff::Materialized,
         },
     },
@@ -167,10 +195,20 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: false,
+            account_usage_read: AccountUsageRead::Free,
+            verifies_account_copy_by_auth_status: true,
             lease_account_handoff: LeaseAccountHandoff::Materialized,
         },
     },
 ];
+
+/// The table's entries by name, for code that holds a typed value of one provider
+/// (a hot-reload handover, a resolved executable).
+pub(crate) const CLAUDE: ProviderDescriptor = PROVIDERS[0];
+pub(crate) const CODEX: ProviderDescriptor = PROVIDERS[1];
+pub(crate) const OPENCODE: ProviderDescriptor = PROVIDERS[2];
+pub(crate) const ANTIGRAVITY: ProviderDescriptor = PROVIDERS[3];
 
 /// The provider ids of `PROVIDERS`, for places that need a `'static` slice.
 pub(crate) const PROVIDER_IDS: [&str; PROVIDERS.len()] = {
@@ -280,6 +318,14 @@ mod tests {
     }
 
     #[test]
+    fn named_entries_are_the_providers_they_name() {
+        assert_eq!(
+            [CLAUDE.id, CODEX.id, OPENCODE.id, ANTIGRAVITY.id],
+            ["claude", "codex", "opencode", "antigravity"]
+        );
+    }
+
+    #[test]
     fn a_launch_variant_belongs_to_its_provider() {
         assert_eq!(
             provider_descriptor_for_launch_id(" Claude-P ").map(|d| d.id),
@@ -352,6 +398,9 @@ mod tests {
                 confirms_native_skill_by_tool_call: false,
                 reuses_run_for_mcp_continuation_reload: false,
                 blocking_handoff_brief_utility: false,
+                hands_over_pty_on_hot_reload: false,
+                account_usage_read: AccountUsageRead::Unavailable,
+                verifies_account_copy_by_auth_status: false,
                 lease_account_handoff: LeaseAccountHandoff::Materialized,
             },
         };

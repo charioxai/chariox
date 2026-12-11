@@ -63,23 +63,23 @@ fn provider_harness(executable: &str) -> Option<String> {
                 .iter()
                 .any(|path| same_executable(executable, path))
         {
-            return Some("codex".into());
+            return Some(crate::provider::CODEX.id.into());
         }
     }
     if crate::provider::resolve_claude_executable().is_ok_and(|path| {
         same_executable(executable, &path) || same_claude_installation(executable, &path)
     }) {
-        return Some("claude".into());
+        return Some(crate::provider::CLAUDE.id.into());
     }
     if crate::provider::resolve_opencode_executable()
         .is_ok_and(|path| same_executable(executable, &path))
     {
-        return Some("opencode".into());
+        return Some(crate::provider::OPENCODE.id.into());
     }
     if crate::provider::resolve_antigravity_executable()
         .is_ok_and(|path| same_executable(executable, &path))
     {
-        return Some("antigravity".into());
+        return Some(crate::provider::ANTIGRAVITY.id.into());
     }
     None
 }

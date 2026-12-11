@@ -43,8 +43,8 @@ mod descriptors;
 pub(crate) use descriptors::{
     deserialize_optional_provider_harness, deserialize_provider_harness,
     lease_account_uses_tracked_copy, provider_default_rank, provider_descriptor,
-    provider_descriptor_for_launch_id, provider_descriptor_for_launch_id_in, ProviderDescriptor,
-    PROVIDERS, PROVIDER_IDS,
+    provider_descriptor_for_launch_id, provider_descriptor_for_launch_id_in, AccountUsageRead,
+    ProviderDescriptor, ANTIGRAVITY, CLAUDE, CODEX, OPENCODE, PROVIDERS, PROVIDER_IDS,
 };
 mod credential_environment;
 #[cfg(test)]

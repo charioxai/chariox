@@ -629,8 +629,10 @@ impl KernelRuntimeState {
                 profiles.install_account_copy(&config, &owner, &binding, &credential)?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {
-                    // OpenCode and Antigravity copies are verified; record the services the login holds.
-                    if matches!(receipt.provider.as_str(), "opencode" | "antigravity") {
+                    // Verified copies record the services the login holds.
+                    if crate::provider::provider_descriptor(&receipt.provider).is_some_and(
+                        |descriptor| descriptor.capabilities.verifies_account_copy_by_auth_status,
+                    ) {
                         let _ = crate::local::provider_requests::observe_provider_auth_status(
                             &profiles,
                             &owner,
