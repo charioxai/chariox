@@ -85,6 +85,67 @@ pub(crate) fn antigravity_native_question_card(
     .with_native_origin(origin)
 }
 
+/// Registered kernel-owned App folder-request card definition (`card_action`).
+/// Carries canonical title, Decline + Approve folder path choices, `installation_id`,
+/// and structured `folder_request` metadata (`operation_id`, `installation_id`, `path`, `mode`).
+pub(crate) fn app_folder_request_card(
+    operation_id: &str,
+    installation_id: &str,
+    app_name: &str,
+    reason: &str,
+    path: Option<String>,
+    mode: crate::local::AppFolderAccessMode,
+) -> RuntimeInteraction {
+    let mode_label = match mode {
+        crate::local::AppFolderAccessMode::ReadOnly => "read-only",
+        crate::local::AppFolderAccessMode::ReadWrite => "read-write",
+    };
+    let display_name = {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            installation_id
+        } else {
+            trimmed
+        }
+    };
+    let trimmed_reason = reason.trim();
+    let message = if trimmed_reason.is_empty() {
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.")
+    } else {
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.\n\n{trimmed_reason}")
+    };
+    RuntimeInteraction::for_kernel_operation(
+        format!("app_folder_request_{operation_id}"),
+        format!("folder_grant:{operation_id}"),
+        "Folder access request",
+        message,
+        vec![RuntimeInteractionChoice::new(
+            "decline",
+            "Decline",
+            "deny",
+            Some(crate::session::RuntimeInteractionChoiceStyle::Secondary),
+        )],
+    )
+    .with_question_reply(
+        crate::session::RuntimeInteractionCustomChoice::new(
+            "approve_folder",
+            "Approve",
+            Some("~/Documents/Notes".to_string()),
+            Some(1),
+            Some(4096),
+        )
+        .with_description("Kernel folder path on this machine"),
+    )
+    .with_card_type("card_action")
+    .with_installation_id(installation_id)
+    .with_folder_request(crate::local::AppFolderRequestPresentation {
+        operation_id: operation_id.to_string(),
+        installation_id: installation_id.to_string(),
+        path,
+        mode,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum InteractionSurface {
     Card(&'static str),

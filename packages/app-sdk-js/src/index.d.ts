@@ -81,12 +81,20 @@ export type Picked =
   | { state: 'granted'; grantIds: string[] }
   | { state: 'declined' }
   | { state: 'expired' };
+export type PickedFolder =
+  | { state: 'pending'; operationId: string; requestedMode: 'read_only' | 'read_write' }
+  | { state: 'granted'; grantId: string }
+  | { state: 'declined' }
+  | { state: 'expired' };
 export const host: {
   openLink(url: string): ImportPromise<{ offerId: string; state: string }>;
   writeClipboard(text: string): ImportPromise<{ offerId: string; state: string }>;
   pickFile(request: { multiple: boolean; accept: string[] }): ImportPromise<string[]>;
   requestFile?(request: { multiple: boolean; accept: string[] }): ImportPromise<Picked>;
   awaitFile?(operationId: string, waitMs: number): ImportPromise<Picked>;
+  pickFolder?(request?: { reason?: string; mode?: 'read_only' | 'read_write' }): ImportPromise<string>;
+  requestFolder?(request?: { reason?: string; mode?: 'read_only' | 'read_write' }): ImportPromise<PickedFolder>;
+  awaitFolder?(operationId: string, waitMs: number): ImportPromise<PickedFolder>;
 };
 export interface Operation { operationId: string; state: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'reconciliation' }
 export const validation: {

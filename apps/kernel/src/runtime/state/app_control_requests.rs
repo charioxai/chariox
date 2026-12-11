@@ -54,7 +54,12 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::RevokeAppStanding(_)
             | LocalDaemonRequest::ListAppStanding(_)
             | LocalDaemonRequest::InspectAppConfirmationInput(_)
-            | LocalDaemonRequest::RevokeAppFileGrants(_) => {
+            | LocalDaemonRequest::RevokeAppFileGrants(_)
+            | LocalDaemonRequest::OpenAppExternalFiles(_)
+            | LocalDaemonRequest::ListAppFolderGrants(_)
+            | LocalDaemonRequest::GrantAppFolder(_)
+            | LocalDaemonRequest::DeclineAppFolderRequest(_)
+            | LocalDaemonRequest::RevokeAppFolderGrant(_) => {
                 Box::pin(self.execute_app_control_request_selected(command, request))
             }
             _ => Box::pin(async { None }),
@@ -262,6 +267,11 @@ impl KernelRuntimeState {
             LocalDaemonRequest::RevokeAppStanding(request) => &request.installation_id,
             LocalDaemonRequest::ListAppStanding(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppFileGrants(request) => &request.installation_id,
+            LocalDaemonRequest::OpenAppExternalFiles(request) => &request.installation_id,
+            LocalDaemonRequest::ListAppFolderGrants(request) => &request.installation_id,
+            LocalDaemonRequest::GrantAppFolder(request) => &request.installation_id,
+            LocalDaemonRequest::DeclineAppFolderRequest(request) => &request.installation_id,
+            LocalDaemonRequest::RevokeAppFolderGrant(request) => &request.installation_id,
             _ => return None,
         };
         let caller = match crate::runtime::app_control::owner(command) {
@@ -543,6 +553,39 @@ impl KernelRuntimeState {
                     .revoke_app_file_grants(owner, installation, request)
                     .await;
             }
+            LocalDaemonRequest::OpenAppExternalFiles(request) => {
+                let active = current.active.is_some();
+                let visible = current.visible_in_room(request.session_id.as_deref());
+                return self
+                    .open_app_external_files(
+                        owner,
+                        installation,
+                        current.generation,
+                        active,
+                        visible,
+                        request,
+                    )
+                    .await;
+            }
+            LocalDaemonRequest::ListAppFolderGrants(_) => {
+                return self.list_app_folder_grants(owner, installation).await;
+            }
+            LocalDaemonRequest::GrantAppFolder(request) => {
+                let active = current.active.is_some();
+                return self
+                    .grant_app_folder(owner, installation, active, request)
+                    .await;
+            }
+            LocalDaemonRequest::DeclineAppFolderRequest(request) => {
+                return self
+                    .decline_app_folder_request(owner, installation, request)
+                    .await;
+            }
+            LocalDaemonRequest::RevokeAppFolderGrant(request) => {
+                return self
+                    .revoke_app_folder_grant(owner, installation, request)
+                    .await;
+            }
             request @ (LocalDaemonRequest::GrantAppAccount(_)
             | LocalDaemonRequest::RevokeAppAccount(_)
             | LocalDaemonRequest::ListAppAccounts(_)) => {
@@ -627,6 +670,22 @@ impl KernelRuntimeState {
         })?;
         self.refresh_uninstalled_app_bindings(&view_owner, &view_installation)
             .await;
+        {
+            let folder_grants = self.app_control().folder_grants().clone();
+            let fg_owner = view_owner.clone();
+            let fg_inst = view_installation.clone();
+            let declined_operation_ids = tokio::task::spawn_blocking(move || {
+                folder_grants.revoke_for_installation(
+                    &fg_owner,
+                    &fg_inst,
+                    crate::session::unix_epoch_ms(),
+                )
+            })
+            .await
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+            self.close_folder_request_prompts(&declined_operation_ids)
+                .await;
+        }
         let crate::durable_state::apps::AppRegistryOutcome::Installation(mut installation) =
             outcome
         else {

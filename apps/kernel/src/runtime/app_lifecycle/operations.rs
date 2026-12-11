@@ -203,6 +203,7 @@ impl AppLifecycleService {
             event_config: self.0.event_config.clone(),
             routing_host: self.0.routing_host.clone(),
             store: self.0.store.clone(),
+            folder_grants: self.0.folder_grants.clone(),
             publisher: self.0.publisher.clone(),
             admission: self.0.admission.clone(),
             preparation: self.0.preparation.clone(),
