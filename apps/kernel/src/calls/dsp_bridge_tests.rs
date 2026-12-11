@@ -1,0 +1,319 @@
+//! The calls service with the phone's DSP call bridge, through `answer_call` / `hangup_call`. The sound card and
+//! callaudiod are fixture executables in place of `amixer` and `busctl`: the card's controls live in a file the
+//! fixture reads and writes the way amixer does, and every callaudiod method call is logged.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::dsp_bridge::{CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX};
+use super::mixer::{parse_amixer_contents, MixerValues};
+use super::*;
+use crate::error::DaemonError;
+use crate::test_temp_dir::TestTempDir;
+
+const AMIXER: &str = r#"#!/bin/bash
+# amixer stand-in: -c CARD contents | -c CARD -q cset name=NAME VALUE
+set -u
+dir=$(dirname "$0")
+[ "$1" = -c ] || exit 64
+shift 2
+[ "${1:-}" = -q ] && shift
+case "${1:-}" in
+contents)
+	n=0
+	while IFS=$'\t' read -r name type value items; do
+		n=$((n + 1))
+		echo "numid=$n,iface=MIXER,name='$name'"
+		if [ "$type" = ENUMERATED ]; then
+			IFS=, read -ra it <<<"$items"
+			echo "  ; type=ENUMERATED,access=rw------,values=1,items=${#it[@]}"
+			for i in "${!it[@]}"; do echo "  ; Item #$i '${it[$i]}'"; done
+		else
+			echo "  ; type=BOOLEAN,access=rw------,values=1"
+		fi
+		echo "  : values=$value"
+	done < "$dir/controls.tsv"
+	;;
+cset)
+	name=${2#name=}
+	want=$3
+	echo "$name=$want" >> "$dir/cset.log"
+	found=0
+	: > "$dir/controls.new"
+	while IFS=$'\t' read -r cname type value items; do
+		if [ "$cname" = "$name" ]; then
+			found=1
+			if [ "$type" = ENUMERATED ]; then
+				IFS=, read -ra it <<<"$items"
+				idx=
+				for i in "${!it[@]}"; do [ "${it[$i]}" = "$want" ] && idx=$i; done
+				[ -n "$idx" ] || { echo "amixer: Invalid value '$want'" >&2; exit 1; }
+				value=$idx
+			else
+				case $want in on | off) value=$want ;; *) echo "amixer: Invalid value '$want'" >&2; exit 1 ;; esac
+			fi
+		fi
+		printf '%s\t%s\t%s\t%s\n' "$cname" "$type" "$value" "$items" >> "$dir/controls.new"
+	done < "$dir/controls.tsv"
+	[ $found = 1 ] || { echo "amixer: Cannot find the given element from control hw:0" >&2; exit 1; }
+	mv "$dir/controls.new" "$dir/controls.tsv"
+	;;
+*) exit 64 ;;
+esac
+"#;
+
+const BUSCTL: &str = r#"#!/bin/bash
+# busctl stand-in for callaudiod: logs the call, answers with the reply file
+dir=$(dirname "$0")
+echo "$*" >> "$dir/busctl.log"
+cat "$dir/busctl.reply"
+"#;
+
+const MIC_ITEMS: &str = "ZERO,RX_MIX_TX7,DEC7,DEC7_192";
+
+/// The phone's card while it is idle with the call-audio modules: HiFi routes hold MultiMedia4 and MultiMedia5.
+const PATCHED_CARD: &[(&str, &str)] = &[
+    ("MultiMedia2 Mixer SLIMBUS_0_TX", "on"),
+    ("MultiMedia4 Mixer SLIMBUS_1_TX", "on"),
+    ("SLIMBUS_1_RX Audio Mixer MultiMedia5", "on"),
+    ("MultiMedia6 Mixer SLIMBUS_2_TX", "off"),
+    ("MultiMedia14 Mixer SLIMBUS_0_TX", "on"),
+    ("MultiMedia6 Mixer VOICE_RECORD_RX", "off"),
+    ("MultiMedia5 Mixer VOICE_RECORD_TX", "off"),
+    ("VOICE_PLAYBACK_TX Audio Mixer MultiMedia4", "off"),
+    ("VoiceMMode1 Incall Record Downlink Switch", "off"),
+    ("VoiceMMode1 Incall Record Uplink Switch", "off"),
+    ("VoiceMMode1 Incall Playback Switch", "off"),
+];
+
+struct Phone {
+    dir: TestTempDir,
+}
+
+impl Phone {
+    fn new(name: &str, controls: &[(&str, &str)], callaudiod_reply: &str) -> Self {
+        let dir = TestTempDir::new(name);
+        let mut table = String::new();
+        for (control, value) in controls {
+            table.push_str(&format!("{control}\tBOOLEAN\t{value}\t\n"));
+        }
+        table.push_str(&format!("{MIC_MUX}\tENUMERATED\t2\t{MIC_ITEMS}\n"));
+        std::fs::write(dir.path().join("controls.tsv"), table).unwrap();
+        std::fs::write(dir.path().join("busctl.reply"), callaudiod_reply).unwrap();
+        for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self { dir }
+    }
+
+    fn bin(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    fn service(&self) -> (Arc<CallService>, Arc<MockModemBackend>) {
+        let backend = Arc::new(MockModemBackend::new());
+        let bridge = Arc::new(DspCallBridge::with_binaries(
+            self.bin("amixer"),
+            self.bin("busctl"),
+        ));
+        let state = self.dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        (
+            CallService::with_parts(state, backend.clone(), bridge),
+            backend,
+        )
+    }
+
+    fn mixer(&self) -> MixerValues {
+        let output = std::process::Command::new(self.bin("amixer"))
+            .args(["-c", "0", "contents"])
+            .output()
+            .unwrap();
+        parse_amixer_contents(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn log(&self, name: &str) -> Vec<String> {
+        read_lines(&self.dir.path().join(name))
+    }
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn select_mode(mode: u8) -> String {
+    format!(
+        "--user --timeout=10 call org.mobian_project.CallAudio /org/mobian_project/CallAudio \
+         org.mobian_project.CallAudio SelectMode u {mode}"
+    )
+}
+
+fn error_code(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::RelayTransport { code, .. } => code,
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn answered_call_owns_the_dsp_routes_and_callaudiod_mode_and_hangup_gives_them_back() {
+    let phone = Phone::new("calls-dsp-bridge-owns", PATCHED_CARD, "b true\n");
+    let (service, backend) = phone.service();
+    let before = phone.mixer();
+    let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    let (_, handle) = service.answer_call("0", &call.id).await.expect("answer");
+
+    assert_eq!(handle.capture_source, CALLER_CAPTURE_PCM);
+    assert_eq!(handle.playback_target, CALL_PLAYBACK_PCM);
+    assert_eq!(handle.call_audio_mode, CallAudioModeState::Call);
+    let during = phone.mixer();
+    for control in [
+        "MultiMedia6 Mixer VOICE_RECORD_RX",
+        "MultiMedia5 Mixer VOICE_RECORD_TX",
+        "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4",
+        "VoiceMMode1 Incall Record Downlink Switch",
+        "VoiceMMode1 Incall Record Uplink Switch",
+        "VoiceMMode1 Incall Playback Switch",
+    ] {
+        assert_eq!(during[control], "on", "{control} during the call");
+    }
+    assert_eq!(during[MIC_MUX], "ZERO", "microphone cut at the codec");
+    // q6routing keeps one back end per front end: the HiFi routes of MultiMedia4/5 are disconnected first.
+    assert_eq!(during["MultiMedia4 Mixer SLIMBUS_1_TX"], "off");
+    assert_eq!(during["SLIMBUS_1_RX Audio Mixer MultiMedia5"], "off");
+    let cset = phone.log("cset.log");
+    let position = |entry: &str| cset.iter().position(|line| line == entry).unwrap();
+    assert!(
+        position("MultiMedia4 Mixer SLIMBUS_1_TX=off")
+            < position("VOICE_PLAYBACK_TX Audio Mixer MultiMedia4=on")
+    );
+    // Routes of other front ends stay as they were.
+    assert_eq!(during["MultiMedia2 Mixer SLIMBUS_0_TX"], "on");
+    assert_eq!(during["MultiMedia14 Mixer SLIMBUS_0_TX"], "on");
+    assert_eq!(phone.log("busctl.log"), vec![select_mode(1)]);
+
+    service.hangup_call("0", &call.id).await.expect("hang up");
+
+    assert_eq!(
+        phone.mixer(),
+        before,
+        "the mixer after the call is the mixer before it"
+    );
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)]
+    );
+    assert!(service.active_calls().is_empty());
+}
+
+#[tokio::test]
+async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
+    let stock: Vec<(&str, &str)> = PATCHED_CARD
+        .iter()
+        .copied()
+        .filter(|(control, _)| !control.contains("VOICE_") && !control.contains("Incall"))
+        .collect();
+    let phone = Phone::new("calls-dsp-bridge-stock", &stock, "b true\n");
+    let (service, backend) = phone.service();
+    let before = phone.mixer();
+    let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    let error = service
+        .answer_call("0", &call.id)
+        .await
+        .expect_err("no in-call path");
+
+    assert_eq!(error_code(&error), "calls_audio_path_missing");
+    assert!(error.to_string().contains("devices/oneplus6"), "{error}");
+    assert_eq!(phone.mixer(), before);
+    assert!(phone.log("cset.log").is_empty());
+    assert!(phone.log("busctl.log").is_empty(), "callaudiod untouched");
+    assert_eq!(
+        backend.get_call("0", &call.id).unwrap().state,
+        CallState::Terminated,
+        "a call without audio is not left answered"
+    );
+}
+
+#[tokio::test]
+async fn callaudiod_refusing_call_mode_leaves_the_call_on_with_the_refusal_visible() {
+    let phone = Phone::new("calls-dsp-bridge-refused", PATCHED_CARD, "b false\n");
+    let (service, backend) = phone.service();
+    let before = phone.mixer();
+    let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    let (answered, handle) = service
+        .answer_call("0", &call.id)
+        .await
+        .expect("the agent's audio does not depend on callaudiod");
+
+    assert_eq!(answered.state, CallState::Active);
+    let CallAudioModeState::AudioModeRefused { reason } = &handle.call_audio_mode else {
+        panic!("refusal not recorded: {:?}", handle.call_audio_mode);
+    };
+    assert!(reason.contains("speaker and an earpiece port"), "{reason}");
+    let shown = service.active_calls();
+    assert_eq!(
+        shown[0]
+            .bridge
+            .as_ref()
+            .map(|bridge| &bridge.call_audio_mode),
+        Some(&handle.call_audio_mode),
+        "the refusal is part of the call's state"
+    );
+    assert_eq!(
+        serde_json::to_value(&handle.call_audio_mode).unwrap()["state"],
+        "audio_mode_refused"
+    );
+    let during = phone.mixer();
+    assert_eq!(during["VOICE_PLAYBACK_TX Audio Mixer MultiMedia4"], "on");
+    assert_eq!(during[MIC_MUX], "ZERO");
+
+    service
+        .hangup_call("0", &call.id)
+        .await
+        .expect("hang-up does not fail on callaudiod either");
+
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)]
+    );
+}
+
+#[tokio::test]
+async fn a_second_call_does_not_take_the_audio_of_the_first() {
+    let phone = Phone::new("calls-dsp-bridge-second", PATCHED_CARD, "b true\n");
+    let (service, backend) = phone.service();
+    let first = backend.simulate_incoming_call("0", "+14155550101").unwrap();
+    service.answer_call("0", &first.id).await.expect("first");
+    let during = phone.mixer();
+    let second = backend.simulate_incoming_call("0", "+14155550102").unwrap();
+
+    let error = service
+        .answer_call("0", &second.id)
+        .await
+        .expect_err("audio in use");
+
+    assert_eq!(error_code(&error), "calls_bridge_already_active");
+    assert_eq!(phone.mixer(), during, "the first call keeps its routes");
+    service.hangup_call("0", &first.id).await.expect("hang up");
+}
+
+#[test]
+fn amixer_contents_parse_switches_enumerations_and_multi_value_controls() {
+    let text = "numid=1258,iface=MIXER,name='CDC_IF TX7 MUX'\n  ; type=ENUMERATED,access=rw------,values=1,items=4\n  ; Item #0 'ZERO'\n  ; Item #1 'RX_MIX_TX7'\n  ; Item #2 'DEC7'\n  ; Item #3 'DEC7_192'\n  : values=2\nnumid=1028,iface=MIXER,name='MultiMedia6 Mixer VOICE_RECORD_RX'\n  ; type=BOOLEAN,access=rw------,values=1\n  : values=off\nnumid=21,iface=MIXER,name='RX0 Digital Volume'\n  ; type=INTEGER,access=rw---R--,values=2,min=0,max=124,step=0\n  : values=101,99\n  | dBscale-min=-84.00dB,step=1.00dB,mute=1\n";
+
+    let values = parse_amixer_contents(text);
+
+    assert_eq!(values["CDC_IF TX7 MUX"], "DEC7");
+    assert_eq!(values["MultiMedia6 Mixer VOICE_RECORD_RX"], "off");
+    assert_eq!(values["RX0 Digital Volume"], "101,99");
+    assert_eq!(values.len(), 3);
+}

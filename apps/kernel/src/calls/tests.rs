@@ -537,23 +537,6 @@ async fn vo_08_max_duration_auto_hangup_cleans_up_bridge() {
 }
 
 #[test]
-fn pipewire_bridge_defaults_and_missing_binary_error_handling() {
-    let bridge = PipeWireCallBridge::new();
-    assert_eq!(bridge.playback_node(), DEFAULT_MODEM_PLAYBACK_NODE);
-    assert_eq!(bridge.capture_node(), DEFAULT_MODEM_CAPTURE_NODE);
-
-    let broken = PipeWireCallBridge::new().with_binaries(
-        "chariox-nonexistent-pw-play-binary",
-        "chariox-nonexistent-pw-record-binary",
-    );
-    let error = broken
-        .start_bridge("1")
-        .expect_err("missing pw-play must fail cleanly");
-    assert!(error.to_string().contains("PipeWire"));
-    assert!(!broken.is_bridged("1"));
-}
-
-#[test]
 fn ask_owner_mode_asks_owner_for_withheld_or_non_e164_caller_ids() {
     let policy = CallPolicy {
         inbound_mode: InboundCallMode::AskOwner,

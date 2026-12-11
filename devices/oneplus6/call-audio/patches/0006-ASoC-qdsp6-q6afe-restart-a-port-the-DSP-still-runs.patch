@@ -1,0 +1,50 @@
+From 1179a4f4d020b39e46765efd469e468a6b9678ef Mon Sep 17 00:00:00 2001
+From: Chariox call-audio build <call-audio@chariox.invalid>
+Date: Fri, 11 Dec 2026 09:45:58 +0000
+Subject: [PATCH] ASoC: qdsp6: q6afe: restart a port the DSP still runs
+
+When the DSP answers AFE_PORT_CMD_DEVICE_START with ADSP_EALREADY, it
+still runs the port from a start the driver no longer tracks, and every
+later start of the port fails the same way.
+
+On the OnePlus 6 (sdm845) this happens at boot when two sound servers
+(the greeter's and the logged-out phone user's) probe the card at the
+same time: the SLIMBUS_2_TX (0x4005) start fails with -EINVAL from then
+on, the sound server drops the whole HiFi UCM verb because its headset
+microphone cannot be opened, and the phone has no loudspeaker until the
+next start.
+
+No stream of this driver uses such a port, so stop it and start it
+again with the new configuration.
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 811693e..d804d56 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1588,6 +1588,20 @@ int q6afe_port_start(struct q6afe_port *port)
+ 	start->port_id = port_id;
+ 
+ 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START);
++	if (ret && port->result.status == ADSP_EALREADY) {
++		/*
++		 * The DSP still runs the port from a start this driver no longer
++		 * tracks: no stream of this driver uses it. Left so, every later
++		 * start fails and the sound server drops the card profiles that
++		 * use the port. Stop it and start it with this configuration.
++		 */
++		dev_warn(afe->dev, "AFE port 0x%x was still running, restarting it\n",
++			 port_id);
++		ret = q6afe_port_stop(port);
++		if (!ret)
++			ret = afe_apr_send_pkt(afe, pkt, port,
++					       AFE_PORT_CMD_DEVICE_START);
++	}
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
+ 			port_id, ret);
+-- 
+2.53.0
+

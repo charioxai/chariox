@@ -17,7 +17,7 @@ use super::agent_loop::{
     CompletedTurnInference, DuplexCallRunSummary, LocalWhisperCallTranscriber,
     NonBlockingFrameAction, OutboundFrameResult, DEFAULT_OFFLINE_FALLBACK_REPLY,
 };
-use super::alsa_bridge::{AlsaCallAudioSink, AlsaCallBridge, AlsaCallConfig, CallAudioCapture};
+use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
 use super::bridge::BridgeHandle;
 use super::modem::CallRecord;
 use super::piper_worker::PersistentPiperEngine;
@@ -49,10 +49,10 @@ pub trait CallVoiceFactory: Send + Sync {
 
 /// Production voice factory for cellular calls using Chariox natural Piper speech
 /// ([`PersistentPiperEngine`]), live local Whisper streaming transcription
-/// ([`LocalWhisperCallTranscriber`]), and real ALSA call audio ([`AlsaCallCapture`] +
-/// [`AlsaCallAudioSink`]).
+/// ([`LocalWhisperCallTranscriber`]), and real ALSA call streams ([`AlsaCallBridge`]) opened on
+/// the PCMs named by [`super::DspCallBridge`]'s [`BridgeHandle`].
 pub struct AlsaCharioxVoiceFactory {
-    pub alsa_config: AlsaCallConfig,
+    pub alsa_bridge: AlsaCallBridge,
     pub voice_dir: PathBuf,
     pub dictation_model_path: PathBuf,
     pub voice: VoiceSpec,
@@ -64,14 +64,13 @@ pub struct AlsaCharioxVoiceFactory {
 
 impl AlsaCharioxVoiceFactory {
     pub fn new(
-        alsa_config: AlsaCallConfig,
         voice_dir: PathBuf,
         dictation_model_path: PathBuf,
         voice: VoiceSpec,
         responder: Arc<dyn CallAgentResponder>,
     ) -> Self {
         Self {
-            alsa_config,
+            alsa_bridge: AlsaCallBridge::new(),
             voice_dir,
             dictation_model_path,
             voice,
@@ -80,6 +79,11 @@ impl AlsaCharioxVoiceFactory {
             initial_greeting: None,
             offline_fallback_reply: Some(DEFAULT_OFFLINE_FALLBACK_REPLY.to_string()),
         }
+    }
+
+    pub fn with_alsa_bridge(mut self, alsa_bridge: AlsaCallBridge) -> Self {
+        self.alsa_bridge = alsa_bridge;
+        self
     }
 
     pub fn with_transcript_observer(mut self, observer: Arc<dyn CallTranscriptObserver>) -> Self {
@@ -101,19 +105,8 @@ impl CallVoiceFactory for AlsaCharioxVoiceFactory {
         bridge: &BridgeHandle,
         max_call_duration_secs: u32,
     ) -> Result<CallVoiceSessionParts, DaemonError> {
-        let mut alsa_cfg = self.alsa_config.clone();
-        if !bridge.capture_source.is_empty() && !bridge.capture_source.starts_with("loopback://") {
-            alsa_cfg.capture_device = bridge.capture_source.clone();
-        }
-        if !bridge.playback_target.is_empty() && !bridge.playback_target.starts_with("loopback://")
-        {
-            alsa_cfg.playback_device = bridge.playback_target.clone();
-        }
-        alsa_cfg.sample_rate_hz = bridge.sample_rate_hz;
-        alsa_cfg.channels = bridge.channels;
-
-        let capture = AlsaCallBridge::new(alsa_cfg.clone()).open_capture()?;
-        let sink = Arc::new(AlsaCallAudioSink::new(alsa_cfg));
+        let capture = self.alsa_bridge.open_capture(bridge)?;
+        let sink = Arc::new(self.alsa_bridge.open_sink(bridge)?);
         let transcriber = Arc::new(
             LocalWhisperCallTranscriber::new(self.dictation_model_path.clone())
                 .with_language(self.voice.language.clone()),
