@@ -71,12 +71,17 @@ async fn a_sudo_identity_without_a_live_window_is_refused() {
 #[tokio::test]
 async fn an_owners_live_reach_agent_lists_unlinks_and_undoes_via_cli_and_kernel_request() {
     let f = fixture_with_options(None, true);
-    let reach_id = format!("{}{}", crate::runtime::state::reach::REACH_PREFIX, f.run_id);
+    let reach_id = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let agent_id = f.run.agent_instance_id().unwrap().to_owned();
     // 1. Owner agent calling chariox_kernel_request (KernelAgent + reach:<run>).
     for command in both(&reach_id) {
         assert_eq!(
             f.state.account_kernel_actor(&command),
-            Some(f.agent_id.clone()),
+            Some(agent_id.clone()),
             "an owner's live reach agent acts for itself via chariox_kernel_request"
         );
     }
@@ -87,7 +92,7 @@ async fn an_owners_live_reach_agent_lists_unlinks_and_undoes_via_cli_and_kernel_
         command.caller.caller_id = reach_id.clone();
         assert_eq!(
             f.state.account_kernel_actor(&command),
-            Some(f.agent_id.clone()),
+            Some(agent_id.clone()),
             "an owner's live reach agent acts for itself via CLI"
         );
     }
