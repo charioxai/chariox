@@ -49,7 +49,7 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(None);
         }
-        self.session_store.get_project(project_id).map(Some)
+        Ok(self.session_store.get_project(project_id).ok())
     }
 
     pub(super) fn session_snapshot(

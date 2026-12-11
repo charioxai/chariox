@@ -104,3 +104,33 @@ fn a_profile_less_local_client_cannot_reach_a_leased_agents_backing_session() {
         })),
     );
 }
+
+#[test]
+fn a_client_cannot_delete_a_leased_agents_backing_session_on_the_worker() {
+    let (harness, leased) = harness_with_leased_agent();
+    let refused = |result: Result<LocalDaemonResponse, DaemonError>| match result {
+        Err(DaemonError::LeasedBackingSessionRefused {
+            session_id,
+            home_session_id,
+        }) => {
+            assert_eq!(session_id, leased.backing_session_id);
+            assert_eq!(home_session_id, "session-home");
+        }
+        other => {
+            panic!("a client reached or missed the leased backing session on delete: {other:?}")
+        }
+    };
+    refused(harness.dispatch_as_user(
+        "user-home",
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: leased.backing_session_id.clone(),
+            workspace_id: None,
+        }),
+    ));
+    refused(
+        harness.dispatch(LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: leased.backing_session_id.clone(),
+            workspace_id: None,
+        })),
+    );
+}
