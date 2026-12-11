@@ -220,17 +220,17 @@ fn resolve_name<'a, 'b>(
 /// model identity.
 fn unqualified_name<'a>(provider: &str, wanted: &'a str) -> Option<&'a str> {
     let (qualifier, rest) = wanted.split_once('/')?;
-    let family = crate::provider::canonical_provider_family(provider);
-    (family.is_some()
-        && family != Some("opencode")
-        && crate::provider::canonical_provider_family(qualifier) == family
+    let descriptor = crate::provider::provider_descriptor_for_launch_id(provider)?;
+    (!descriptor.hosts_third_party_models
+        && crate::provider::canonical_provider_family(qualifier) == Some(descriptor.id)
         && !rest.is_empty())
     .then_some(rest)
 }
 
 fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> Vec<Offered<'a>> {
     let connected: BTreeSet<&str> = catalog.connected.iter().map(String::as_str).collect();
-    let family = crate::provider::canonical_provider_family(provider);
+    let hosts_third_party = crate::provider::provider_descriptor_for_launch_id(provider)
+        .is_some_and(|descriptor| descriptor.hosts_third_party_models);
     let mut offered: Vec<Offered<'a>> = catalog
         .all
         .iter()
@@ -240,8 +240,8 @@ fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> V
                 .values()
                 .filter(|model| model.status != "deprecated")
                 .map(move |model| Offered {
-                    // OpenCode's provider prefix is part of the model identity (Zen versus Go).
-                    id: if family == Some("opencode") {
+                    // Providers hosting third-party models keep the vendor prefix as part of the model id.
+                    id: if hosts_third_party {
                         format!("{}/{}", info.id, model.id)
                     } else {
                         model.id.clone()
@@ -265,18 +265,19 @@ fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> V
 }
 
 fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
-    match (
-        crate::provider::canonical_provider_family(provider),
-        provider.trim(),
-    ) {
-        (Some("codex"), _) => info.id == "codex",
-        (Some("antigravity"), _) => info.id == "antigravity",
-        (Some("claude"), "claude-headless") => info.id == "claude-headless",
-        (Some("claude"), _) => info.id == "claude-p" || info.id == "claude",
-        // OpenCode lists the models of every backend that is not itself a harness.
-        (Some("opencode"), _) => crate::provider::provider_descriptor_for_launch_id(&info.id)
-            .is_none_or(|descriptor| descriptor.id == "opencode"),
-        _ => false,
+    let Some(descriptor) = crate::provider::provider_descriptor_for_launch_id(provider) else {
+        return false;
+    };
+    if descriptor.hosts_third_party_models {
+        return crate::provider::provider_descriptor_for_launch_id(&info.id)
+            .is_none_or(|other| other.id == descriptor.id);
+    }
+    let normalized = provider.trim().to_ascii_lowercase();
+    let default_backend = descriptor.backends.first().map(|backend| backend.id);
+    if normalized == descriptor.id || Some(normalized.as_str()) == default_backend {
+        info.id == descriptor.id || Some(info.id.as_str()) == default_backend
+    } else {
+        info.id == normalized
     }
 }
 
@@ -646,5 +647,119 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept_inherited.service_tier.as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn every_registered_provider_resolves_its_own_catalog_models_via_descriptor() {
+        for descriptor in &crate::provider::PROVIDERS {
+            let model_id = format!("{}-model", descriptor.id);
+            let mut models = BTreeMap::new();
+            models.insert(
+                model_id.clone(),
+                OpenCodeProviderModel {
+                    id: model_id.clone(),
+                    name: model_id.clone(),
+                    status: "active".into(),
+                    limit: None,
+                    variants: BTreeMap::new(),
+                    aliases: vec![],
+                    service_tiers: vec![],
+                    default_service_tier: None,
+                },
+            );
+            let catalog = OpenCodeProviderCatalog {
+                all: vec![OpenCodeProviderInfo {
+                    id: descriptor.id.into(),
+                    name: descriptor.display_name.into(),
+                    remote_machine_aliases: vec![],
+                    models,
+                }],
+                default: BTreeMap::new(),
+                connected: vec![descriptor.id.into()],
+            };
+            let choice = choose(&catalog, descriptor.id, NONE, NONE).unwrap();
+            let expected = if descriptor.hosts_third_party_models {
+                format!("{}/{model_id}", descriptor.id)
+            } else {
+                model_id.clone()
+            };
+            assert_eq!(choice.model, expected);
+            if !descriptor.hosts_third_party_models {
+                let qualified = format!("{}/{model_id}", descriptor.id);
+                let resolved = choose(&catalog, descriptor.id, named(&qualified), NONE).unwrap();
+                assert_eq!(resolved.model, model_id);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_provider_and_backend_ids_match_catalog_entries() {
+        let mut codex_models = BTreeMap::new();
+        codex_models.insert(
+            "gpt-5.4".into(),
+            OpenCodeProviderModel {
+                id: "gpt-5.4".into(),
+                name: "gpt-5.4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let mut claude_models = BTreeMap::new();
+        claude_models.insert(
+            "claude-sonnet-4".into(),
+            OpenCodeProviderModel {
+                id: "claude-sonnet-4".into(),
+                name: "Claude Sonnet 4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let catalog = OpenCodeProviderCatalog {
+            all: vec![
+                OpenCodeProviderInfo {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    remote_machine_aliases: vec![],
+                    models: codex_models,
+                },
+                OpenCodeProviderInfo {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models.clone(),
+                },
+                OpenCodeProviderInfo {
+                    id: "claude-headless".into(),
+                    name: "Claude headless".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models,
+                },
+            ],
+            default: BTreeMap::new(),
+            connected: vec!["codex".into(), "claude".into(), "claude-headless".into()],
+        };
+
+        assert_eq!(
+            choose(&catalog, "Codex", NONE, NONE).unwrap().model,
+            "gpt-5.4"
+        );
+        assert_eq!(
+            choose(&catalog, "Claude", NONE, NONE).unwrap().model,
+            "claude-sonnet-4"
+        );
+        assert_eq!(
+            choose(&catalog, "CLAUDE-HEADLESS", NONE, NONE)
+                .unwrap()
+                .model,
+            "claude-sonnet-4"
+        );
     }
 }

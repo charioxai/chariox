@@ -401,7 +401,8 @@ impl KernelRuntimeState {
 /// Codex app-server runs and Chariox Claude runs can run a metadata-only
 /// utility turn; other harnesses fall back to the deterministic packet.
 pub(in crate::runtime::state) fn writes_handoff_briefs(run: &RuntimeProviderRun) -> bool {
-    run.adapter_key() == "codex"
+    crate::provider::provider_descriptor(run.adapter_key())
+        .is_some_and(|descriptor| descriptor.capabilities.blocking_handoff_brief_utility)
         || crate::provider::provider_run_uses_runtime_structured_utility_prompt(run)
 }
 

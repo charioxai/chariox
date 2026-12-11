@@ -4,6 +4,7 @@ import {
 import { UNTIL_AGENT_EXITS, isCardPayment, type PasskeyPopupView } from "./passkey-popup-controller.js"
 import { approvalCountdown } from "./kernel-clock.js"
 import { appInstallSummary } from "./app-install-summary.js"
+import { providerFamilyName } from "./provider-catalog.js"
 import { theme } from "./theme.js"
 
 /** The hot-keys popup's width. */
@@ -25,7 +26,7 @@ function rows(text: string, width: number): number {
 
 function passkeyNoticeLabel(prompt: { readonly kind: string; readonly title: string; readonly requester?: { readonly provider_harness?: string | null } | null; readonly sudo_request?: {readonly requester_name: string} | null }): string {
   const harness = prompt.requester?.provider_harness
-  const who = harness === "claude" ? "Claude Code" : harness === "codex" ? "Codex" : harness === "opencode" ? "OpenCode" : harness === "antigravity" ? "Antigravity" : "An external agent"
+  const who = !harness ? "An external agent" : harness === "claude" ? "Claude Code" : providerFamilyName(harness)
   if (prompt.kind === "access_grant") return `${who} asks for access`
   if (prompt.kind === "access_extension") return `${who} asks to extend access`
   if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested sudo for one request" : `${prompt.sudo_request?.requester_name ?? who} asks to run one request with sudo`

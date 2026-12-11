@@ -25,7 +25,8 @@ pub(super) fn execute_assessment(
     // OpenCode's current utility endpoint creates persistent sessions. Until an
     // official nonpersistent seam is available, reject before any provider I/O.
     if envelope.private_assessment_evidence.is_some()
-        && !matches!(run.adapter_key(), "codex" | "claude")
+        && !crate::provider::provider_descriptor(run.adapter_key())
+            .is_some_and(|descriptor| descriptor.capabilities.nonpersistent_private_assessment)
     {
         return Err(DaemonError::ProviderProtocol {
             provider_run_id: run.id().to_string(),
@@ -140,7 +141,8 @@ mod tests {
 
     #[test]
     fn review1016_assessment_never_inherits_native_build_yolo_authority() {
-        for provider in ["opencode", "claude", "codex"] {
+        for descriptor in &crate::provider::PROVIDERS {
+            let provider = descriptor.id;
             let request =
                 LaunchProviderRequest::new("room", provider, provider, "default", "default")
                     .with_execution_mode(AgentExecutionMode::Build)
@@ -189,7 +191,7 @@ mod tests {
                     "MP-11 review1016: private assessor must never write a Claude transcript"
                 );
             }
-            if provider == "opencode" {
+            if !descriptor.capabilities.nonpersistent_private_assessment {
                 let mut envelope = PromptEnvelope::new(
                     "public check",
                     "",
