@@ -156,11 +156,15 @@ async fn a_read_beyond_the_agents_room_waits_for_the_persons_card() {
 #[tokio::test]
 async fn a_card_cannot_carry_a_request_the_persons_terminal_keeps() {
     let f = fixture_with_options(None, true);
-    let error = raise(&f, "Unlock", serde_json::json!({"ListCredentials": null}))
-        .await
-        .unwrap()
-        .unwrap_err()
-        .to_string();
+    let error = raise(
+        &f,
+        "Unlock",
+        serde_json::json!({"GetCredential": {"id": "cred-1"}}),
+    )
+    .await
+    .unwrap()
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("cannot authorize"), "{error}");
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }

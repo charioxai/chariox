@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn a_card_cannot_carry_what_stays_with_the_persons_terminal() {
         for forbidden in [
-            serde_json::json!({"ListCredentials": null}),
+            serde_json::json!({"GetCredential": {"id": "cred-1"}}),
             serde_json::json!({"RespondToInteraction":{"session_id":"s","interaction_id":"i","choice_id":"c"}}),
         ] {
             let error = parse_card_action(forbidden).unwrap_err().to_string();

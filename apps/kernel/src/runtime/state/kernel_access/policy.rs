@@ -410,9 +410,9 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::UnlockCredentialVault(_)
                 | LocalDaemonRequest::CreateCredentialVault(_)
                 | LocalDaemonRequest::SealCredentialVaultKey(_)
-                // Raw credential configs can contain literal injection headers.
+                // Single-entry credential fetches can carry literal injection headers; listing
+                // returns metadata only (and external_response redacts literal headers/keys).
                 | LocalDaemonRequest::GetCredential(_)
-                | LocalDaemonRequest::ListCredentials(_)
                 // Registry reads and imports return literal env/header credentials.
                 | LocalDaemonRequest::GetMcpServer(_)
                 | LocalDaemonRequest::ListMcpServers(_)

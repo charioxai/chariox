@@ -52,6 +52,8 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
             login_id: "login-1".into(),
             credential_id: "cred-1".into(),
         }),
+        // Row 623: owner agents may list Vault entry metadata without secret values.
+        LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
         config("agents.usage_limit_resume"),
         // PA8: deletes and machine admin.
         LocalDaemonRequest::DeleteProject(DeleteProjectRequest {
@@ -107,7 +109,7 @@ fn an_owners_agent_has_the_owners_authority() {
 fn payments_and_secrets_stay_with_the_person() {
     for request in [
         LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Reveal { id: "e".into() }),
-        LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
+        LocalDaemonRequest::GetCredential(GetCredentialRequest { id: "e".into() }),
         LocalDaemonRequest::SendProviderLoginInput(SendProviderLoginInputRequest {
             login_id: "login-1".into(),
             data_base64: String::new(),

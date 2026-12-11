@@ -1713,8 +1713,13 @@ async fn control_plane_sudo_uses_the_existing_window_for_gateway_access_and_revo
     f.state
         .authorize_gateway_request(&window.entry_id, &list)
         .unwrap();
-    let secret: LocalDaemonRequest =
+    let list_credentials: LocalDaemonRequest =
         serde_json::from_value(serde_json::json!({"ListCredentials":null})).unwrap();
+    f.state
+        .authorize_gateway_request(&window.entry_id, &list_credentials)
+        .unwrap();
+    let secret: LocalDaemonRequest =
+        serde_json::from_value(serde_json::json!({"GetCredential":{"id":"cred-1"}})).unwrap();
     assert!(f
         .state
         .authorize_gateway_request(&window.entry_id, &secret)

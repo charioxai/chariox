@@ -711,3 +711,89 @@ fn nothing_to_stop_is_public_through_typed_and_cached_projection() {
     project_response_value(&mut cached).unwrap();
     assert_eq!(cached, expected);
 }
+
+// Row 623: owner agents can list Vault entry metadata locally and across the relay
+// without ever seeing literal header secrets, internal vault_key, or provider_run_id.
+#[test]
+fn row_623_credentials_listed_redacts_secrets_and_internal_metadata_across_all_agent_paths() {
+    let mut header_entry = credential();
+    header_entry.description = Some("Example API".into());
+    header_entry.allowed_uses.clear();
+    header_entry.metadata = Some(crate::config::UserCredentialMetadataConfig {
+        use_binding: Some(crate::config::VaultUseBinding::Http {
+            hosts: vec!["api.example.com".into()],
+        }),
+        payment_card: Some(crate::config::PaymentCardSummary {
+            brand: "Visa".into(),
+            last4: "4242".into(),
+            exp_month: 12,
+            exp_year: 2030,
+        }),
+        created_by_kind: Some("owner".into()),
+        created_by_id: Some("local".into()),
+        session_id: None,
+        provider: None,
+        provider_run_id: Some("internal-provider-run-secret".into()),
+        vault_key: Some("internal-vault-key-secret".into()),
+        copied_from: None,
+        created_at_ms: Some(1_700_000_000_000),
+        updated_at_ms: Some(1_700_000_000_000),
+    });
+    let response = LocalDaemonResponse::CredentialsListed {
+        credentials: vec![header_entry],
+    };
+    let assert_redacted = |value: &serde_json::Value| {
+        let serialized = serde_json::to_string(value).unwrap();
+        assert!(!serialized.contains(CANARY), "secret leaked: {serialized}");
+        assert!(
+            !serialized.contains("internal-vault-key-secret"),
+            "vault_key leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("internal-provider-run-secret"),
+            "provider_run_id leaked: {serialized}"
+        );
+        let entry = &value["CredentialsListed"]["credentials"][0];
+        assert_eq!(entry["description"], "Example API");
+        assert_eq!(entry["allowed_hosts"][0], "example.com");
+        assert_eq!(entry["injection"]["kind"], "header");
+        assert_eq!(entry["injection"]["name"], "Authorization");
+        assert_eq!(entry["injection"]["value"], "[REDACTED]");
+        assert_eq!(entry["metadata"]["payment_card"]["last4"], "4242");
+        assert!(entry["metadata"].get("vault_key").is_none());
+        assert!(entry["metadata"].get("provider_run_id").is_none());
+    };
+
+    let mut reach_caller = command(KernelConnectionClass::KernelAgent);
+    reach_caller.caller.caller_id = "reach:agent-1".into();
+    for caller in [
+        command(KernelConnectionClass::ExternalAgent),
+        command(KernelConnectionClass::KernelAgent),
+        reach_caller.clone(),
+    ] {
+        let projected = finish_response(&caller, Ok(response.clone())).unwrap();
+        assert_redacted(&serde_json::to_value(projected).unwrap());
+    }
+
+    let mut on_behalf_of_wire = serde_json::to_value(&response).unwrap();
+    redact_on_behalf_of_credential_response(&mut on_behalf_of_wire);
+    assert_redacted(&on_behalf_of_wire);
+
+    // Ensure reach: callers only redact credential responses and keep non-credential owner responses.
+    let login = LocalDaemonResponse::ProviderLoginStarted {
+        login: crate::provider::ProviderLoginStart {
+            provider: "codex".into(),
+            account_profile: "default".into(),
+            login_kind: "device_code".into(),
+            login_id: Some("login-1".into()),
+            auth_url: Some("https://example.invalid/device".into()),
+            verification_url: None,
+            user_code: Some("ABCD-1234".into()),
+        },
+    };
+    let reach_login = finish_response(&reach_caller, Ok(login.clone())).unwrap();
+    assert_eq!(
+        serde_json::to_value(reach_login).unwrap(),
+        serde_json::to_value(login).unwrap()
+    );
+}
