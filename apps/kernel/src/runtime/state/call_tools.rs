@@ -435,7 +435,7 @@ impl KernelRuntimeState {
             .number
             .clone()
             .unwrap_or_else(|| "Unknown caller".into());
-        let card_id = format!("call-hand-over-{call_id}");
+        let card_id = format!("{}{call_id}", super::calls_runtime::HAND_OVER_CARD_PREFIX);
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id,
             format!(

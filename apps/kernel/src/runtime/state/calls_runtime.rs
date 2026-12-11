@@ -19,9 +19,38 @@ pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
 pub(crate) const NO_PHONE_AGENT: &str = "no agent is set to answer calls on this phone";
 const PHONE_AGENT_GONE: &str = "the phone's agent is not in its Room any more";
 const PHONE_AGENT_BUSY: &str = "the agent is already on another call";
+const PHONE_AGENT_WORKING: &str = "the agent is busy with other work";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
+
+/// The agent's hand-over card of a call: `call-hand-over-<call id>`.
+pub(crate) const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
+/// Who may take a call over: the person on the phone itself.
+const TAKE_OVER_ON_PHONE: &str =
+    "Take over the call on the phone itself; the agent stays on the call.";
+
+/// A request from the phone's own client: its local socket, or a connection from the same machine.
+pub(crate) fn from_the_phone(command: &crate::runtime::command::KernelCommand) -> bool {
+    command.same_computer
+        || command.source == crate::runtime::command::KernelCommandSource::LocalCli
+}
+
+/// Refuses "Take over" on a hand-over card from any client but the phone's own; the card stays open and the call
+/// stays with the agent. Decline works from any client.
+pub(crate) fn check_hand_over_answer(
+    command: &crate::runtime::command::KernelCommand,
+    interaction_id: &str,
+    choice_id: &str,
+) -> Result<(), DaemonError> {
+    if interaction_id.starts_with(HAND_OVER_CARD_PREFIX)
+        && choice_id == "take_over"
+        && !from_the_phone(command)
+    {
+        return Err(call_error("call_take_over_on_phone", TAKE_OVER_ON_PHONE));
+    }
+    Ok(())
+}
 
 fn card_id(call_id: &str) -> String {
     format!("call-ring-{call_id}")
@@ -158,7 +187,7 @@ impl KernelRuntimeState {
                 if crate::calls::emergency::is_emergency_number(&dial, &[]) {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
-                // The person's own Agent calls request is the confirmation.
+                // The person's own Agent calls request is the instruction.
                 let binding = self.call_binding(
                     caller,
                     &session_id,
@@ -166,6 +195,7 @@ impl KernelRuntimeState {
                     &instruction,
                     None,
                 )?;
+                self.ensure_agent_free(&binding)?;
                 match calls
                     .place_for_agent(&number, binding.clone(), actor)
                     .await?
@@ -199,6 +229,7 @@ impl KernelRuntimeState {
                     &instruction,
                     None,
                 )?;
+                self.ensure_agent_free(&binding)?;
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
@@ -206,14 +237,8 @@ impl KernelRuntimeState {
                 call
             }
             CallCommand::TakeOver { call_id } => {
-                if !(command_context.same_computer
-                    || command_context.source
-                        == crate::runtime::command::KernelCommandSource::LocalCli)
-                {
-                    return Err(call_error(
-                        "call_take_over_on_phone",
-                        "Take over the call on the phone itself.",
-                    ));
+                if !from_the_phone(command_context) {
+                    return Err(call_error("call_take_over_on_phone", TAKE_OVER_ON_PHONE));
                 }
                 calls.take_over(&call_id, actor).await?
             }
@@ -321,6 +346,24 @@ impl KernelRuntimeState {
             instruction: instruction.trim().to_string(),
             opening,
         })
+    }
+
+    /// A call starts its own agent turn: an agent that is working on something else would leave the caller in
+    /// silence behind its queue, so it is refused before the call is answered.
+    fn ensure_agent_free(&self, binding: &AgentBinding) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(&binding.session_id)?;
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &binding.agent_id)
+            .is_some()
+        {
+            return Err(call_error(
+                "call_agent_turn_busy",
+                "The agent is working on something else; answer the call yourself or choose another agent.",
+            ));
+        }
+        Ok(())
     }
 
     /// Starts the bound agent's turn for the call (its prompt names the call and the rules).
@@ -577,6 +620,9 @@ impl KernelRuntimeState {
         ) else {
             return unavailable(PHONE_AGENT_GONE);
         };
+        if self.ensure_agent_free(&binding).is_err() {
+            return unavailable(PHONE_AGENT_WORKING);
+        }
         match self
             .owned
             .calls

@@ -169,20 +169,71 @@ impl Rig {
     }
 
     fn answer_card_with(&self, card_type: &str, choice: &str, reply: Option<&str>) {
+        self.respond(card_type, choice, reply, false)
+            .expect("card answer");
+    }
+
+    /// Answers a card on the phone, or on a client on another machine.
+    fn respond(
+        &self,
+        card_type: &str,
+        choice: &str,
+        reply: Option<&str>,
+        elsewhere: bool,
+    ) -> Result<LocalDaemonResponse, crate::error::DaemonError> {
         self.until(card_type, || self.card(card_type).is_some());
         let (scope, card) = self.card(card_type).unwrap();
-        self.harness
-            .dispatch(LocalDaemonRequest::RespondToInteraction(
-                RespondToInteractionRequest {
-                    session_id: scope,
-                    interaction_id: card.id().into(),
-                    choice_id: choice.into(),
-                    custom_reply: reply.map(str::to_string),
-                    passkey: None,
-                    passkey_remember_minutes: None,
+        let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: scope,
+            interaction_id: card.id().into(),
+            choice_id: choice.into(),
+            custom_reply: reply.map(str::to_string),
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+        if elsewhere {
+            self.harness.dispatch_from_another_machine(request)
+        } else {
+            self.harness.dispatch(request)
+        }
+    }
+
+    /// The person writes to the agent in its Room, as from the prompt bar.
+    fn person_prompt(&self, text: &str) -> String {
+        let LocalDaemonResponse::SessionAttached { attachment } = self
+            .harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: self.session_id.clone(),
+                    client_id: format!("prompt-bar-{}", rand::random::<u32>()),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
                 },
             ))
-            .expect("card answer");
+            .unwrap()
+        else {
+            panic!("attached");
+        };
+        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = self
+            .harness
+            .dispatch(LocalDaemonRequest::SubmitPrompt(
+                crate::local::SubmitPromptRequest {
+                    session_id: self.session_id.clone(),
+                    attachment_id: attachment.id().to_string(),
+                    target_agent_id: Some(self.agent_id.clone()),
+                    prompt: text.into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("prompt");
+        };
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the idle agent starts the prompt: {outcome:?}");
+        };
+        self.harness
+            .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
+        prompt.id().to_string()
     }
 
     fn notices(&self) -> Vec<(String, Option<String>)> {
@@ -389,7 +440,23 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
         "chariox.call.hand_over",
         serde_json::json!({"reason": "The caller asks for the person."}),
     );
-    rig.answer_card("call_hand_over", "decline");
+    let refused = rig
+        .respond("call_hand_over", "take_over", None, true)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("on the phone itself"),
+        "{refused}"
+    );
+    assert!(
+        rig.card("call_hand_over").is_some(),
+        "the card stays open for the phone"
+    );
+    assert!(
+        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
+        "the call stays with the agent"
+    );
+    rig.respond("call_hand_over", "decline", None, true)
+        .expect("decline works from any client");
     assert_eq!(rig.finish(declined).unwrap()["outcome"], "declined");
 
     let accepted = rig.tool(
@@ -475,4 +542,87 @@ fn agent_answers_without_words_screens_the_call() {
     assert!(
         matches!(call.handler, CallHandler::Agent { ref instruction, .. } if instruction.starts_with("Screen the call"))
     );
+}
+
+#[test]
+fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
+    let rig = Rig::new("call-agent-prompt-bar");
+    let first = rig.ring("+491701234567");
+    let unasked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": first.call_id, "instruction": "Take a message."}),
+    );
+    let refused = rig.finish(unasked).unwrap_err();
+    assert!(refused.contains("asked you to while it rang"), "{refused}");
+
+    rig.person_prompt("Answer the call and take a message.");
+    let asked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": first.call_id, "instruction": "Take a message."}),
+    );
+    assert_eq!(rig.finish(asked).unwrap()["event"], "answered");
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+
+    // The same prompt is older than a call that rings later: it is not the person's word for that one.
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    let second = rig.ring("+491707654321");
+    let stale = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": second.call_id, "instruction": "Take a message."}),
+    );
+    let refused = rig.finish(stale).unwrap_err();
+    assert!(refused.contains("asked you to while it rang"), "{refused}");
+}
+
+#[test]
+fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
+    let rig = Rig::new("call-agent-busy");
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            default_agent: Some(crate::calls::CallDefaultAgent {
+                session_id: rig.session_id.clone(),
+                agent_id: rig.agent_id.clone(),
+            }),
+            ..crate::calls::CallPolicy::default()
+        },
+    });
+    rig.person_prompt("Refactor the parser.");
+    let ringing = rig.ring("+491701234567");
+
+    let error = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Answer {
+                call_id: ringing.call_id.clone(),
+                handler: CallHandlerChoice::Agent {
+                    session_id: rig.session_id.clone(),
+                    agent_id: Some(rig.agent_id.clone()),
+                    instruction: "Take a message.".into(),
+                },
+            },
+        }))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("working on something else"),
+        "{error}"
+    );
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+    rig.until("the plain state", || {
+        rig.open_calls()
+            .first()
+            .is_some_and(|call| call.agent_unavailable.is_some())
+    });
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.state, CallState::RingingIn);
+    assert_eq!(
+        call.agent_unavailable.as_deref(),
+        Some("the agent is busy with other work")
+    );
+    assert!(rig.spoken().is_empty(), "nothing was said to the caller");
+    rig.until("the card again", || rig.card("incoming_call").is_some());
 }
