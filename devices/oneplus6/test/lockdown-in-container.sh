@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Inside the test container (lockdown-container-test.sh). Prints PASS/FAIL per check, exits 1 on any FAIL.
+set -uo pipefail
+L=(bash /src/lockdown.sh --user mobian --app-url https://app.example.test --scale 2.5)
+fails=0
+check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
+# Everything lockdown.sh may touch: path, link target, mode and modification time.
+snap() { find /etc /usr/local /usr/share/plymouth/themes /var/lib/chariox -printf '%p|%l|%m|%T@\n' 2>/dev/null | sort; passwd -S root mobian; }
+
+check "shellcheck" "shellcheck -S warning /src/lockdown.sh /src/provision-phone.sh /src/pack-bundle.sh /src/bundle/lockdown/kiosk-session /src/call-audio/*.sh /src/call-audio/test/call-test.sh /src/test/*.sh"
+check "chromium policy is JSON" "python3 -m json.tool /src/bundle/lockdown/chromium-policy.json >/dev/null"
+
+# shellcheck disable=SC2034  # read inside the eval'd checks
+before=$(snap)
+out=$("${L[@]}" --profile product --dry-run 2>&1); rc=$?
+echo "$out" > /tmp/dry.txt
+check "product dry run exits 0" "[ $rc = 0 ]"
+check "product dry run lists changes" "grep -q '^\[lockdown\] would: ' /tmp/dry.txt"
+check "product dry run changes nothing" "[ \"\$(snap)\" = \"\$before\" ]"
+check "product dry run prints no change" "! grep -q '^\[lockdown\] change: ' /tmp/dry.txt"
+
+"${L[@]}" --profile product > /tmp/run1.txt 2>&1; rc=$?
+check "product run 1 exits 0" "[ $rc = 0 ]"
+check "product run 1 applies changes" "grep -q '^\[lockdown\] change: ' /tmp/run1.txt"
+check "passwords locked" "[ \"\$(passwd -S root | cut -d' ' -f2)\$(passwd -S mobian | cut -d' ' -f2)\" = LL ]"
+check "sshd masked" "[ \"\$(systemctl is-enabled ssh.service 2>&1)\" = masked ]"
+check "gettys masked" "for u in getty@tty1 getty@tty6 serial-getty@ttyMSM0; do [ \"\$(systemctl is-enabled \$u.service 2>&1)\" = masked ] || exit 1; done"
+check "logind keeps no VT" "grep -q '^NAutoVTs=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^ReserveVT=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
+check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphical.target.wants/chariox-kiosk.service ] && grep -q '^User=mobian' /etc/systemd/system/chariox-kiosk.service && grep -q '^ExecStart=/usr/bin/phoc' /etc/systemd/system/chariox-kiosk.service"
+check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
+check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
+check "Chromium policy managed" "python3 -m json.tool /etc/chromium/policies/managed/chariox.json >/dev/null"
+check "on-screen keyboard on by default (dconf)" "[ -f /etc/dconf/db/local ] && grep -qx 'system-db:local' /etc/dconf/profile/user"
+check "Plymouth theme chariox" "[ \"\$(plymouth-set-default-theme)\" = chariox ]"
+check "phoc scale for the panel" "grep -q '^\[output:DSI-1\]' /etc/chariox/phoc.ini && grep -q '^scale = 2.5' /etc/chariox/phoc.ini"
+
+# shellcheck disable=SC2034  # read inside the eval'd checks
+after1=$(snap)
+"${L[@]}" --profile product > /tmp/run2.txt 2>&1; rc=$?
+check "product run 2 exits 0" "[ $rc = 0 ]"
+check "product run 2 changes nothing (output)" "! grep -qE '^\[lockdown\] (change|would): ' /tmp/run2.txt"
+check "product run 2 changes nothing (files)" "[ \"\$(snap)\" = \"\$after1\" ]"
+
+"${L[@]}" --profile dev > /tmp/dev-nokey.txt 2>&1; rc=$?
+check "dev without an SSH key is refused" "[ $rc != 0 ] && grep -q 'no authorized SSH key' /tmp/dev-nokey.txt"
+install -d -m 0700 /root/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlyForTheContainerTest0000000000 test" > /root/.ssh/authorized_keys
+"${L[@]}" --profile dev > /tmp/dev1.txt 2>&1; rc=$?
+check "dev run 1 exits 0" "[ $rc = 0 ]"
+check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service && [ \"\$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication) ' | sort | tr '\n' ' ')\" = 'kbdinteractiveauthentication no passwordauthentication no ' ]"
+# shellcheck disable=SC2034  # read inside the eval'd checks
+after2=$(snap)
+"${L[@]}" --profile dev > /tmp/dev2.txt 2>&1; rc=$?
+check "dev run 2 changes nothing" "[ $rc = 0 ] && ! grep -qE '^\[lockdown\] (change|would): ' /tmp/dev2.txt && [ \"\$(snap)\" = \"\$after2\" ]"
+
+if (( fails )); then
+  for f in /tmp/verify.txt /tmp/dry.txt /tmp/run1.txt /tmp/run2.txt /tmp/dev-nokey.txt /tmp/dev1.txt /tmp/dev2.txt; do echo "==== $f"; cat "$f"; done
+  echo "$fails check(s) failed"; exit 1
+fi
+echo "==== product dry run (what --lockdown product changes on a fresh phone)"; cat /tmp/dry.txt
+echo "all checks passed"
