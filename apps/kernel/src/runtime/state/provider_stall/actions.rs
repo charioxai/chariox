@@ -59,8 +59,99 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(agent.id())
             .expect("notice matched the running prompt")
             .clone();
+        if action == RecoveryAction::Resume
+            && self.turn_has_active_work(&room, agent.id(), notice.run.as_deref())
+        {
+            tracing::info!(
+                room_id = %notice.room,
+                agent_id = %agent.id(),
+                prompt_id = %prompt.id(),
+                "skipping stall Resume because the turn has active tool, process, or helper work"
+            );
+            return Ok(());
+        }
         self.recover_stalled_turn(notice, &agent, &prompt, action)
             .await
+    }
+
+    /// Re-checks live runtime activity so `Resume` never cancels or restarts a turn that is
+    /// actively executing a tool call, background launch, runtime MCP call, child command, or
+    /// waiting on running helpers/sub-agents.
+    fn turn_has_active_work(
+        &self,
+        room: &RuntimeSession,
+        agent_id: &str,
+        notice_run_id: Option<&str>,
+    ) -> bool {
+        let activity = self.agent_activity_for_session(room);
+        if let Some(entry) = activity.get(agent_id) {
+            if entry
+                .liveness
+                .waiting_on
+                .as_ref()
+                .is_some_and(|wait| wait.kind != AgentWaitKind::Provider)
+            {
+                return true;
+            }
+        }
+        let run_id = notice_run_id.map(str::to_owned).or_else(|| {
+            self.owned
+                .provider_store
+                .try_get_agent_run_for_projection(room.id(), agent_id)
+                .or_else(|| {
+                    self.owned
+                        .provider_run_projection
+                        .get_for_agent(room.id(), agent_id)
+                })
+                .map(|run| run.id().to_owned())
+        });
+        if let Some(run_id) = run_id.as_deref() {
+            if self
+                .owned
+                .prompt_activity
+                .read()
+                .get(run_id)
+                .and_then(crate::app::ActivePromptState::running_tool)
+                .is_some()
+            {
+                return true;
+            }
+            if self.owned.runtime_tool_call_activity.active_count(run_id) > 0 {
+                return true;
+            }
+            let turn_started_at_ms = self
+                .owned
+                .active_turns
+                .get(run_id)
+                .map(|turn| turn.started_at_ms);
+            if crate::runtime::process_resources::running_command_for_key(
+                run_id,
+                turn_started_at_ms,
+                crate::session::unix_epoch_ms(),
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+        if self
+            .owned
+            .agent_run_waiters
+            .awaited()
+            .iter()
+            .any(|wait| wait.caller == agent_id)
+        {
+            return true;
+        }
+        let yielded = crate::runtime::projection::YieldedSources::of_room(
+            &self.owned.durable_state_store,
+            room.id(),
+            &self.owned.agent_store.get_session_sub_agents(room.id()),
+        );
+        yielded
+            .children
+            .iter()
+            .any(|child| child.parent_id == agent_id && child.task_id.is_some())
     }
 
     /// Stops the stalled turn and, unless the answer was Cancel, starts it again: in the same
@@ -84,6 +175,19 @@ impl KernelRuntimeState {
                     "A workflow step is recovered with Resume or Cancel, not in a fresh agent."
                         .into(),
             });
+        }
+        if action == RecoveryAction::Resume {
+            if let Ok(room) = self.stall_room(&notice.room) {
+                if self.turn_has_active_work(&room, agent.id(), notice.run.as_deref()) {
+                    tracing::info!(
+                        room_id = %notice.room,
+                        agent_id = %agent.id(),
+                        prompt_id = %prompt.id(),
+                        "skipping recover_stalled_turn Resume because live tool, process, or helper work is active"
+                    );
+                    return Ok(());
+                }
+            }
         }
         let attachment = self.ensure_agent_message_attachment(&notice.room, agent)?;
         let cancellation = self

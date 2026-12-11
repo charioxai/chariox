@@ -862,6 +862,426 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
     assert_eq!(Refusal::of(&refused), Refusal::HumanOnly);
 }
 
+/// Row 818 Seam 1a: a working parent with running sub-agents sitting in the build queue for 15 min
+/// must NOT receive a false Agent stalled card.
+#[tokio::test]
+async fn row818_working_parent_with_running_subagent_raises_no_stall_card() {
+    let team = team_with("row818-parent-running-child", None, true).await;
+    // The child is actively running a long Bash build in the queue.
+    child_tool(&team, "child-cargo", "Bash", "running").await;
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    for at in [at, at + 1_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "running child build must not raise a stall card"
+    );
+    assert!(
+        stall_cards(&room, &team.parent).is_empty(),
+        "working lead with a running helper must not raise a false stall card"
+    );
+    let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+    assert!(
+        !activity[&team.parent].liveness.stalled,
+        "working lead waiting on active helper must not be flagged stalled"
+    );
+}
+
+/// Row 818 Seam 1b: a turn with an active background tool (`background: true, finished_at_ms: null`)
+/// or an in-flight runtime MCP tool call (`RuntimeToolCallActivity`) must NOT raise a stall card.
+#[tokio::test]
+async fn row818_background_tool_and_runtime_tool_call_raise_no_stall_card() {
+    let team = team_with("row818-bg-and-mcp", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    // Simulate a background tool / Antigravity invoke_subagent / Claude run_in_background launch
+    // whose RPC returned status=completed while leaving background=true, finished_at_ms=null.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("bg-helper-1".into()),
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "id": "bg-helper-1",
+                        "tool": "invoke_subagent",
+                        "status": "completed",
+                        "background": true,
+                        "finished_at_ms": null,
+                    }))
+                    .unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(at)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "an active background launch in an open turn must not raise a stall card"
+    );
+    let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+    assert!(!activity[&team.child].liveness.stalled);
+
+    // Finish the background tool, then hold an in-flight Chariox runtime MCP tool call instead.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("bg-helper-1".into()),
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "id": "bg-helper-1",
+                        "tool": "invoke_subagent",
+                        "status": "completed",
+                        "background": true,
+                        "finished_at_ms": at,
+                    }))
+                    .unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _in_flight_mcp = team
+        .runtime
+        .owned
+        .runtime_tool_call_activity
+        .hold_for_test(&team.child_run);
+    let later = at + 15 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(later)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "an in-flight runtime MCP tool call must not raise a stall card"
+    );
+    let activity = team
+        .runtime
+        .agent_activity_for_session_at(&room, None, later);
+    assert!(!activity[&team.child].liveness.stalled);
+}
+
+/// Row 818 (review P2 @ 91a4d311f6): an Antigravity ACP background launch (`ephemeral_background`)
+/// survives the batch that records it and the metadata-only ACP updates that trail it, so it keeps
+/// the stall card away; only the provider's next real turn progress clears it.
+#[tokio::test]
+async fn row818_antigravity_ephemeral_background_launch_survives_its_batch_until_turn_progress() {
+    let team = team_with("row818-ephemeral-bg", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+    let tool = |status: &str, background: bool| {
+        let mut payload = serde_json::json!({
+            "id": "call_sub_1",
+            "tool": "invoke_subagent",
+            "status": status,
+            "title": "Spawn helper",
+            "input": {"Role": "Builder", "Prompt": "run cargo test"},
+            "output": null,
+            "started_at_ms": started_at_ms,
+        });
+        if background {
+            // What `antigravity_runtime::events::emit_tool_update` sends for the finished launch RPC.
+            payload["output"] = serde_json::json!({"conversationId": "sub-conv-1"});
+            payload["background"] = serde_json::json!(true);
+            payload["ephemeral_background"] = serde_json::json!(true);
+            payload["finished_at_ms"] = serde_json::Value::Null;
+        }
+        crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("antigravity-tool:call_sub_1".into()),
+            bytes: serde_json::to_vec(&payload).unwrap(),
+        }
+    };
+    let holds_launch = || {
+        team.runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(&team.child_run)
+            .is_some_and(|state| {
+                state
+                    .active_background_tools
+                    .get("call_sub_1")
+                    .is_some_and(|tool| tool.ephemeral)
+            })
+    };
+    // The ACP `tool_call` and its `tool_call_update` arrive in one batch, and every ACP
+    // `session/update` also marks provider activity.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![tool("in_progress", false), tool("completed", true)],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        holds_launch(),
+        "the background launch must survive the batch that records it"
+    );
+    // A metadata-only ACP update (usage_update / config_option_update) is not turn progress.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        holds_launch(),
+        "a metadata-only ACP update must not clear the background launch"
+    );
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    for at in [at, at + 1_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "an Antigravity background launch waiting in its open turn must not raise a stall card"
+    );
+    assert!(
+        !team.runtime.agent_activity_for_session_at(&room, None, at)[&team.child]
+            .liveness
+            .stalled
+    );
+    // The provider resumes the turn: its text is progress and the launch no longer holds it open.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"The helper finished; the tests pass.".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !holds_launch(),
+        "turn progress after the launch clears the ephemeral background entry"
+    );
+}
+
+/// Row 818 Seam 1c: an open ProviderTool chunk observed even when prompt_activity has no entry yet
+/// (e.g. after a hot reload or native bridge race) must still record the running tool and prevent a stall.
+#[tokio::test]
+async fn row818_open_tool_without_prior_prompt_activity_still_prevents_stall() {
+    let team = team_with("row818-no-prior-activity", None, true).await;
+    // Simulate a hot reload or pre-start race where prompt_activity has no entry for the run.
+    team.runtime
+        .owned
+        .prompt_activity
+        .write()
+        .remove(&team.child_run);
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("late-tool".into()),
+                    bytes: br#"{"id":"late-tool","tool":"Bash","status":"running"}"#.to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(at)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "running tool row must not be dropped when prompt_activity had no entry yet"
+    );
+    let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+    assert!(!activity[&team.child].liveness.stalled);
+}
+
+/// Row 818 Seam 2: an owner grant holder (both local AND cross-kernel via gateway) can answer a
+/// `provider-stall-*` card without hitting `kernel_access_human_only`, while human-only cards stay refused.
+#[tokio::test]
+async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_card() {
+    let team = team_with("row818-cross-kernel-stall", None, true).await;
+    let stalled_at = crate::session::unix_epoch_ms() + 10 * 60 * 1000 + 5_000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(stalled_at)
+        .await
+        .unwrap();
+    let room = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let card = stall_cards(&room, &team.child)[0];
+    let answer = crate::local::RespondToInteractionRequest {
+        session_id: team.room.clone(),
+        interaction_id: card.id().to_owned(),
+        choice_id: "resume".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    };
+    let request = crate::local::LocalDaemonRequest::RespondToInteraction(answer.clone());
+
+    assert!(
+        !team.runtime.interaction_person_only(&answer),
+        "provider-stall card must not be classified person_only"
+    );
+    assert!(
+        !team.runtime.answers_a_person_only_card(&request),
+        "provider-stall RespondToInteraction must not trigger person_only refusal"
+    );
+
+    // Cross-kernel via gateway (e.g. coordinator on 20A7 with owner grant answering AEE8 stall card):
+    for grant_id in ["owner-grant-20a7", "reach:coord-run-1"] {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "kernel-20a7".into(),
+            origin_name: Some("20A7".into()),
+            grant_id: grant_id.into(),
+            harness: "coordinator".into(),
+        };
+        team.runtime
+            .authorize_on_behalf_of_request(&on_behalf_of, &request)
+            .unwrap_or_else(|error| {
+                panic!("cross-kernel {grant_id} must be allowed to answer provider-stall card: {error}")
+            });
+    }
+
+    // Delegated card lookup (used when an owner grant holder answers a card) must allow the stall card.
+    team.runtime
+        .delegated_card(Some("local"), card.id())
+        .expect("delegated_card must allow owner grant holder to answer provider-stall card");
+
+    // Local access grant holder (authorize_external_request) must also be allowed.
+    let holder = crate::runtime::kernel_access::process::inspect(std::process::id())
+        .unwrap()
+        .0;
+    team.runtime
+        .owned
+        .kernel_access
+        .lock()
+        .unwrap()
+        .grants
+        .insert(
+            "local-owner-grant".into(),
+            crate::runtime::kernel_access::Grant {
+                covered: Vec::new(),
+                summary: crate::local::KernelAccessGrant {
+                    covered: Vec::new(),
+                    grant_id: "local-owner-grant".into(),
+                    owner_user_id: "local".into(),
+                    holder_pid: holder.pid,
+                    holder_executable: holder.executable.clone(),
+                    holder_harness: None,
+                    term: crate::local::KernelAccessTerm::UntilHolderExits,
+                    expires_at_ms: None,
+                },
+                holder,
+                adopted: Vec::new(),
+                clock: None,
+            },
+        );
+    team.runtime
+        .authorize_external_request("local-owner-grant", &request)
+        .expect("local owner grant holder must be allowed to answer provider-stall card");
+
+    // Other Critical / secret / payment cards must stay human-only.
+    let critical_interaction = crate::session::RuntimeInteraction::for_kernel_operation(
+        "non-stall-critical-card",
+        "non-stall-critical-card",
+        "Dangerous action",
+        "Confirm irreversible action",
+        vec![crate::session::RuntimeInteractionChoice::new(
+            "confirm", "Confirm", "confirm", None,
+        )],
+    )
+    .with_level(crate::session::RuntimeInteractionLevel::Critical);
+    let _rx = team
+        .runtime
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::PaneStatus,
+            &team.room,
+            "local",
+            critical_interaction,
+        )
+        .await
+        .unwrap();
+    let critical_answer = crate::local::RespondToInteractionRequest {
+        session_id: team.room.clone(),
+        interaction_id: "non-stall-critical-card".into(),
+        choice_id: "confirm".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    };
+    let critical_request =
+        crate::local::LocalDaemonRequest::RespondToInteraction(critical_answer.clone());
+    assert!(
+        team.runtime.interaction_person_only(&critical_answer),
+        "non-stall Critical card must remain person_only"
+    );
+    let on_behalf_of = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-20a7".into(),
+        origin_name: Some("20A7".into()),
+        grant_id: "owner-grant-20a7".into(),
+        harness: "coordinator".into(),
+    };
+    let err = team
+        .runtime
+        .authorize_on_behalf_of_request(&on_behalf_of, &critical_request)
+        .expect_err("non-stall Critical card must remain refused with kernel_access_human_only");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::of(&err),
+        crate::runtime::kernel_access::Refusal::HumanOnly
+    );
+}
+
 fn stall_cards<'a>(
     room: &'a crate::session::RuntimeSession,
     agent: &str,

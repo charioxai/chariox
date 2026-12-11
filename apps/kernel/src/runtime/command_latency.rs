@@ -863,12 +863,14 @@ mod tests {
         .with_trace_id("trace-1");
         turn.started_at_ms = 2_000;
         let activity = ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: true,
             completion_recorded: true,
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         };
 
         let fields = provider_turn_completion_fields(&run, Some(&turn), Some(&activity), 2_075);

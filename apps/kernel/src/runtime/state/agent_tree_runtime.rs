@@ -176,12 +176,15 @@ impl KernelRuntimeState {
                             TreeProcessMode::Nonblocking { room_processes }
                                 if agent.session_id() == session.id() =>
                             {
-                                Some(
-                                    self.agent_activity_for_tree_with_processes(
-                                        &room,
-                                        room_processes,
-                                    ),
-                                )
+                                let activity = self.agent_activity_for_tree_with_processes(
+                                    &room,
+                                    room_processes,
+                                    true,
+                                );
+                                if activity.is_none() {
+                                    contended.set(true);
+                                }
+                                activity
                             }
                             TreeProcessMode::Nonblocking { .. } => {
                                 let activity = self.agent_activity_for_tree(&room, true);

@@ -440,7 +440,20 @@ pub(crate) fn annotate_waits(
             .or_else(|| detached_wait(agent_id, yielded))
             .or_else(|| children_wait(&children));
         if let Some(waiting) = waiting {
+            if waiting.kind != AgentWaitKind::Provider {
+                activity.liveness.stalled = false;
+            }
             activity.liveness.waiting_on = Some(waiting);
+        }
+        // A working agent whose sub-agents/helpers are actively running is waiting on their
+        // work, not on a stalled provider.
+        if activity.liveness.stalled
+            && yielded
+                .children
+                .iter()
+                .any(|child| child.parent_id == *agent_id && child.task_id.is_some())
+        {
+            activity.liveness.stalled = false;
         }
         if !children.is_empty() {
             activity.waiting = true;
@@ -600,6 +613,7 @@ pub(crate) fn annotate_cards(
                 due_at_ms: None,
             });
         }
+        activity.liveness.stalled = false;
     }
 }
 
@@ -659,6 +673,7 @@ pub(crate) fn annotate_worker_waits(
                 due_at_ms: None,
             });
         }
+        activity.liveness.stalled = false;
     }
 }
 
@@ -2119,5 +2134,74 @@ mod tests {
             FIXED_TS,
             "projection must not clobber last_activity_at_ms on EndedDeadline"
         );
+    }
+
+    #[test]
+    fn row818_non_provider_waits_and_running_children_clear_stalled() {
+        let now = 100 * MINUTE;
+        let stalled_activity = || {
+            let mut activity = idle_activity();
+            activity.liveness = AgentLiveness::of_provider(
+                &AgentRuntimeStatus::Working,
+                Some(now - 20 * MINUTE),
+                None,
+                None,
+                now,
+            );
+            assert!(activity.liveness.stalled);
+            activity
+        };
+
+        // Held/paused command clears stalled.
+        let mut held = BTreeMap::from([("a".to_string(), stalled_activity())]);
+        annotate_waits(
+            &mut held,
+            &[row("a", paused_since(now - 15 * MINUTE))],
+            &YieldedSources::default(),
+            &SourceLabels::default(),
+        );
+        assert!(
+            !held["a"].liveness.stalled,
+            "a paused command must clear liveness.stalled"
+        );
+
+        // Awaited worker (chariox.agents.run) clears stalled.
+        let mut worker = BTreeMap::from([("a".to_string(), stalled_activity())]);
+        annotate_worker_waits(
+            &mut worker,
+            &[AwaitedWorker {
+                caller: "a".into(),
+                worker: "w1".into(),
+                name: "w1".into(),
+                since_ms: now - 15 * MINUTE,
+            }],
+        );
+        assert!(
+            !worker["a"].liveness.stalled,
+            "an awaited worker must clear liveness.stalled"
+        );
+
+        // Running sub-agent child clears stalled on its working parent without marking it waiting.
+        let mut parent = BTreeMap::from([("a".to_string(), stalled_activity())]);
+        let sources = YieldedSources {
+            tasks: Vec::new(),
+            wakes: Vec::new(),
+            registrations: Vec::new(),
+            children: vec![ChildAgent {
+                parent_id: "a".into(),
+                agent_id: "w1".into(),
+                task_id: Some("task-w1".into()),
+                room_id: "room".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: now - 15 * MINUTE,
+            }],
+        };
+        annotate_waits(&mut parent, &[], &sources, &SourceLabels::default());
+        assert!(
+            !parent["a"].liveness.stalled,
+            "a working parent with an active running sub-agent must not be stalled"
+        );
+        assert!(!parent["a"].waiting);
     }
 }

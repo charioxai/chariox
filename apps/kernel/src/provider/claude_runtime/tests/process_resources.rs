@@ -59,12 +59,14 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     activity.write().insert(
         heavy_run.id().into(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     heavy.state.active_turn_id = Some("resource-turn".into());

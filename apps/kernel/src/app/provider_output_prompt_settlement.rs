@@ -370,12 +370,14 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 state.request_settlement();
             })
             .or_insert(ActivePromptState {
+                prompt_id: None,
                 last_output_at: Some(Instant::now()),
                 saw_response_content: true,
                 completion_recorded: false,
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_background_tools: Default::default(),
             });
     }
 

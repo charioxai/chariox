@@ -14,7 +14,9 @@ use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteraction
 use crate::terminal::TerminalOutputKind;
 
 use super::protocol::{current_config_value, send_request, send_response};
-use super::state::{ActiveAntigravityPromptRetry, AntigravityRuntimeState};
+use super::state::{
+    ActiveAntigravityPromptRetry, AntigravityRuntimeState, AntigravityToolCallMeta,
+};
 use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
 
 pub(super) fn apply_antigravity_message(
@@ -87,6 +89,8 @@ fn apply_session_update(
     let Some(update) = params.get("update") else {
         return;
     };
+    // Any ACP session/update notification shows the provider process is actively communicating.
+    batch.provider_activity = true;
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -135,7 +139,7 @@ fn apply_session_update(
         }
         "tool_call" | "tool_call_update" => {
             track_active_tool(state, update);
-            emit_tool_update(update, batch);
+            emit_tool_update(&mut state.tool_calls, update, batch);
         }
         "config_option_update" => {
             let options = update
@@ -291,6 +295,7 @@ fn apply_prompt_response(
         .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
         .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
     state.result_number += 1;
+    state.tool_calls.clear();
     batch.completions.push(ProviderAssistantCompletion {
         message_id,
         completed_at_ms: unix_epoch_ms(),
@@ -669,42 +674,118 @@ fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
     }
 }
 
-fn emit_tool_update(update: &Value, batch: &mut ProviderPromptSignalBatch) {
+fn emit_tool_update(
+    tool_calls: &mut BTreeMap<String, AntigravityToolCallMeta>,
+    update: &Value,
+    batch: &mut ProviderPromptSignalBatch,
+) {
     let tool_call_id = update
         .get("toolCallId")
         .and_then(Value::as_str)
         .unwrap_or("tool");
-    let raw_name = update
+    let explicit_name = update
         .get("name")
         .and_then(Value::as_str)
         .or_else(|| update.get("kind").and_then(Value::as_str))
-        .unwrap_or("tool");
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let explicit_title = update.get("title").filter(|value| !value.is_null());
+    let explicit_input = update
+        .get("args")
+        .or_else(|| update.get("rawInput"))
+        .filter(|value| !value.is_null());
+    // A lazy `call_mcp_tool` on the chariox server is shown as the Chariox tool it calls.
+    let unwrapped = explicit_name
+        .zip(explicit_input)
+        .and_then(|(name, input)| unwrap_lazy_chariox_call_mcp_tool(name, input));
+    let (explicit_name, explicit_input) = match unwrapped {
+        Some((name, input)) => (Some(name), Some(input)),
+        None => (explicit_name.map(str::to_string), explicit_input.cloned()),
+    };
+    let now_ms = unix_epoch_ms();
+    let meta = tool_calls
+        .entry(tool_call_id.to_string())
+        .or_insert_with(|| AntigravityToolCallMeta {
+            name: explicit_name.as_deref().unwrap_or("tool").to_string(),
+            title: explicit_title.cloned().unwrap_or(Value::Null),
+            input: explicit_input.clone().unwrap_or(Value::Null),
+            started_at_ms: now_ms,
+            background: false,
+        });
+    if let Some(name) = explicit_name {
+        // Keep a specific tool name over a generic ACP kind when tool_call_update omits `name`,
+        // and the unwrapped Chariox tool over a later bare `call_mcp_tool` without its arguments.
+        let keeps_unwrapped = name == "call_mcp_tool" && meta.name.starts_with("mcp_chariox_");
+        if (update.get("name").and_then(Value::as_str).is_some() || meta.name == "tool")
+            && !keeps_unwrapped
+        {
+            meta.name = name;
+        }
+    }
+    if let Some(title) = explicit_title {
+        meta.title = title.clone();
+    }
+    if let Some(input) = explicit_input {
+        meta.input = input;
+    }
+    let name = meta.name.clone();
+    let title = meta.title.clone();
+    let input = meta.input.clone();
+    let started_at_ms = meta.started_at_ms;
     let status = update
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("in_progress");
-    let title = update.get("title").cloned().unwrap_or(Value::Null);
-    let raw_input = update
-        .get("args")
-        .or_else(|| update.get("rawInput"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let (name, input) = unwrap_lazy_chariox_call_mcp_tool(raw_name, &raw_input)
-        .unwrap_or_else(|| (raw_name.to_string(), raw_input));
     let output = update
         .get("rawOutput")
         .or_else(|| update.get("content"))
         .cloned()
         .unwrap_or(Value::Null);
 
-    let payload = json!({
+    let normalized_status = status.to_ascii_lowercase();
+    let succeeded = matches!(
+        normalized_status.as_str(),
+        "completed" | "complete" | "succeeded" | "success"
+    );
+    let background = meta.background
+        || (succeeded && antigravity_launches_background_work(&name, &input, &output));
+    if background {
+        meta.background = true;
+    }
+
+    let mut payload = json!({
         "id": tool_call_id,
         "tool": name,
         "status": status,
         "title": title,
         "input": input,
         "output": output,
+        "started_at_ms": started_at_ms,
     });
+    if background {
+        payload["background"] = Value::Bool(true);
+        // Antigravity ACP never sends a subsequent tool_call_update with `finished_at_ms` when
+        // background subagents/commands/timers end; mark it ephemeral so resuming turn progress
+        // clears it instead of masking later stalls for the rest of the turn.
+        payload["ephemeral_background"] = Value::Bool(true);
+        payload["finished_at_ms"] = if succeeded
+            || matches!(
+                normalized_status.as_str(),
+                "pending"
+                    | "queued"
+                    | "started"
+                    | "running"
+                    | "in_progress"
+                    | "in-progress"
+                    | "inprogress"
+                    | "executing"
+                    | "waiting"
+            ) {
+            Value::Null
+        } else {
+            json!(now_ms)
+        };
+    }
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         batch.chunks.push(ProviderPromptChunk {
             kind: TerminalOutputKind::ProviderTool,
@@ -712,6 +793,59 @@ fn emit_tool_update(update: &Value, batch: &mut ProviderPromptSignalBatch) {
             bytes,
         });
     }
+}
+
+/// Antigravity ACP tools whose launch RPC returns `completed` immediately while ACP keeps
+/// `session/prompt` open waiting for the subagent, background command, workflow, or timer.
+fn antigravity_launches_background_work(name: &str, input: &Value, output: &Value) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    let is_subagent = lower_name == "invoke_subagent"
+        || lower_name.ends_with(":invoke_subagent")
+        || lower_name == "schedule"
+        || lower_name.ends_with(":schedule");
+    if is_subagent {
+        return true;
+    }
+    if lower_name == "swarm" || lower_name.ends_with(":swarm") {
+        return input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("add"));
+    }
+    if lower_name == "run_workflow" || lower_name.ends_with(":run_workflow") {
+        return output_indicates_background(output)
+            || input
+                .get("WaitMsBeforeAsync")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+    }
+    if lower_name == "run_command" || lower_name.ends_with(":run_command") {
+        return output_indicates_background(output);
+    }
+    false
+}
+
+fn output_indicates_background(output: &Value) -> bool {
+    if let Some(obj) = output.as_object() {
+        if obj.get("background").and_then(Value::as_bool) == Some(true)
+            || obj.get("isBackground").and_then(Value::as_bool) == Some(true)
+            || obj.get("taskId").and_then(Value::as_str).is_some()
+            || obj.get("task_id").and_then(Value::as_str).is_some()
+        {
+            return true;
+        }
+    }
+    let text = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))
+        .or_else(|| serde_json::to_string(output).ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    text.contains("running as a background task")
+        || text.contains("running in the background")
+        || text.contains("background task with task id")
 }
 
 fn extract_content_text(content: Option<&Value>) -> Option<String> {
@@ -999,6 +1133,7 @@ mod tests {
     fn emit_tool_update_normalizes_lazy_chariox_call_mcp_tool_only() {
         let mut batch = ProviderPromptSignalBatch::default();
         emit_tool_update(
+            &mut BTreeMap::new(),
             &json!({
                 "toolCallId": "tc-lazy-1",
                 "name": "call_mcp_tool",
@@ -1021,6 +1156,7 @@ mod tests {
 
         let mut foreign_batch = ProviderPromptSignalBatch::default();
         emit_tool_update(
+            &mut BTreeMap::new(),
             &json!({
                 "toolCallId": "tc-lazy-2",
                 "name": "call_mcp_tool",

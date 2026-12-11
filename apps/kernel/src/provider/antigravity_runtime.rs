@@ -2187,4 +2187,80 @@ for line in sys.stdin:
         let _ = fs::remove_file(&script);
         assert!(!hook_root.exists());
     }
+
+    #[test]
+    fn row818_antigravity_invoke_subagent_and_tool_update_preserve_name_and_mark_background() {
+        let script = write_mock_acp_script("row818-subagent");
+        let run = mock_run(&script, "gemini-3.8-flash", Some("low"));
+        let mut binding =
+            initialize_antigravity_runtime(&run).expect("mock antigravity runtime should init");
+        let mut batch = crate::provider::ProviderPromptSignalBatch::default();
+
+        // 1. ACP starts invoke_subagent via tool_call.
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-mock-session-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_sub_1",
+                        "name": "invoke_subagent",
+                        "status": "in_progress",
+                        "title": "Spawn helper",
+                        "args": {"Role": "Builder", "Prompt": "run cargo test"}
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .unwrap();
+
+        // 2. ACP completes the launch RPC via tool_call_update omitting `name`.
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-mock-session-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_sub_1",
+                        "status": "completed",
+                        "rawOutput": {"conversationId": "sub-conv-1"}
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .unwrap();
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+
+        assert_eq!(batch.chunks.len(), 2);
+        let completed: serde_json::Value =
+            serde_json::from_slice(&batch.chunks[1].bytes).expect("tool chunk JSON");
+        assert_eq!(
+            completed["tool"], "invoke_subagent",
+            "tool_call_update without name must preserve the tool name: {completed}"
+        );
+        assert_eq!(
+            completed["background"], true,
+            "invoke_subagent launch must be marked background while session/prompt stays open: {completed}"
+        );
+        assert!(
+            completed
+                .get("finished_at_ms")
+                .is_some_and(serde_json::Value::is_null),
+            "background subagent launch must carry finished_at_ms=null: {completed}"
+        );
+    }
 }

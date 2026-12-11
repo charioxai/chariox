@@ -35,12 +35,14 @@ fn track_activity(turn: &FailingTurn) {
         .write()
         .entry(turn.failed_run_id.clone())
         .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         });
 }
 
@@ -259,12 +261,14 @@ async fn a_tool_call_that_is_still_running_is_never_ended() {
         .write()
         .entry(turn.failed_run_id.clone())
         .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         })
         .active_tools
         .insert(

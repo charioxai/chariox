@@ -909,6 +909,13 @@ impl KernelRuntimeState {
                     | crate::terminal::TerminalOutputKind::ProviderTool
             )
         });
+        // Turn progress clears the ephemeral background launches recorded before this batch, never
+        // one a ProviderTool chunk of this same batch records (it is applied before them); usage,
+        // config and other metadata-only ACP updates are not progress.
+        if saw_response_content || (!saw_runtime_activity && poll_result.thinking_tokens.is_some())
+        {
+            owned.note_prompt_turn_progress(provider_run_id);
+        }
         for chunk in &poll_result.chunks {
             if chunk.kind == crate::terminal::TerminalOutputKind::ProviderTool {
                 owned.note_prompt_tool_output(
@@ -922,8 +929,16 @@ impl KernelRuntimeState {
             owned.note_prompt_response_content(provider_run_id);
         } else if saw_runtime_activity {
             owned.note_prompt_output(provider_run_id);
-        } else if let Some(tokens) = poll_result.thinking_tokens {
-            owned.active_turns.mark_thinking(provider_run_id, tokens);
+        } else {
+            if poll_result.thinking_tokens.is_some()
+                || poll_result.resolved_usage.is_some()
+                || poll_result.provider_activity
+            {
+                owned.note_prompt_non_streaming_activity(provider_run_id);
+            }
+            if let Some(tokens) = poll_result.thinking_tokens {
+                owned.active_turns.mark_thinking(provider_run_id, tokens);
+            }
         }
         // A step is finished when the batch ends on a tool call's end or an assistant message's
         // end: the provider is between two steps then, not inside one.
