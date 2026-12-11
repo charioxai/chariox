@@ -56,7 +56,12 @@ pub enum DeviceCommand {
     Power(PowerCommand),
     /// The person's address book through evolution-data-server, the one the phone's own apps use.
     Contacts(ContactsCommand),
+    /// SMS messaging through ModemManager.
+    Messaging(MessagingCommand),
 }
+
+/// How long sending an SMS over the cellular modem may take before timing out.
+pub const SMS_SEND_WAIT: Duration = Duration::from_secs(30);
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
 /// after NetworkManager was asked.
@@ -79,6 +84,7 @@ impl DeviceCommand {
                 | Self::Display(DisplayCommand::Status)
                 | Self::Power(PowerCommand::Status)
                 | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
+                | Self::Messaging(MessagingCommand::List)
         )
     }
 
@@ -93,6 +99,7 @@ impl DeviceCommand {
             Self::Display(_) => DeviceArea::Display,
             Self::Power(_) => DeviceArea::Power,
             Self::Contacts(_) => DeviceArea::Contacts,
+            Self::Messaging(_) => DeviceArea::Modem,
         })
     }
 
@@ -118,6 +125,7 @@ impl DeviceCommand {
             Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
                 BLUETOOTH_LINK_WAIT
             }
+            Self::Messaging(MessagingCommand::Send { .. }) => SMS_SEND_WAIT,
             _ => Duration::ZERO,
         }
     }
@@ -438,6 +446,8 @@ pub enum DeviceResult {
     Power { power: PowerState },
     /// What the contacts command found or left in the address book.
     Contacts { contacts: ContactsResult },
+    /// What the SMS messaging command listed, sent, or deleted on the modem.
+    Messaging { messaging: MessagingResult },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +721,91 @@ impl fmt::Debug for Contact {
             .field("id", &self.id)
             .field("phones", &self.phones.len())
             .field("emails", &self.emails.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// SMS messaging operations on the modem through ModemManager. `Debug` never prints phone numbers
+/// or message text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessagingCommand {
+    /// Lists SMS messages currently stored in the modem.
+    List,
+    /// Creates and sends an SMS to `number` with body `text`.
+    Send { number: String, text: String },
+    /// Deletes an SMS from modem storage by its ModemManager object path.
+    Delete { id: String },
+}
+
+impl fmt::Debug for MessagingCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List => formatter.write_str("List"),
+            Self::Send { text, .. } => formatter
+                .debug_struct("Send")
+                .field("text_chars", &text.chars().count())
+                .finish_non_exhaustive(),
+            Self::Delete { id } => formatter.debug_struct("Delete").field("id", id).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessagingResult {
+    /// The answer to `list`: SMS messages currently held by the modem.
+    List { messages: Vec<SmsMessage> },
+    /// The answer to `send`: the SMS created and handed to the cellular network.
+    Sent { message: SmsMessage },
+    /// The answer to `delete`: the SMS object is removed from modem storage.
+    Deleted { id: String },
+}
+
+/// Direction of an SMS reported by ModemManager (`PduType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmsDirection {
+    Incoming,
+    Outgoing,
+    StatusReport,
+    Unknown,
+}
+
+/// Lifecycle state of an SMS reported by ModemManager (`State`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmsState {
+    Unknown,
+    Stored,
+    Receiving,
+    Received,
+    Sending,
+    Sent,
+}
+
+/// One SMS message as reported by ModemManager. `Debug` omits the phone number and text body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmsMessage {
+    /// ModemManager object path (e.g. `/org/freedesktop/ModemManager1/SMS/0`).
+    pub id: String,
+    pub number: String,
+    pub text: String,
+    pub direction: SmsDirection,
+    pub state: SmsState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+impl fmt::Debug for SmsMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SmsMessage")
+            .field("id", &self.id)
+            .field("direction", &self.direction)
+            .field("state", &self.state)
+            .field("text_chars", &self.text.chars().count())
             .finish_non_exhaustive()
     }
 }

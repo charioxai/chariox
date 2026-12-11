@@ -310,6 +310,25 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             };
             serde_json::json!({ "Device": { "command": command } })
         }
+        // SMS text and phone numbers are the person's. Command records and receipt fingerprints
+        // keep only the step and object id, never numbers or message content.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Messaging(command),
+        }) => {
+            use crate::local::MessagingCommand;
+            let command = match command {
+                MessagingCommand::List => serde_json::json!({
+                    "op": "messaging", "action": "list"
+                }),
+                MessagingCommand::Send { .. } => serde_json::json!({
+                    "op": "messaging", "action": "send", "sms": "[redacted]"
+                }),
+                MessagingCommand::Delete { id } => serde_json::json!({
+                    "op": "messaging", "action": "delete", "id": id
+                }),
+            };
+            serde_json::json!({ "Device": { "command": command } })
+        }
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
 }

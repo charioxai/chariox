@@ -220,6 +220,7 @@ pub fn verify_app<'a>(
                 v2::RequiredFeature::Workspace,
                 v2::RequiredFeature::TcpTls,
                 v2::RequiredFeature::Voice,
+                v2::RequiredFeature::Device,
             ]
             .into(),
             [("chariox:app/app", 1), ("chariox:app/migration", 0)]

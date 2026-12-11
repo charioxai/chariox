@@ -144,6 +144,11 @@ impl AuthoritySet {
         for capability in &capabilities.voice {
             atoms.insert(format!("voice:{}", word(capability)));
         }
+        if let Some(device) = &capabilities.device {
+            for area in &device.areas {
+                atoms.insert(format!("device-area:{area}"));
+            }
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(

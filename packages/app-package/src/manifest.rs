@@ -163,6 +163,50 @@ pub struct Capabilities {
     /// empty so manifests without voice requirements stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voice: Vec<VoiceCapability>,
+    /// Kernel-brokered device service areas (for example `modem`, `contacts`).
+    /// Requires Node broker contract 1.2.0 (`RequiredFeature::Device`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceAccess>,
+}
+
+/// Allowed phone/machine device areas declared by a v2 App.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceAccess {
+    /// Allowed device area names (sorted, unique, non-empty).
+    pub areas: Vec<String>,
+}
+
+const VALID_DEVICE_AREAS: [&str; 7] = [
+    "bluetooth",
+    "contacts",
+    "display",
+    "modem",
+    "network",
+    "power",
+    "sound",
+];
+
+impl DeviceAccess {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.areas.is_empty() || self.areas.len() > VALID_DEVICE_AREAS.len() {
+            return Err(invalid_manifest(
+                "device capability must declare 1 to 7 unique device areas",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for area in &self.areas {
+            if !VALID_DEVICE_AREAS.contains(&area.as_str()) {
+                return Err(invalid_manifest(
+                    "device capability contains an unknown device area",
+                ));
+            }
+            if !seen.insert(area.as_str()) {
+                return Err(invalid_manifest("device capability areas must be unique"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
@@ -553,6 +597,9 @@ impl Capabilities {
         if let Some(tcp) = &self.tcp {
             tcp.validate()?;
         }
+        if let Some(device) = &self.device {
+            device.validate()?;
+        }
         if self.network.len() > 64 {
             return Err(invalid_manifest("too many network destinations"));
         }
@@ -886,6 +933,9 @@ impl Manifest {
         }
         if !self.capabilities.voice.is_empty() {
             return Err(invalid("voice needs a v2 App"));
+        }
+        if self.capabilities.device.is_some() {
+            return Err(invalid("device needs a v2 App"));
         }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;

@@ -54,6 +54,22 @@ fn device_source(kernel_id: &str, owner: &str) -> WorkflowNotificationSource {
 fn occurrence(event: &DeviceEvent) -> WorkflowOutputPayload {
     let mut data = serde_json::Map::new();
     data.insert(EVENT_OPTION.into(), event.name().into());
+    if let DeviceEvent::SmsReceived {
+        sender,
+        number,
+        snippet,
+        timestamp,
+        fingerprint,
+    } = event
+    {
+        data.insert("sender".into(), sender.clone().into());
+        data.insert("number".into(), number.clone().into());
+        data.insert("snippet".into(), snippet.clone().into());
+        if let Some(ts) = timestamp {
+            data.insert("timestamp".into(), ts.clone().into());
+        }
+        data.insert("fingerprint".into(), fingerprint.clone().into());
+    }
     WorkflowOutputPayload::new(event.sentence(), Vec::new()).with_data(data)
 }
 
@@ -96,18 +112,29 @@ impl KernelRuntimeState {
                 // start (a kernel linked to an account), and an event is rare.
                 let source = self.ensure_device_source()?;
                 let at = unix_epoch_ms();
+                let occurrence_id = match &event {
+                    DeviceEvent::SmsReceived { fingerprint, .. } => {
+                        format!("device:sms_received:{fingerprint}")
+                    }
+                    _ => format!("device:{}:{at}:{:08x}", event.name(), rand::random::<u32>()),
+                };
                 self.durable_state_store()
                     .notify(NotificationOperation::EmitDeviceEvent {
                         source_id: source.source_id,
-                        occurrence_id: format!(
-                            "device:{}:{at}:{:08x}",
-                            event.name(),
-                            rand::random::<u32>()
-                        ),
+                        occurrence_id,
                         output: occurrence(&event),
                         at,
-                    })
-                    .map(drop)
+                    })?;
+                if let DeviceEvent::SmsReceived {
+                    sender,
+                    snippet,
+                    fingerprint,
+                    ..
+                } = &event
+                {
+                    self.notify_sms_received(sender, snippet, fingerprint)?;
+                }
+                Ok(())
             }
             DeviceSignal::Condition { condition, holds } => {
                 self.reconcile_device_notice(condition, holds)

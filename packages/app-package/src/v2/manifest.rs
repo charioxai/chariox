@@ -27,6 +27,7 @@ pub enum RequiredFeature {
     Workspace,
     TcpTls,
     Voice,
+    Device,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +180,9 @@ impl ManifestV2 {
         if !self.capabilities.voice.is_empty() {
             features.push(RequiredFeature::Voice);
         }
+        if self.capabilities.device.is_some() {
+            features.push(RequiredFeature::Device);
+        }
         features.sort_unstable();
         features
     }
@@ -216,14 +220,16 @@ impl ManifestV2 {
         }
         let needs_1_1 =
             self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some();
-        let needs_1_2 = self.capabilities.tcp.is_some();
+        let needs_1_2 = self.capabilities.tcp.is_some() || self.capabilities.device.is_some();
         match &self.runtime {
             RuntimeV2::Wasm { component } => {
                 if self.broker_contract.is_some() {
                     return Err(invalid("wasm runtime must not specify brokerContract"));
                 }
                 if needs_1_2 {
-                    return Err(invalid("tcp capability requires runtime.engine = \"node\""));
+                    return Err(invalid(
+                        "tcp and device capabilities require runtime.engine = \"node\"",
+                    ));
                 }
                 let world = self
                     .world

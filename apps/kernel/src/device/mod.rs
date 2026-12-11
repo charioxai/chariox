@@ -5,7 +5,7 @@
 use crate::error::DaemonError;
 use crate::local::{
     BluetoothCommand, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand,
-    DeviceResult, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
+    DeviceResult, MessagingCommand, BLUETOOTH_LINK_WAIT, SMS_SEND_WAIT, WIFI_JOIN_WAIT,
 };
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -28,6 +28,9 @@ mod event_kinds;
 mod events;
 #[cfg(test)]
 mod events_tests;
+mod messaging;
+#[cfg(test)]
+mod messaging_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
@@ -106,6 +109,8 @@ pub struct DeviceWaits {
     /// How long a change of the device (connectivity lost, a headset gone) must last before it
     /// is an event: what flaps back within it says nothing.
     pub event_hold: Duration,
+    /// How long sending an SMS over the cellular modem may take.
+    pub sms_send: Duration,
 }
 
 impl Default for DeviceWaits {
@@ -118,6 +123,7 @@ impl Default for DeviceWaits {
             bluetooth_scan: Duration::from_secs(120),
             shell_notify: Duration::from_secs(5),
             event_hold: Duration::from_secs(5),
+            sms_send: SMS_SEND_WAIT,
         }
     }
 }
@@ -277,6 +283,15 @@ impl DeviceServices {
                 let session = self.request_bus(Bus::Session, waits.call).await?;
                 let contacts = contacts::Contacts::new(&session).run(command).await?;
                 Ok(DeviceResult::Contacts { contacts })
+            }
+            DeviceCommand::Messaging(command) => {
+                let call = match command {
+                    MessagingCommand::Send { .. } => waits.sms_send,
+                    _ => waits.call,
+                };
+                let system = self.system(call).await?;
+                let messaging = messaging::Messaging::new(&system).run(command).await?;
+                Ok(DeviceResult::Messaging { messaging })
             }
         }
     }

@@ -5,9 +5,10 @@
 //! connection that drops for a second or a headset that reconnects at once says nothing.
 use super::signals::{self, Signals, Told, Watched};
 use super::{
-    bluetooth, bus_name, error_name, log_debug, mobile, network, power, Bus, DeviceCondition,
-    DeviceEvent, DeviceServices, DeviceSignal,
+    bluetooth, bus_name, contacts, error_name, log_debug, messaging, mobile, network, power, Bus,
+    DeviceCondition, DeviceEvent, DeviceServices, DeviceSignal,
 };
+use crate::local::{ContactsCommand, ContactsResult};
 use futures_util::stream::{select_all, SelectAll};
 use futures_util::{FutureExt as _, StreamExt as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zbus::fdo::DBusProxy;
-use zbus::{Connection, Message};
+use zbus::zvariant::OwnedObjectPath;
+use zbus::{Connection, Message, MessageStream};
 
 const BLUETOOTH_NAME_MAX_CHARS: usize = 64;
 
@@ -257,7 +259,8 @@ impl DeviceServices {
             );
             return;
         };
-        match Watcher::start(&listening, reading, waits.event_hold, signals).await {
+        let session = self.connect(Bus::Session, waits.call).await.ok();
+        match Watcher::start(&listening, reading, session, waits.event_hold, signals).await {
             Ok(watcher) => watcher.run().await,
             Err(error) => log_debug(
                 "the system bus refused to say what changes",
@@ -269,7 +272,9 @@ impl DeviceServices {
 
 struct Watcher {
     reading: Connection,
+    session: Option<Connection>,
     changes: SelectAll<Signals<Area>>,
+    sms_added: MessageStream,
     hold: Duration,
     signals: mpsc::Sender<DeviceSignal>,
     /// The services that run now. Only they are read: a call to a stopped one would start it.
@@ -284,6 +289,7 @@ impl Watcher {
     async fn start(
         listening: &Connection,
         reading: Connection,
+        session: Option<Connection>,
         hold: Duration,
         signals: mpsc::Sender<DeviceSignal>,
     ) -> zbus::Result<Self> {
@@ -292,6 +298,8 @@ impl Watcher {
         for area in Area::ALL {
             streams.extend(signals::follow(listening, area, area.watched()).await?);
         }
+        let sms_added =
+            MessageStream::for_match_rule(messaging::added_match_rule(), listening, None).await?;
         let bus = DBusProxy::new(listening).await?;
         let mut running = BTreeSet::new();
         for area in Area::ALL {
@@ -304,7 +312,9 @@ impl Watcher {
         }
         Ok(Self {
             reading,
+            session,
             changes: select_all(streams),
+            sms_added,
             hold,
             signals,
             changed: running.clone(),
@@ -343,6 +353,21 @@ impl Watcher {
                     // The system bus is gone, and the device services with it.
                     None => return,
                 },
+                sms = self.sms_added.next() => {
+                    if let Some(Ok(message)) = sms {
+                        if let Some(event) = self.take_sms_added(&message).await {
+                            if !self.present_told {
+                                self.present_told = true;
+                                if self.signals.send(DeviceSignal::Present).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if self.signals.send(DeviceSignal::Event(event)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
                 () = async {
                     match due {
                         Some(due) => tokio::time::sleep_until(due).await,
@@ -357,6 +382,49 @@ impl Watcher {
                     self.take(area, &message);
                 }
             }
+        }
+    }
+
+    /// Reads an incoming SMS announced by `Modem.Messaging::Added(path, received)` immediately
+    /// (without waiting for the debounced state hold), resolving the sender name from Contacts.
+    async fn take_sms_added(&self, message: &Message) -> Option<DeviceEvent> {
+        let (path, received): (OwnedObjectPath, bool) = message.body().deserialize().ok()?;
+        if !received {
+            return None;
+        }
+        let sms = messaging::read_received_sms(&self.reading, path.as_str()).await?;
+        let sender = self
+            .resolve_contact_name(&sms.number)
+            .await
+            .unwrap_or_else(|| sms.number.clone());
+        let snippet = messaging::sms_snippet(&sms.text);
+        let fingerprint =
+            messaging::sms_fingerprint(&sms.number, sms.timestamp.as_deref(), &sms.text);
+        Some(DeviceEvent::SmsReceived {
+            sender,
+            number: sms.number,
+            snippet,
+            timestamp: sms.timestamp,
+            fingerprint,
+        })
+    }
+
+    async fn resolve_contact_name(&self, number: &str) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let result = contacts::Contacts::new(session)
+            .run(ContactsCommand::List {
+                query: Some(number.to_owned()),
+                limit: Some(1),
+            })
+            .await
+            .ok()?;
+        match result {
+            ContactsResult::List { contacts, .. } => contacts
+                .into_iter()
+                .next()
+                .map(|contact| contact.name)
+                .filter(|name| !name.trim().is_empty()),
+            _ => None,
         }
     }
 

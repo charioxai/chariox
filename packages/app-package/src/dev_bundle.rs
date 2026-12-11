@@ -194,6 +194,7 @@ mod tests {
             v2::RequiredFeature::Workspace,
             v2::RequiredFeature::TcpTls,
             v2::RequiredFeature::Voice,
+            v2::RequiredFeature::Device,
         ]);
         assert_eq!(
             v2::verify(&signed, &policy)

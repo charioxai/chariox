@@ -127,6 +127,10 @@ fn build(
             package.manifest().capabilities.event_routing.clone(),
             routing_host.clone(),
         ),
+        device: super::app_device_broker::AppDeviceBroker::new(
+            package.manifest().capabilities.device.clone(),
+            routing_host.clone(),
+        ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
             store.clone(),
             owner.clone(),
@@ -219,6 +223,7 @@ struct BackendBroker {
     snapshots: super::app_snapshot_broker::AppSnapshotBroker,
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
+    device: super::app_device_broker::AppDeviceBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
@@ -282,6 +287,7 @@ impl Broker for BackendBroker {
                     delegate.connections.dispatch(request).await
                 }
                 name if name.starts_with("routing.") => delegate.routing.dispatch(request).await,
+                "device.call" => delegate.device.dispatch(request).await,
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }

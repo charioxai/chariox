@@ -1,10 +1,14 @@
 //! What a machine's device services tell the kernel by themselves: events an agent or a workflow
 //! can follow, and the two conditions the person is told about. Plain values, on every system.
 
+use std::fmt;
+
 /// Something that happened to the device and held long enough to count.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DeviceEvent {
-    BatteryLow { percent: u8 },
+    BatteryLow {
+        percent: u8,
+    },
     BatteryFull,
     SimMissing,
     SimPinRequired,
@@ -13,8 +17,49 @@ pub(crate) enum DeviceEvent {
     MobileNetworkRegained,
     ConnectivityLost,
     ConnectivityRegained,
-    BluetoothConnected { name: String },
-    BluetoothDisconnected { name: String },
+    BluetoothConnected {
+        name: String,
+    },
+    BluetoothDisconnected {
+        name: String,
+    },
+    SmsReceived {
+        /// Display name (resolved from Contacts) or sender phone number.
+        sender: String,
+        /// Sender phone number as reported by ModemManager.
+        number: String,
+        /// Bounded single-line snippet of the SMS body.
+        snippet: String,
+        /// Optional ISO-8601 timestamp from ModemManager.
+        timestamp: Option<String>,
+        /// Deterministic SHA-256 fingerprint for restart-safe deduplication.
+        fingerprint: String,
+    },
+}
+
+impl fmt::Debug for DeviceEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BatteryLow { percent } => formatter
+                .debug_struct("BatteryLow")
+                .field("percent", percent)
+                .finish(),
+            Self::BatteryFull => formatter.write_str("BatteryFull"),
+            Self::SimMissing => formatter.write_str("SimMissing"),
+            Self::SimPinRequired => formatter.write_str("SimPinRequired"),
+            Self::SimReady => formatter.write_str("SimReady"),
+            Self::MobileNetworkLost => formatter.write_str("MobileNetworkLost"),
+            Self::MobileNetworkRegained => formatter.write_str("MobileNetworkRegained"),
+            Self::ConnectivityLost => formatter.write_str("ConnectivityLost"),
+            Self::ConnectivityRegained => formatter.write_str("ConnectivityRegained"),
+            Self::BluetoothConnected { .. } => formatter.write_str("BluetoothConnected(..)"),
+            Self::BluetoothDisconnected { .. } => formatter.write_str("BluetoothDisconnected(..)"),
+            Self::SmsReceived { fingerprint, .. } => formatter
+                .debug_struct("SmsReceived")
+                .field("fingerprint", fingerprint)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl DeviceEvent {
@@ -32,6 +77,7 @@ impl DeviceEvent {
             Self::ConnectivityRegained => "connectivity_regained",
             Self::BluetoothConnected { .. } => "bluetooth_connected",
             Self::BluetoothDisconnected { .. } => "bluetooth_disconnected",
+            Self::SmsReceived { .. } => "sms_received",
         }
     }
 
@@ -51,6 +97,9 @@ impl DeviceEvent {
             Self::BluetoothDisconnected { name } => {
                 format!("Bluetooth device {name} disconnected.")
             }
+            Self::SmsReceived {
+                sender, snippet, ..
+            } => format!("New SMS from {sender}: {snippet}"),
         }
     }
 }

@@ -17,7 +17,7 @@ pub(super) fn generate_manifest(
 ) -> Result<ManifestV2> {
     let needs_1_1 =
         options.capabilities.event_routing.is_some() || options.capabilities.workspace.is_some();
-    let needs_1_2 = options.capabilities.tcp.is_some();
+    let needs_1_2 = options.capabilities.tcp.is_some() || options.capabilities.device.is_some();
     let is_node_entry = options.runtime_entry != "runtime/main.js"
         && (options.runtime_entry.ends_with(".mjs") || options.runtime_entry.ends_with(".js"));
     let (world, broker_contract, runtime, build) = if is_node_entry {
@@ -116,6 +116,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::Workspace,
             RequiredFeature::TcpTls,
             RequiredFeature::Voice,
+            RequiredFeature::Device,
         ]),
         vec![
             SupportedWorld {

@@ -342,10 +342,11 @@ pub use api::{
     BluetoothState, Contact, ContactEmail, ContactEmailLabel, ContactPhone, ContactPhoneLabel,
     ContactSummary, ContactsCommand, ContactsResult, DeviceArea, DeviceAreaStatus,
     DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult, DisplayCommand, DisplayState,
-    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, PowerCommand,
-    PowerState, SimPin, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand,
-    WifiNetwork, WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
-    CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
+    MessagingCommand, MessagingResult, MobileAccessTechnology, MobileCommand, MobileRegistration,
+    MobileState, PowerCommand, PowerState, SimPin, SimState, SmsDirection, SmsMessage, SmsState,
+    SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiPassword,
+    WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
+    SMS_SEND_WAIT, WIFI_JOIN_WAIT,
 };
 pub use api::{
     BindRoomEnvironmentSliceRequest, CaptureRoomEnvironmentScreenshotRequest,

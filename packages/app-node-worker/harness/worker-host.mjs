@@ -1497,6 +1497,13 @@ const dns = Object.freeze({
   },
 });
 
+const device = Object.freeze({
+  async call(command) {
+    requireContract12('device');
+    return brokerCall('device.call', command);
+  },
+});
+
 // Virtualized fetch() routed exclusively through the kernel HTTP broker.
 async function brokeredFetch(url, init = {}) {
   const headers = [];
@@ -1572,6 +1579,7 @@ const broker = Object.freeze({
   workspace,
   tcp,
   dns,
+  device,
   fetch: brokeredFetch,
 });
 
@@ -1636,6 +1644,10 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/dns@1.2.0': {
     prop: 'dns',
     exports: ['resolveSrv', 'resolveMx', 'resolveTxt'],
+  },
+  'chariox:app/device@1.2.0': {
+    prop: 'device',
+    exports: ['call'],
   },
 };
 

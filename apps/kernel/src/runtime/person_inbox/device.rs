@@ -81,4 +81,56 @@ impl KernelRuntimeState {
         self.record_person_inbox_change();
         Ok(())
     }
+
+    /// Raises an Inbox notice (and through `shell_notifications`, a phosh notification) for one
+    /// incoming SMS. Deduplicated by `fingerprint` so a restart never re-notifies the same SMS.
+    pub(crate) fn notify_sms_received(
+        &self,
+        sender: &str,
+        snippet: &str,
+        fingerprint: &str,
+    ) -> Result<(), DaemonError> {
+        let owner = self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id());
+        let now = unix_epoch_ms();
+        let store = self.durable_state_store();
+        let card_id = format!("{DEVICE_NOTICE_PREFIX}sms_{fingerprint}");
+        let already = store
+            .person_inbox_state(&owner, now)?
+            .notices
+            .iter()
+            .any(|notice| notice.card_id == card_id);
+        if already {
+            return Ok(());
+        }
+        let sender_clean: String = sender
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        let title = if sender_clean.is_empty() {
+            "New SMS".to_owned()
+        } else {
+            format!("SMS from {sender_clean}")
+        };
+        let body = if snippet.is_empty() {
+            None
+        } else {
+            Some(snippet.to_owned())
+        };
+        store.replace_person_notice(StoredNotice {
+            agent_id: card_id.clone(),
+            card_id,
+            owner_user_id: owner,
+            session_id: String::new(),
+            title,
+            body,
+            link: None,
+            priority: PersonInboxPriority::Normal,
+            created_at_ms: now,
+            read: false,
+            folded: 0,
+        })?;
+        self.record_person_inbox_change();
+        Ok(())
+    }
 }
