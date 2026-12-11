@@ -37,9 +37,9 @@ sound and its calls work, without an agent on them.
   first sign-in after a start (greeter, SIM PIN), agent call audio cannot start. Booting straight into the owner's
   session (row 840) settles this.
 - The call-audio modules match one kernel build (see `call-audio/README.md`).
-- Without the call-audio modules (install refused, or `remove`), the stock sound driver keeps the fault patch 0006
-  fixes: the kernel's lingering user manager and the greeter start their sound servers together at boot, and the
-  phone can come up without its HiFi profile (no loudspeaker, so no ringtone; callaudiod finds no card).
+- Without the call-audio modules (install refused, or `remove`), the stock codec driver keeps the fault patch 0006
+  fixes: after a shutdown that stored a mixer state with HiFi active, the phone starts without its HiFi profile (no
+  loudspeaker, so no ringtone; callaudiod finds no card, so a person's call gets no earpiece or microphone).
 
 ## Validation cells
 
