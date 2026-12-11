@@ -68,7 +68,15 @@ pub(super) async fn check_native_copy(
         crate::provider::resolve_provider_account_credentials(target, "local", "codex", id)
             .unwrap()
             .is_empty(),
-        "the Vault transfer receipt is never a launch environment or a refresh source"
+        "a Codex copy never injects Vault credentials into launches"
+    );
+    assert!(
+        !crate::provider::provider_account_credential_uses_vault("local", "codex", id).unwrap(),
+        "a Codex copy lives only in its native auth store and never creates a Vault record"
+    );
+    assert!(
+        !crate::provider::provider_account_credential_registered("local", "codex", id).unwrap(),
+        "a Codex copy registers no Vault credential entry"
     );
     let inbox = source_request(target_router, serde_json::json!({"GetPersonInbox":null}))
         .await
@@ -885,9 +893,9 @@ fn native_public_explicit_end_everywhere_keeps_ordinary_logout_after_issuance() 
 }
 
 #[test]
-fn native_public_confirmed_copy_survives_a_late_unavailable_answer() {
+fn codex_copy_succeeds_immediately_when_target_vault_is_locked() {
     crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("copy-late-answer", move || async move {
+    run_async_with_large_test_stack("codex-copy-locked-target-vault", move || async move {
         let _relay = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
         let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
@@ -897,24 +905,312 @@ fn native_public_confirmed_copy_survives_a_late_unavailable_answer() {
                 .map(|name| (name, std::env::var_os(name)))
                 .collect(),
         );
-        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("HOME", root.join("native-home"));
         std::env::set_var("CHARIOX_LOG_DIR", root.join("logs"));
-        let executable = root.join("codex-delayed-copy");
+        let executable = root.join("codex-locked-vault");
         std::fs::write(
             &executable,
-            r#"#!/bin/sh
-if [ "$1 $2" = 'login status' ]; then [ -s "$CODEX_HOME/auth.json" ]; exit $?; fi
-if [ "$1" = logout ]; then
- : > "$CODEX_HOME/revoked"
- rm -f "$CODEX_HOME/auth.json"
- exit 0
-fi
-exit 90
-"#,
+            "#!/bin/sh\n[ \"$1 $2\" = 'login status' ] || exit 2\n[ -s \"$CODEX_HOME/auth.json\" ] || exit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_CODEX_BIN", &executable);
+        let mut source = config(&root, "codex-locked-source");
+        let mut target = config(&root, "codex-locked-target");
+        target.user_config.credential_vault.unlock_policy =
+            crate::config::CredentialVaultUnlockPolicy::Always;
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        source.cloud_relay.as_mut().unwrap().api_url = cloud_url.clone();
+        target.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+        let peers: Vec<_> = [&source, &target]
+            .into_iter()
+            .map(|config| {
+                serde_json::json!({
+                    "targetId": config.daemon_id, "peer": {
+                        "relayRealmId": "copy-realm", "machineId": config.host_machine_id,
+                        "kernelId": config.daemon_id, "relayPublicKey": config.relay_public_key,
+                        "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key)
+                    }
+                })
+            })
+            .collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut request = [0u8; 8192];
+                        let _ = socket.read(&mut request).await.unwrap();
+                        let body = serde_json::json!({"peers": &peers}).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let verifier = ScopedTokenVerifier::new(
+            BTreeMap::from([
+                (source.relay_token.clone().unwrap(), claim(&source)),
+                (target.relay_token.clone().unwrap(), claim(&target)),
+            ]),
+            BTreeMap::new(),
+            None,
+        );
+        let relay = RelayServer::with_auth_verifier(
+            RelayConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                shared_token: None,
+            },
+            RelayAuthVerifier::ScopedToken(verifier),
+        );
+        let listener = relay.bind_listener().await.unwrap();
+        let relay_registry = relay.registry();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            relay
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+        source.relay_url = Some(url.clone());
+        target.relay_url = Some(url.clone());
+        let source_app = Arc::new(Mutex::new(DaemonApp::bootstrap(source.clone()).unwrap()));
+        let target_app = Arc::new(Mutex::new(DaemonApp::bootstrap(target.clone()).unwrap()));
+        let source_state = source_app.lock().await.relay_client_state();
+        let target_state = target_app.lock().await.relay_client_state();
+        let source_profiles = source_app
+            .lock()
+            .await
+            .provider_account_profile_registry()
+            .clone();
+        let target_profiles = target_app
+            .lock()
+            .await
+            .provider_account_profile_registry()
+            .clone();
+        let source_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            source_app, 16,
+        ));
+        let target_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            target_app, 16,
+        ));
+        let (stop_source, stopped_source) = watch::channel(false);
+        let (stop_target, stopped_target) = watch::channel(false);
+        let source_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            source_router.clone(),
+            source_state,
+            stopped_source,
+            url.clone(),
+            source.relay_token.clone().unwrap(),
+        ));
+        let target_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            target_router.clone(),
+            target_state,
+            stopped_target,
+            url,
+            target.relay_token.clone().unwrap(),
+        ));
+        wait_for_copy_peer(relay_registry.clone(), &source.daemon_id).await;
+        wait_for_copy_peer(relay_registry, &target.daemon_id).await;
+
+        // Keep BOTH source and target Vaults created and locked throughout the entire copy.
+        let source_vault = PathBuf::from(&source.user_config.credential_vault.path);
+        let target_vault = PathBuf::from(&target.user_config.credential_vault.path);
+        for vault in [&source_vault, &target_vault] {
+            if let Some(parent) = vault.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            crate::secret::create_chariox_encrypted_vault_for_test(vault, "fixture-pass").unwrap();
+            assert!(
+                !crate::secret::chariox_encrypted_vault_status(vault)
+                    .unwrap()
+                    .unlocked,
+                "fixture: Vault must be locked before Codex copy"
+            );
+        }
+        let target_vault_before = std::fs::read(&target_vault).unwrap();
+
+        let seed_codex = |label: &str, token: &str| {
+            let profile = source_profiles
+                .create_managed("local", "codex", label)
+                .unwrap();
+            let env = source_profiles
+                .resolve_environment("local", "codex", &profile.profile_id)
+                .unwrap();
+            let auth = format!(r#"{{"tokens":{{"access_token":"{token}"}}}}"#);
+            std::fs::write(Path::new(&env["CODEX_HOME"]).join("auth.json"), &auth).unwrap();
+            source_profiles
+                .update_observation(
+                    "local",
+                    "codex",
+                    &profile.profile_id,
+                    ProviderAccountAuthState::Authenticated,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            (profile.profile_id, auth)
+        };
+
+        // 1. Push copy (`CopyProviderAccountToKernel`) succeeds immediately with locked target Vault.
+        let (push_id, push_auth) = seed_codex("Locked push", "synthetic-locked-push");
+        let target_thumbprint =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&target.relay_public_key);
+        let pushed = source_request(
+            &source_router,
+            serde_json::json!({"CopyProviderAccountToKernel": {
+                "provider": "codex",
+                "account_profile": push_id,
+                "operation_id": "codex-locked-push",
+                "target_kernel_id": target.daemon_id,
+                "target_key_thumbprint": target_thumbprint,
+                "replace": false
+            }}),
+        )
+        .await
+        .expect("Codex push copy must succeed when target Vault is locked");
+        let pushed_profile = pushed["ProviderAccountCopied"]["receipt"]["account_profile"]
+            .as_str()
+            .expect("Codex push copy must return ProviderAccountCopied, not Waiting");
+        let pushed_env = target_profiles
+            .resolve_environment("local", "codex", pushed_profile)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&pushed_env["CODEX_HOME"]).join("auth.json"))
+                .unwrap(),
+            push_auth
+        );
+        assert!(!crate::provider::provider_account_credential_registered(
+            "local",
+            "codex",
+            pushed_profile
+        )
+        .unwrap());
+
+        // 2. Pull copy (`CopyProviderAccountFromKernel`) succeeds immediately with locked target Vault.
+        let (pull_id, pull_auth) = seed_codex("Locked pull", "synthetic-locked-pull");
+        // Wait for the source kernel to publish the new login offer to the relay.
+        for _ in 0..200 {
+            let offers = source_request(
+                &target_router,
+                serde_json::json!({"ListProviderAccountCopyOffers":{}}),
+            )
+            .await
+            .unwrap();
+            if offers["ProviderAccountCopyOffers"]["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|offer| {
+                    offer["provider"] == "codex"
+                        && offer["account_profile"] == pull_id
+                        && offer["source_kernel_id"] == source.daemon_id
+                })
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let source_thumbprint =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&source.relay_public_key);
+        let pulled = source_request(
+            &target_router,
+            serde_json::json!({"CopyProviderAccountFromKernel": {
+                "provider": "codex",
+                "account_profile": pull_id,
+                "operation_id": "codex-locked-pull",
+                "source_kernel_id": source.daemon_id,
+                "source_key_thumbprint": source_thumbprint,
+                "replace": false
+            }}),
+        )
+        .await
+        .expect("Codex pull copy must succeed when receiving Vault is locked");
+        let pulled_profile = pulled["ProviderAccountCopied"]["receipt"]["account_profile"]
+            .as_str()
+            .expect("Codex pull copy must return ProviderAccountCopied, not Waiting");
+        let pulled_env = target_profiles
+            .resolve_environment("local", "codex", pulled_profile)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&pulled_env["CODEX_HOME"]).join("auth.json"))
+                .unwrap(),
+            pull_auth
+        );
+        assert!(!crate::provider::provider_account_credential_registered(
+            "local",
+            "codex",
+            pulled_profile
+        )
+        .unwrap());
+        assert_eq!(
+            std::fs::read(&target_vault).unwrap(),
+            target_vault_before,
+            "Codex copies must leave the locked target Vault untouched"
+        );
+        assert!(
+            !crate::secret::chariox_encrypted_vault_status(&target_vault)
+                .unwrap()
+                .unlocked
+        );
+
+        let _ = stop_target.send(true);
+        let _ = stop_source.send(true);
+        tokio::time::timeout(Duration::from_secs(5), target_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), source_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = stop_relay.send(());
+        relay_task.await.unwrap();
+        let _ = stop_cloud.send(true);
+        cloud_task.await.unwrap();
+    });
+}
+
+#[test]
+fn native_public_confirmed_copy_survives_a_late_unavailable_answer() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("copy-late-answer", move || async move {
+        let _relay = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+        let _restore = Environment(
+            ["HOME", "CHARIOX_CLAUDE_BIN", "CHARIOX_LOG_DIR"]
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect(),
+        );
+        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("CHARIOX_LOG_DIR", root.join("logs"));
+        let executable = root.join("claude-delayed-copy");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("CHARIOX_CLAUDE_BIN", &executable);
         let mut source = config(&root, "late-source");
         let mut target = config(&root, "late-target");
         target.user_config.credential_vault.unlock_policy =
@@ -1025,19 +1321,21 @@ exit 90
         }
 
         let profile = profiles
-            .create_managed("local", "codex", "Delayed-answer source")
+            .create_managed("local", "claude", "Delayed-answer source")
             .unwrap();
-        let environment = profiles
-            .resolve_environment("local", "codex", &profile.profile_id)
-            .unwrap();
-        std::fs::write(
-            Path::new(&environment["CODEX_HOME"]).join("auth.json"),
-            r#"{"tokens":{"access_token":"synthetic-late-copy","refresh_token":"synthetic-late-renewable"}}"#,
-        ).unwrap();
+        crate::provider::store_provider_account_credential(
+            &source,
+            "local",
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-SYNTHETIC-late-copy",
+            false,
+        )
+        .unwrap();
         profiles
             .update_observation(
                 "local",
-                "codex",
+                "claude",
                 &profile.profile_id,
                 ProviderAccountAuthState::Authenticated,
                 None,
@@ -1051,7 +1349,7 @@ exit 90
         let operation = "native-late-copy-answer";
         let binding = crate::provider_account_copy::ProviderAccountCopyBinding {
             operation_id: operation.into(),
-            provider: "codex".into(),
+            provider: "claude".into(),
             source_profile_id: profile.profile_id.clone(),
             source_kernel_id: source.daemon_id.clone(),
             source_key_thumbprint: crate::runtime::terminal_pairings::public_key_thumbprint(
@@ -1068,7 +1366,7 @@ exit 90
         )
         .unwrap();
         let request = serde_json::json!({"CopyProviderAccountToKernel": {
-            "provider":"codex", "account_profile":profile.profile_id,
+            "provider":"claude", "account_profile":profile.profile_id,
             "operation_id":operation, "target_kernel_id":target.daemon_id,
             "target_key_thumbprint":binding.target_key_thumbprint, "replace":false
         }});
@@ -1083,7 +1381,7 @@ exit 90
             operation
         );
         assert!(target_profiles
-            .find("local", "codex", &binding.target_profile_id())
+            .find("local", "claude", &binding.target_profile_id())
             .unwrap()
             .is_none());
 
@@ -1144,19 +1442,14 @@ exit 90
         assert_eq!(confirmed["ProviderAccountCopied"]["receipt"], expected);
         assert_eq!(
             target_profiles
-                .get("local", "codex", &binding.target_profile_id())
+                .get("local", "claude", &binding.target_profile_id())
                 .unwrap()
                 .auth_state,
             ProviderAccountAuthState::Authenticated
         );
-        let installed_environment = target_profiles
-            .resolve_environment("local", "codex", &binding.target_profile_id())
-            .unwrap();
-        let installed_auth = Path::new(&installed_environment["CODEX_HOME"]).join("auth.json");
         let committed = (
             std::fs::read(target.account_profile_registry_path()).unwrap(),
             std::fs::read(&target_vault).unwrap(),
-            std::fs::read(&installed_auth).unwrap(),
         );
         assert!(
             matches!(
@@ -1195,16 +1488,15 @@ exit 90
         assert_code(
             source_request(&source_router, changed_binding).await,
             "provider_account_copy_conflict",
-            "synthetic-late-copy",
+            "sk-ant-oat01-SYNTHETIC-late-copy",
         );
         assert_eq!(
             std::fs::read(target.account_profile_registry_path()).unwrap(),
             committed.0
         );
-        assert_eq!(std::fs::read(&target_vault).unwrap(), committed.1);
         assert_eq!(
-            std::fs::read(&installed_auth).unwrap(),
-            committed.2,
+            std::fs::read(&target_vault).unwrap(),
+            committed.1,
             "receipt reads and late settlement cannot install again"
         );
         let _ = stop_target.send(true);

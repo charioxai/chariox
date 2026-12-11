@@ -576,8 +576,8 @@ impl KernelRuntimeState {
         {
             return Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt });
         }
-        // Native OpenCode and Antigravity logins live only in their own stores: their
-        // copies neither need nor change the target Vault.
+        // Native Codex, OpenCode and Antigravity logins live only in their own stores:
+        // their copies neither need nor change the target Vault.
         let uses_vault = crate::provider_account_copy::copy_uses_target_vault(&binding.provider);
         let lease = if uses_vault {
             let encrypted = config.user_config.credential_vault.backend
@@ -629,14 +629,16 @@ impl KernelRuntimeState {
                 profiles.install_account_copy(&config, &owner, &binding, &credential)?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {
-                    // The copy is verified; this records the services the login holds.
-                    let _ = crate::local::provider_requests::observe_provider_auth_status(
-                        &profiles,
-                        &owner,
-                        &receipt.provider,
-                        &receipt.account_profile,
-                        &config,
-                    );
+                    // OpenCode and Antigravity copies are verified; record the services the login holds.
+                    if matches!(receipt.provider.as_str(), "opencode" | "antigravity") {
+                        let _ = crate::local::provider_requests::observe_provider_auth_status(
+                            &profiles,
+                            &owner,
+                            &receipt.provider,
+                            &receipt.account_profile,
+                            &config,
+                        );
+                    }
                 }
                 return Ok(installed);
             }

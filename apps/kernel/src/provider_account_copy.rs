@@ -69,9 +69,9 @@ pub(crate) fn provider_supports_account_copy(provider: &str) -> bool {
 }
 
 /// Whether installing a copy of `provider` stores a credential record in the target Vault.
-/// Native OpenCode and Antigravity logins live only in their isolated native file stores.
+/// Native Codex, OpenCode and Antigravity logins live only in their isolated native file stores.
 pub(crate) fn copy_uses_target_vault(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex")
+    provider == "claude"
 }
 
 pub(crate) fn provider_display_name(provider: &str) -> std::borrow::Cow<'_, str> {
@@ -570,6 +570,17 @@ mod tests {
                 assert!(retryable);
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_claude_account_copy_uses_target_vault() {
+        assert!(copy_uses_target_vault("claude"));
+        for provider in ["codex", "opencode", "antigravity"] {
+            assert!(
+                !copy_uses_target_vault(provider),
+                "{provider} account copy lives in its native store and must not depend on target Vault"
+            );
         }
     }
 }
