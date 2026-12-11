@@ -86,6 +86,7 @@ pub enum LocalDaemonResponse {
     KernelRestarting { hot_reload: bool },
     Notes { result: NoteResult, },
     Dictation { result: DictationResult, },
+    Call { result: CallResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },

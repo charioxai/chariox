@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use super::policy::DEFAULT_MAX_CALL_DURATION_SECS;
 use crate::dictation::streaming::{
     BargeInDetector, BargeInEvent, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES,
@@ -136,7 +136,7 @@ pub struct CallAgentTurn {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub caller_transcript: String,
 }
 
@@ -365,7 +365,7 @@ pub struct CallAgentConfig {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub max_call_duration_secs: u32,
     pub voice_dir: PathBuf,
     pub voice: VoiceSpec,
@@ -385,7 +385,7 @@ impl CallAgentConfig {
         call_id: impl Into<String>,
         modem_id: impl Into<String>,
         caller_number: impl Into<String>,
-        direction: CallDirection,
+        direction: ModemCallDirection,
         voice_dir: PathBuf,
     ) -> Self {
         Self {

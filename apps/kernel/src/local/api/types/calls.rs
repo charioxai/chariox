@@ -1,0 +1,235 @@
+//! Protocol 1026: phone calls on the kernel that owns the modem (row 1029).
+use super::*;
+
+/// The most calls one `History` page returns.
+pub const CALL_HISTORY_MAX_LIMIT: u32 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallRequest {
+    pub command: CallCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallCommand {
+    /// The voice-capable modem, whether the kernel watches it, and the open calls.
+    Status,
+    /// Dials a number. The person's own call is never blocked by policy; an agent never
+    /// calls an emergency number.
+    Place {
+        number: String,
+        handler: CallHandlerChoice,
+    },
+    /// Answers a ringing call; the first answer from any client wins.
+    Answer {
+        call_id: String,
+        handler: CallHandlerChoice,
+    },
+    Decline {
+        call_id: String,
+    },
+    Hangup {
+        call_id: String,
+    },
+    /// The person's microphone mute and loudspeaker, as the full new state.
+    SetAudioRoute {
+        call_id: String,
+        muted: bool,
+        speaker: bool,
+    },
+    /// One call and its transcript lines after `after_seq`, for a client that (re)connects.
+    Read {
+        call_id: String,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    /// Ended and open calls, newest first, started before `before_ms` when given.
+    History {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_ms: Option<u64>,
+        limit: u32,
+    },
+}
+
+/// Who takes the call. An agent handler names the Room agent that is bound to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallHandlerChoice {
+    Person,
+    Agent {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        instruction: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallResult {
+    Status {
+        status: CallServiceStatus,
+    },
+    Call {
+        call: CallSnapshot,
+        lines: Vec<CallTranscriptLine>,
+        next_seq: u64,
+    },
+    History {
+        calls: Vec<CallSnapshot>,
+    },
+    /// An agent may not call an emergency number. Nothing was dialled; the client offers
+    /// the person's own Call (`Place` with the person as handler).
+    EmergencyNumber {
+        number: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallServiceStatus {
+    pub modem: CallModemState,
+    pub open_calls: Vec<CallSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallModemState {
+    /// The kernel watches this modem and rings for its incoming calls.
+    Watching {
+        modem_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// No voice-capable modem (or no ModemManager) on this machine.
+    NoModem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallState {
+    RingingIn,
+    Dialing,
+    RingingOut,
+    Active,
+    Ended { reason: CallEndReason },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEndReason {
+    /// The person ended it from a Chariox client.
+    HungUp,
+    /// The other side ended it, or it ended outside Chariox (the phone shell).
+    RemoteEnded,
+    /// The person declined it while it rang.
+    Declined,
+    /// It rang out with no answer.
+    Missed,
+    /// The person's call policy declined it (a blocked number, or every call declined).
+    DeclinedByPolicy,
+    /// The network or the modem ended it.
+    Dropped,
+}
+
+/// Who is on the call for the person's side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallHandler {
+    /// Ringing, or ended before anyone took it.
+    None,
+    Person,
+    /// The person's auto-answer rule answered it for the kernel's call voice.
+    AutoAnswer,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAudioRoute {
+    pub muted: bool,
+    pub speaker: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallVoiceMode {
+    /// No kernel voice on the call: a person talks, or nobody.
+    None,
+}
+
+/// Who chose the call's handler (or ended it), and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallActor {
+    /// The person, from a Chariox client (`client` names its connection) or the ringing card.
+    Person { client: String },
+    /// The person's call policy.
+    Policy,
+    /// The phone shell (another dialler on the same modem).
+    PhoneShell,
+}
+
+/// The audit fields of one call (design 1029 section 6). No audio is ever stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_chosen_by: Option<CallActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<CallActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    pub voice_mode: CallVoiceMode,
+    pub voice_services: Vec<String>,
+    pub disclosure_played: bool,
+    pub tools_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Always false: call audio stays in bounded memory and is dropped at the call's end.
+    pub audio_kept: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallSnapshot {
+    pub call_id: String,
+    pub direction: CallDirection,
+    /// `None` for a withheld caller.
+    pub number: Option<String>,
+    pub contact_name: Option<String>,
+    pub state: CallState,
+    pub handler: CallHandler,
+    pub audio: CallAudioRoute,
+    pub started_at_ms: u64,
+    pub answered_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
+    pub audit: CallAudit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallTranscriptSpeaker {
+    Caller,
+    Agent,
+    PersonInstruction,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallTranscriptLine {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub speaker: CallTranscriptSpeaker,
+    pub text: String,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+}

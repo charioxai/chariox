@@ -18,6 +18,7 @@ pub struct BridgeHandle {
     pub sample_rate_hz: u32,
     pub channels: u16,
     pub call_audio_mode: CallAudioModeState,
+    pub audio_use: CallAudioUse,
 }
 
 /// Whether the phone shell's call audio daemon (callaudiod) put the sound card in call mode for the call: the
@@ -34,9 +35,22 @@ pub enum CallAudioModeState {
     NotUsed,
 }
 
+/// Who talks on the person's side of the call: the person keeps the phone's microphone; the kernel's call voice
+/// has it cut so the caller hears only what is played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallAudioUse {
+    Person,
+    KernelVoice,
+}
+
 pub trait CallAudioBridge: Send + Sync {
-    fn start_bridge(&self, call_id: &str) -> Result<BridgeHandle, DaemonError>;
+    fn start_bridge(&self, call_id: &str, audio_use: CallAudioUse)
+        -> Result<BridgeHandle, DaemonError>;
     fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError>;
+    /// The person's microphone mute and loudspeaker on a bridged call.
+    fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool)
+        -> Result<(), DaemonError>;
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +60,7 @@ struct LoopbackState {
     stopped_calls: Vec<String>,
     rx_pcm: BTreeMap<String, Vec<u8>>,
     tx_pcm: BTreeMap<String, Vec<u8>>,
+    routes: BTreeMap<String, (bool, bool)>,
 }
 
 /// Deterministic in-memory audio bridge for automated call tests and drills.
@@ -75,6 +90,15 @@ impl LoopbackCallBridge {
 
     pub fn started_history(&self) -> Vec<String> {
         self.lock().started_calls.clone()
+    }
+
+    /// The last `(muted, speaker)` set on a bridged call.
+    pub fn audio_route(&self, call_id: &str) -> Option<(bool, bool)> {
+        self.lock().routes.get(call_id).copied()
+    }
+
+    pub fn audio_use(&self, call_id: &str) -> Option<CallAudioUse> {
+        self.lock().active.get(call_id).map(|handle| handle.audio_use)
     }
 
     pub fn stopped_history(&self) -> Vec<String> {
@@ -125,7 +149,11 @@ impl LoopbackCallBridge {
 }
 
 impl CallAudioBridge for LoopbackCallBridge {
-    fn start_bridge(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+    fn start_bridge(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         validate_call_id(call_id)?;
         let mut state = self.lock();
         if state.active.contains_key(call_id) {
@@ -142,6 +170,7 @@ impl CallAudioBridge for LoopbackCallBridge {
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
             call_audio_mode: CallAudioModeState::NotUsed,
+            audio_use,
         };
         state.active.insert(call_id.to_string(), handle.clone());
         state.started_calls.push(call_id.to_string());
@@ -157,6 +186,20 @@ impl CallAudioBridge for LoopbackCallBridge {
         // Discard transient call audio immediately once the call ends.
         state.rx_pcm.remove(call_id);
         state.tx_pcm.remove(call_id);
+        state.routes.remove(call_id);
+        Ok(())
+    }
+
+    fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool) -> Result<(), DaemonError> {
+        let mut state = self.lock();
+        if !state.active.contains_key(call_id) {
+            return Err(super::refuse(
+                "calls_bridge_inactive",
+                format!("Call `{call_id}` is not bridged."),
+                false,
+            ));
+        }
+        state.routes.insert(call_id.to_string(), (muted, speaker));
         Ok(())
     }
 }

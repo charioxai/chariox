@@ -9,7 +9,7 @@ use super::agent_loop::{
     LocalWhisperCallTranscriber, OutboundFrameResult,
 };
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use crate::dictation::streaming::{
     pcm16_rms_dbfs, DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
 };
@@ -186,7 +186,7 @@ async fn call_agent_turn_taking_strips_markdown_code_and_resamples_to_sink() {
         "7",
         "0",
         "+14155550101",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -257,7 +257,7 @@ async fn call_agent_turn_taking_strips_markdown_code_and_resamples_to_sink() {
     assert_eq!(turns[0].call_id, "7");
     assert_eq!(turns[0].modem_id, "0");
     assert_eq!(turns[0].caller_number, "+14155550101");
-    assert_eq!(turns[0].direction, CallDirection::Incoming);
+    assert_eq!(turns[0].direction, ModemCallDirection::Incoming);
     assert_eq!(turns[0].caller_transcript, "What is the build status?");
 
     // Verify TTS engine only saw stripped spoken prose.
@@ -280,7 +280,7 @@ async fn mid_playback_barge_in_stops_sink_drops_remaining_chunks_and_captures_in
         "9",
         "0",
         "+14155550199",
-        CallDirection::Outgoing,
+        ModemCallDirection::Outgoing,
         PathBuf::from("/unused"),
     );
     config.outbound_chunk_bytes = VAD_FRAME_BYTES;
@@ -394,7 +394,7 @@ async fn max_call_duration_stops_playback_and_refuses_further_processing() {
         "12",
         "0",
         "+14155550123",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     config.max_call_duration_secs = 60;
@@ -444,7 +444,7 @@ async fn caller_utterance_buffer_is_bounded_and_empty_transcript_skips_agent() {
         "15",
         "0",
         "+14155550155",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     config.max_utterance_bytes = VAD_FRAME_BYTES * 4;
@@ -490,7 +490,7 @@ async fn oversized_chunk_with_onset_and_hangover_finishes_utterance_once_without
         "90",
         "0",
         "+14155550190",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -536,7 +536,7 @@ async fn oversized_barge_in_chunk_with_onset_and_hangover_completes_on_followup_
         "92",
         "0",
         "+14155550192",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -606,7 +606,7 @@ async fn outbound_playback_and_stream_reply_enforce_max_duration_and_ended_state
         "91",
         "0",
         "+14155550191",
-        CallDirection::Outgoing,
+        ModemCallDirection::Outgoing,
         PathBuf::from("/unused"),
     );
     config.max_call_duration_secs = 60;
@@ -660,7 +660,7 @@ async fn default_mode_barge_in_after_turn_completed_stops_playback_and_drops_rem
         "95",
         "0",
         "+447700900456",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -789,7 +789,7 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
         "42",
         "0",
         "+14155550101",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         voice_dir.clone(),
     );
     let mut session = CallAgentSession::new(

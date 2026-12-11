@@ -2,14 +2,19 @@
 
 pub mod agent_loop;
 pub mod alsa_bridge;
+mod book;
 pub mod bridge;
 pub mod callaudiod;
 pub mod dsp_bridge;
+pub mod emergency;
 pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
+pub mod watcher;
 
+#[cfg(test)]
+mod book_tests;
 #[cfg(test)]
 mod agent_loop_tests;
 #[cfg(test)]
@@ -37,14 +42,15 @@ pub use alsa_bridge::{
     AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,
     SliceCallAudioCapture, DEFAULT_ALSA_PLAYBACK_BUFFER_US,
 };
+pub use book::PlaceOutcome;
 pub use bridge::{
-    BridgeHandle, CallAudioBridge, CallAudioModeState, LoopbackCallBridge,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, LoopbackCallBridge,
     DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
-    validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
+    validate_call_id, validate_dtmf_tones, validate_modem_id, ModemCallDirection, ModemCall, ModemCallState,
     MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
 };
 pub use piper_worker::PersistentPiperEngine;
@@ -69,7 +75,7 @@ pub(crate) fn refuse(code: &str, message: impl Into<String>, retryable: bool) ->
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveCall {
     pub modem_id: String,
-    pub call: CallRecord,
+    pub call: ModemCall,
     pub bridge: Option<BridgeHandle>,
     pub started_at_ms: u64,
 }
@@ -78,15 +84,15 @@ pub struct ActiveCall {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum IncomingCallOutcome {
     Answered {
-        call: CallRecord,
+        call: ModemCall,
         bridge: BridgeHandle,
     },
     AwaitingOwner {
-        call: CallRecord,
+        call: ModemCall,
         reason: String,
     },
     Declined {
-        call: CallRecord,
+        call: ModemCall,
         reason: String,
     },
 }
@@ -95,7 +101,7 @@ pub enum IncomingCallOutcome {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum OutboundCallOutcome {
     Placed {
-        call: Box<CallRecord>,
+        call: Box<ModemCall>,
         bridge: Box<BridgeHandle>,
     },
     ConfirmationRequired {
@@ -108,7 +114,12 @@ pub enum OutboundCallOutcome {
 
 struct CallServiceState {
     policy: CallPolicy,
+    /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
+    /// The voice-capable modem the kernel watches.
+    modem: Option<ModemInfo>,
+    /// Open calls by kernel call id.
+    calls: BTreeMap<String, book::TrackedCall>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -117,15 +128,44 @@ pub struct CallService {
     backend: Arc<dyn ModemBackend>,
     bridge: Arc<dyn CallAudioBridge>,
     state: Mutex<CallServiceState>,
+    /// Moves whenever a call changes; the `calls` kernel resource follows it.
+    changes: crate::runtime::state::RuntimeChangeSignal,
+    /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
+    follows_modem_manager: bool,
+    /// One reconcile at a time: two could both take the same new call for theirs.
+    reconciling: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    test_parts: Option<(Arc<MockModemBackend>, Arc<LoopbackCallBridge>)>,
 }
 
 impl CallService {
     pub fn new_with_mmcli(dir: PathBuf) -> Arc<Self> {
-        Self::with_parts(
+        let mut service = Self::build(
             dir,
             Arc::new(MmcliModemBackend::new()),
             Arc::new(DspCallBridge::new()),
-        )
+        );
+        service.follows_modem_manager = true;
+        Arc::new(service)
+    }
+
+    pub fn follows_modem_manager(&self) -> bool {
+        self.follows_modem_manager
+    }
+
+    /// The calls service of a test kernel: a simulated voice modem `0` and the loopback audio bridge.
+    #[cfg(test)]
+    pub fn with_test_modem(dir: PathBuf) -> Arc<Self> {
+        let backend = Arc::new(MockModemBackend::new());
+        let bridge = Arc::new(LoopbackCallBridge::new());
+        let mut service = Self::build(dir, backend.clone(), bridge.clone());
+        service.test_parts = Some((backend, bridge));
+        Arc::new(service)
+    }
+
+    #[cfg(test)]
+    pub fn test_parts(&self) -> (Arc<MockModemBackend>, Arc<LoopbackCallBridge>) {
+        self.test_parts.clone().expect("a test kernel's calls service")
     }
 
     pub fn with_parts(
@@ -133,6 +173,10 @@ impl CallService {
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
     ) -> Arc<Self> {
+        Arc::new(Self::build(dir, backend, bridge))
+    }
+
+    fn build(dir: PathBuf, backend: Arc<dyn ModemBackend>, bridge: Arc<dyn CallAudioBridge>) -> Self {
         let policy = match policy::load_policy(&dir) {
             Ok(policy) => policy,
             Err(error) => {
@@ -147,15 +191,26 @@ impl CallService {
                 CallPolicy::default()
             }
         };
-        Arc::new(Self {
+        Self {
             dir,
             backend,
             bridge,
             state: Mutex::new(CallServiceState {
                 policy,
                 active_calls: BTreeMap::new(),
+                modem: None,
+                calls: BTreeMap::new(),
             }),
-        })
+            changes: Default::default(),
+            follows_modem_manager: false,
+            reconciling: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_parts: None,
+        }
+    }
+
+    pub(crate) fn changes(&self) -> &crate::runtime::state::RuntimeChangeSignal {
+        &self.changes
     }
 
     fn lock(&self) -> MutexGuard<'_, CallServiceState> {
@@ -179,7 +234,7 @@ impl CallService {
         self.backend.list_modems().await
     }
 
-    pub async fn list_calls(&self, modem_id: &str) -> Result<Vec<CallRecord>, DaemonError> {
+    pub async fn list_calls(&self, modem_id: &str) -> Result<Vec<ModemCall>, DaemonError> {
         validate_modem_id(modem_id)?;
         self.backend.list_calls(modem_id).await
     }
@@ -208,7 +263,7 @@ impl CallService {
                     false,
                 )
             })?;
-        if call.direction != CallDirection::Incoming {
+        if call.direction != ModemCallDirection::Incoming {
             return Err(refuse(
                 "calls_invalid_direction",
                 format!("Call `{call_id}` is not an incoming call."),
@@ -224,8 +279,8 @@ impl CallService {
                     .active_calls
                     .remove(&(modem_id.to_string(), call_id.to_string()));
                 Ok(IncomingCallOutcome::Declined {
-                    call: CallRecord {
-                        state: CallState::Terminated,
+                    call: ModemCall {
+                        state: ModemCallState::Terminated,
                         state_reason: Some("declined_by_policy".to_string()),
                         ..call
                     },
@@ -236,19 +291,25 @@ impl CallService {
                 Ok(IncomingCallOutcome::AwaitingOwner { call, reason })
             }
             InboundDecision::AutoAnswer => {
-                let (answered, bridge) = self.answer_call(modem_id, call_id).await?;
+                let (answered, bridge) = self
+                    .answer_call(modem_id, call_id, CallAudioUse::KernelVoice)
+                    .await?;
                 Ok(IncomingCallOutcome::Answered {
                     call: answered,
-                    bridge,
+                    bridge: bridge.expect("the kernel's call voice answers only with call audio"),
                 })
             }
         }
     }
 
-    async fn start_bridge_blocking(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+    async fn start_bridge_blocking(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         let bridge = Arc::clone(&self.bridge);
         let call_id = call_id.to_string();
-        tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id))
+        tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id, audio_use))
             .await
             .map_err(|error| {
                 refuse(
@@ -273,19 +334,29 @@ impl CallService {
             })?
     }
 
-    /// Accepts an incoming call on the modem and starts its audio bridge.
+    /// Accepts an incoming call on the modem and starts its audio bridge. The kernel's call voice needs the call
+    /// audio and hangs up without it; a person's call goes on without it (the phone carries the call itself).
     pub async fn answer_call(
         &self,
         modem_id: &str,
         call_id: &str,
-    ) -> Result<(CallRecord, BridgeHandle), DaemonError> {
+        audio_use: CallAudioUse,
+    ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
 
         let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
-        let bridge = match self.start_bridge_blocking(call_id).await {
-            Ok(handle) => handle,
-            Err(error) => {
+        let bridge = match (self.start_bridge_blocking(call_id, audio_use).await, audio_use) {
+            (Ok(handle), _) => Some(handle),
+            (Err(error), CallAudioUse::Person) => {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's call goes on without the kernel's call audio",
+                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                );
+                None
+            }
+            (Err(error), CallAudioUse::KernelVoice) => {
                 let _ = self.backend.hangup_call(modem_id, call_id).await;
                 return Err(error);
             }
@@ -300,7 +371,7 @@ impl CallService {
             ActiveCall {
                 modem_id: modem_id.to_string(),
                 call: accepted.clone(),
-                bridge: Some(bridge.clone()),
+                bridge: bridge.clone(),
                 started_at_ms,
             },
         );
@@ -333,7 +404,10 @@ impl CallService {
                     .backend
                     .create_and_start_call(modem_id, &normalized)
                     .await?;
-                let bridge = match self.start_bridge_blocking(&call.id).await {
+                let bridge = match self
+                    .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
+                    .await
+                {
                     Ok(handle) => handle,
                     Err(error) => {
                         let _ = self.backend.hangup_call(modem_id, &call.id).await;

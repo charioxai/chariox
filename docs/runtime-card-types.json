@@ -112,6 +112,10 @@
     "class": "person action or answer"
   },
   {
+    "type": "incoming_call",
+    "class": "person action or answer"
+  },
+  {
     "type": "app_binding_permission",
     "class": "person action or answer"
   },

@@ -26,6 +26,7 @@ mod config_capabilities;
 mod control_plane;
 mod created_resource;
 mod daemon;
+mod calls;
 mod dictation;
 mod event_publication;
 mod external_provider_session;
@@ -93,6 +94,7 @@ pub use config_capabilities::*;
 pub use control_plane::*;
 pub use created_resource::*;
 pub use daemon::*;
+pub use calls::*;
 pub use dictation::*;
 pub use event_publication::*;
 pub use external_provider_session::*;
@@ -751,4 +753,6 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
+/// history) for the modem of this kernel, the `incoming_call` card and the `calls` kernel resource.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;

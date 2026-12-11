@@ -167,6 +167,74 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Row 1029: a ringing phone call. Every owner client and the Inbox show it; any of them answers, without
+    /// a passkey (a call is answered like on any phone). It closes when the call stops ringing.
+    pub(super) fn register_kernel_wide_call_interaction(
+        &self,
+        kind: super::InteractionSurface,
+        interaction: crate::session::RuntimeInteraction,
+        responder: tokio::sync::oneshot::Sender<super::super::PendingInteractionResolution>,
+        owner: Option<&str>,
+        forwarding: Option<&crate::transport::relay_peer::RemoteNativeInteractionContext>,
+        credential_owner: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let owner = owner
+            .filter(|owner| *owner == self.config_projection.local_owner_user_id())
+            .ok_or_else(|| interaction_error("Only the local kernel owner receives calls"))?;
+        if forwarding.is_some()
+            || credential_owner.is_some()
+            || interaction.agent_id().is_some()
+            || interaction.kind() != crate::session::RuntimeInteractionKind::Permission
+            || interaction.custom_choice().is_some()
+            || interaction.default_on_timeout().is_some()
+            || interaction
+                .choices()
+                .iter()
+                .any(crate::session::RuntimeInteractionChoice::requires_passkey)
+            || !interaction
+                .timeout_sec()
+                .is_some_and(|seconds| (1..=3600).contains(&seconds))
+        {
+            return Err(interaction_error("Invalid ringing call card"));
+        }
+        let interaction = interaction.with_card_type(kind.name());
+        super::card_registry::admit_scoped_card(kind, &interaction, &responder)?;
+        let mut pending = self.pending_interactions.write();
+        if pending.contains_key(interaction.id()) {
+            return Err(interaction_error(super::INTERACTION_ALREADY_PENDING));
+        }
+        pending.insert(
+            interaction.id().into(),
+            super::super::PendingInteraction {
+                codex_approval_transfer: None,
+                checking_answer: Default::default(),
+                waiting_tool_call: None,
+                goal_approval: None,
+                async_task_id: None,
+                session_id: crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE.into(),
+                session_store_identity: self.session_store.weak_identity(),
+                agent_lifetime: None,
+                kernel_operation_owner: Some(owner.into()),
+                terminal_credential_owner: None,
+                kernel_operation_deadline: Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            interaction.timeout_sec().expect("validated timeout"),
+                        ),
+                ),
+                passkey_prompt: None,
+                holder: super::super::DecisionHolder::User,
+                holder_tenure: 0,
+                responder: std::sync::Arc::new(std::sync::Mutex::new(Some(responder))),
+                kernel_wide_interaction: Some(interaction),
+                user_domain_interaction: None,
+            },
+        );
+        drop(pending);
+        self.person_inbox_changes.record_change();
+        Ok(())
+    }
+
     pub(super) fn register_kernel_wide_access_interaction(
         &self,
         kind: super::InteractionSurface,

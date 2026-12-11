@@ -1,0 +1,591 @@
+//! The kernel's calls: one record per call the modem reports, under a kernel call id. ModemManager is the truth:
+//! [`CallService::reconcile`] reads its calls after every change it signals, so a call answered or ended in the
+//! phone shell shows here too. The person's actions (answer, decline, hang up, place, audio route) act on the modem
+//! and return the changed call.
+
+use crate::error::DaemonError;
+use crate::local::{
+    CallActor, CallAudioRoute, CallAudit, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
+    CallModemState, CallSnapshot, CallState, CallVoiceMode,
+};
+
+use super::bridge::CallAudioUse;
+use super::emergency::{is_emergency_number, normalize_dial_number};
+use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
+use super::{refuse, CallService, IncomingCallOutcome};
+
+/// One open call: its modem identity and what clients see.
+#[derive(Debug, Clone)]
+pub(super) struct TrackedCall {
+    pub(super) modem_id: String,
+    pub(super) modem_call_id: String,
+    pub(super) snapshot: CallSnapshot,
+    /// An action of the person is on its way to the modem; a second one is refused (first answer wins).
+    pub(super) acting: bool,
+}
+
+/// What a `Place` request led to.
+pub enum PlaceOutcome {
+    Placed(CallSnapshot),
+    /// An agent asked for an emergency number: nothing was dialled.
+    EmergencyNumber(String),
+}
+
+fn not_found(call_id: &str) -> DaemonError {
+    refuse(
+        "call_not_found",
+        format!("There is no open call `{call_id}`."),
+        false,
+    )
+}
+
+fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> CallSnapshot {
+    let number = (!call.number.trim().is_empty()).then(|| call.number.trim().to_string());
+    CallSnapshot {
+        call_id: format!("call-{:016x}", rand::random::<u64>()),
+        direction,
+        number,
+        contact_name: None,
+        state: match direction {
+            CallDirection::Incoming => CallState::RingingIn,
+            CallDirection::Outgoing => CallState::Dialing,
+        },
+        handler: CallHandler::None,
+        audio: CallAudioRoute::default(),
+        started_at_ms: call.started_at_ms.unwrap_or(now_ms),
+        answered_at_ms: None,
+        ended_at_ms: None,
+        audit: CallAudit {
+            handler_chosen_by: None,
+            ended_by: None,
+            instruction: None,
+            voice_mode: CallVoiceMode::None,
+            voice_services: Vec::new(),
+            disclosure_played: false,
+            tools_used: Vec::new(),
+            summary: None,
+            audio_kept: false,
+        },
+    }
+}
+
+fn end(snapshot: &mut CallSnapshot, reason: CallEndReason, by: Option<CallActor>, now_ms: u64) {
+    snapshot.state = CallState::Ended { reason };
+    snapshot.ended_at_ms = Some(now_ms);
+    if snapshot.audit.ended_by.is_none() {
+        snapshot.audit.ended_by = by;
+    }
+}
+
+/// How a call the modem ended by itself ended, from what we last saw of it.
+fn modem_end_reason(previous: CallState, state_reason: Option<&str>) -> CallEndReason {
+    if matches!(state_reason, Some("error" | "audio-setup-failed")) {
+        return CallEndReason::Dropped;
+    }
+    match previous {
+        CallState::RingingIn => CallEndReason::Missed,
+        _ => CallEndReason::RemoteEnded,
+    }
+}
+
+impl CallService {
+    /// Finds the first voice-capable modem and watches it. Called at start and whenever ModemManager changes.
+    pub async fn watch_modem(&self) -> CallModemState {
+        let modem = match self.backend.list_modems().await {
+            Ok(modems) => modems.into_iter().find(|modem| modem.voice_capable),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "ModemManager did not list its modems",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                None
+            }
+        };
+        let state = match &modem {
+            Some(modem) => CallModemState::Watching {
+                modem_id: modem.id.clone(),
+                model: modem.model.clone(),
+            },
+            None => CallModemState::NoModem,
+        };
+        self.lock().modem = modem;
+        state
+    }
+
+    pub fn modem_state(&self) -> CallModemState {
+        match &self.lock().modem {
+            Some(modem) => CallModemState::Watching {
+                modem_id: modem.id.clone(),
+                model: modem.model.clone(),
+            },
+            None => CallModemState::NoModem,
+        }
+    }
+
+    pub fn open_calls(&self) -> Vec<CallSnapshot> {
+        let mut calls: Vec<CallSnapshot> = self
+            .lock()
+            .calls
+            .values()
+            .map(|tracked| tracked.snapshot.clone())
+            .collect();
+        calls.sort_by_key(|call| call.started_at_ms);
+        calls
+    }
+
+    pub fn open_call(&self, call_id: &str) -> Option<CallSnapshot> {
+        self.lock()
+            .calls
+            .get(call_id)
+            .map(|tracked| tracked.snapshot.clone())
+    }
+
+    /// The modem identity of an open call, for the card's operation id.
+    pub fn modem_identity(&self, call_id: &str) -> Option<(String, String)> {
+        self.lock()
+            .calls
+            .get(call_id)
+            .map(|tracked| (tracked.modem_id.clone(), tracked.modem_call_id.clone()))
+    }
+
+    /// Reads the watched modem's calls and brings the kernel's calls in line. A new incoming call goes through
+    /// the person's call policy: declined, left ringing for the person, or auto-answered. Returns every call that
+    /// changed, ended ones included (they leave the open calls).
+    pub async fn reconcile(&self, minute_of_day: u16) -> Result<Vec<CallSnapshot>, DaemonError> {
+        let _one_at_a_time = self.reconciling.lock().await;
+        let Some(modem_id) = self.lock().modem.as_ref().map(|modem| modem.id.clone()) else {
+            return Ok(Vec::new());
+        };
+        let modem_calls = self.backend.list_calls(&modem_id).await?;
+        let now_ms = crate::session::unix_epoch_ms();
+        let mut changed = Vec::new();
+        let mut new_incoming = Vec::new();
+        let mut ended = Vec::new();
+        {
+            let mut state = self.lock();
+            let tracked_ids: Vec<String> = state.calls.keys().cloned().collect();
+            for call_id in tracked_ids {
+                let tracked = state.calls.get_mut(&call_id).expect("listed key");
+                if tracked.acting {
+                    continue;
+                }
+                let seen = modem_calls.iter().find(|call| {
+                    call.modem_id == tracked.modem_id && call.id == tracked.modem_call_id
+                });
+                let before = tracked.snapshot.clone();
+                match seen.map(|call| (call.state, call.state_reason.as_deref())) {
+                    None => {
+                        let reason = modem_end_reason(before.state, None);
+                        end(&mut tracked.snapshot, reason, None, now_ms);
+                    }
+                    Some((ModemCallState::Terminated, state_reason)) => {
+                        let reason = modem_end_reason(before.state, state_reason);
+                        end(&mut tracked.snapshot, reason, None, now_ms);
+                    }
+                    Some((ModemCallState::Active, _)) => {
+                        if before.state != CallState::Active {
+                            tracked.snapshot.state = CallState::Active;
+                            tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
+                        }
+                        if before.handler == CallHandler::None {
+                            // Answered outside Chariox: the person is on the call.
+                            tracked.snapshot.handler = CallHandler::Person;
+                            tracked.snapshot.audit.handler_chosen_by = Some(CallActor::PhoneShell);
+                        }
+                    }
+                    Some((ModemCallState::RingingOut, _)) => {
+                        tracked.snapshot.state = CallState::RingingOut;
+                    }
+                    Some(_) => {}
+                }
+                if tracked.snapshot != before {
+                    changed.push(tracked.snapshot.clone());
+                }
+            }
+            for call in &modem_calls {
+                let known = state.calls.values().any(|tracked| {
+                    tracked.modem_id == call.modem_id && tracked.modem_call_id == call.id
+                });
+                if known || call.state == ModemCallState::Terminated {
+                    continue;
+                }
+                match call.direction {
+                    ModemCallDirection::Incoming => new_incoming.push(call.clone()),
+                    ModemCallDirection::Outgoing => {
+                        // Dialled in the phone shell.
+                        let mut snapshot = new_snapshot(call, CallDirection::Outgoing, now_ms);
+                        snapshot.handler = CallHandler::Person;
+                        snapshot.audit.handler_chosen_by = Some(CallActor::PhoneShell);
+                        if call.state == ModemCallState::Active {
+                            snapshot.state = CallState::Active;
+                            snapshot.answered_at_ms = Some(now_ms);
+                        }
+                        changed.push(snapshot.clone());
+                        state.calls.insert(
+                            snapshot.call_id.clone(),
+                            TrackedCall {
+                                modem_id: call.modem_id.clone(),
+                                modem_call_id: call.id.clone(),
+                                snapshot,
+                                acting: false,
+                            },
+                        );
+                    }
+                }
+            }
+            state.calls.retain(|_, tracked| {
+                let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
+                if !open {
+                    ended.push((tracked.modem_id.clone(), tracked.modem_call_id.clone()));
+                }
+                open
+            });
+        }
+        for (modem_id, modem_call_id) in ended {
+            self.release_bridge(modem_id, modem_call_id).await;
+        }
+        for call in new_incoming {
+            changed.push(self.admit_incoming(call, minute_of_day, now_ms).await?);
+        }
+        Ok(changed)
+    }
+
+    async fn admit_incoming(
+        &self,
+        call: ModemCall,
+        minute_of_day: u16,
+        now_ms: u64,
+    ) -> Result<CallSnapshot, DaemonError> {
+        let mut snapshot = new_snapshot(&call, CallDirection::Incoming, now_ms);
+        match self
+            .handle_incoming_call(&call.modem_id, &call.id, minute_of_day)
+            .await?
+        {
+            IncomingCallOutcome::Declined { reason, .. } => {
+                crate::logging::info_with_fields(
+                    "calls.policy",
+                    "call policy declined an incoming call",
+                    serde_json::json!({ "call_id": snapshot.call_id, "reason": reason }),
+                );
+                end(
+                    &mut snapshot,
+                    CallEndReason::DeclinedByPolicy,
+                    Some(CallActor::Policy),
+                    now_ms,
+                );
+                return Ok(snapshot);
+            }
+            IncomingCallOutcome::AwaitingOwner { .. } => {}
+            IncomingCallOutcome::Answered { .. } => {
+                snapshot.state = CallState::Active;
+                snapshot.handler = CallHandler::AutoAnswer;
+                snapshot.answered_at_ms = Some(now_ms);
+                snapshot.audit.handler_chosen_by = Some(CallActor::Policy);
+            }
+        }
+        self.lock().calls.insert(
+            snapshot.call_id.clone(),
+            TrackedCall {
+                modem_id: call.modem_id,
+                modem_call_id: call.id,
+                snapshot: snapshot.clone(),
+                acting: false,
+            },
+        );
+        Ok(snapshot)
+    }
+
+    /// Stops the call audio of a call that ended by itself (a no-op when it had none).
+    async fn release_bridge(&self, modem_id: String, modem_call_id: String) {
+        let had_audio = self
+            .lock()
+            .active_calls
+            .remove(&(modem_id, modem_call_id.clone()))
+            .is_some();
+        if had_audio {
+            if let Err(error) = self.stop_bridge_blocking(&modem_call_id).await {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the call audio of an ended call did not stop cleanly",
+                    serde_json::json!({ "modem_call_id": modem_call_id, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+
+    /// Takes an open call for one action of the person; `ready` checks its state first.
+    fn begin_action(
+        &self,
+        call_id: &str,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id).ok_or_else(|| not_found(call_id))?;
+        if tracked.acting {
+            return Err(refuse(
+                "call_busy",
+                "Another action on this call is still running.",
+                true,
+            ));
+        }
+        ready(&tracked.snapshot)?;
+        tracked.acting = true;
+        Ok(tracked.clone())
+    }
+
+    /// Ends an action: stores the call's new snapshot, or leaves it as it was when the action failed.
+    fn finish_action(&self, call_id: &str, snapshot: Option<CallSnapshot>) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id)?;
+        tracked.acting = false;
+        if let Some(snapshot) = snapshot {
+            tracked.snapshot = snapshot;
+        }
+        let snapshot = tracked.snapshot.clone();
+        if matches!(snapshot.state, CallState::Ended { .. }) {
+            state.calls.remove(call_id);
+        }
+        Some(snapshot)
+    }
+
+    /// The person answers a ringing call from a client or the ringing card.
+    pub async fn answer(
+        &self,
+        call_id: &str,
+        handler: &CallHandlerChoice,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
+        if let CallHandlerChoice::Agent { .. } = handler {
+            return Err(refuse(
+                "call_agent_not_available",
+                "An agent cannot take calls on this kernel yet; answer the call yourself.",
+                false,
+            ));
+        }
+        let tracked = self.begin_action(call_id, |call| match call.state {
+            CallState::RingingIn => Ok(()),
+            _ => Err(refuse(
+                "call_not_ringing",
+                "This call is no longer ringing.",
+                false,
+            )),
+        })?;
+        let answered = self
+            .answer_call(&tracked.modem_id, &tracked.modem_call_id, CallAudioUse::Person)
+            .await;
+        let mut snapshot = tracked.snapshot;
+        match answered {
+            Ok(_) => {
+                snapshot.state = CallState::Active;
+                snapshot.handler = CallHandler::Person;
+                snapshot.answered_at_ms = Some(crate::session::unix_epoch_ms());
+                snapshot.audit.handler_chosen_by = Some(actor);
+                Ok(self
+                    .finish_action(call_id, Some(snapshot))
+                    .ok_or_else(|| not_found(call_id))?)
+            }
+            Err(error) => {
+                self.finish_action(call_id, None);
+                Err(error)
+            }
+        }
+    }
+
+    /// The person declines a ringing call.
+    pub async fn decline(&self, call_id: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+        let tracked = self.begin_action(call_id, |call| match call.state {
+            CallState::RingingIn => Ok(()),
+            _ => Err(refuse(
+                "call_not_ringing",
+                "This call is no longer ringing; hang it up instead.",
+                false,
+            )),
+        })?;
+        self.end_on_modem(call_id, tracked, CallEndReason::Declined, actor)
+            .await
+    }
+
+    /// The person ends a call that is dialling, ringing out or active.
+    pub async fn hangup(&self, call_id: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+        let tracked = self.begin_action(call_id, |call| match call.state {
+            CallState::Active | CallState::Dialing | CallState::RingingOut => Ok(()),
+            CallState::RingingIn => Err(refuse(
+                "call_not_active",
+                "This call is ringing; decline it instead.",
+                false,
+            )),
+            CallState::Ended { .. } => Err(not_found(&call.call_id)),
+        })?;
+        self.end_on_modem(call_id, tracked, CallEndReason::HungUp, actor)
+            .await
+    }
+
+    async fn end_on_modem(
+        &self,
+        call_id: &str,
+        tracked: TrackedCall,
+        reason: CallEndReason,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
+        let result = self
+            .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
+            .await;
+        let mut snapshot = tracked.snapshot;
+        match result {
+            Ok(()) => {
+                end(&mut snapshot, reason, Some(actor), crate::session::unix_epoch_ms());
+                Ok(self
+                    .finish_action(call_id, Some(snapshot))
+                    .ok_or_else(|| not_found(call_id))?)
+            }
+            Err(error) if super::is_call_already_gone_error(&error) => {
+                // It ended on its own meanwhile; the next reconcile names how.
+                self.finish_action(call_id, None);
+                Err(refuse(
+                    "call_not_found",
+                    "The call already ended.",
+                    false,
+                ))
+            }
+            Err(error) => {
+                self.finish_action(call_id, None);
+                Err(error)
+            }
+        }
+    }
+
+    /// The person's microphone mute and loudspeaker on an active call they are on.
+    pub async fn set_audio_route(
+        &self,
+        call_id: &str,
+        muted: bool,
+        speaker: bool,
+    ) -> Result<CallSnapshot, DaemonError> {
+        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
+            (CallState::Active, CallHandler::Person) => Ok(()),
+            (CallState::Active, _) => Err(refuse(
+                "call_handled_by_agent",
+                "The kernel's call voice holds the microphone on this call.",
+                false,
+            )),
+            _ => Err(refuse(
+                "call_not_active",
+                "Mute and speaker change only on an active call.",
+                false,
+            )),
+        })?;
+        let bridge = std::sync::Arc::clone(&self.bridge);
+        let modem_call_id = tracked.modem_call_id.clone();
+        let routed = tokio::task::spawn_blocking(move || {
+            bridge.set_audio_route(&modem_call_id, muted, speaker)
+        })
+        .await
+        .map_err(|error| {
+            refuse(
+                "call_audio_route_refused",
+                format!("The audio route task failed: {error}."),
+                true,
+            )
+        })
+        .and_then(|routed| routed);
+        match routed {
+            Ok(()) => {
+                let mut snapshot = tracked.snapshot;
+                snapshot.audio = CallAudioRoute { muted, speaker };
+                Ok(self
+                    .finish_action(call_id, Some(snapshot))
+                    .ok_or_else(|| not_found(call_id))?)
+            }
+            Err(error) => {
+                self.finish_action(call_id, None);
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the call's audio route did not change",
+                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                );
+                Err(refuse(
+                    "call_audio_route_refused",
+                    "The phone kept its microphone and speaker as they were.",
+                    true,
+                ))
+            }
+        }
+    }
+
+    /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
+    /// agent binding.
+    pub async fn place(
+        &self,
+        number: &str,
+        handler: &CallHandlerChoice,
+        actor: CallActor,
+    ) -> Result<PlaceOutcome, DaemonError> {
+        let number = normalize_dial_number(number)
+            .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
+        if let CallHandlerChoice::Agent { .. } = handler {
+            if is_emergency_number(&number, &[]) {
+                crate::logging::info_with_fields(
+                    "calls.emergency",
+                    "an agent call to an emergency number was refused",
+                    serde_json::json!({ "number": number }),
+                );
+                return Ok(PlaceOutcome::EmergencyNumber(number));
+            }
+            return Err(refuse(
+                "call_agent_not_available",
+                "An agent cannot place calls on this kernel yet; place the call yourself.",
+                false,
+            ));
+        }
+        let modem_id = self
+            .lock()
+            .modem
+            .as_ref()
+            .map(|modem| modem.id.clone())
+            .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
+        let call = self
+            .backend
+            .create_and_start_call(&modem_id, &number)
+            .await?;
+        let now_ms = crate::session::unix_epoch_ms();
+        // The person's call never waits on the kernel's call audio: without it the phone still carries the call.
+        match self.start_bridge_blocking(&call.id, CallAudioUse::Person).await {
+            Ok(handle) => {
+                self.lock().active_calls.insert(
+                    (modem_id.clone(), call.id.clone()),
+                    super::ActiveCall {
+                        modem_id: modem_id.clone(),
+                        call: call.clone(),
+                        bridge: Some(handle),
+                        started_at_ms: now_ms,
+                    },
+                );
+            }
+            Err(error) => crate::logging::warn_with_fields(
+                "calls.audio",
+                "the person's call goes on without the kernel's call audio",
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+        }
+        let mut snapshot = new_snapshot(&call, CallDirection::Outgoing, now_ms);
+        snapshot.number = Some(number);
+        snapshot.handler = CallHandler::Person;
+        snapshot.audit.handler_chosen_by = Some(actor);
+        snapshot.state = match call.state {
+            ModemCallState::RingingOut => CallState::RingingOut,
+            ModemCallState::Active => CallState::Active,
+            _ => CallState::Dialing,
+        };
+        self.lock().calls.insert(
+            snapshot.call_id.clone(),
+            TrackedCall {
+                modem_id,
+                modem_call_id: call.id,
+                snapshot: snapshot.clone(),
+                acting: false,
+            },
+        );
+        Ok(PlaceOutcome::Placed(snapshot))
+    }
+}

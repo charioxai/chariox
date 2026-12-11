@@ -11,7 +11,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use super::bridge::{
-    BridgeHandle, CallAudioBridge, CallAudioModeState, DEFAULT_CALL_SAMPLE_RATE_HZ,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
 use super::mixer::{AlsaMixer, MixerValues};
@@ -116,7 +116,12 @@ impl DspCallBridge {
         })
     }
 
-    fn take_over(&self, saved: &MixerValues, displaced: &[String]) -> Result<(), DaemonError> {
+    fn take_over(
+        &self,
+        saved: &MixerValues,
+        displaced: &[String],
+        audio_use: CallAudioUse,
+    ) -> Result<(), DaemonError> {
         // Disconnect the other back ends while they still hold the front ends, then connect the pseudo ports.
         for control in displaced {
             self.mixer.set(control, OFF)?;
@@ -127,7 +132,10 @@ impl DspCallBridge {
         for switch in IN_CALL_SWITCHES {
             self.mixer.set(switch, ON)?;
         }
-        if saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
+        // The person talks through the phone's own microphone; only the kernel's call voice cuts it.
+        if audio_use == CallAudioUse::KernelVoice
+            && saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT)
+        {
             self.mixer.set(MIC_MUX, MIC_CUT)?;
         }
         Ok(())
@@ -232,7 +240,11 @@ fn routes_front_end(control: &str, front_end: u8) -> bool {
 }
 
 impl CallAudioBridge for DspCallBridge {
-    fn start_bridge(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+    fn start_bridge(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         validate_call_id(call_id)?;
         let mut active = self.lock();
         if let Some(current) = active.as_ref() {
@@ -259,7 +271,7 @@ impl CallAudioBridge for DspCallBridge {
                 return Err(error);
             }
         };
-        if let Err(error) = self.take_over(&saved, &displaced) {
+        if let Err(error) = self.take_over(&saved, &displaced, audio_use) {
             let _ = self.give_back(&saved, &displaced);
             let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
             return Err(error);
@@ -276,6 +288,7 @@ impl CallAudioBridge for DspCallBridge {
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
             call_audio_mode,
+            audio_use,
         })
     }
 
@@ -291,5 +304,22 @@ impl CallAudioBridge for DspCallBridge {
         let restored = self.give_back(&saved, &displaced);
         let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
         restored
+    }
+
+    fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        if self
+            .lock()
+            .as_ref()
+            .is_none_or(|current| current.call_id != call_id)
+        {
+            return Err(super::refuse(
+                "calls_bridge_inactive",
+                format!("Call `{call_id}` has no call audio on this phone."),
+                false,
+            ));
+        }
+        self.call_audio.mute_mic(muted)?;
+        self.call_audio.enable_speaker(speaker)
     }
 }

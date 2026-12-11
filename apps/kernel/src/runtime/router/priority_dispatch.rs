@@ -98,6 +98,13 @@ impl CommandRouter {
         // Select the handler before polling. A single async match reserves
         // stack space for unrelated arms throughout every nested handler poll.
         match request {
+            LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
+                let result = self
+                    .runtime_state
+                    .call_request(&command, &command_caller_user_id(&command), request.command)
+                    .await?;
+                Ok(LocalDaemonResponse::Call { result })
+            }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
                 let result = self
                     .runtime_state

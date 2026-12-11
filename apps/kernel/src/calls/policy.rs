@@ -1,7 +1,7 @@
 //! Kernel-enforced phone call policy owned by the person.
 //!
-//! Defaults are fail-safe: inbound calls are rejected and outbound calls
-//! require explicit owner confirmation until the person configures rules.
+//! Defaults: an inbound call rings for the person (only blocked numbers are declined), nothing is
+//! auto-answered, and outbound calls an agent asks for need the person's confirmation.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -142,8 +142,8 @@ pub fn normalize_caller_id(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundCallMode {
-    #[default]
     RejectAll,
+    #[default]
     AskOwner,
     AutoAnswerAllowed,
 }
@@ -212,7 +212,7 @@ pub struct CallPolicy {
 impl Default for CallPolicy {
     fn default() -> Self {
         Self {
-            inbound_mode: InboundCallMode::RejectAll,
+            inbound_mode: InboundCallMode::AskOwner,
             allowed_numbers: Vec::new(),
             blocked_numbers: Vec::new(),
             outbound_requires_confirmation: true,
