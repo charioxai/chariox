@@ -139,6 +139,9 @@ pub(in crate::app) fn check_durable_replay(
         app: None,
     }
     .replay(store)?;
+    crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore_checked(
+        store.clone(),
+    )?;
     Ok(())
 }
 

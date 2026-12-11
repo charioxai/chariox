@@ -1,11 +1,17 @@
 use std::collections::BTreeMap;
 
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::app::LeaseCallerBinding;
+use crate::durable_state::ReplayFailure;
 use crate::error::DaemonError;
 
 const EVENT_KIND: &str = "remote_lease.prompt_admission_receipt";
+const REPAIR_METADATA_OWNER: &str = "worker_prompt_receipts";
+const REPAIR_METADATA_KEY: &str = "unreasoned_rejection_repair";
+const REPAIR_METADATA_COMPLETE: &str = "complete";
+const REPAIR_OPERATION: &str = "durable_state.repair_worker_prompt_receipts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,30 +52,49 @@ impl WorkerPromptReceiptStore {
     pub(crate) fn restore(
         durable_state: crate::durable_state::DurableKernelStateStore,
     ) -> Result<Self, DaemonError> {
+        Self::restore_checked(durable_state).map_err(|failure| *failure.error)
+    }
+
+    pub(crate) fn restore_checked(
+        durable_state: crate::durable_state::DurableKernelStateStore,
+    ) -> Result<Self, ReplayFailure> {
         let mut records: BTreeMap<(String, String), WorkerPromptReceiptRecord> = BTreeMap::new();
-        for event in durable_state.load_events_by_kind(EVENT_KIND)? {
+        for event in durable_state.load_restore_events_by_kind(EVENT_KIND)? {
             let record: WorkerPromptReceiptRecord =
                 serde_json::from_value(event.payload).map_err(|error| {
-                    DaemonError::LocalTransport {
-                        operation: "restore worker prompt receipt",
-                        message: error.to_string(),
-                    }
+                    ReplayFailure::at_event(
+                        event.kind.clone(),
+                        event.event_id.clone(),
+                        event.sequence,
+                        DaemonError::LocalTransport {
+                            operation: "restore worker prompt receipt",
+                            message: error.to_string(),
+                        },
+                    )
                 })?;
             if event.subject_id.as_deref() != Some(record.leased_agent_id.as_str())
                 || !receipt_record_has_identity(&record)
             {
-                return Err(DaemonError::LocalTransport {
-                    operation: "restore worker prompt receipt",
-                    message: "durable worker prompt receipt has incomplete or conflicting identity"
-                        .to_string(),
-                });
+                return Err(ReplayFailure::at_event(
+                    event.kind,
+                    event.event_id,
+                    event.sequence,
+                    DaemonError::LocalTransport {
+                        operation: "restore worker prompt receipt",
+                        message:
+                            "durable worker prompt receipt has incomplete or conflicting identity"
+                                .to_string(),
+                    },
+                ));
             }
             let key = (
                 record.leased_agent_id.clone(),
                 record.receipt.home_prompt_id.clone(),
             );
             if let Some(previous) = records.get(&key) {
-                validate_receipt_transition(previous, &record)?;
+                validate_receipt_transition(previous, &record).map_err(|error| {
+                    ReplayFailure::at_event(event.kind, event.event_id, event.sequence, error)
+                })?;
             }
             records.insert(key, record);
         }
@@ -159,6 +184,141 @@ impl WorkerPromptReceiptStore {
         )?;
         self.records.insert(key, record.clone());
         Ok(record)
+    }
+}
+
+/// One-time idempotent repair for worker prompt rejections recorded before Landing 16 as a bare
+/// `"rejected"` string without a reason. Rewrites those rows in place to the canonical
+/// `{"rejected":"other"}` shape while preserving every lease/caller/run binding field, then records
+/// completion in `durable_state_metadata` so subsequent startups skip the repair and replay knows
+/// only the current `WorkerPromptReceiptPhase` shape.
+pub(super) fn repair_unreasoned_rejections_once(
+    connection: &mut Connection,
+) -> Result<usize, DaemonError> {
+    if repair_already_complete(connection)? {
+        return Ok(0);
+    }
+    let canonical_phase = serde_json::to_value(WorkerPromptReceiptPhase::Rejected(
+        crate::transport::relay_peer::LeasedPromptRejection::Other,
+    ))
+    .map_err(|error| repair_error(error.to_string()))?;
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| repair_error(error.to_string()))?;
+    if repair_already_complete(&transaction)? {
+        return Ok(0);
+    }
+
+    let rows: Vec<(i64, String)> = {
+        let mut select = transaction
+            .prepare(
+                "SELECT sequence, payload_json
+                 FROM durable_state_events
+                 WHERE kind = ?1
+                   AND CASE
+                       WHEN json_valid(payload_json) THEN
+                           json_type(payload_json, '$.receipt.phase') = 'text'
+                           AND json_extract(payload_json, '$.receipt.phase') = 'rejected'
+                       ELSE 0
+                   END
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|error| repair_error(error.to_string()))?;
+        let rows = select
+            .query_map([EVENT_KIND], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| repair_error(error.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| repair_error(error.to_string()))?;
+        rows
+    };
+
+    let mut repaired = Vec::with_capacity(rows.len());
+    if !rows.is_empty() {
+        let mut update = transaction
+            .prepare("UPDATE durable_state_events SET payload_json = ?1 WHERE sequence = ?2")
+            .map_err(|error| repair_error(error.to_string()))?;
+        for (sequence, payload_json) in rows {
+            let mut payload: serde_json::Value = serde_json::from_str(&payload_json)
+                .map_err(|error| repair_error(error.to_string()))?;
+            let Some(phase) = payload
+                .pointer_mut("/receipt/phase")
+                .filter(|phase| phase.as_str() == Some("rejected"))
+            else {
+                continue;
+            };
+            *phase = canonical_phase.clone();
+            let encoded =
+                serde_json::to_string(&payload).map_err(|error| repair_error(error.to_string()))?;
+            update
+                .execute(params![encoded, sequence])
+                .map_err(|error| repair_error(error.to_string()))?;
+            repaired.push(serde_json::json!({
+                "sequence": sequence,
+                "leased_agent_id": payload.get("leased_agent_id"),
+                "home_prompt_id": payload.pointer("/receipt/home_prompt_id"),
+            }));
+        }
+    }
+
+    transaction
+        .execute(
+            "INSERT INTO durable_state_metadata (
+                 owner_id, metadata_key, metadata_value, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(owner_id, metadata_key) DO UPDATE SET
+                 metadata_value = excluded.metadata_value,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                REPAIR_METADATA_OWNER,
+                REPAIR_METADATA_KEY,
+                REPAIR_METADATA_COMPLETE,
+                crate::session::unix_epoch_ms() as i64,
+            ],
+        )
+        .map_err(|error| repair_error(error.to_string()))?;
+    transaction
+        .commit()
+        .map_err(|error| repair_error(error.to_string()))?;
+
+    let repaired_count = repaired.len();
+    if repaired_count > 0 {
+        const MAX_LOGGED_RECEIPTS: usize = 16;
+        crate::logging::info_with_fields(
+            "durable_state.repair",
+            "repaired worker prompt rejections stored without a reason",
+            serde_json::json!({
+                "repaired_count": repaired_count,
+                "receipts": &repaired[..repaired_count.min(MAX_LOGGED_RECEIPTS)],
+            }),
+        );
+    }
+    Ok(repaired_count)
+}
+
+fn repair_already_complete(connection: &Connection) -> Result<bool, DaemonError> {
+    let status: Option<String> = connection
+        .query_row(
+            "SELECT metadata_value FROM durable_state_metadata
+             WHERE owner_id = ?1 AND metadata_key = ?2",
+            params![REPAIR_METADATA_OWNER, REPAIR_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| repair_error(error.to_string()))?;
+    match status.as_deref() {
+        Some(REPAIR_METADATA_COMPLETE) => Ok(true),
+        None => Ok(false),
+        Some(other) => Err(repair_error(format!(
+            "unexpected worker prompt receipt repair marker value {other:?}; inspect durable state before starting"
+        ))),
+    }
+}
+
+fn repair_error(message: String) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: REPAIR_OPERATION,
+        message,
     }
 }
 
@@ -331,38 +491,224 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A worker that rejected a leased prompt before Landing 16 stored the rejection as a bare
+    /// `"rejected"`, without its reason. Opening that pre-repair database rewrites the row on disk
+    /// once to `{"rejected":"other"}`, records the repair marker, and preserves the settled fence.
     #[test]
-    fn canonical_rejection_restores_and_bare_rejection_without_reason_is_rejected() {
-        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-canonical");
-        let canonical_durable = crate::durable_state::DurableKernelStateStore::open(
-            directory.path().join("canonical.db"),
-        )
-        .expect("durable state should open");
-        let mut store = WorkerPromptReceiptStore::restore(canonical_durable.clone())
-            .expect("empty store should restore");
-        let rejected = receipt(WorkerPromptReceiptPhase::Rejected(
-            crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
-        ));
-        store
-            .persist(rejected.clone())
-            .expect("canonical rejection should persist");
-        drop(store);
+    fn one_time_repair_rewrites_unreasoned_rejections_on_disk_and_marks_done() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-repair");
+        let path = directory.path().join("state.db");
+        let caller = LeaseCallerBinding {
+            home_kernel_id: "home-kernel-1".to_string(),
+            authenticated_machine_id: "machine-1".to_string(),
+            owner_user_id: "user-1".to_string(),
+            realm_id: "realm-1".to_string(),
+            public_key_thumbprint: "thumbprint-1".to_string(),
+        };
+        let dispatching_payload = serde_json::json!({
+            "leased_agent_id": "leased-agent-1",
+            "receipt": {
+                "home_prompt_id": "home-prompt-1",
+                "worker_provider_run_id": "worker-run-1",
+                "execution_lease_id": "lease-1",
+                "phase": "dispatching",
+            },
+            "caller": &caller,
+            "backing_prompt_id": "backing-1",
+        });
+        let unreasoned_rejected_payload = serde_json::json!({
+            "leased_agent_id": "leased-agent-1",
+            "receipt": {
+                "home_prompt_id": "home-prompt-1",
+                "worker_provider_run_id": "worker-run-1",
+                "execution_lease_id": "lease-1",
+                "phase": "rejected",
+            },
+            "caller": &caller,
+            "backing_prompt_id": "backing-1",
+        });
+        let accepted_payload = serde_json::json!({
+            "leased_agent_id": "leased-agent-1",
+            "receipt": {
+                "home_prompt_id": "home-prompt-2",
+                "worker_provider_run_id": "worker-run-2",
+                "execution_lease_id": "lease-2",
+                "phase": "accepted",
+            },
+            "backing_prompt_id": "backing-2",
+        });
+        let reasoned_rejected_payload = serde_json::json!({
+            "leased_agent_id": "leased-agent-1",
+            "receipt": {
+                "home_prompt_id": "home-prompt-3",
+                "execution_lease_id": "lease-3",
+                "phase": { "rejected": "executable_missing" },
+            },
+        });
 
-        let mut restored = WorkerPromptReceiptStore::restore(canonical_durable)
-            .expect("canonical rejection should restore");
+        // Seed a pre-repair L15-style SQLite store with no repair marker in durable_state_metadata.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("seed db should open");
+            conn.execute_batch(
+                "CREATE TABLE durable_state_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    subject_id TEXT,
+                    timestamp_ms INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .expect("seed events table should create");
+            for (event_id, payload) in [
+                ("evt-dispatch", &dispatching_payload),
+                ("evt-l15-rejected", &unreasoned_rejected_payload),
+                ("evt-accepted", &accepted_payload),
+                ("evt-reasoned-rejected", &reasoned_rejected_payload),
+            ] {
+                conn.execute(
+                    "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        event_id,
+                        EVENT_KIND,
+                        "leased-agent-1",
+                        1_700_000_000_000_i64,
+                        payload.to_string(),
+                    ],
+                )
+                .expect("seed event should insert");
+            }
+        }
+
+        // First open runs the one-time repair in place and marks it complete.
+        let durable = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("pre-repair durable state should open");
+
+        {
+            let conn = rusqlite::Connection::open(&path).expect("repaired db should open");
+            let stored_rejected_json: String = conn
+                .query_row(
+                    "SELECT payload_json FROM durable_state_events WHERE event_id = 'evt-l15-rejected'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("repaired row should exist");
+            let stored_rejected: serde_json::Value =
+                serde_json::from_str(&stored_rejected_json).expect("repaired row should be json");
+            assert_eq!(
+                stored_rejected.pointer("/receipt/phase"),
+                Some(&serde_json::json!({ "rejected": "other" })),
+                "bare rejected receipt must be rewritten on disk to canonical shape"
+            );
+            assert_eq!(stored_rejected["leased_agent_id"], "leased-agent-1");
+            assert_eq!(
+                stored_rejected["receipt"]["home_prompt_id"],
+                "home-prompt-1"
+            );
+            assert_eq!(stored_rejected["receipt"]["execution_lease_id"], "lease-1");
+            assert_eq!(
+                stored_rejected["receipt"]["worker_provider_run_id"],
+                "worker-run-1"
+            );
+            assert_eq!(stored_rejected["backing_prompt_id"], "backing-1");
+            assert_eq!(
+                stored_rejected["caller"],
+                serde_json::to_value(&caller).expect("caller serializes")
+            );
+
+            let bare_remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM durable_state_events
+                     WHERE kind = ?1
+                       AND json_type(payload_json, '$.receipt.phase') = 'text'
+                       AND json_extract(payload_json, '$.receipt.phase') = 'rejected'",
+                    [EVENT_KIND],
+                    |row| row.get(0),
+                )
+                .expect("count query should succeed");
+            assert_eq!(bare_remaining, 0, "no bare rejected receipts may remain");
+
+            let stored_accepted_json: String = conn
+                .query_row(
+                    "SELECT payload_json FROM durable_state_events WHERE event_id = 'evt-accepted'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("accepted row should remain");
+            assert_eq!(stored_accepted_json, accepted_payload.to_string());
+
+            let stored_reasoned_json: String = conn
+                .query_row(
+                    "SELECT payload_json FROM durable_state_events WHERE event_id = 'evt-reasoned-rejected'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("reasoned rejection row should remain");
+            assert_eq!(stored_reasoned_json, reasoned_rejected_payload.to_string());
+
+            let marker: Option<String> = conn
+                .query_row(
+                    "SELECT metadata_value FROM durable_state_metadata
+                     WHERE owner_id = 'worker_prompt_receipts'
+                       AND metadata_key = 'unreasoned_rejection_repair'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            assert_eq!(
+                marker.as_deref(),
+                Some("complete"),
+                "one-time repair completion marker must be recorded"
+            );
+        }
+
+        let mut store = WorkerPromptReceiptStore::restore(durable.clone())
+            .expect("repaired receipt store should restore");
+        let expected_rejected = WorkerPromptReceiptRecord {
+            leased_agent_id: "leased-agent-1".to_string(),
+            receipt: WorkerPromptReceipt {
+                home_prompt_id: "home-prompt-1".to_string(),
+                worker_provider_run_id: Some("worker-run-1".to_string()),
+                execution_lease_id: "lease-1".to_string(),
+                phase: WorkerPromptReceiptPhase::Rejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::Other,
+                ),
+            },
+            caller: Some(caller.clone()),
+            backing_prompt_id: Some("backing-1".to_string()),
+        };
         assert_eq!(
-            restored.get("leased-agent-1", "home-prompt-1"),
-            Some(&rejected)
+            store.get("leased-agent-1", "home-prompt-1"),
+            Some(&expected_rejected)
         );
-        assert!(restored
+        assert!(store
             .persist(receipt(WorkerPromptReceiptPhase::Dispatching))
             .is_err());
+        drop(store);
+        drop(durable);
 
-        let malformed_durable = crate::durable_state::DurableKernelStateStore::open(
-            directory.path().join("malformed.db"),
-        )
-        .expect("durable state should open");
-        malformed_durable
+        // Second open is a no-op and restores the exact canonical receipt.
+        let reopened = crate::durable_state::DurableKernelStateStore::open(path)
+            .expect("repaired durable state should reopen");
+        let restored = WorkerPromptReceiptStore::restore(reopened)
+            .expect("second boot should restore canonical receipt");
+        assert_eq!(
+            restored.get("leased-agent-1", "home-prompt-1"),
+            Some(&expected_rejected)
+        );
+    }
+
+    /// Once the one-time repair has already completed, reopening skips the repair and normal
+    /// startup replay knows only the canonical `WorkerPromptReceiptPhase` shape.
+    #[test]
+    fn startup_replay_rejects_unreasoned_rejection_once_repair_has_run() {
+        let directory =
+            crate::test_support::TestTempDir::new("worker-prompt-receipts-no-legacy-replay");
+        let path = directory.path().join("state.db");
+        let durable = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("fresh durable state should open");
+        durable
             .append_event(
                 EVENT_KIND,
                 Some("leased-agent-1".to_string()),
@@ -375,15 +721,142 @@ mod tests {
                     },
                 }),
             )
-            .expect("the malformed receipt should append");
-        let err = WorkerPromptReceiptStore::restore(malformed_durable)
-            .expect_err("restore must reject a bare rejection without its canonical reason");
-        assert!(matches!(
-            err,
-            DaemonError::LocalTransport {
-                operation: "restore worker prompt receipt",
-                ..
-            }
-        ));
+            .expect("fixture event should append");
+        drop(durable);
+
+        // Reopening must skip the already-completed one-time repair rather than rewriting on every boot.
+        let reopened = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("reopening should succeed without re-running completed repair");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("db should open");
+            let phase: String = conn
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.receipt.phase')
+                     FROM durable_state_events WHERE kind = ?1",
+                    [EVENT_KIND],
+                    |row| row.get(0),
+                )
+                .expect("row should remain");
+            assert_eq!(
+                phase, "rejected",
+                "second open must skip the one-time repair once marked complete"
+            );
+        }
+        assert!(
+            WorkerPromptReceiptStore::restore(reopened).is_err(),
+            "startup replay must fail clearly on bare rejected phase instead of silently reinterpreting it"
+        );
+    }
+
+    /// A corrupt or unexpected receipt phase is never silently rewritten even on a pre-repair store,
+    /// and startup replay fails clearly.
+    #[test]
+    fn corrupt_phase_is_not_rewritten_and_fails_replay() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-corrupt");
+        let path = directory.path().join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("seed db should open");
+            conn.execute_batch(
+                "CREATE TABLE durable_state_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    subject_id TEXT,
+                    timestamp_ms INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .expect("seed events table should create");
+            conn.execute(
+                "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+                 VALUES ('evt-corrupt', ?1, 'leased-agent-1', 1700000000000, ?2)",
+                rusqlite::params![
+                    EVENT_KIND,
+                    serde_json::json!({
+                        "leased_agent_id": "leased-agent-1",
+                        "receipt": {
+                            "home_prompt_id": "home-prompt-1",
+                            "execution_lease_id": "lease-1",
+                            "phase": "not_a_real_phase",
+                        },
+                    })
+                    .to_string(),
+                ],
+            )
+            .expect("corrupt row should insert");
+        }
+
+        let durable = crate::durable_state::DurableKernelStateStore::open(path)
+            .expect("open should succeed and leave corrupt phase untouched");
+        assert!(
+            WorkerPromptReceiptStore::restore(durable).is_err(),
+            "corrupt phase must fail startup replay clearly"
+        );
+    }
+
+    /// A receipt row whose JSON does not parse fails the state check with its record kind,
+    /// event ID and sequence, like every other receipt replay failure.
+    #[test]
+    fn undecodable_receipt_names_its_record() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-undecodable");
+        let path = directory.path().join("state.db");
+        let durable = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("fresh durable state should open");
+        durable
+            .append_event(
+                EVENT_KIND,
+                Some("leased-agent-1".to_string()),
+                serde_json::json!({ "leased_agent_id": "leased-agent-1" }),
+            )
+            .expect("fixture event should append");
+        drop(durable);
+        let (event_id, sequence): (String, i64) = {
+            let conn = rusqlite::Connection::open(&path).expect("db should open");
+            conn.execute(
+                "UPDATE durable_state_events SET payload_json = '{not json' WHERE kind = ?1",
+                [EVENT_KIND],
+            )
+            .expect("payload should be corrupted");
+            conn.query_row(
+                "SELECT event_id, sequence FROM durable_state_events WHERE kind = ?1",
+                [EVENT_KIND],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row should remain")
+        };
+
+        let durable = crate::durable_state::DurableKernelStateStore::open(path)
+            .expect("open should leave the undecodable row to replay");
+        let failure = WorkerPromptReceiptStore::restore_checked(durable)
+            .expect_err("an undecodable receipt must fail replay");
+        let message = failure.to_string();
+        assert!(
+            message.contains(&format!("record kind {EVENT_KIND:?}"))
+                && message.contains(&format!("id {event_id:?}"))
+                && message.contains(&format!("sequence {sequence}")),
+            "failure must name the receipt record: {message}"
+        );
+    }
+
+    #[test]
+    fn unexpected_repair_marker_fails_open_clearly() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-bad-marker");
+        let path = directory.path().join("state.db");
+        let durable = crate::durable_state::DurableKernelStateStore::open(path.clone())
+            .expect("initial open should succeed");
+        drop(durable);
+        {
+            let conn = rusqlite::Connection::open(&path).expect("db should open");
+            conn.execute(
+                "UPDATE durable_state_metadata SET metadata_value = 'partial'
+                 WHERE owner_id = ?1 AND metadata_key = ?2",
+                params![REPAIR_METADATA_OWNER, REPAIR_METADATA_KEY],
+            )
+            .expect("marker update should succeed");
+        }
+        assert!(
+            crate::durable_state::DurableKernelStateStore::open(path).is_err(),
+            "unexpected repair marker value must fail open clearly"
+        );
     }
 }
