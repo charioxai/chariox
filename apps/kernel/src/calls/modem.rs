@@ -255,9 +255,10 @@ impl ModemBackend for MmcliModemBackend {
                     .await?;
                 let mut info = parse_modem_detail_json(&detail_stdout)?;
                 if !info.voice_capable {
-                    // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object
-                    // even on voice-capable modems; probe `--voice-list-calls` to confirm.
-                    if let Ok(calls_stdout) = self
+                    // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object even on
+                    // voice-capable modems (the OnePlus 6 does). Listing its calls succeeds exactly on a modem
+                    // with voice, also when there are no calls and whatever the idle list prints.
+                    info.voice_capable = self
                         .run_mmcli(vec![
                             "-J".to_string(),
                             "-m".to_string(),
@@ -265,11 +266,7 @@ impl ModemBackend for MmcliModemBackend {
                             "--voice-list-calls".to_string(),
                         ])
                         .await
-                    {
-                        if parse_call_list_json(&calls_stdout).is_ok() {
-                            info.voice_capable = true;
-                        }
-                    }
+                        .is_ok();
                 }
                 modems.push(info);
             }

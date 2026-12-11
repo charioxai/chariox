@@ -342,6 +342,18 @@ impl CallService {
                     false,
                 )
             })?;
+        self.admit_by_policy(call, minute_of_day).await
+    }
+
+    /// The person's call policy on an incoming call the kernel has just read: declined (hung up), left ringing for
+    /// the person, or auto-answered.
+    pub(crate) async fn admit_by_policy(
+        &self,
+        call: ModemCall,
+        minute_of_day: u16,
+    ) -> Result<IncomingCallOutcome, DaemonError> {
+        let (modem_id, call_id) = (call.modem_id.clone(), call.id.clone());
+        let (modem_id, call_id) = (modem_id.as_str(), call_id.as_str());
         if call.direction != ModemCallDirection::Incoming {
             return Err(refuse(
                 "calls_invalid_direction",

@@ -318,10 +318,8 @@ impl CallService {
         now_ms: u64,
     ) -> Result<CallSnapshot, DaemonError> {
         let mut snapshot = new_snapshot(&call, CallDirection::Incoming, now_ms);
-        match self
-            .handle_incoming_call(&call.modem_id, &call.id, minute_of_day)
-            .await?
-        {
+        // The call was just read: the policy decides on it without reading ModemManager again.
+        match self.admit_by_policy(call.clone(), minute_of_day).await? {
             IncomingCallOutcome::Declined { reason, .. } => {
                 crate::logging::info_with_fields(
                     "calls.policy",
