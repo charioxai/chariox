@@ -1841,6 +1841,48 @@ mod tests {
         }
     }
 
+    /// Row 649: project/repository instructions and user rules take precedence over provider
+    /// harness defaults and reminders (such as commit trailers) across every provider and worker.
+    #[test]
+    fn project_instructions_take_precedence_over_provider_harness_reminders() {
+        let dir = temp_prompt_root("project-instruction-precedence");
+        let registry = PromptTemplateRegistry::new(dir.to_path_buf());
+        registry.materialize_bundled_defaults().unwrap();
+        let service = PromptAssemblyService::new(registry);
+        for (provider, model) in [
+            ("claude", "sonnet"),
+            ("codex", "gpt-6-luna"),
+            ("opencode", "opencode-go/glm-5.3"),
+            ("antigravity", "gemini-4-neon"),
+        ] {
+            for sub_agent in [false, true] {
+                let envelope = service
+                    .assemble_provider_turn(
+                        &provider_run(provider, model, sub_agent),
+                        "Commit this change following repository rules",
+                        None,
+                        Vec::new(),
+                        PromptAssemblyMode::NormalProviderTurn,
+                    )
+                    .unwrap();
+                assert!(
+                    envelope
+                        .hidden_base
+                        .contains("provider harness defaults and reminders"),
+                    "provider={provider} sub_agent={sub_agent} missing precedence rule"
+                );
+                assert!(
+                    envelope.hidden_base.contains("AGENTS.md, CLAUDE.md"),
+                    "provider={provider} sub_agent={sub_agent} missing repo instruction files"
+                );
+                assert!(
+                    envelope.hidden_base.contains("commit trailers"),
+                    "provider={provider} sub_agent={sub_agent} missing commit trailer example"
+                );
+            }
+        }
+    }
+
     /// The number of workers an orchestrator starts decides the cost of a delegation
     /// (8 workers cost 2.3x the same task in 4): the note and the tool both say one
     /// worker per independent area.
