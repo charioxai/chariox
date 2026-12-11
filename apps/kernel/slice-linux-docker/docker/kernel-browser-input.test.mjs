@@ -737,3 +737,33 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test("Row 662: resolved mirror right-click returns post-dispatch context_menu metadata", async () => {
+  const { browser, sent } = fixture();
+  const events = [];
+  const reply = await inputHostTab(
+    browser,
+    tab,
+    { kind: "mirror", subscription_id: "s1", sequence: 1, action: { kind: "click", node_id: "n2", x: 12, y: 8, button: "right" } },
+    {
+      resolveMirror: async () => ({
+        input: { kind: "click", x: 40, y: 55, button: "right" },
+        fenced: true,
+        guard: async () => { events.push("guard"); },
+        after: async () => {
+          events.push("after");
+          return { context_menu: { handled: false, link_url: "https://example.com/next", editable: false } };
+        },
+      }),
+    },
+  );
+  assert.deepEqual(events, ["guard", "after"]);
+  assert.deepEqual(
+    sent.filter(call => call.method === "Input.dispatchMouseEvent").map(call => call.params),
+    [
+      { type: "mousePressed", x: 40, y: 55, button: "right", buttons: 2, clickCount: 1 },
+      { type: "mouseReleased", x: 40, y: 55, button: "right", clickCount: 1 },
+    ],
+  );
+  assert.deepEqual(reply, { context_menu: { handled: false, link_url: "https://example.com/next", editable: false } });
+});
