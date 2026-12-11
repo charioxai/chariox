@@ -788,3 +788,157 @@ async fn incoming_call_without_leading_plus_or_in_national_form_matches_allowlis
         CallState::Terminated
     );
 }
+
+#[test]
+fn mmcli_call_detail_placeholder_audio_format_parses_as_none() {
+    // Exact shape emitted by ModemManager on OnePlus 6 (sdm845 DSP voice calls).
+    let real_ringing_json = r#"{
+        "call": {
+            "audio-format": {
+                "encoding": "--",
+                "rate": "0",
+                "resolution": "--"
+            },
+            "dbus-path": "/org/freedesktop/ModemManager1/Call/0",
+            "properties": {
+                "audio-port": "--",
+                "direction": "incoming",
+                "multiparty": "no",
+                "number": "491701234567",
+                "state": "ringing-in",
+                "state-reason": "incoming-new"
+            }
+        }
+    }"#;
+    let call = parse_call_detail_json("0", real_ringing_json).expect("call detail");
+    assert_eq!(call.id, "0");
+    assert_eq!(call.direction, CallDirection::Incoming);
+    assert_eq!(call.state, CallState::RingingIn);
+    assert_eq!(call.audio_port, None);
+    assert_eq!(call.audio_format, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mmcli_list_modems_detects_voice_capability_when_modem_detail_omits_voice_object() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let dir = TestTempDir::new("calls-row997-mmcli-voice-probe");
+    let script_path = dir.path().join("fake-mmcli.sh");
+    let script = r#"#!/bin/sh
+case "$*" in
+  "-J -L")
+    printf '%s\n' '{"modem-list":["/org/freedesktop/ModemManager1/Modem/0","/org/freedesktop/ModemManager1/Modem/1"]}'
+    ;;
+  "-J -m 0")
+    printf '%s\n' '{"modem":{"3gpp":{},"cdma":{},"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{"manufacturer":"QUALCOMM INCORPORATED","model":"0","own-numbers":[],"state":"registered"}}}'
+    ;;
+  "-J -m 1")
+    printf '%s\n' '{"modem":{"3gpp":{},"dbus-path":"/org/freedesktop/ModemManager1/Modem/1","generic":{"manufacturer":"DataOnly","model":"1","own-numbers":[],"state":"registered"}}}'
+    ;;
+  "-J -m 0 --voice-list-calls")
+    printf '%s\n' '{"modem.voice.call":[]}'
+    ;;
+  "-J -m 1 --voice-list-calls")
+    echo "error: modem has no voice capabilities" >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 2
+    ;;
+esac
+"#;
+    std::fs::write(&script_path, script).expect("write fake mmcli");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake mmcli");
+
+    let backend = MmcliModemBackend::with_binary(
+        script_path.to_string_lossy().to_string(),
+        Duration::from_secs(5),
+    );
+    let modems = backend.list_modems().await.expect("list_modems");
+    assert_eq!(modems.len(), 2);
+    assert_eq!(modems[0].id, "0");
+    assert!(
+        modems[0].voice_capable,
+        "modem 0 supports --voice-list-calls and must report voice_capable=true"
+    );
+    assert_eq!(modems[1].id, "1");
+    assert!(
+        !modems[1].voice_capable,
+        "data-only modem 1 must remain voice_capable=false"
+    );
+    let calls = backend.list_calls("0").await.expect("list_calls idle");
+    assert!(calls.is_empty());
+}
+
+#[tokio::test]
+async fn default_country_code_persists_across_call_service_restart() {
+    let dir = TestTempDir::new("calls-row997-restart");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    {
+        let service =
+            CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+        service
+            .update_policy(CallPolicy {
+                inbound_mode: InboundCallMode::AutoAnswerAllowed,
+                allowed_numbers: vec!["+491701234567".to_string()],
+                default_country_code: Some("49".to_string()),
+                ..CallPolicy::default()
+            })
+            .expect("save policy");
+    }
+
+    let restarted =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+    assert_eq!(
+        restarted.policy().default_country_code.as_deref(),
+        Some("+49")
+    );
+    let incoming = backend
+        .simulate_incoming_call("0", "01701234567")
+        .expect("simulate national call");
+    let outcome = restarted
+        .handle_incoming_call("0", &incoming.id, 12 * 60)
+        .await
+        .expect("handle national call after restart");
+    assert!(matches!(outcome, IncomingCallOutcome::Answered { .. }));
+    restarted.hangup_call("0", &incoming.id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "live phone ModemManager check (set CHARIOX_LIVE_MMCLI_BIN or run on phone)"]
+async fn live_mmcli_phone_modem_and_call_list() {
+    use std::time::Duration;
+
+    let mmcli_bin = std::env::var("CHARIOX_LIVE_MMCLI_BIN").unwrap_or_else(|_| "mmcli".to_string());
+    let backend = MmcliModemBackend::with_binary(mmcli_bin, Duration::from_secs(20));
+    let modems = backend
+        .list_modems()
+        .await
+        .expect("live list_modems on phone");
+    assert!(
+        !modems.is_empty(),
+        "expected at least one modem on the phone"
+    );
+    let primary = &modems[0];
+    assert!(
+        primary.voice_capable,
+        "expected primary phone modem `{}` to report voice_capable=true",
+        primary.id
+    );
+    let calls = backend
+        .list_calls(&primary.id)
+        .await
+        .expect("live list_calls on phone");
+    eprintln!(
+        "LIVE_MMCLI_OK modem_id={} state={} voice_capable={} active_calls={}",
+        primary.id,
+        primary.state,
+        primary.voice_capable,
+        calls.len()
+    );
+}

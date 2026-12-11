@@ -251,9 +251,27 @@ impl ModemBackend for MmcliModemBackend {
             let mut modems = Vec::with_capacity(modem_ids.len());
             for modem_id in modem_ids {
                 let detail_stdout = self
-                    .run_mmcli(vec!["-J".to_string(), "-m".to_string(), modem_id])
+                    .run_mmcli(vec!["-J".to_string(), "-m".to_string(), modem_id.clone()])
                     .await?;
-                modems.push(parse_modem_detail_json(&detail_stdout)?);
+                let mut info = parse_modem_detail_json(&detail_stdout)?;
+                if !info.voice_capable {
+                    // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object
+                    // even on voice-capable modems; probe `--voice-list-calls` to confirm.
+                    if let Ok(calls_stdout) = self
+                        .run_mmcli(vec![
+                            "-J".to_string(),
+                            "-m".to_string(),
+                            modem_id,
+                            "--voice-list-calls".to_string(),
+                        ])
+                        .await
+                    {
+                        if parse_call_list_json(&calls_stdout).is_ok() {
+                            info.voice_capable = true;
+                        }
+                    }
+                }
+                modems.push(info);
             }
             Ok(modems)
         })
@@ -631,15 +649,20 @@ fn parse_audio_format(value: &Value) -> Option<String> {
         return non_placeholder_str(raw);
     }
     let object = value.as_object()?;
-    let parts: Vec<String> = ["encoding", "resolution", "rate"]
-        .into_iter()
-        .filter_map(|key| {
-            object
-                .get(key)
-                .and_then(Value::as_str)
-                .and_then(non_placeholder_str)
-        })
-        .collect();
+    let encoding = object
+        .get("encoding")
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
+    let resolution = object
+        .get("resolution")
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
+    let rate = object
+        .get("rate")
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str)
+        .filter(|rate| rate != "0");
+    let parts: Vec<String> = [encoding, resolution, rate].into_iter().flatten().collect();
     if parts.is_empty() {
         None
     } else {
