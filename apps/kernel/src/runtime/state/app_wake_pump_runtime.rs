@@ -149,7 +149,13 @@ impl KernelRuntimeState {
         loop {
             self.owned.durable_state_store.wait_for_app_wake().await;
             let now_ms = crate::session::unix_epoch_ms();
-            let _ = self.poll_and_dispatch_scheduled_events(now_ms as i64).await;
+            // Scheduled events share this lane: a stuck pass must not stop App wakes. Delivery is
+            // durable and idempotent, so the next pass resumes whatever a timed-out one left.
+            let _ = tokio::time::timeout(
+                DELIVERY_TIMEOUT,
+                self.poll_and_dispatch_scheduled_events(now_ms as i64),
+            )
+            .await;
             if !self.app_wake_pass(now_ms, &mut cadence).await {
                 // A transient read/settlement error must not spin on the same
                 // durable item or race its outstanding writer work.

@@ -228,5 +228,10 @@
     "path": "apps/kernel/src/runtime/state/user_app_view_runtime.rs",
     "method": "wait",
     "context": "let (binding, frontend, view) = loop { let (binding, frontend) = match self.user_app_frontend(owner, installation).await { Ok(view) => view, Err(code) => return Ok(Err(code)), }; let handoff = match self.app_control().handoff_handle().get_or_reopen() { Ok(handoff) => handoff, Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)), }; if handoff .register_installation(owner, installation, binding.generation) .is_err() { return Ok(Err(AppRequestErrorCode::StorageUnavailable)); } match handoff.check_open_admission(owner, installation) { Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => { if waiter"
+  },
+  {
+    "path": "apps/kernel/src/runtime/app_control.rs",
+    "method": "wait",
+    "context": ") -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> { if let crate::local::ClientAppViewRequest::Open { installation_id } = request { loop { let permit = self.try_admit()?; let (views, store, owner_owned, inst_owned) = ( self.client_views.clone(), self.store.clone(), owner.to_owned(), installation_id.clone(), ); let step = tokio::task::spawn_blocking(move || { let _permit = permit; views.open_or_held(&store, &owner_owned, &inst_owned) }) .await .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)??; match step { Ok(response) => return Ok(response), Err(waiter) => { waiter"
   }
 ]
