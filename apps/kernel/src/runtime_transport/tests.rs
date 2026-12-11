@@ -1274,9 +1274,24 @@ exit 0
     let KernelOutgoingFrame::Response { error, .. } = conflicting else {
         panic!("conflicting retry should return a response")
     };
-    assert_eq!(
-        error.expect("conflicting retry should fail").code,
-        "duplicate_command_conflict"
+    let conflict_error = error.expect("conflicting retry should fail");
+    assert_eq!(conflict_error.code, "duplicate_command_conflict");
+    assert!(
+        conflict_error.message.contains("`slice.state.save`"),
+        "conflict message should name earlier command kind: {}",
+        conflict_error.message
+    );
+    assert!(
+        conflict_error.message.contains("recorded at ") && conflict_error.message.contains("Z)"),
+        "conflict message should include earlier command UTC time: {}",
+        conflict_error.message
+    );
+    assert!(
+        conflict_error
+            .message
+            .contains("retry with a fresh unique command_id"),
+        "conflict message should tell caller what to do next: {}",
+        conflict_error.message
     );
     assert_eq!(docker_commit_count(&docker_log), 0);
     assert!(

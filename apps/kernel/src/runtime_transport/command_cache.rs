@@ -163,10 +163,65 @@ fn receipt_request_bytes(request: &LocalDaemonRequest) -> Vec<u8> {
     serde_json::to_vec(request).expect("request serializes")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandConflictDetail {
+    pub(crate) prior_command_type: String,
+    pub(crate) prior_at_ms: u64,
+    pub(crate) in_flight: bool,
+}
+
+impl CommandConflictDetail {
+    pub(crate) fn from_completed(cached: &CachedCommandResult) -> Self {
+        Self {
+            prior_command_type: cached.fingerprint.command_type.clone(),
+            prior_at_ms: cached.completed_at_ms,
+            in_flight: false,
+        }
+    }
+
+    pub(crate) fn from_pending(fingerprint: &CommandFingerprint, accepted_at_ms: u64) -> Self {
+        Self {
+            prior_command_type: fingerprint.command_type.clone(),
+            prior_at_ms: accepted_at_ms,
+            in_flight: true,
+        }
+    }
+
+    pub(crate) fn format_message(&self, command_id: &str) -> String {
+        let kind = if self.prior_command_type.is_empty() {
+            "unknown"
+        } else {
+            self.prior_command_type.as_str()
+        };
+        let phase = if self.in_flight {
+            "started"
+        } else {
+            "recorded"
+        };
+        match format_conflict_timestamp_utc(self.prior_at_ms) {
+            Some(timestamp) => format!(
+                "command_id `{command_id}` was already used by `{kind}` ({phase} at {timestamp}); retry with a fresh unique command_id"
+            ),
+            None => format!(
+                "command_id `{command_id}` was already used by `{kind}` ({phase}); retry with a fresh unique command_id"
+            ),
+        }
+    }
+}
+
+fn format_conflict_timestamp_utc(unix_ms: u64) -> Option<String> {
+    if unix_ms == 0 {
+        return None;
+    }
+    let millis = i64::try_from(unix_ms).ok()?;
+    let dt = chrono::DateTime::from_timestamp_millis(millis)?;
+    Some(dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+}
+
 pub(crate) enum CommandReservation {
     Dispatch,
     Wait(oneshot::Receiver<CachedCommandResult>),
-    Conflict,
+    Conflict(CommandConflictDetail),
 }
 
 pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
@@ -538,20 +593,23 @@ impl CommandResultCache {
                     let _ = tx.send(cached.clone());
                     CommandReservation::Wait(rx)
                 } else {
-                    CommandReservation::Conflict
+                    CommandReservation::Conflict(CommandConflictDetail::from_completed(cached))
                 }
             }
             Some(CommandResultEntry::Pending {
                 fingerprint: existing,
+                accepted_at_ms,
                 waiters,
-                ..
             }) => {
                 if existing == fingerprint {
                     let (tx, rx) = oneshot::channel();
                     waiters.push(tx);
                     CommandReservation::Wait(rx)
                 } else {
-                    CommandReservation::Conflict
+                    CommandReservation::Conflict(CommandConflictDetail::from_pending(
+                        existing,
+                        *accepted_at_ms,
+                    ))
                 }
             }
             None => {

@@ -42,7 +42,7 @@ async fn notes_cached_response_cannot_cross_owner_or_client() {
         let identity = CommandFingerprint::from_command_and_request(&foreign, &request);
         assert!(matches!(
             cache.reserve(&command.command_id, &identity).await,
-            CommandReservation::Conflict
+            CommandReservation::Conflict(_)
         ));
     }
     let CommandReservation::Wait(replay) = cache.reserve(&command.command_id, &fingerprint).await

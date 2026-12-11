@@ -1221,9 +1221,9 @@ async fn dispatch_on_behalf_of(
             "This request may or may not have run on that kernel. Check its state (for example list the sessions there) before asking again; it is not run a second time.",
             false,
         )),
-        Settled::Conflict => RelayDispatchOutcome::RelayError(relay_error(
+        Settled::Conflict(detail) => RelayDispatchOutcome::RelayError(relay_error(
             "duplicate_command_conflict",
-            &format!("command_id `{command_id}` was already used for a different request"),
+            &detail.format_message(&command_id),
             false,
         )),
         Settled::Unavailable(reason) => {
@@ -1372,13 +1372,10 @@ async fn dispatch_relay_client_request(
                     )),
                 };
             }
-            CommandReservation::Conflict => {
+            CommandReservation::Conflict(detail) => {
                 return RelayDispatchOutcome::RelayError(relay_error(
                     "duplicate_command_conflict",
-                    &format!(
-                        "command_id `{}` was already used for a different request",
-                        command.command_id
-                    ),
+                    &detail.format_message(&command.command_id),
                     false,
                 ));
             }
