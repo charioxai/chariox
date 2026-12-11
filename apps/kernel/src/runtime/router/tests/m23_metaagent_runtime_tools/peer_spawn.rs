@@ -437,6 +437,10 @@ fn the_spawn_usage_documents_the_room_option() {
         crate::runtime::metaagent_command_registry::AGENT_SPAWN_USAGE
             .contains("[--room <room> [--kernel <kernel-ref>] [--no-follow]]")
     );
+    assert!(
+        crate::runtime::metaagent_command_registry::AGENT_SPAWN_USAGE
+            .contains("[--worktree <directory> --branch <branch> [--from <ref>]]")
+    );
 }
 
 #[test]

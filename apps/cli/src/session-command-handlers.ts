@@ -114,7 +114,7 @@ async function createSession(
       return true
     }
     if (parsed.positional.length > 1) {
-      deps.flashFooter("usage: /session new [directory] [--dir <directory>] [--worktree <directory> --branch <branch>]", "error")
+      deps.flashFooter("usage: /session new [directory] [--dir <directory>] [--worktree <directory> --branch <branch> [--from <ref>]]", "error")
       return true
     }
     let sessionWorktree = deps.currentWorktreeTarget()

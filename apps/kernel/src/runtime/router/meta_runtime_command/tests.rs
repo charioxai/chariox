@@ -242,6 +242,7 @@ fn spawn_facts(worktree: Option<&str>) -> crate::runtime::state::SpawnedAgentFac
     crate::runtime::state::SpawnedAgentFacts {
         worktree: worktree.map(str::to_string),
         branch: None,
+        head: None,
         deadline_ms: None,
     }
 }

@@ -599,11 +599,25 @@ async fn spawn_answer_worktree() {
         assert!(status.success());
     }
     let target = workspace.join("feature-tree");
-    let spawned = room_command(
+    let refused = room_command(
         &world,
         "a",
         &format!(
             "agent spawn tree --provider dev-stub --worktree {} --branch feature-x",
+            target.display()
+        ),
+    )
+    .await;
+    assert!(
+        !refused.ok && refused.payload.to_string().contains("--from <ref>"),
+        "new branch without --from must be refused: {refused:?}"
+    );
+    assert!(!target.exists(), "refused spawn must not leave a worktree");
+    let spawned = room_command(
+        &world,
+        "a",
+        &format!(
+            "agent spawn tree --provider dev-stub --worktree {} --branch feature-x --from HEAD",
             target.display()
         ),
     )
@@ -620,6 +634,11 @@ async fn spawn_answer_worktree() {
     assert_eq!(answer["worktree"], stored.worktree_id().unwrap());
     assert!(stored.worktree_id().unwrap().ends_with("feature-tree"));
     assert_eq!(answer["branch"], "feature-x");
+    assert_eq!(answer["from_ref"], "HEAD");
+    assert!(
+        answer["head"].as_str().is_some_and(|sha| sha.len() == 40),
+        "spawn answer must report resolved HEAD commit: {answer:?}"
+    );
 }
 
 /// The local-protocol answer of `SpawnAgent` as a client reads it.

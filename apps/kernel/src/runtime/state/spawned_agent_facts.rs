@@ -9,6 +9,8 @@ pub(crate) struct SpawnedAgentFacts {
     pub(crate) worktree: Option<String>,
     /// None when HEAD is detached, the folder is no git worktree, or it lies on a worker.
     pub(crate) branch: Option<String>,
+    /// Full HEAD commit SHA for a local git checkout; None otherwise or on a worker.
+    pub(crate) head: Option<String>,
     pub(crate) deadline_ms: Option<u64>,
 }
 
@@ -26,20 +28,22 @@ impl KernelRuntimeState {
             }
             _ => None,
         };
-        let (worktree, branch) = match agent.remote_execution() {
-            Some(binding) => (binding.worker_worktree_id.clone(), None),
+        let (worktree, branch, head) = match agent.remote_execution() {
+            Some(binding) => (binding.worker_worktree_id.clone(), None, None),
             None => {
                 let room = self.session_snapshot(agent.session_id()).await?;
                 let worktree = agent.worktree_id().unwrap_or_else(|| room.worktree_id());
                 (
                     Some(worktree.to_string()),
                     crate::git_worktree_placement::checked_out_branch(worktree),
+                    crate::git_worktree_placement::checked_out_head(worktree),
                 )
             }
         };
         Ok(SpawnedAgentFacts {
             worktree,
             branch,
+            head,
             deadline_ms,
         })
     }

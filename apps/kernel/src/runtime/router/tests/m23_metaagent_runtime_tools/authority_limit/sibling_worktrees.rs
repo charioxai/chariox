@@ -84,7 +84,7 @@ async fn create_sibling() {
         &world,
         "a",
         &format!(
-            "agent spawn wt --provider dev-stub --worktree {} --branch sibling",
+            "agent spawn wt --provider dev-stub --worktree {} --branch sibling --from HEAD",
             sibling.display()
         ),
     )
@@ -278,7 +278,7 @@ async fn unrelated() {
                 .with_worktree_placement(crate::agent::GitWorktreePlacement {
                     target_directory: Some(target.display().to_string()),
                     branch: Some("wrong".into()),
-                    from_ref: None,
+                    from_ref: Some("HEAD".into()),
                 }),
         )
         .await;

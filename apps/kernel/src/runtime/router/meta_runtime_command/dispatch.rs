@@ -843,7 +843,7 @@ impl CommandRouter {
             }),
             kernel_ref,
             slice_ref: spawn.slice_ref,
-            worktree_placement: spawn.worktree_placement,
+            worktree_placement: spawn.worktree_placement.clone(),
             metaagent: false,
         });
         let mut spawn_command = meta_kernel_command(provider_run, metaagent, &request);
@@ -887,7 +887,17 @@ impl CommandRouter {
                 Ok(facts) => facts,
                 Err(error) => return Ok(meta_command_failure_result(command, error)),
             };
-            result.payload["response"]["agent"] = summarize_spawned_agent(agent, &facts);
+            let mut summary = summarize_spawned_agent(agent, &facts);
+            if let Some(from_ref) = spawn
+                .worktree_placement
+                .as_ref()
+                .and_then(|placement| placement.from_ref.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                summary["from_ref"] = serde_json::json!(from_ref);
+            }
+            result.payload["response"]["agent"] = summary;
         }
         if let Some(slice) = created_slice {
             if let Some(payload) = result.payload.as_object_mut() {

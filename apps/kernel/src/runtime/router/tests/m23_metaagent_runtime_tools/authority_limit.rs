@@ -840,7 +840,7 @@ async fn refused_spawn_is_atomic() {
         &world,
         "a",
         &format!(
-            "agent spawn s --provider dev-stub --worktree {} --branch alias-branch",
+            "agent spawn s --provider dev-stub --worktree {} --branch alias-branch --from HEAD",
             target.display()
         ),
     )
@@ -863,7 +863,7 @@ async fn refused_spawn_is_atomic() {
         &world,
         "s",
         &format!(
-            "agent spawn capped --provider dev-stub --permission yolo --worktree {} --branch cap-branch",
+            "agent spawn capped --provider dev-stub --permission yolo --worktree {} --branch cap-branch --from HEAD",
             target.display()
         ),
     )
@@ -957,7 +957,7 @@ async fn single_agent_keeps_checkout() {
         &world,
         "s",
         &format!(
-            "agent spawn single --provider dev-stub --worktree {} --branch single-branch",
+            "agent spawn single --provider dev-stub --worktree {} --branch single-branch --from HEAD",
             target.display()
         ),
     )
@@ -993,9 +993,9 @@ async fn batch_keeps_checkouts() {
     let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
         "SpawnAgents": {"session_id": world.room, "agents": [
             {"provider": "dev-stub", "alias": "batch-1", "worktree_placement":
-                {"target_directory": first, "branch": "batch-1", "from_ref": null}},
+                {"target_directory": first, "branch": "batch-1", "from_ref": "HEAD"}},
             {"provider": "dev-stub", "alias": "batch-2", "worktree_placement":
-                {"target_directory": second, "branch": "batch-2", "from_ref": null}},
+                {"target_directory": second, "branch": "batch-2", "from_ref": "HEAD"}},
         ]}
     }))
     .expect("public request");

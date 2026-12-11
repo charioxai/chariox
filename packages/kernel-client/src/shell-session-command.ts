@@ -44,7 +44,7 @@ import {
 import { sessionContextAgentId } from "./shell-session-context.js"
 import { formatWorkspaceLiveSyncModeLabel } from "./workspace-live-sync-mode.js"
 
-const sessionCreateUsage = "usage: session new [directory] [--dir <directory>] [--worktree <directory> --branch <branch>] [--slice off|new:headless|new:headed|<slice-ref>]"
+const sessionCreateUsage = "usage: session new [directory] [--dir <directory>] [--worktree <directory> --branch <branch> [--from <ref>]] [--slice off|new:headless|new:headed|<slice-ref>]"
 
 type ShellKernelClient = {
   send: (request: Record<string, unknown>) => Promise<Record<string, unknown>>

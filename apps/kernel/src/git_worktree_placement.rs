@@ -447,6 +447,28 @@ pub(crate) fn checked_out_branch(directory: impl AsRef<Path>) -> Option<String> 
     Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
 }
 
+pub(crate) fn checked_out_head(directory: impl AsRef<Path>) -> Option<String> {
+    let head = run_git(
+        directory.as_ref(),
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        "agent.spawn",
+    )
+    .ok()?;
+    Some(head.trim().to_string()).filter(|head| !head.is_empty())
+}
+
+fn describe_checkout_head(repo_root: &Path) -> Option<String> {
+    let short_sha = run_git(repo_root, &["rev-parse", "--short", "HEAD"], "agent.spawn").ok()?;
+    let short_sha = short_sha.trim();
+    if short_sha.is_empty() {
+        return None;
+    }
+    match checked_out_branch(repo_root) {
+        Some(branch) => Some(format!("branch `{branch}` at {short_sha}")),
+        None => Some(format!("detached HEAD at {short_sha}")),
+    }
+}
+
 pub(crate) fn is_git_worktree(base_directory: impl AsRef<Path>) -> bool {
     crate::process_spawn::command("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -650,7 +672,11 @@ pub(crate) fn prepare_git_worktree_checked(
         });
     }
 
-    let from_ref = placement.from_ref.as_deref().unwrap_or("HEAD");
+    let explicit_from_ref = placement
+        .from_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let target_directory = placement
         .target_directory
         .as_deref()
@@ -664,7 +690,11 @@ pub(crate) fn prepare_git_worktree_checked(
             repo_root.parent().unwrap_or_else(|| Path::new(".")).join(
                 default_worktree_directory_base(
                     repo_name,
-                    placement.branch.as_deref().unwrap_or(from_ref),
+                    placement
+                        .branch
+                        .as_deref()
+                        .or(explicit_from_ref)
+                        .unwrap_or("HEAD"),
                 ),
             )
         });
@@ -682,6 +712,17 @@ pub(crate) fn prepare_git_worktree_checked(
                 branch.to_string(),
             ]
         } else {
+            let Some(from_ref) = explicit_from_ref else {
+                let current = describe_checkout_head(&repo_root)
+                    .map(|head| format!(" (current checkout is {head})"))
+                    .unwrap_or_default();
+                return Err(DaemonError::LocalTransport {
+                    operation,
+                    message: format!(
+                        "creating new branch `{branch}` for worktree `{target}` requires `--from <ref>`{current}; pass `--from <ref>` (for example `--from origin/main` or `--from HEAD`)"
+                    ),
+                });
+            };
             created_branch = Some(branch.to_string());
             vec![
                 "worktree".to_string(),
@@ -693,6 +734,7 @@ pub(crate) fn prepare_git_worktree_checked(
             ]
         }
     } else {
+        let from_ref = explicit_from_ref.unwrap_or("HEAD");
         vec![
             "worktree".to_string(),
             "add".to_string(),
@@ -1659,6 +1701,141 @@ mod tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
+    }
+
+    #[test]
+    fn new_branch_worktree_requires_explicit_from_ref_and_existing_branch_still_works() {
+        let repository = plain_temp_directory("require-from-ref");
+        run_test_git(&repository, &["init", "-b", "main"]);
+        run_test_git(
+            &repository,
+            &["config", "user.email", "tests@example.invalid"],
+        );
+        run_test_git(&repository, &["config", "user.name", "Chariox Tests"]);
+        std::fs::write(repository.join("README.md"), "base\n").unwrap();
+        run_test_git(&repository, &["add", "."]);
+        run_test_git(&repository, &["commit", "-m", "base"]);
+        let main_sha = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repository)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Advance the parent checkout onto a feature branch ahead of main.
+        run_test_git(&repository, &["checkout", "-b", "parent-feature"]);
+        std::fs::write(repository.join("README.md"), "parent\n").unwrap();
+        run_test_git(&repository, &["add", "."]);
+        run_test_git(&repository, &["commit", "-m", "parent feature"]);
+        let parent_sha = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repository)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Creating a new branch without `--from` must fail clearly instead of silently branching from parent HEAD.
+        let missing_target = repository.with_extension("missing-from");
+        let missing = GitWorktreePlacement {
+            target_directory: Some(missing_target.display().to_string()),
+            branch: Some("child-new".to_string()),
+            from_ref: None,
+        };
+        let error = prepare_git_worktree(&missing, &repository, None, "agent.spawn")
+            .expect_err("new branch without --from must be refused")
+            .to_string();
+        assert!(error.contains("--from <ref>"), "{error}");
+        assert!(error.contains("parent-feature"), "{error}");
+        assert!(!missing_target.exists(), "refused worktree must not exist");
+        let branches = crate::process_spawn::command("git")
+            .args(["branch", "--list", "child-new"])
+            .current_dir(&repository)
+            .output()
+            .unwrap();
+        assert!(branches.stdout.is_empty(), "refused branch must not exist");
+
+        // Supplying `--from main` branches from main, not parent-feature.
+        let from_main_target = repository.with_extension("from-main");
+        let from_main = GitWorktreePlacement {
+            target_directory: Some(from_main_target.display().to_string()),
+            branch: Some("child-from-main".to_string()),
+            from_ref: Some("main".to_string()),
+        };
+        let created = prepare_git_worktree(&from_main, &repository, None, "agent.spawn")
+            .expect("new branch with --from main must succeed");
+        let created_sha = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&created)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(created_sha, main_sha);
+        assert_ne!(created_sha, parent_sha);
+
+        // Checking out an already-existing branch still works without `--from`.
+        run_test_git(&repository, &["branch", "existing-branch", "main"]);
+        let existing_target = repository.with_extension("existing");
+        let existing = GitWorktreePlacement {
+            target_directory: Some(existing_target.display().to_string()),
+            branch: Some("existing-branch".to_string()),
+            from_ref: None,
+        };
+        let checked_out = prepare_git_worktree(&existing, &repository, None, "agent.spawn")
+            .expect("existing branch should check out without --from");
+        let checked_out_sha = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&checked_out)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(checked_out_sha, main_sha);
+
+        // Explicit `--from HEAD` branches from parent HEAD.
+        let from_head_target = repository.with_extension("from-head");
+        let from_head = GitWorktreePlacement {
+            target_directory: Some(from_head_target.display().to_string()),
+            branch: Some("child-from-head".to_string()),
+            from_ref: Some("HEAD".to_string()),
+        };
+        let head_created = prepare_git_worktree(&from_head, &repository, None, "agent.spawn")
+            .expect("explicit --from HEAD must succeed");
+        let head_created_sha = String::from_utf8(
+            crate::process_spawn::command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&head_created)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(head_created_sha, parent_sha);
+
+        let _ = std::fs::remove_dir_all(&from_main_target);
+        let _ = std::fs::remove_dir_all(&existing_target);
+        let _ = std::fs::remove_dir_all(&from_head_target);
+        let _ = std::fs::remove_dir_all(&repository);
     }
 
     fn run_test_git(directory: &std::path::Path, args: &[&str]) {
