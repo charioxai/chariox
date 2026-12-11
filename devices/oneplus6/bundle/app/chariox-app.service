@@ -1,0 +1,16 @@
+# The Chariox web app in the phone shell: a systemd --user unit of the kernel's owner, started with the
+# graphical session and started again after a crash. provision-phone.sh installs it and fills ExecStart
+# with the Exec line of app/chariox.desktop, so the app grid entry opens the same window.
+[Unit]
+Description=Chariox web app
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@APP_EXEC@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

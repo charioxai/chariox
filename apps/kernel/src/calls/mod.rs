@@ -2,11 +2,16 @@
 
 pub mod agent_loop;
 pub mod bridge;
+pub mod callaudiod;
+pub mod dsp_bridge;
+pub mod mixer;
 pub mod modem;
 pub mod policy;
 
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod dsp_bridge_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,9 +28,10 @@ pub use agent_loop::{
     PreparedOutboundReply, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use bridge::{
-    BridgeHandle, CallAudioBridge, LoopbackCallBridge, PipeWireCallBridge,
-    DEFAULT_CALL_SAMPLE_RATE_HZ, DEFAULT_MODEM_CAPTURE_NODE, DEFAULT_MODEM_PLAYBACK_NODE,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, LoopbackCallBridge,
+    DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
+pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
     validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
@@ -106,7 +112,7 @@ impl CallService {
         Self::with_parts(
             dir,
             Arc::new(MmcliModemBackend::new()),
-            Arc::new(PipeWireCallBridge::new()),
+            Arc::new(DspCallBridge::new()),
         )
     }
 

@@ -1,0 +1,266 @@
+From 7d44386a574085979eae7cb3268b77e38ab45381 Mon Sep 17 00:00:00 2001
+From: Chariox-call-audio-lane <call-audio@chariox.invalid>
+Date: Thu, 10 Dec 2026 21:22:19 +0000
+Subject: [PATCH 3/6] ASoC: qdsp6: q6cvs: attach to the voice stream, record
+ and play in a call
+
+q6cvs was an APR driver without any command. Add:
+
+ - q6cvs_session_create(): a passive control session on the voice stream
+   of a path (VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION). The stream
+   of a cellular call belongs to the modem; the session is found by the
+   same name the MVM session uses, so the name helper moves to
+   q6voice-common.h.
+ - q6cvs_record_start/stop(): VSS_IRECORD_CMD_START/STOP. The stream
+   copies the downlink to AFE port VOICE_RECORD_RX and the uplink to AFE
+   port VOICE_RECORD_TX (the default ports).
+ - q6cvs_playback_start/stop(): VSS_IPLAYBACK_CMD_START/STOP. The stream
+   mixes what is written to AFE port VOICE_PLAYBACK_TX into the uplink.
+
+Opcodes and payloads are the ones the vendor kernel uses (msm-4.9
+audio-kernel, q6voice.c: voice_cvs_start_record(),
+voice_cvs_start_playback()).
+---
+ sound/soc/qcom/qdsp6/q6cvs.c          | 145 ++++++++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6cvs.h          |   7 ++
+ sound/soc/qcom/qdsp6/q6mvm.c          |  14 +--
+ sound/soc/qcom/qdsp6/q6voice-common.h |  16 +++
+ 4 files changed, 169 insertions(+), 13 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6cvs.c b/sound/soc/qcom/qdsp6/q6cvs.c
+index 4407158..3ecb1ee 100644
+--- a/sound/soc/qcom/qdsp6/q6cvs.c
++++ b/sound/soc/qcom/qdsp6/q6cvs.c
+@@ -5,9 +5,154 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/soc/qcom/apr.h>
++#include <linux/string.h>
+ #include "q6cvs.h"
+ #include "q6voice-common.h"
+ 
++#define VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION	0x00011140
++
++struct vss_istream_cmd_create_passive_control_session_cmd {
++	struct apr_hdr hdr;
++
++	/* Name of the stream session to attach to. */
++	char name[20];
++} __packed;
++
++#define VSS_IRECORD_CMD_START				0x000112BE
++#define VSS_IRECORD_CMD_STOP				0x00011237
++
++/* The stream writes Rx to AFE port 0x8003 and Tx to AFE port 0x8004 */
++#define VSS_IRECORD_PORT_ID_DEFAULT			0xFFFF
++
++#define VSS_IRECORD_TAP_POINT_NONE			0x00010F78
++#define VSS_IRECORD_TAP_POINT_STREAM_END		0x00010F79
++
++#define VSS_IRECORD_MODE_TX_RX_STEREO			0x00010F7A
++#define VSS_IRECORD_MODE_TX_RX_MIXING			0x00010F7B
++
++struct vss_irecord_cmd_start_cmd {
++	struct apr_hdr hdr;
++
++	/* Tap point on the Rx path (what the far end says). */
++	u32 rx_tap_point;
++	/* Tap point on the Tx path (what is sent to the far end). */
++	u32 tx_tap_point;
++	/* AFE port that receives the recording, or the default ports. */
++	u16 port_id;
++	/* Ignored with VSS_IRECORD_PORT_ID_DEFAULT. */
++	u32 mode;
++} __packed;
++
++#define VSS_IPLAYBACK_CMD_START				0x000112BD
++#define VSS_IPLAYBACK_CMD_STOP				0x00011239
++
++struct vss_iplayback_cmd_start_cmd {
++	struct apr_hdr hdr;
++
++	/* AFE port the stream reads the audio to send to the far end from. */
++	u16 port_id;
++} __packed;
++
++/**
++ * q6cvs_session_create() - Attach to the voice stream of a path
++ *
++ * @path: voice path
++ *
++ * The stream of a cellular call belongs to the modem. A passive control
++ * session on it is enough to record the call and to play into it.
++ *
++ * Return: the session, or an ERR_PTR
++ */
++struct q6voice_session *q6cvs_session_create(enum q6voice_path_type path)
++{
++	struct vss_istream_cmd_create_passive_control_session_cmd cmd;
++	const char *session_name;
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.hdr.pkt_size = sizeof(cmd);
++	cmd.hdr.opcode = VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
++
++	session_name = q6voice_session_name(path);
++	if (session_name)
++		strscpy(cmd.name, session_name, sizeof(cmd.name));
++
++	return q6voice_session_create(Q6VOICE_SERVICE_CVS, path, &cmd.hdr);
++}
++EXPORT_SYMBOL_GPL(q6cvs_session_create);
++
++/**
++ * q6cvs_record_start() - Start in-call recording
++ *
++ * @cvs: stream session
++ * @rx: record the downlink to AFE port VOICE_RECORD_RX
++ * @tx: record the uplink to AFE port VOICE_RECORD_TX
++ *
++ * Return: 0 or a negative error
++ */
++int q6cvs_record_start(struct q6voice_session *cvs, bool rx, bool tx)
++{
++	struct vss_irecord_cmd_start_cmd cmd;
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.hdr.pkt_size = sizeof(cmd);
++	cmd.hdr.opcode = VSS_IRECORD_CMD_START;
++
++	cmd.rx_tap_point = rx ? VSS_IRECORD_TAP_POINT_STREAM_END :
++				VSS_IRECORD_TAP_POINT_NONE;
++	cmd.tx_tap_point = tx ? VSS_IRECORD_TAP_POINT_STREAM_END :
++				VSS_IRECORD_TAP_POINT_NONE;
++	cmd.port_id = VSS_IRECORD_PORT_ID_DEFAULT;
++	cmd.mode = VSS_IRECORD_MODE_TX_RX_STEREO;
++
++	return q6voice_common_send(cvs, &cmd.hdr);
++}
++EXPORT_SYMBOL_GPL(q6cvs_record_start);
++
++int q6cvs_record_stop(struct q6voice_session *cvs)
++{
++	struct apr_pkt cmd;
++
++	cmd.hdr.pkt_size = APR_HDR_SIZE;
++	cmd.hdr.opcode = VSS_IRECORD_CMD_STOP;
++
++	return q6voice_common_send(cvs, &cmd.hdr);
++}
++EXPORT_SYMBOL_GPL(q6cvs_record_stop);
++
++/**
++ * q6cvs_playback_start() - Start in-call playback
++ *
++ * @cvs: stream session
++ * @port_id: DSP id of the AFE port to read from (VOICE_PLAYBACK_TX)
++ *
++ * The audio written to the port is mixed into what the far end hears.
++ *
++ * Return: 0 or a negative error
++ */
++int q6cvs_playback_start(struct q6voice_session *cvs, u16 port_id)
++{
++	struct vss_iplayback_cmd_start_cmd cmd;
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.hdr.pkt_size = sizeof(cmd);
++	cmd.hdr.opcode = VSS_IPLAYBACK_CMD_START;
++	cmd.port_id = port_id;
++
++	return q6voice_common_send(cvs, &cmd.hdr);
++}
++EXPORT_SYMBOL_GPL(q6cvs_playback_start);
++
++int q6cvs_playback_stop(struct q6voice_session *cvs)
++{
++	struct apr_pkt cmd;
++
++	cmd.hdr.pkt_size = APR_HDR_SIZE;
++	cmd.hdr.opcode = VSS_IPLAYBACK_CMD_STOP;
++
++	return q6voice_common_send(cvs, &cmd.hdr);
++}
++EXPORT_SYMBOL_GPL(q6cvs_playback_stop);
++
+ static int q6cvs_probe(struct apr_device *adev)
+ {
+ 	return q6voice_common_probe(adev, Q6VOICE_SERVICE_CVS);
+diff --git a/sound/soc/qcom/qdsp6/q6cvs.h b/sound/soc/qcom/qdsp6/q6cvs.h
+index 5c20468..572b619 100644
+--- a/sound/soc/qcom/qdsp6/q6cvs.h
++++ b/sound/soc/qcom/qdsp6/q6cvs.h
+@@ -6,4 +6,11 @@
+ 
+ struct q6voice_session;
+ 
++struct q6voice_session *q6cvs_session_create(enum q6voice_path_type path);
++
++int q6cvs_record_start(struct q6voice_session *cvs, bool rx, bool tx);
++int q6cvs_record_stop(struct q6voice_session *cvs);
++int q6cvs_playback_start(struct q6voice_session *cvs, u16 port_id);
++int q6cvs_playback_stop(struct q6voice_session *cvs);
++
+ #endif /*_Q6_CVS_H */
+diff --git a/sound/soc/qcom/qdsp6/q6mvm.c b/sound/soc/qcom/qdsp6/q6mvm.c
+index ac8408b..25e6014 100644
+--- a/sound/soc/qcom/qdsp6/q6mvm.c
++++ b/sound/soc/qcom/qdsp6/q6mvm.c
+@@ -46,18 +46,6 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
+ #define VSS_IMVM_CMD_START_VOICE			0x00011190
+ #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
+ 
+-static inline const char *q6mvm_session_name(enum q6voice_path_type path)
+-{
+-	switch (path) {
+-	case Q6VOICE_PATH_VOICE:
+-		return "default modem voice";
+-	case Q6VOICE_PATH_VOICEMMODE1:
+-		return "11C05000";
+-	default:
+-		return NULL;
+-	}
+-}
+-
+ static int q6mvm_set_dual_control(struct q6voice_session *mvm)
+ {
+ 	struct vss_imvm_cmd_set_policy_dual_control_cmd cmd;
+@@ -80,7 +68,7 @@ struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
+ 	cmd.hdr.pkt_size = sizeof(cmd);
+ 	cmd.hdr.opcode = VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
+ 
+-	session_name = q6mvm_session_name(path);
++	session_name = q6voice_session_name(path);
+ 	if (session_name)
+ 		strscpy(cmd.name, session_name, sizeof(cmd.name));
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
+index 6fb3c95..e3a28eb 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.h
++++ b/sound/soc/qcom/qdsp6/q6voice-common.h
+@@ -12,6 +12,22 @@ enum q6voice_service_type {
+ 	Q6VOICE_SERVICE_COUNT
+ };
+ 
++/*
++ * Name of the voice session of a path. The modem creates the session with
++ * full control; the kernel attaches to the same name as a passive client.
++ */
++static inline const char *q6voice_session_name(enum q6voice_path_type path)
++{
++	switch (path) {
++	case Q6VOICE_PATH_VOICE:
++		return "default modem voice";
++	case Q6VOICE_PATH_VOICEMMODE1:
++		return "11C05000";
++	default:
++		return NULL;
++	}
++}
++
+ struct q6voice_service;
+ 
+ struct q6voice_session {
+-- 
+2.53.0
+
