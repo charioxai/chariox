@@ -2621,3 +2621,66 @@ async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket
     holder.command("next");
     assert_eq!(holder.result()["closed"], true);
 }
+
+#[tokio::test]
+async fn closing_kernel_resources_subscription_does_not_detach_live_room_attachment() {
+    let mut kernel = Kernel::start().await;
+    // Create a live terminal attachment on SESSION.
+    let attached = kernel
+        .request(serde_json::json!({
+            "AttachToSession": {
+                "session_id": SESSION,
+                "client_id": "live-room-terminal",
+                "capability_level": "FullTerminal"
+            }
+        }))
+        .await;
+    assert!(attached["error"].is_null(), "{attached}");
+    let live_attachment_id = attached["response"]["SessionAttached"]["attachment"]["id"]
+        .as_str()
+        .expect("live attachment id")
+        .to_owned();
+
+    // A granted external holder subscribes to kernel_resources naming that live attachment_id,
+    // then closes its socket.
+    let mut holder = Client::start(&kernel.root);
+    let _grant_id = grant(&mut kernel, &mut holder).await;
+    holder.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-live-att",
+            "session_id": "__kernel_resources__",
+            "attachment_id": live_attachment_id,
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let subscribed = holder.result();
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    assert_eq!(subscribed["response"]["ok"], true, "{subscribed}");
+
+    // Closing the resource-feed connection must NOT detach the Room's live terminal attachment.
+    drop(holder);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let state = kernel
+        .request(serde_json::json!({
+            "GetSessionState": { "session_id": SESSION }
+        }))
+        .await;
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(
+        state["response"]["SessionState"]["session"]["connected_cli_count"], 1,
+        "closing a kernel_resources feed must leave the live Room attachment connected: {state}"
+    );
+    let detached = kernel
+        .request(serde_json::json!({
+            "DetachFromSession": { "attachment_id": live_attachment_id }
+        }))
+        .await;
+    assert!(
+        detached["error"].is_null(),
+        "live Room attachment `{live_attachment_id}` must still be attached after closing kernel_resources feed: {detached}"
+    );
+}

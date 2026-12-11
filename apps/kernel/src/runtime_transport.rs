@@ -1346,7 +1346,7 @@ async fn detach_connection_subscription(
     router: &Arc<CommandRouter>,
     subscription: KernelSubscription,
 ) {
-    if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
+    if subscription.subscription_scope != KernelSubscriptionScope::Session {
         return;
     }
     match router
@@ -1389,7 +1389,7 @@ async fn record_connection_subscription_heartbeat(
     let Some(subscription) = subscription else {
         return;
     };
-    if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
+    if subscription.subscription_scope != KernelSubscriptionScope::Session {
         return;
     }
     if let Err(error) = router
