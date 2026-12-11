@@ -1,0 +1,588 @@
+//! Row 1037 unit and live tests: ALSA DSP call audio bridge, warm persistent Piper worker,
+//! live streaming Whisper partial transcription, sentence-chunked streaming TTS with barge-in,
+//! offline 2G fallback, and real OnePlus 6 12-11 cellular call audio replay.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::piper_worker::parse_wav_pcm16;
+use super::*;
+use crate::dictation::streaming::{
+    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, VAD_FRAME_BYTES,
+};
+use crate::error::DaemonError;
+use crate::test_temp_dir::TestTempDir;
+use crate::voice::catalog::VoiceSpec;
+use crate::voice::engine::{SynthesizedAudio, TtsEngine};
+
+fn silence_frame_20ms() -> Vec<u8> {
+    vec![0u8; VAD_FRAME_BYTES]
+}
+
+fn speech_frame_20ms(amplitude: i16) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(VAD_FRAME_BYTES);
+    for idx in 0..(VAD_FRAME_BYTES / 2) {
+        let sample = if idx % 2 == 0 { amplitude } else { -amplitude };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    pcm
+}
+
+struct RecordingTts {
+    calls: Mutex<Vec<String>>,
+    sample_rate_hz: u32,
+    samples_per_call: usize,
+}
+
+impl RecordingTts {
+    fn new(sample_rate_hz: u32, samples_per_call: usize) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            sample_rate_hz,
+            samples_per_call,
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl TtsEngine for RecordingTts {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        let mut pcm = Vec::with_capacity(self.samples_per_call * 2);
+        for i in 0..self.samples_per_call {
+            let sample = ((i as i32 * 131) % 8000 - 4000) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        Ok(SynthesizedAudio {
+            pcm,
+            sample_rate_hz: self.sample_rate_hz,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+struct ProgressiveTranscriber {
+    calls: AtomicUsize,
+}
+
+impl ProgressiveTranscriber {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl CallTranscriber for ProgressiveTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let len = pcm_16khz_s16le.len();
+        Box::pin(async move {
+            let text = if len < MIN_PARTIAL_DELTA_BYTES * 2 {
+                "Please move my"
+            } else if n == 1 {
+                "Please move my appointment to"
+            } else {
+                "Please move my appointment to Friday at ten."
+            };
+            Ok(text.to_string())
+        })
+    }
+}
+
+struct StaticResponder {
+    reply: Result<String, String>,
+}
+
+impl CallAgentResponder for StaticResponder {
+    fn reply(&self, _turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let out = self.reply.clone();
+        Box::pin(async move { out.map_err(|msg| super::refuse("provider_offline", msg, true)) })
+    }
+}
+
+#[test]
+fn split_spoken_sentences_breaks_multi_sentence_replies_cleanly() {
+    assert_eq!(
+        split_spoken_sentences(
+            "Hello, this is the automated assistant. They cannot take your call right now! Can I take a message?"
+        ),
+        vec![
+            "Hello, this is the automated assistant.".to_string(),
+            "They cannot take your call right now!".to_string(),
+            "Can I take a message?".to_string(),
+        ]
+    );
+    assert_eq!(
+        split_spoken_sentences("One sentence without punctuation"),
+        vec!["One sentence without punctuation".to_string()]
+    );
+    assert!(split_spoken_sentences("   ").is_empty());
+}
+
+#[test]
+fn parse_wav_pcm16_extracts_rate_and_data_and_rejects_corrupt_headers() {
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&44u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&22_050u32.to_le_bytes());
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&8u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let (rate, pcm) = parse_wav_pcm16(&wav).expect("valid wav");
+    assert_eq!(rate, 22_050);
+    assert_eq!(pcm, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(parse_wav_pcm16(b"not a wav").is_err());
+}
+
+#[tokio::test]
+async fn sentence_streaming_synthesizes_first_sentence_only_and_barge_in_drops_rest() {
+    let dir = TestTempDir::new("calls-r1037-sentence-stream");
+    let tts = Arc::new(RecordingTts::new(16_000, 1_600)); // 100 ms = 3,200 bytes = 5 frames per sentence
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let observer = Arc::new(VecTranscriptObserver::new());
+    let transcriber = Arc::new(ProgressiveTranscriber::new());
+    let responder = Arc::new(StaticResponder {
+        reply: Ok("First sentence plays right away. Second sentence waits lazily. Third sentence also waits.".to_string()),
+    });
+
+    let config = CallAgentConfig::new(
+        "7",
+        "0",
+        "+491701234567",
+        CallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    let mut session =
+        CallAgentSession::new(config, transcriber, responder, tts.clone(), sink.clone())
+            .with_transcript_observer(observer.clone());
+
+    let prepared = session
+        .start_reply_playback(
+            "First sentence plays right away. Second sentence waits lazily. Third sentence also waits.",
+        )
+        .await
+        .expect("start reply");
+    assert_eq!(
+        tts.calls(),
+        vec!["First sentence plays right away.".to_string()],
+        "only sentence 1 must be synthesized before playback starts"
+    );
+    assert_eq!(session.pending_sentence_count(), 2);
+    assert_eq!(prepared.outbound_pcm_bytes, 3_200);
+
+    // Stream 2 frames of sentence 1, then interrupt with caller speech.
+    for _ in 0..2 {
+        assert!(matches!(
+            session.step_outbound_streaming().await.unwrap(),
+            OutboundFrameResult::FrameWritten { .. }
+        ));
+    }
+    let speech = speech_frame_20ms(10_000);
+    let mut interrupted = false;
+    for _ in 0..DEFAULT_MIN_SPEECH_FRAMES {
+        if session.feed_caller_frame(&speech, 2).await.unwrap() == CallLoopEvent::BargeInInterrupted
+        {
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted);
+    assert_eq!(sink.stop_count(), 1);
+    assert_eq!(session.pending_sentence_count(), 0);
+    assert!(!session.is_agent_speaking());
+    // Sentences 2 and 3 must NEVER have been synthesized.
+    assert_eq!(tts.calls().len(), 1);
+
+    // Without barge-in, step_outbound_streaming synthesizes and emits all sentences in order.
+    session
+        .start_reply_playback("Sentence A. Sentence B.")
+        .await
+        .unwrap();
+    let mut total_written = 0usize;
+    while let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+        session.step_outbound_streaming().await.unwrap()
+    {
+        total_written += bytes_written;
+    }
+    assert_eq!(total_written, 6_400);
+    assert_eq!(
+        tts.calls(),
+        vec![
+            "First sentence plays right away.".to_string(),
+            "Sentence A.".to_string(),
+            "Sentence B.".to_string(),
+        ]
+    );
+    assert!(observer
+        .events()
+        .iter()
+        .any(|e| e.speaker == CallTranscriptSpeaker::Agent && e.is_final));
+}
+
+#[tokio::test]
+async fn streaming_partials_and_offline_fallback_work_through_duplex_runner() {
+    let dir = TestTempDir::new("calls-r1037-partials-offline");
+    let tts = Arc::new(RecordingTts::new(16_000, 1_600));
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let observer = Arc::new(VecTranscriptObserver::new());
+    let transcriber = Arc::new(ProgressiveTranscriber::new());
+    let responder = Arc::new(StaticResponder {
+        reply: Err("2G packet data detached; no route to host".to_string()),
+    });
+
+    let mut config = CallAgentConfig::new(
+        "9",
+        "0",
+        "+491701234567",
+        CallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    config.streaming_partials = true;
+    config.offline_fallback_reply = Some(DEFAULT_OFFLINE_FALLBACK_REPLY.to_string());
+
+    let mut session =
+        CallAgentSession::new(config, transcriber, responder, tts.clone(), sink.clone())
+            .with_transcript_observer(observer.clone());
+
+    // Build 1.2 s of caller speech (60 frames = 38,400 bytes >= 2 * MIN_PARTIAL_DELTA_BYTES)
+    // followed by hangover silence so partials fire mid-utterance and the turn finishes.
+    let speech = speech_frame_20ms(9_000);
+    let silence = silence_frame_20ms();
+    let mut rx_pcm = Vec::new();
+    for _ in 0..60 {
+        rx_pcm.extend_from_slice(&speech);
+    }
+    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+        rx_pcm.extend_from_slice(&silence);
+    }
+
+    let mut capture = SliceCallAudioCapture::new(rx_pcm);
+    let cancel = AtomicBool::new(false);
+    let summary = run_call_voice_duplex(&mut session, &mut capture, &cancel, None)
+        .await
+        .expect("duplex run");
+
+    assert_eq!(summary.turns_completed, 1);
+    assert_eq!(capture.stop_count(), 1);
+    assert!(summary.outbound_bytes_written > 0);
+
+    let events = observer.events();
+    let partials: Vec<_> = events
+        .iter()
+        .filter(|e| e.speaker == CallTranscriptSpeaker::Caller && !e.is_final)
+        .collect();
+    let finals: Vec<_> = events
+        .iter()
+        .filter(|e| e.speaker == CallTranscriptSpeaker::Caller && e.is_final)
+        .collect();
+    let agent_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.speaker == CallTranscriptSpeaker::Agent && e.is_final)
+        .collect();
+
+    assert!(
+        partials.len() >= 2,
+        "expected >=2 live streaming partials during 1.2 s caller speech, got {partials:?}"
+    );
+    assert_eq!(finals.len(), 1);
+    assert_eq!(agent_events.len(), 1);
+    assert_eq!(agent_events[0].text, DEFAULT_OFFLINE_FALLBACK_REPLY);
+}
+
+#[cfg(unix)]
+#[test]
+fn alsa_call_bridge_applies_routes_mutes_mic_streams_audio_and_restores_on_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("calls-r1037-alsa-bridge");
+    let log_path = dir.path().join("alsa.log");
+    let playback_dump = dir.path().join("played.pcm");
+
+    let amixer = dir.path().join("fake-amixer.sh");
+    std::fs::write(
+        &amixer,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo amixer 1.2.12; exit 0; fi\necho \"amixer $*\" >> \"{}\"\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let arecord = dir.path().join("fake-arecord.sh");
+    std::fs::write(
+        &arecord,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo arecord 1.2.12; exit 0; fi\nhead -c 1280 /dev/zero\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo aplay 1.2.12; exit 0; fi\ncat >> \"{}\"\n",
+            playback_dump.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = AlsaCallConfig::oneplus6_sdm845();
+    cfg.amixer_binary = amixer.to_string_lossy().to_string();
+    cfg.arecord_binary = arecord.to_string_lossy().to_string();
+    cfg.aplay_binary = aplay.to_string_lossy().to_string();
+
+    let bridge = AlsaCallBridge::new(cfg);
+    let handle = bridge.start_bridge("4").expect("start ALSA bridge");
+    assert_eq!(handle.capture_source, "alsa://hw:0,5");
+    assert_eq!(handle.playback_target, "alsa://hw:0,3");
+    assert!(bridge.is_bridged("4"));
+    // Second concurrent call is refused while the bridge is held.
+    assert!(bridge.start_bridge("5").is_err());
+
+    // Capture 2 frames (1280 bytes) from fake arecord and stop cleanly.
+    let mut capture = bridge.open_capture().expect("open capture");
+    let mut frame = vec![0u8; VAD_FRAME_BYTES];
+    assert_eq!(
+        capture.read_16khz_frame(&mut frame).unwrap(),
+        VAD_FRAME_BYTES
+    );
+    assert_eq!(
+        capture.read_16khz_frame(&mut frame).unwrap(),
+        VAD_FRAME_BYTES
+    );
+    capture.stop_capture().unwrap();
+
+    // Stream PCM to fake aplay, stop (barge-in), and start a fresh utterance cleanly.
+    let sink = bridge.open_sink().expect("open sink");
+    let chunk = speech_frame_20ms(4_000);
+    sink.write_16khz_pcm(&chunk).unwrap();
+    sink.stop_playback().unwrap();
+    sink.write_16khz_pcm(&chunk).unwrap();
+    sink.stop_playback().unwrap();
+
+    bridge.stop_bridge("4").expect("stop ALSA bridge");
+    assert!(!bridge.is_bridged("4"));
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("name=MultiMedia6 Mixer VOICE_RECORD_RX 1"));
+    assert!(log.contains("name=VOICE_PLAYBACK_TX Audio Mixer MultiMedia4 1"));
+    assert!(log.contains("name=VoiceMMode1 Incall Record Downlink Switch 1"));
+    assert!(log.contains("name=VoiceMMode1 Incall Playback Switch 1"));
+    assert!(log.contains("name=CDC_IF TX7 MUX ZERO"));
+    assert!(log.contains("name=CDC_IF TX7 MUX DEC7"));
+    assert!(log.contains("name=VoiceMMode1 Incall Playback Switch 0"));
+    assert!(log.contains("name=VoiceMMode1 Incall Record Downlink Switch 0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn alsa_call_bridge_rolls_back_mixer_controls_on_partial_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("calls-r1037-alsa-rollback");
+    let log_path = dir.path().join("amixer.log");
+    let amixer = dir.path().join("fail-third-amixer.sh");
+    std::fs::write(
+        &amixer,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo amixer 1.2.12; exit 0; fi\necho \"$*\" >> \"{}\"\ncase \"$*\" in\n  *\"Incall Record Downlink Switch 1\"*) echo \"control failed\" >&2; exit 1 ;;\nesac\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&amixer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ok_tool = dir.path().join("ok-tool.sh");
+    std::fs::write(&ok_tool, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&ok_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = AlsaCallConfig::oneplus6_sdm845();
+    cfg.amixer_binary = amixer.to_string_lossy().to_string();
+    cfg.arecord_binary = ok_tool.to_string_lossy().to_string();
+    cfg.aplay_binary = ok_tool.to_string_lossy().to_string();
+
+    let bridge = AlsaCallBridge::new(cfg);
+    assert!(bridge.start_bridge("1").is_err());
+    assert!(!bridge.is_bridged("1"));
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("MultiMedia6 Mixer VOICE_RECORD_RX 0"));
+    assert!(log.contains("VOICE_PLAYBACK_TX Audio Mixer MultiMedia4 0"));
+}
+
+#[ignore = "uses real Piper, Whisper, and OnePlus 6 12-11 cellular call WAVs"]
+#[tokio::test]
+async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
+    let cache_root = std::env::var("CHARIOX_VOICE_LIVE_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root/.chariox/dev/voice/live-cache"));
+    let voice_dir = cache_root.join("voice");
+    let dictation_dir = cache_root.join("dictation");
+    let evidence_dir = PathBuf::from("/root/.codex/evidence/phone2/r1/call-test-20261211T075059Z");
+    let downlink_wav = evidence_dir.join("a2-downlink-caller-voice.wav");
+    let listen_wav = evidence_dir.join("a2-caller-voice-listen-window.wav");
+
+    assert!(downlink_wav.is_file(), "missing {}", downlink_wav.display());
+    assert!(listen_wav.is_file(), "missing {}", listen_wav.display());
+
+    let (downlink_rate, downlink_pcm) =
+        parse_wav_pcm16(&std::fs::read(&downlink_wav).expect("read downlink wav"))
+            .expect("parse downlink wav");
+    let (listen_rate, listen_pcm) =
+        parse_wav_pcm16(&std::fs::read(&listen_wav).expect("read listen wav"))
+            .expect("parse listen wav");
+    assert_eq!(downlink_rate, 16_000);
+    assert_eq!(listen_rate, 16_000);
+
+    // 1. Warm PersistentPiperEngine: verify multi-sentence synthesis + zero warm crash.
+    let piper = Arc::new(PersistentPiperEngine::new());
+    let transcriber = Arc::new(
+        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir).with_language("en"),
+    );
+    let responder = Arc::new(StaticResponder {
+        reply: Ok(
+            "Thank you for counting to ten. I have recorded your message for the owner."
+                .to_string(),
+        ),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let observer = Arc::new(VecTranscriptObserver::new());
+
+    let mut config = CallAgentConfig::new(
+        "1037",
+        "0",
+        "+491701234567",
+        CallDirection::Incoming,
+        voice_dir.clone(),
+    );
+    config.streaming_partials = true;
+    let mut session = CallAgentSession::new(
+        config,
+        transcriber.clone(),
+        responder,
+        piper.clone(),
+        sink.clone(),
+    )
+    .with_transcript_observer(observer.clone());
+
+    // 2. Echo-gate check on real 12-11 OnePlus 6 downlink during prompt playback (1.2s..19.5s).
+    // Start a real Piper reply and stream the 18 s real downlink capture while agent speaks.
+    let prepared = session
+        .start_reply_playback(
+            "Hello, this is the automated assistant of the person you called. They cannot take your call right now.",
+        )
+        .await
+        .expect("warm piper start");
+    assert!(prepared.outbound_pcm_bytes > 32_000);
+
+    // Real 12-11 downlink slice from 1.2 s to 19.0 s (prompt playing, caller quiet).
+    let echo_start = (16_000 * 2 * 12) / 10;
+    let echo_end = (16_000 * 2 * 190) / 10;
+    let echo_slice = &downlink_pcm[echo_start..echo_end.min(downlink_pcm.len())];
+    for frame in echo_slice.chunks_exact(VAD_FRAME_BYTES) {
+        let _ = session.step_outbound_streaming().await.unwrap();
+        let ev = session.feed_caller_frame(frame, 10).await.unwrap();
+        assert_ne!(
+            ev,
+            CallLoopEvent::BargeInInterrupted,
+            "real 12-11 line echo must NOT falsely trigger barge-in"
+        );
+    }
+    assert_eq!(session.barge_in_count(), 0);
+    // Finish draining any remaining greeting audio before the listen window.
+    while session.step_outbound_streaming().await.unwrap() != OutboundFrameResult::Idle {}
+
+    // 3. Real 12-11 caller voice (first 5.5 s where caller counts 1..10) + silence tail.
+    let count_slice = &listen_pcm[..(16_000 * 2 * 55 / 10).min(listen_pcm.len())];
+    let mut turn_pcm = count_slice.to_vec();
+    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+        turn_pcm.extend_from_slice(&silence_frame_20ms());
+    }
+    let mut capture = SliceCallAudioCapture::new(turn_pcm);
+    let cancel = AtomicBool::new(false);
+    let summary = run_call_voice_duplex(&mut session, &mut capture, &cancel, None)
+        .await
+        .expect("duplex on real caller audio");
+    assert_eq!(summary.turns_completed, 1);
+
+    let events = observer.events();
+    let caller_partials: Vec<_> = events
+        .iter()
+        .filter(|e| e.speaker == CallTranscriptSpeaker::Caller && !e.is_final)
+        .collect();
+    let caller_final = events
+        .iter()
+        .find(|e| e.speaker == CallTranscriptSpeaker::Caller && e.is_final)
+        .expect("final caller transcript");
+    assert!(
+        !caller_partials.is_empty(),
+        "expected live partial transcripts while caller counted 1..10"
+    );
+    let lower = caller_final.text.to_ascii_lowercase();
+    let matched_digits = [
+        ("1", "one"),
+        ("2", "two"),
+        ("3", "three"),
+        ("4", "four"),
+        ("5", "five"),
+        ("6", "six"),
+        ("7", "seven"),
+        ("8", "eight"),
+        ("9", "nine"),
+        ("10", "ten"),
+    ]
+    .iter()
+    .filter(|(d, w)| lower.contains(d) || lower.contains(w))
+    .count();
+    assert!(
+        matched_digits >= 8,
+        "expected Whisper base to recognize counted digits in real 12-11 2G audio, got {:?} ({matched_digits}/10)",
+        caller_final.text
+    );
+
+    // 4. Verify warm Piper natural voice output by transcribing the synthesized reply back with Whisper.
+    let agent_pcm = sink.pcm_bytes();
+    assert!(agent_pcm.len() > 32_000);
+    let verify_tail = &agent_pcm[agent_pcm.len().saturating_sub(16_000 * 2 * 6)..];
+    let verify_text = transcriber
+        .transcribe_16khz_pcm(verify_tail)
+        .await
+        .expect("whisper verify piper reply");
+    assert!(
+        verify_text.to_ascii_lowercase().contains("message")
+            || verify_text.to_ascii_lowercase().contains("owner")
+            || verify_text.to_ascii_lowercase().contains("counting"),
+        "expected Piper reply audio to transcribe cleanly, got {verify_text:?}"
+    );
+
+    piper.release();
+    eprintln!(
+        "LIVE_ROW1037_OK echo_false_barge_ins=0 partials={} caller_final={:?} digits={}/10 agent_verify={:?}",
+        caller_partials.len(),
+        caller_final.text,
+        matched_digits,
+        verify_text
+    );
+}
