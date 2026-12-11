@@ -687,6 +687,8 @@ export class KernelBrowserHost {
         // the foreground before the source brings this tab to front.
         const holder=this.foreground.tab;
         if(holder&&holder!==tab.tab_id&&[...this.displays.values()].some(s=>s.tab_id===holder&&s.expires>Date.now())&&this.compositors.get(holder)?.source instanceof LinuxCapture){this.nativeScope('foreground_busy');throw Error('native foreground busy');}
+        // Row 665: a background Tab must not steal Chrome's single window away from another watched Tab.
+        if(await this.isBackgroundTab(tab)&&[...this.tabs.values()].some(other=>other.tab_id!==tab.tab_id&&this.isTabWatched(other.tab_id))){this.nativeScope('foreground_busy');throw Error('native foreground busy');}
         for(const id of [...this.compositors.keys()])if(id!==tab.tab_id&&this.compositors.get(id)?.source instanceof LinuxCapture)await this.closeCompositors(id);
         if(this.displayTeardowns.size)await Promise.all([...this.displayTeardowns]);
         const claim=this.foreground.claim(tab.tab_id);
@@ -1048,7 +1050,10 @@ export class KernelBrowserHost {
     }
     if (observation < this.observed) return this.tabState();
     this.activeTarget = restored?.target_id ?? nativeActive;
-    if (this.activeTarget !== previous) await this.retireNativeForeground(this.activeTarget);
+    if (this.activeTarget !== previous) {
+      await this.retireNativeForeground(this.activeTarget);
+      this.holdWatchedBackground(previous);
+    }
     const activeId = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
     this.header.update([...this.tabs.values()], activeId, this.browser, this.tabGroups);
     const history = this.header.history(activeId);
@@ -1104,7 +1109,11 @@ export class KernelBrowserHost {
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
     if (tab && (committedDoc || created?.deferredSession) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       if (committedDoc) tab.document_id = committedDoc;
-      if (!background) this.activeTarget = tab.target_id;
+      if (!background) {
+        const previousTarget = this.activeTarget;
+        this.activeTarget = tab.target_id;
+        this.holdWatchedBackground(previousTarget);
+      }
       const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
@@ -1412,10 +1421,31 @@ export class KernelBrowserHost {
     this.backgroundHolds.get(tab.target_id).usedAt = Date.now();
     await this.assertBackground(tab.target_id);
   }
-  // Releases the holds of agent Tabs idle past the linger and asserts the rest; no timer runs without a hold.
+  /** Row 665: whether `tab` is confirmed behind another active Tab in Chrome's window. */
+  async isBackgroundTab(tab) {
+    if (!tab) return false;
+    const active = this.tabGroups ? (this.tabGroups.cachedActive?.() ?? await this.tabGroups.active?.().catch(() => null)) : this.activeTarget;
+    return typeof active === 'string' && active.length > 0 && active !== tab.target_id;
+  }
+  /** Row 665: whether any live viewer (Mirror2 or unparked DisplayStream) is currently watching `tabId`. */
+  isTabWatched(tabId) {
+    for (const stream of this.mirror.streams.values()) if (stream.tab_id === tabId) return true;
+    const now = Date.now();
+    for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
+    return false;
+  }
+  /** Row 665: if a Tab that just left the foreground is still watched by a viewer, keep its renderer awake,
+   * and immediately release any background capture lease held on the newly active Tab. */
+  holdWatchedBackground(previousTarget) {
+    if (this.activeTarget && this.backgroundHolds.has(this.activeTarget)) void this.assertBackground(this.activeTarget).catch(() => {});
+    if (!previousTarget || previousTarget === this.activeTarget) return;
+    const previousTab = [...this.tabs.values()].find(tab => tab.target_id === previousTarget);
+    if (previousTab && this.isTabWatched(previousTab.tab_id)) void this.holdBackground(previousTab).catch(() => {});
+  }
+  // Releases the holds of idle Tabs past the linger and asserts the rest; no timer runs without a hold.
   async keepBackground() {
     for (const [target, hold] of this.backgroundHolds) {
-      if (this.agentBusy.has(hold.tabId)) hold.usedAt = Date.now();
+      if (this.agentBusy.has(hold.tabId) || this.isTabWatched(hold.tabId)) hold.usedAt = Date.now();
       else if (Date.now() - hold.usedAt > this.backgroundIdleMs) await this.releaseBackground(target);
     }
     if (!this.backgroundHolds.size) { clearInterval(this.keepTimer); this.keepTimer = null; }
@@ -1625,9 +1655,13 @@ export class KernelBrowserHost {
     if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Error('MP-08: region video needs the browser\'s own display');
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
+    // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
     if(command.op==='display_subscribe'&&!command.target&&command.codecs?.includes?.('avc1.420033')&&this.chromium.desktop?.binding?.()){
-      try{return this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
-      catch(error){const png=pngFallbackCommand(error,command);if(!png)throw error;this.timing('native_visible_page_png_fallback',timestamp());command=png;}
+      const background=command.tab_display!==true&&await this.isBackgroundTab(this.tabs.get(command.tab_id));
+      if(!background){
+        try{return this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
+        catch(error){const png=pngFallbackCommand(error,command);if(!png)throw error;this.timing('native_visible_page_png_fallback',timestamp());command=png;}
+      }
     }
     if(command.op==='display_subscribe'&&command.target) {
       const {subscribeRegion}=await import('./kernel-browser-display-regions.mjs');
@@ -1749,7 +1783,11 @@ export class KernelBrowserHost {
         await delay(20);
       }
       // Chrome's own report is the active identity, whether or not the page read below finishes; a reconcile begun earlier cannot undo it.
-      if (confirmed) { this.activeTarget = tab.target_id; this.observed = ++this.observations; }
+      if (confirmed) {
+        const previousTarget = this.activeTarget;
+        this.activeTarget = tab.target_id; this.observed = ++this.observations;
+        this.holdWatchedBackground(previousTarget);
+      }
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
     if (command.op === "navigate") {

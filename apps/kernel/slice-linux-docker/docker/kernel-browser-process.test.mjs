@@ -323,3 +323,13 @@ setInterval(()=>{},1000);
   await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
  }
 });
+
+test('row 665: headless and headed launches disable background timer and renderer throttling',async()=>{
+ const {launchArguments}=await import('./kernel-browser-process.mjs');
+ for(const [headless,display] of [[true,false],[false,false],[false,true]]){
+  const args=launchArguments('/private',headless,display);
+  for(const flag of ['--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows']){
+   assert.ok(args.includes(flag),`expected ${flag} for headless=${headless} display=${display}`);
+  }
+ }
+});

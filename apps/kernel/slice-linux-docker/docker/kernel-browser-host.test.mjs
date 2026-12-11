@@ -5031,3 +5031,78 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     forward: ["https://example.test/next"],
   });
 }));
+
+test("row 665: a watched background tab stays unthrottled while watched by a viewer and releases when unwatched", () => using(async ({ host, sent }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.tabGroups = { active: async () => targetB, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  host.activeTarget = targetB;
+  host.browser.inputCapture = new BrowserInputCapture();
+
+  // Simulate a human viewer watching background Tab A via Mirror2.
+  host.mirror.streams.set("mirror-a", { tab_id: tabA.tab_id });
+  await host.holdBackground(host.tabs.get(tabA.tab_id));
+  assert.ok(host.backgroundHolds.has(targetA), "watched background tab holds a background renderer lease");
+  assert.ok(sent.some(call => call.method === "Page.startScreencast"), "watched background tab starts renderer capture");
+
+  // Past backgroundIdleMs, a watched tab MUST NOT be released while its viewer stream is still open!
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  try {
+    assert.ok(host.backgroundHolds.has(targetA), "watched background tab stays held past backgroundIdleMs");
+  } finally {
+    host.mirror.streams.delete("mirror-a");
+  }
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  assert.ok(!host.backgroundHolds.has(targetA), "unwatched background tab releases after idle linger");
+}, { backgroundIdleMs: 60 }));
+
+test("row 665: whole-page display_subscribe on a background tab falls back to CDP compositor without stealing foreground", () => using(async ({ host }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  host.activeTarget = targetA;
+  host.tabGroups = { active: async () => targetA, cachedActive: () => targetA, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  // Simulate headed Linux desktop binding where subscribeVisiblePage would otherwise refuse non-active tabB.
+  host.chromium.desktop = { binding: () => ({ surface_id: "d", generation: 1 }) };
+  host.chromium.display = {};
+  host.mirror.streams.set("mirror-a", { tab_id: tabA.tab_id });
+
+  try {
+    const sub = await host.request({
+      op: "display_subscribe",
+      tab_id: tabB.tab_id,
+      generation: host.generation,
+      codecs: ["png", "avc1.420033"],
+      bitrate: 2_000_000,
+      device_scale_factor: 1,
+    }, { observed_by: "terminal:b" });
+    assert.ok(sub.subscription_id, "background tab whole-page subscribe must succeed via CDP fallback instead of refusing");
+    const stream = host.displays.get(sub.subscription_id);
+    assert.ok(stream && !stream.regionSource, "background whole-page display uses CDP DisplayStream");
+
+    // compositorFor on background tabB must NOT start LinuxCapture (which would steal Chrome's foreground from watched tabA).
+    const { LinuxCapture } = await import("./kernel-browser-native.mjs");
+    const origStart = LinuxCapture.prototype.start;
+    let linuxStarted = 0;
+    LinuxCapture.prototype.start = async function () { linuxStarted++; return this; };
+    try {
+      const source = await host.compositorFor(host.tabs.get(tabB.tab_id), stream);
+      assert.equal(linuxStarted, 0, "background tab compositor must not steal foreground via LinuxCapture");
+      assert.equal(source instanceof LinuxCapture, false, "background tab uses CompositorSource");
+    } finally {
+      LinuxCapture.prototype.start = origStart;
+      await host.removeDisplay(stream);
+      await host.closeCompositors();
+    }
+  } finally {
+    host.mirror.streams.delete("mirror-a");
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+  }
+}));

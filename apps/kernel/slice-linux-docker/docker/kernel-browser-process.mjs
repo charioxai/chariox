@@ -87,8 +87,10 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     // Without a usable GPU Chromium refuses WebGL unless software GL is opted in; real GPUs still win.
     "--enable-unsafe-swiftshader", `--enable-features=${features.join(",")}`,
     `--window-size=${geometry.width},${geometry.height+(display?chromeBandHeight:0)}`, ...(headless ? ["--headless=new"] : []),
+    // Row 665: keep background tabs' timers and renderers unthrottled on both headed Linux and headless/macOS.
+    "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
     // MP-08/MP-10: remote panels have no shared physical LCD subpixel order.
-    ...(display ? ["--disable-lcd-text", `--force-device-scale-factor=${scale}`, "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+    ...(display ? ["--disable-lcd-text", `--force-device-scale-factor=${scale}`,
       // MP-08/MP-11 (BROWSER-UX-14): sign-in is policy-blocked; no dead-end "Sign in to Chrome?" chip in the band.
       "--disable-features=ExplicitBrowserSigninUIOnDesktop,SigninPromoOnAvatarPill"] : []),
     // MP-08/MP-11: no renderer accessibility tree. Masking and the page hit test place the page from CDP and X11.
