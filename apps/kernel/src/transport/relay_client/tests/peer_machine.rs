@@ -129,17 +129,23 @@ fn the_relay_knows_the_machine_by_the_name_its_computer_reports() {
         });
         config
     };
-    let mut app =
+    let app =
         DaemonApp::bootstrap(enrolled("wss://relay.example.test")).expect("kernel bootstraps");
     assert_eq!(
-        app.relay_registration().machine_alias.as_deref(),
+        app.relay_registration_source()
+            .registration()
+            .machine_alias
+            .as_deref(),
         Some("ao-b-machine")
     );
 
-    let mut private =
-        DaemonApp::bootstrap(enrolled("ws://127.0.0.1:1")).expect("kernel bootstraps");
+    let private = DaemonApp::bootstrap(enrolled("ws://127.0.0.1:1")).expect("kernel bootstraps");
     assert_eq!(
-        private.relay_registration().machine_alias.as_deref(),
+        private
+            .relay_registration_source()
+            .registration()
+            .machine_alias
+            .as_deref(),
         Some("ao-b-machine")
     );
 }

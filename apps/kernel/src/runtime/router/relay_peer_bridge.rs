@@ -323,8 +323,8 @@ impl CommandRouter {
         self.runtime_state.machine_name()
     }
 
-    pub(crate) async fn relay_registration(&self) -> chariox_relay::protocol::DaemonRegistration {
-        self.runtime_state.relay_registration().await
+    pub(crate) fn relay_registration(&self) -> chariox_relay::protocol::DaemonRegistration {
+        self.runtime_state.relay_registration()
     }
 
     pub(crate) async fn ensure_relay_subscription_attachment(

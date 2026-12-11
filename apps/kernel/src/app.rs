@@ -17,6 +17,7 @@ pub(crate) use external_provider_session_discovery::find_external_provider_promp
 mod agent_move_backing;
 #[cfg(unix)]
 mod lease_handover;
+mod leased_agent_table;
 #[cfg(unix)]
 pub(crate) use lease_handover::LeaseHandover;
 mod external_provider_sessions;
@@ -54,6 +55,7 @@ mod provider_runtime;
 mod provider_tool_close;
 mod provider_tracking;
 mod relay_runtime;
+pub(crate) use relay_runtime::RelayRegistrationSource;
 mod remote_agent_binding;
 pub(crate) use remote_agent_binding::strip_worker_lease_credentials;
 mod remote_kernel_selection;
@@ -131,7 +133,7 @@ use crate::attachment::{AttachmentService, AttachmentServiceStore};
 use crate::config::DaemonConfig;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
-use crate::execution_lease::{ExecutionLease, LeasedAgent, LeasedWorkflowTurnBinding};
+use crate::execution_lease::{ExecutionLease, LeasedWorkflowTurnBinding};
 use crate::history::{OperationalHistoryStore, SessionHistoryStore};
 use crate::provider::{
     OpenCodeProviderCatalog, ProviderProcessInfo, ProviderProcessService,
@@ -250,7 +252,7 @@ pub struct DaemonApp {
     pending_structured_output_records: provider_output::StructuredOutputRecordStore,
     pending_workflow_remote_prompt_dispatches: Vec<KernelRemotePromptDispatch>,
     execution_leases: BTreeMap<String, ExecutionLease>,
-    leased_agents: BTreeMap<String, LeasedAgent>,
+    leased_agents: leased_agent_table::LeasedAgentTable,
     leased_projection_deliveries: BTreeMap<String, remote_lease::LeasedProjectionDelivery>,
     execution_lease_callers: BTreeMap<String, remote_lease::LeaseCallerBinding>,
     leased_agent_callers: BTreeMap<String, remote_lease::LeaseCallerBinding>,
@@ -525,7 +527,7 @@ impl DaemonApp {
                 provider_output::StructuredOutputRecordStore::default(),
             pending_workflow_remote_prompt_dispatches: Vec::new(),
             execution_leases: BTreeMap::new(),
-            leased_agents: BTreeMap::new(),
+            leased_agents: leased_agent_table::LeasedAgentTable::default(),
             leased_projection_deliveries: BTreeMap::new(),
             execution_lease_callers: BTreeMap::new(),
             leased_agent_callers: BTreeMap::new(),
@@ -899,7 +901,7 @@ impl DaemonApp {
         self.provider_process_projection.update_list(processes);
     }
 
-    pub fn sessions_mut(&self) -> std::sync::RwLockWriteGuard<'_, SessionService> {
+    pub fn sessions_mut(&self) -> crate::runtime::checked_lock::HeldWriteGuard<'_, SessionService> {
         self.sessions.write()
     }
 

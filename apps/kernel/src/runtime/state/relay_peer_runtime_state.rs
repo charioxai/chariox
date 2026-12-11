@@ -43,9 +43,10 @@ impl KernelRuntimeState {
         self.owned.config_projection.snapshot().machine_name()
     }
 
-    pub(crate) async fn relay_registration(&self) -> chariox_relay::protocol::DaemonRegistration {
-        self.with_app_side_effect(|app| app.relay_registration())
-            .await
+    /// Read from the stores themselves, never under the app lock: the relay connector asks at
+    /// connect and at every refresh, and must neither wait for app work nor make it wait.
+    pub(crate) fn relay_registration(&self) -> chariox_relay::protocol::DaemonRegistration {
+        self.owned.relay_registration.registration()
     }
 
     pub(crate) async fn remote_native_interaction_context(

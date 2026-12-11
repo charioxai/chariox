@@ -1023,7 +1023,7 @@ async fn run_daemon_relay_connector_inner(
                     Arc::new(Mutex::new(BTreeMap::new()));
                 let daemon_id = router.relay_daemon_id();
                 let mut published_accounts = router.provider_account_generation();
-                let mut registration = router.relay_registration().await;
+                let mut registration = router.relay_registration();
                 if static_relay.is_some() {
                     registration.auth_token = active_relay_token.clone();
                 }
@@ -1385,8 +1385,9 @@ async fn run_daemon_relay_connector_inner(
                                 && registration_refresh.is_empty()
                             {
                                 let router = Arc::clone(&router);
-                                registration_refresh.spawn(async move {
-                                    (router.relay_registration().await, accounts, current_machine_name)
+                                // It reads stores and files: off the connector's async workers.
+                                registration_refresh.spawn_blocking(move || {
+                                    (router.relay_registration(), accounts, current_machine_name)
                                 });
                             }
                             if static_relay.is_none() {

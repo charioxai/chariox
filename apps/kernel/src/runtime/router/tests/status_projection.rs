@@ -680,13 +680,30 @@ async fn relay_status_uses_config_projection_without_app_lock() {
             expected.push(crate::local::SKILLS_V2_RUNTIME_CAPABILITY.to_string());
             expected.push(crate::local::SKILLS_REPOSITORY_UPDATE_CAPABILITY.to_string());
             assert_eq!(status.capabilities, expected);
-            let registration = app.lock().await.relay_registration();
+            let registration = app.lock().await.relay_registration_source().registration();
             for capability in &status.capabilities {
                 assert!(registration.capabilities.contains(capability));
             }
         }
         _ => panic!("unexpected relay response"),
     }
+}
+
+// Row 963: the relay connector builds its registration when it connects and at every refresh.
+// Built under the app lock, it held that lock for as long as a store it reads was busy.
+#[tokio::test]
+async fn row963_relay_registration_does_not_wait_for_a_stalled_app_lock() {
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    let expected = app.lock().await.relay_registration_source().registration();
+
+    let app_guard = app.lock().await;
+    let registration = router.relay_registration();
+    drop(app_guard);
+
+    assert_eq!(registration, expected);
 }
 
 #[tokio::test]

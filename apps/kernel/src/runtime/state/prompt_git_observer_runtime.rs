@@ -565,37 +565,42 @@ impl KernelRuntimeState {
                 "unauthorized source or change identity".into(),
             );
         }
-        // Link attachments cannot be revoked or replaced during the filesystem operation.
-        let sessions = self.owned.session_store.read();
-        let target = sessions
-            .list_all_sessions()
-            .into_iter()
-            .find_map(|session| {
-                session.workspace_links().iter().find_map(|link| {
-                    if link.link_id() != context.link_id
-                        || link.name() != context.link_name
-                        || !link.attachments().iter().any(|attachment| {
-                            attachment.kernel_id() == peer.kernel_id
-                                && attachment.repo_root() == source_root
-                        })
-                    {
-                        return None;
-                    }
-                    link.attachments()
-                        .iter()
-                        .find(|attachment| {
-                            forwarded_workspace_live_sync_attachment_matches_context(
-                                attachment,
-                                &context,
-                                &config.daemon_id,
-                                &target_root,
-                            )
-                        })
-                        .cloned()
-                        .map(|attachment| (session.id().to_string(), attachment))
+        // Git and file I/O run with no store locked: the session store held that long stops
+        // every reader behind the first waiting writer (row 963). The link is resolved before
+        // the filesystem work and again after it, so a link revoked or replaced meanwhile fails
+        // the apply instead of waiting for it.
+        let current_target = || {
+            self.owned
+                .session_store
+                .list_all_sessions()
+                .into_iter()
+                .find_map(|session| {
+                    session.workspace_links().iter().find_map(|link| {
+                        if link.link_id() != context.link_id
+                            || link.name() != context.link_name
+                            || !link.attachments().iter().any(|attachment| {
+                                attachment.kernel_id() == peer.kernel_id
+                                    && attachment.repo_root() == source_root
+                            })
+                        {
+                            return None;
+                        }
+                        link.attachments()
+                            .iter()
+                            .find(|attachment| {
+                                forwarded_workspace_live_sync_attachment_matches_context(
+                                    attachment,
+                                    &context,
+                                    &config.daemon_id,
+                                    &target_root,
+                                )
+                            })
+                            .cloned()
+                            .map(|attachment| (session.id().to_string(), attachment))
+                    })
                 })
-            });
-        let Some((local_session_id, attachment)) = target else {
+        };
+        let Some((local_session_id, attachment)) = current_target() else {
             return workspace_live_sync_remote_failed_result(
                 &context,
                 "source and target are not attached to the same current link".into(),
@@ -612,7 +617,12 @@ impl KernelRuntimeState {
             &change,
             std::path::Path::new(&context.target_repo_root),
         );
-        drop(sessions);
+        if current_target() != Some((local_session_id.clone(), attachment)) {
+            return workspace_live_sync_remote_failed_result(
+                &context,
+                "source and target left their link while the change was applied".into(),
+            );
+        }
         let target_result = crate::git_observer::WorkspaceLiveSyncTargetResult {
             session_id: context.home_session_id.clone(),
             link_id: context.link_id.clone(),

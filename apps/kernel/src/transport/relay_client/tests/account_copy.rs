@@ -1331,7 +1331,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
         if scenario == CopyScenario::Recipient {
             // The connector republishes the new login by itself; nothing here
             // sends a registration.
-            let registration = source_router.relay_registration().await;
+            let registration = source_router.relay_registration();
             assert!(registration.provider_accounts.iter().any(|account| account
                 .account_id
                 .as_deref()

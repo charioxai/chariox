@@ -190,8 +190,13 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// The callback must use only the admitted resource, without reentering runtime stores.
-    /// Holding the stores here prevents lease, session and prompt revocation during release.
+    /// Runs `operation` for the admitted forwarded binding and releases its result only if the
+    /// worker, lease, session and prompt were current both before and after it ran.
+    ///
+    /// No runtime store stays locked while `operation` runs. It can take as long as a connector
+    /// adapter's own timeout, and a session store held that long stops every reader behind the
+    /// first waiting writer (row 963). A revocation therefore does not wait for a running
+    /// operation: it withholds the operation's result.
     pub(crate) fn with_forwarded_binding_operation<R>(
         &self,
         operation: impl FnOnce() -> Result<R, DaemonError>,
@@ -199,26 +204,33 @@ impl KernelRuntimeState {
         let Some(expected) = &self.forwarded_peer_binding else {
             return operation();
         };
+        self.ensure_forwarded_binding_usable(expected)?;
+        let result = operation()?;
+        self.ensure_forwarded_binding_usable(expected)?;
+        Ok(result)
+    }
+
+    fn ensure_forwarded_binding_usable(
+        &self,
+        expected: &ForwardedPeerBinding,
+    ) -> Result<(), DaemonError> {
         self.authorize_forwarded_worker(&expected.binding.worker_kernel_id)?;
-        let sessions = self.owned.session_store.read();
-        let agents = self.owned.agent_store.read();
-        let session = sessions.get_session(&expected.session_id)?;
-        let agent = agents.get_agent(&expected.agent_id)?;
+        let session = self.owned.session_store.get_session(&expected.session_id)?;
+        let agent = self.owned.agent_store.get_agent(&expected.agent_id)?;
         if agent.session_id() != expected.session_id
             || agent.remote_execution() != Some(&expected.binding)
         {
             return Err(DaemonError::RelayTransport {
                 operation: "revalidate forwarded resource use",
                 code: "unauthorized".into(),
-                message: "forwarded worker or lease changed before resource use".into(),
+                message: "forwarded worker or lease changed; its resource use is refused".into(),
                 retryable: false,
             });
         }
-        self.owned.prompt_state_owner.with_current_prompt(
+        self.owned.prompt_state_owner.ensure_current_prompt(
             &session,
             &expected.agent_id,
             expected.prompt_id.as_deref(),
-            operation,
         )
     }
 

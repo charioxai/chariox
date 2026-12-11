@@ -56,8 +56,8 @@ fn cloud_presence_publish_survives_a_slow_cloud_answer() {
             Arc::clone(&app),
             INTERACTIVE_COMMAND_QUEUE_LIMIT,
         ));
-        let mut busy_app = app.lock().await;
-        let registration = busy_app.relay_registration();
+        let busy_app = app.lock().await;
+        let registration = busy_app.relay_registration_source().registration();
 
         let outcome =
             publish_cloud_presence(&router, true, "slow cloud drill", Some(&registration)).await;

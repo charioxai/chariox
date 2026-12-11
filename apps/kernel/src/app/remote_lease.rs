@@ -1751,7 +1751,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .get_mut(lease_id)
             .expect("fixture lease caller should exist")
             .home_kernel_id = home_kernel_id.to_string();
-        for (id, agent) in &self.app.leased_agents {
+        for (id, agent) in self.app.leased_agents.iter() {
             if agent.lease_id == lease_id {
                 self.app
                     .leased_agent_callers

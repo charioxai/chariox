@@ -275,6 +275,37 @@ handling; that migration is deliberately left for round 2. This round therefore
 removes every production environment **lock**, but does not claim zero bootstrap
 environment mutation.
 
+## Row 963: runtime stores held across forwarded work (incident 2026-12-07)
+
+A forwarded home operation (`with_forwarded_binding_operation`) kept the session
+store and the agent store read-locked, and the prompt owner locked, while its
+caller's closure ran: a connector adapter subprocess bounded only by the
+connector's own `timeout_ms`, or a Vault read.
+`apply_forwarded_workspace_live_sync_change` kept the session store read-locked
+across `git` and the file writes of a live-sync change. One writer queued behind
+such a reader made every later reader of the session store wait, among them the
+relay registration, which was built under the app lock and so held it too.
+
+Both follow the required order now: check the binding (or resolve the link),
+release, do the work, check again, and release the result only if the binding
+is still current. A revocation no longer waits for a running operation; it
+withholds that operation's result. The relay registration is built from its own
+stores, with no app lock (`RelayRegistrationSource`). A guard taken with
+`SessionStateStore::read` or `write` is registered as a `lock_hold`, so the
+watchdog names the call site of a long holder; lookups that end inside
+`session/owner.rs` are not registered.
+
+Not changed, each holds the session store across one durable writer round trip
+(an fsync, longer only while the writer queue is): the workflow runtime
+transitions (`persist_workflow_runtime_transition`, `gate`), the prompt queue
+and metaagent `session.updated` events, the remote prompt dispatch commit
+(`remote_prompt_owned_state.rs`), interaction registration
+(`runtime_interaction_owned_state/registration.rs`, which also asks the provider
+store), the workflow notification router and peers (`notify`), App event
+delivery and App automations. `workflow_blocked_claim_retry.rs` and
+`workflow.rs` ask the provider store under a session read guard.
+
+
 ## Remaining work beyond the incident-path fix
 
 1. Replace the lexical candidate classifications with a cross-function order
