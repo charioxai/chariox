@@ -27,6 +27,12 @@ pub(super) fn event_projects_as_outline_entry(event: &HistoryEvent) -> bool {
     }
 }
 
+/// Rows the outline draws nowhere (a usage record, an internal diagnostic). They can land
+/// between two chunks of one reply and must not split it.
+pub(super) fn event_is_hidden_from_outline(event: &HistoryEvent) -> bool {
+    !event_projects_as_outline_entry(event) && !event_projects_as_outline_blob(event)
+}
+
 fn event_provider_status_projects_as_outline_entry(event: &HistoryEvent) -> bool {
     event.is_external_provider_observed()
         && !event

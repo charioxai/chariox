@@ -321,6 +321,70 @@ fn outline_turn_joins_trailing_assistant_fragments_into_complete_summary() {
 }
 
 #[test]
+fn a_usage_record_inside_the_closing_reply_does_not_cut_the_summary() {
+    let context = HistoryEventTurnContext {
+        session_id: Some("session-1".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("turn-1".to_string()),
+        prompt_id: Some("prompt-1".to_string()),
+        provider_run_id: Some("run-1".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    let prompt = HistoryEvent::transcript(
+        10,
+        &SessionHistoryEntry::user_prompt("session-1", "attachment-1", "agent-1", "hello"),
+        context.clone(),
+    );
+    let output = |sequence, text: &str| {
+        HistoryEvent::transcript(
+            sequence,
+            &SessionHistoryEntry::provider_output(
+                "session-1",
+                "run-1",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("antigravity-output:run-1:1".to_string()),
+                text,
+            ),
+            context.clone(),
+        )
+    };
+    // Antigravity reports usage mid-reply; the kernel records it as a status row with no text.
+    let usage = |sequence| {
+        HistoryEvent::operational(
+            sequence,
+            HistoryEventKind::ProviderStatus,
+            None,
+            None,
+            BTreeMap::from([(
+                crate::usage_accounting::report::METADATA_KEY.into(),
+                serde_json::json!({ "completed": false }),
+            )]),
+            context.clone(),
+        )
+    };
+    let events = vec![
+        prompt.clone(),
+        output(11, "I will check the date."),
+        usage(12),
+        output(13, "\n\nSummary: I checked"),
+        usage(14),
+        output(15, " the date; it is 2026."),
+    ];
+
+    let turn = outline_turn_from_events(&prompt, events, false).expect("turn should be outlined");
+
+    assert_eq!(
+        turn.summary.as_ref().map(|entry| entry.entry.text.as_str()),
+        Some("I will check the date.\n\nSummary: I checked the date; it is 2026.")
+    );
+    assert!(
+        turn.entries.is_empty(),
+        "no fragment of the reply is left as a work row"
+    );
+}
+
+#[test]
 fn outline_turn_keeps_whitespace_only_fragments_inside_a_streamed_message() {
     let context = HistoryEventTurnContext {
         session_id: Some("session-1".to_string()),
