@@ -97,14 +97,9 @@ where
         on_signal(ModemSignal::Modems).await;
         let mut lines =
             tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if let Some(signal) = classify(&line) {
-                        on_signal(signal).await;
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(signal) = classify(&line) {
+                on_signal(signal).await;
             }
         }
         let status = child.wait().await;

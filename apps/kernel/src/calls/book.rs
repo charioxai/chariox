@@ -26,7 +26,7 @@ pub(super) struct TrackedCall {
 
 /// What a `Place` request led to.
 pub enum PlaceOutcome {
-    Placed(CallSnapshot),
+    Placed(Box<CallSnapshot>),
     /// An agent asked for an emergency number: nothing was dialled.
     EmergencyNumber(String),
 }
@@ -605,6 +605,6 @@ impl CallService {
                 acting: false,
             },
         );
-        Ok(PlaceOutcome::Placed(snapshot))
+        Ok(PlaceOutcome::Placed(Box::new(snapshot)))
     }
 }

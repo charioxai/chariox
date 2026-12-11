@@ -72,7 +72,7 @@ pub enum CallResult {
         status: CallServiceStatus,
     },
     Call {
-        call: CallSnapshot,
+        call: Box<CallSnapshot>,
         lines: Vec<CallTranscriptLine>,
         next_seq: u64,
     },

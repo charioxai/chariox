@@ -39,7 +39,7 @@ fn minute_of_day_now() -> u16 {
 
 fn call_reply(call: CallSnapshot) -> CallResult {
     CallResult::Call {
-        call,
+        call: Box::new(call),
         lines: Vec::new(),
         next_seq: 0,
     }
@@ -82,7 +82,7 @@ impl KernelRuntimeState {
             }
             CallCommand::Place { number, handler } => {
                 match calls.place(&number, &handler, actor).await? {
-                    PlaceOutcome::Placed(call) => call,
+                    PlaceOutcome::Placed(call) => *call,
                     PlaceOutcome::EmergencyNumber(number) => {
                         return Ok(CallResult::EmergencyNumber { number })
                     }

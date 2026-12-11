@@ -427,7 +427,7 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
     let dialled = phone.modem.list_calls("0").await.unwrap();
     assert_eq!(dialled.len(), 1);
     assert_eq!(dialled[0].number, "01701234567");
-    assert_eq!(phone.service.open_calls(), vec![placed]);
+    assert_eq!(phone.service.open_calls(), vec![*placed]);
 }
 
 #[tokio::test]

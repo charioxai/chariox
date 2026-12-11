@@ -254,7 +254,7 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
     ) else {
         panic!("read");
     };
-    assert_eq!(read, calls[1], "an ended call reads from the history");
+    assert_eq!(*read, calls[1], "an ended call reads from the history");
 }
 
 #[test]
