@@ -26,6 +26,30 @@ pub(crate) struct ProviderCapabilities {
     pub(crate) reuses_run_for_mcp_continuation_reload: bool,
     /// Context handoff briefs can run as a blocking metadata-only utility prompt on this provider.
     pub(crate) blocking_handoff_brief_utility: bool,
+    /// How a lease on another kernel gets this provider's account login.
+    pub(crate) lease_account_handoff: LeaseAccountHandoff,
+}
+
+/// Row 577 / Row 713: how a lease on another kernel gets a provider's account login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseAccountHandoff {
+    /// The home sends the account inside `EnsureRemoteProviderAccount`.
+    Materialized,
+    /// Only as the home's tracked account copy (`CopyProviderAccountToKernel`), on every kernel.
+    TrackedCopy,
+    /// As the tracked account copy on worker kernels; a managed slice keeps its materialized
+    /// replica.
+    TrackedCopyOutsideManagedSlices,
+}
+
+impl LeaseAccountHandoff {
+    fn uses_tracked_copy(self, managed_slice: bool) -> bool {
+        match self {
+            Self::Materialized => false,
+            Self::TrackedCopy => true,
+            Self::TrackedCopyOutsideManagedSlices => !managed_slice,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +101,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
+            lease_account_handoff: LeaseAccountHandoff::TrackedCopy,
         },
     },
     ProviderDescriptor {
@@ -98,6 +123,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: true,
+            lease_account_handoff: LeaseAccountHandoff::TrackedCopyOutsideManagedSlices,
         },
     },
     ProviderDescriptor {
@@ -119,6 +145,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: true,
             reuses_run_for_mcp_continuation_reload: true,
             blocking_handoff_brief_utility: false,
+            lease_account_handoff: LeaseAccountHandoff::Materialized,
         },
     },
     ProviderDescriptor {
@@ -140,6 +167,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             confirms_native_skill_by_tool_call: false,
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
+            lease_account_handoff: LeaseAccountHandoff::Materialized,
         },
     },
 ];
@@ -154,6 +182,17 @@ pub(crate) const PROVIDER_IDS: [&str; PROVIDERS.len()] = {
     }
     ids
 };
+
+/// Row 577 / Row 713: whether a lease of `provider` gets its login only as the home's tracked
+/// account copy, never inside `EnsureRemoteProviderAccount`, on a managed slice or a worker kernel.
+pub(crate) fn lease_account_uses_tracked_copy(provider: &str, managed_slice: bool) -> bool {
+    provider_descriptor_for_launch_id(provider).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .lease_account_handoff
+            .uses_tracked_copy(managed_slice)
+    })
+}
 
 /// The provider with exactly this id (its adapter key or account provider).
 pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescriptor> {
@@ -306,6 +345,14 @@ mod tests {
                 native_login_command: true,
                 waits_for_workflow_publication_completion: true,
                 refreshes_mcp_catalog_by_notification: true,
+                nonpersistent_private_assessment: false,
+                requires_fresh_model_catalog: false,
+                confirms_native_skill_selection_on_prompt: false,
+                settles_prompt_skill_receipts_by_hook: false,
+                confirms_native_skill_by_tool_call: false,
+                reuses_run_for_mcp_continuation_reload: false,
+                blocking_handoff_brief_utility: false,
+                lease_account_handoff: LeaseAccountHandoff::Materialized,
             },
         };
 

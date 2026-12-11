@@ -49,12 +49,18 @@ impl RemoteLeaseRuntime<'_> {
         let profile = registry
             .get(&account_owner, provider, account_profile)
             .map_err(|_| missing())?;
-        // Row 577: a leased Claude agent runs from the worker's copy. Without it, the replica the
-        // home registered here under its own id holds no login and is not the account: answering
-        // "missing" lets the home copy the account again. The worker's own accounts keep their
-        // existing answers.
-        if crate::provider::canonical_provider_family(provider) == Some("claude")
-            && profile.auth_state != crate::account_profile::ProviderAccountAuthState::Authenticated
+        // Row 577 + Row 713: leased Claude and Codex worker agents run from the worker's copy.
+        // Without it, the metadata replica the home registered here under its own id holds no
+        // login and is not the account: answering "missing" lets the home copy the account again.
+        // The worker's own accounts keep their existing answers.
+        if crate::provider::lease_account_uses_tracked_copy(
+            provider,
+            self.app
+                .config()
+                .managed_slice_relay_owner_public_key
+                .is_some(),
+        ) && profile.auth_state
+            != crate::account_profile::ProviderAccountAuthState::Authenticated
             && registry.is_materialized_replica(&account_owner, provider, &profile.profile_id)?
         {
             return Err(missing());
@@ -364,6 +370,52 @@ exit 2
         assert!(!refusal.contains("on that machine run"));
         assert!(!error.to_string().contains("bmV2ZXItbG9nLXRoaXM"));
 
+        // Row 713: Codex follows the same worker-lease credential hardening as Claude.
+        let codex_metadata = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "codex-work".to_string(),
+                label: "Codex Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
+        let codex_profile = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context.clone(), codex_metadata)
+            .unwrap();
+        assert_eq!(codex_profile.profile_id, "codex-work");
+
+        let codex_with_auth_credential = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-a".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "codex-work".to_string(),
+                label: "Codex Work".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: "bmV2ZXItbG9nLWNvZGV4".to_string(),
+            }],
+            generated_at_ms: 1,
+        };
+        let codex_err = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(context.clone(), codex_with_auth_credential)
+            .expect_err("remote Codex auth.json credentials must be rejected on a worker");
+        let codex_refusal = codex_err.to_string();
+        assert!(
+            codex_refusal
+                .contains("Codex provider credentials cannot be materialized on a remote worker"),
+            "{codex_refusal}"
+        );
+        assert!(!codex_refusal.contains("bmV2ZXItbG9nLWNvZGV4"));
+
         let wrong_owner = ProviderAccountMaterialization {
             profile: crate::account_profile::ProviderAccountReplicaMetadata {
                 provider_account_id: None,
@@ -494,6 +546,44 @@ exit 2
             assert!(app
                 .provider_account_profile_registry()
                 .list("owner-b", Some("claude"))
+                .unwrap()
+                .is_empty());
+        }
+        // Row 713: another Cloud user's lease is refused a Codex account with or without auth.json.
+        for files in [
+            Vec::new(),
+            vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: "bmV2ZXItbG9nLWNvZGV4".to_string(),
+            }],
+        ] {
+            let materialization = ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: "owner-b".to_string(),
+                    provider: "codex".to_string(),
+                    profile_id: "work".to_string(),
+                    label: "Work".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files,
+                generated_at_ms: 1,
+            };
+            let error = RemoteLeaseRuntime::new(&mut app)
+                .ensure_remote_provider_account(context.clone(), materialization)
+                .expect_err("another Cloud user's lease must not get a Codex account");
+            let refusal = error.to_string();
+            assert!(
+                refusal.contains(
+                    "Codex provider credentials cannot be materialized on a remote worker"
+                ),
+                "{refusal}"
+            );
+            assert!(!refusal.contains("bmV2ZXItbG9nLWNvZGV4"));
+            assert!(app
+                .provider_account_profile_registry()
+                .list("owner-b", Some("codex"))
                 .unwrap()
                 .is_empty());
         }
@@ -1071,18 +1161,127 @@ exit 2
 
     #[test]
     fn remote_auth_validation_policy_preserves_codex_and_claude_handoffs() {
+        // Managed slices still materialize and validate Codex auth.json; worker kernels
+        // receive Codex credentials through tracked CopyProviderAccountToKernel instead.
         assert!(remote_provider_account_requires_auth_validation(
             "codex",
             ProviderAccountAuthState::Unknown,
+            true,
+        ));
+        assert!(!remote_provider_account_requires_auth_validation(
+            "codex",
+            ProviderAccountAuthState::Unknown,
+            false,
         ));
         assert!(!remote_provider_account_requires_auth_validation(
             "codex",
             ProviderAccountAuthState::Authenticated,
+            true,
         ));
         assert!(!remote_provider_account_requires_auth_validation(
             "claude",
             ProviderAccountAuthState::Unknown,
+            false,
         ));
+        assert!(!remote_provider_account_requires_auth_validation(
+            "claude",
+            ProviderAccountAuthState::Unknown,
+            true,
+        ));
+        assert!(remote_provider_account_requires_auth_validation(
+            "opencode",
+            ProviderAccountAuthState::Unknown,
+            false,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_slice_codex_replica_with_auth_json_requires_authentication_while_worker_metadata_replica_validates(
+    ) {
+        use base64::Engine as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "chariox-codex-slice-vs-worker-validation-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (app, _context) = remote_account_fixture(&root);
+        let registry = app.provider_account_profile_registry();
+
+        // 1. Managed-slice Codex replica carrying auth.json must NOT validate while Unknown.
+        let slice_mat = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-1".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "slice-codex-1".to_string(),
+                label: "Slice Codex".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![crate::account_profile::ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: base64::engine::general_purpose::STANDARD
+                    .encode(br#"{"tokens":{"access_token":"slice-token"}}"#),
+            }],
+            generated_at_ms: 1,
+        };
+        let (slice_profile, _) = registry
+            .materialize_replica_with_rollback_state("owner-1", &slice_mat)
+            .unwrap();
+        assert_eq!(slice_profile.auth_state, ProviderAccountAuthState::Unknown);
+        let err = registry
+            .mark_materialized_replica_validated("owner-1", "codex", &slice_profile.profile_id)
+            .expect_err(
+                "managed-slice Codex replica with auth.json must fail validation while Unknown",
+            );
+        assert!(
+            err.to_string()
+                .contains("provider-native authentication has not succeeded"),
+            "unexpected error: {err}"
+        );
+
+        // Once observed as Authenticated, the managed-slice replica validates cleanly.
+        registry
+            .update_observation(
+                "owner-1",
+                "codex",
+                &slice_profile.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry
+            .mark_materialized_replica_validated("owner-1", "codex", &slice_profile.profile_id)
+            .expect("authenticated managed-slice Codex replica should validate");
+
+        // 2. Worker metadata-only Codex replica (no auth.json) validates while Unknown.
+        let worker_mat = ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "owner-1".to_string(),
+                provider: "codex".to_string(),
+                profile_id: "worker-codex-1".to_string(),
+                label: "Worker Codex".to_string(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: Vec::new(),
+            generated_at_ms: 1,
+        };
+        let (worker_profile, _) = registry
+            .materialize_replica_with_rollback_state("owner-1", &worker_mat)
+            .unwrap();
+        registry
+            .mark_materialized_replica_validated("owner-1", "codex", &worker_profile.profile_id)
+            .expect("worker metadata-only Codex replica without auth.json should validate");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

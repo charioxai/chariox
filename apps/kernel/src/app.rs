@@ -55,6 +55,7 @@ mod provider_tool_close;
 mod provider_tracking;
 mod relay_runtime;
 mod remote_agent_binding;
+pub(crate) use remote_agent_binding::strip_worker_lease_credentials;
 mod remote_kernel_selection;
 mod remote_lease;
 mod remote_workspace_live_sync_fanout;

@@ -3285,6 +3285,7 @@ impl ProviderAccountProfileRegistry {
         }
         if provider != "claude"
             && stored.public.auth_state != ProviderAccountAuthState::Authenticated
+            && !(provider == "codex" && codex_locator_has_no_credentials(&stored.locator)?)
             && !(stored.public.auth_state == ProviderAccountAuthState::NotConfigured
                 && opencode_locator_has_no_credentials(&stored.locator)?)
         {
@@ -5211,6 +5212,15 @@ fn validate_profile_id(profile_id: &str) -> Result<&str, DaemonError> {
         ));
     }
     Ok(profile_id)
+}
+
+fn codex_locator_has_no_credentials(locator: &ProviderAccountLocator) -> Result<bool, DaemonError> {
+    match locator {
+        ProviderAccountLocator::Codex { codex_home } => {
+            Ok(!path_entry_exists(&codex_home.join("auth.json"))?)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn opencode_locator_has_no_credentials(

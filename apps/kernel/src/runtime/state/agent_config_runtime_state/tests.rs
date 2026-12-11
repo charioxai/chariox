@@ -633,6 +633,24 @@ async fn assert_remote_agent_profile_response(
         registry
             .set_default(owner, "codex", &profile.profile_id)
             .unwrap();
+        // Row 713: a Codex worker lease gets its login only as the tracked account copy; the
+        // home already made it, so the profile change sends account metadata only.
+        registry
+            .update_materialization_status(
+                owner,
+                "codex",
+                &profile.profile_id,
+                crate::account_profile::ProviderAccountMaterializationStatus {
+                    target_kind:
+                        crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
+                    target_ref: "worker-1".to_string(),
+                    state:
+                        crate::account_profile::ProviderAccountMaterializationState::Materialized,
+                    observed_at_ms: crate::session::unix_epoch_ms(),
+                    last_error: None,
+                },
+            )
+            .unwrap();
         profile.profile_id
     };
     let before_profile = serde_json::to_value(&updated).unwrap();
@@ -723,6 +741,13 @@ async fn assert_remote_agent_profile_response(
         assert_eq!(
             materialization.profile.profile_id,
             resolved_default_profile_id
+        );
+        assert!(
+            materialization
+                .files
+                .iter()
+                .all(|file| file.relative_path != "auth.json"),
+            "a Codex login must not cross EnsureRemoteProviderAccount to a worker"
         );
         let response =
             crate::transport::relay_peer::RelayPeerResponse::RemoteProviderAccountEnsured {
