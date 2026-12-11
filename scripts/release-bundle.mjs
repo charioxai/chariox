@@ -4,7 +4,7 @@
 // the artifacts.
 //
 //   release-bundle.mjs slice-context --source-root DIR --source-commit SHA --output DIR
-//   release-bundle.mjs assemble --platform linux-x64|darwin-arm64 --version V
+//   release-bundle.mjs assemble --platform linux-x64|linux-arm64|darwin-arm64 --version V
 //       --source-commit SHA --executables DIR
 //       --slice-build-context DIR [--macos-signing-receipt FILE] [--source-root DIR]
 //       --output DIR
@@ -56,6 +56,12 @@ export const PLATFORMS = {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
     lib: linuxDisplayCodecs,
+    linuxInstaller: true,
+  },
+  'linux-arm64': {
+    bin: ['chariox', ...rustBinaries],
+    libexec: [],
+    lib: [],
     linuxInstaller: true,
   },
   'darwin-arm64': {

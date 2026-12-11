@@ -9,7 +9,7 @@ import { promisify } from "node:util"
 import test from "node:test"
 import { renderInstallScript } from "./build-chariox-setup.mjs"
 const execute = promisify(execFile), source = await readFile(new URL("../deploy/setup/install.sh", import.meta.url), "utf8")
-async function harness(t, { platform = "Linux", stockLibreSSL = false, openssl4 = false, linuxOnly = false } = {}) {
+async function harness(t, { platform = "Linux", arch = null, stockLibreSSL = false, openssl4 = false, linuxOnly = false } = {}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "chariox-setup-script-")); t.after(() => rm(root, { recursive: true, force: true }))
   const bin = join(root, "bin"), payload = join(root, "payload"), sig = join(root, "sig"), script = join(root, "install.sh"), log = join(root, "executed"), downloads = join(root, "downloads"), verifier = join(root, "verifier")
   await mkdir(bin)
@@ -19,7 +19,8 @@ async function harness(t, { platform = "Linux", stockLibreSSL = false, openssl4 
   await writeFile(payload, bytes); await writeFile(sig, sign(null, signedBytes, keys.privateKey).toString("hex"))
   await writeFile(script, renderInstallScript(source, { version: "0.3.0", publicKeyHex, releaseBase: "https://releases.example.test", linuxOnly }))
   await writeFile(join(bin, "curl"), `#!/bin/sh\nprintf '%s\\n' "$@" >> "$SETUP_FIXTURE_DOWNLOAD_LOG"\noutput=\nsource="$SETUP_FIXTURE_PAYLOAD"\nfor arg do\n  if [ "$previous" = -o ]; then output=$arg; fi\n  case "$arg" in *.sig) source="$SETUP_FIXTURE_SIG" ;; esac\n  previous=$arg\ndone\nif [ -z "$output" ]; then cat "$SETUP_FIXTURE_SCRIPT"; else cp "$source" "$output"; fi\n`, { mode: 0o755 })
-  await writeFile(join(bin, "uname"), `#!/bin/sh\ncase "$1" in -s) echo ${platform};; -m) echo ${platform === "Darwin" ? "arm64" : "x86_64"};; *) exit 1;; esac\n`, { mode: 0o755 })
+  const machine = arch ?? (platform === "Darwin" ? "arm64" : "x86_64")
+  await writeFile(join(bin, "uname"), `#!/bin/sh\ncase "$1" in -s) echo ${platform};; -m) echo ${machine};; *) exit 1;; esac\n`, { mode: 0o755 })
   if (stockLibreSSL) {
     // MP-11: model the stock macOS version and upstream pkeyutl parser's -rawin refusal.
     await writeFile(join(bin, "openssl"), `#!/bin/sh
@@ -131,6 +132,17 @@ test("unaltered Cloud command enrolls in one paste with code on stdin and public
 test("Linux sign-only bootstrap verifies the executable digest and rejects changed bytes", async t => {
   const h = await harness(t, { linuxOnly: true })
   assert.equal(await h.run(), 0)
+  await rm(h.log)
+  await writeFile(h.payload, "#!/bin/sh\nexit 0\n")
+  assert.equal(await h.run(), 1)
+  await assert.rejects(readFile(h.log))
+})
+
+test("Linux aarch64 selects linux-arm64 Setup, verifies Ed25519 signature, and rejects tampered bytes", async t => {
+  const h = await harness(t, { platform: "Linux", arch: "aarch64" })
+  assert.equal(await h.run(), 0)
+  assert.match(await readFile(h.downloads, "utf8"), /chariox-setup-0\.3\.0-linux-arm64/)
+  assert.equal(await readFile(h.log, "utf8"), "\n")
   await rm(h.log)
   await writeFile(h.payload, "#!/bin/sh\nexit 0\n")
   assert.equal(await h.run(), 1)

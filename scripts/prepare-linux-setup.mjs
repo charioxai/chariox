@@ -8,9 +8,14 @@ import { renderInstallScript } from "./build-chariox-setup.mjs"
 import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, verifyBundle } from "./release-bundle.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
-const platform = "linux-x64"
+const LINUX_PLATFORMS = ["linux-x64", "linux-arm64"]
+function resolveLinuxPlatform(value = "linux-x64") {
+  if (!LINUX_PLATFORMS.includes(value)) throw new Error(`unsupported Linux Setup platform: ${value}`)
+  return value
+}
 
-export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, output }) {
+export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, output, platform: requestedPlatform }) {
+  const platform = resolveLinuxPlatform(requestedPlatform)
   publicKeyFromHex(pin)
   const setup = join(output, "setup"), executables = join(output, "executables")
   const name = `chariox-${version}-${platform}`, bundle = join(output, name)
@@ -50,7 +55,8 @@ export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, 
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
-export async function assembleLinuxSetup({ version, pin, output, signed }) {
+export async function assembleLinuxSetup({ version, pin, output, signed, platform: requestedPlatform }) {
+  const platform = resolveLinuxPlatform(requestedPlatform)
   const name = `chariox-${version}-${platform}`
   const bundle = join(output, name)
   const setup = `chariox-setup-${version}-${platform}`
@@ -86,17 +92,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const required = action === "prepare"
     ? ["version", "public-key", "executables", "release-base", "control-plane-url", "output"]
     : ["version", "public-key", "output", "signed"]
+  const allowed = [...required, "platform"]
   const options = {}
   for (let i = 0; i < args.length; i += 2) {
     const field = args[i].slice(2)
-    if (!args[i].startsWith("--") || !required.includes(field) || !args[i + 1] || Object.hasOwn(options, field)) throw new Error("invalid Linux Setup arguments")
+    if (!args[i].startsWith("--") || !allowed.includes(field) || !args[i + 1] || Object.hasOwn(options, field)) throw new Error("invalid Linux Setup arguments")
     options[field] = args[i + 1]
   }
   if (!["prepare", "assemble"].includes(action) || !required.every(field => options[field])) {
-    throw new Error(`Usage: prepare-linux-setup.mjs prepare|assemble ${required.map(field => "--" + field + " VALUE").join(" ")}`)
+    throw new Error(`Usage: prepare-linux-setup.mjs prepare|assemble ${required.map(field => "--" + field + " VALUE").join(" ")} [--platform linux-x64|linux-arm64]`)
   }
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(options.version)) throw new Error("invalid Linux Setup version")
-  const common = { version: options.version, pin: options["public-key"], output: resolve(options.output) }
+  const common = { version: options.version, pin: options["public-key"], output: resolve(options.output), platform: resolveLinuxPlatform(options.platform) }
   if (action === "prepare") {
     const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
     await prepareLinuxSetup({ ...common, sourceCommit, binaries: resolve(options.executables),

@@ -89,7 +89,9 @@ remove() { # PATH...: remove each that exists
 }
 
 # browser_prepare STAGE: verify the pinned kernel Chromium (download or --browser-archive)
-# and unpack it into STAGE/tree. Exit 10 when the pinned version is already installed.
+# and unpack it into STAGE/tree. Exit 10 when the pinned version is already installed,
+# or exit 11 when the host architecture (aarch64) has no pinned Chromium entry in the
+# lockfile so install-browser-dependencies.sh provisions and verifies a system Chromium.
 browser_prepare() {
   python3 - "$BROWSER_LOCK" "$BROWSERS" "$1" "$dry_run" "${R:+test}" "$browser_archive" <<'PY'
 import hashlib, json, os, shutil, stat, sys, urllib.request, zipfile
@@ -99,7 +101,18 @@ with open(lock_path) as source:
     lock = json.load(source)
 if lock.get("schema") != "chariox.kernel-browser-chromium.v1":
     sys.exit(f"{lock_path} has an unknown schema")
-version, pin = lock["version"], lock["linux64"]
+arch = (os.environ.get("CHARIOX_LOCAL_INSTALL_ARCH") if test_mode == "test" else None) or os.uname().machine
+pin_key = {"x86_64": "linux64", "aarch64": "linux-arm64"}.get(arch)
+if not pin_key:
+    sys.exit(f"unsupported host architecture {arch} for pinned Chromium")
+version, pin = lock["version"], lock.get(pin_key)
+if not pin:
+    if archive:
+        sys.exit(f"{lock_path} has no pinned Chromium entry for {arch} ({pin_key}); cannot verify --browser-archive")
+    if arch == "aarch64":
+        say(f"skipping pinned Chromium on {arch}: {lock_path} has no {pin_key} pin; provisioning system Chromium")
+        sys.exit(11)
+    sys.exit(f"{lock_path} is missing the {pin_key} entry for {arch}")
 if not version or not all(c.isdigit() or c == "." for c in version):
     sys.exit(f"{lock_path} names an invalid version")
 destination = os.path.join(root, version)
@@ -174,9 +187,14 @@ install_all() {
   trap 'rm -rf -- "$stage"' EXIT
   # The pinned kernel Chromium is verified before the first change.
   browser_version=$(browser_prepare "$stage") || browser_status=$?
-  case "$browser_status" in 0|10) ;; *) die "the pinned kernel Chromium could not be verified" ;; esac
-  act "verify native display and system browser dependencies" \
-    bash "$here/install-browser-dependencies.sh"
+  case "$browser_status" in 0|10|11) ;; *) die "the pinned kernel Chromium could not be verified" ;; esac
+  if (( browser_status == 11 )); then
+    act "verify native display and system browser dependencies (including system Chromium)" \
+      env CHARIOX_LOCAL_INSTALL_REQUIRE_SYSTEM_BROWSER=1 bash "$here/install-browser-dependencies.sh"
+  else
+    act "verify native display and system browser dependencies" \
+      bash "$here/install-browser-dependencies.sh"
+  fi
 
   # The kernel's memory protection (`MemoryMin=2G` in its unit) holds only as far
   # as every cgroup above it carries it, and the owner's user manager is the
