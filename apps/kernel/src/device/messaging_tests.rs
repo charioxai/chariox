@@ -17,10 +17,6 @@ fn path(value: &str) -> OwnedObjectPath {
     OwnedObjectPath::try_from(value).unwrap()
 }
 
-fn owned(value: Value<'_>) -> OwnedValue {
-    OwnedValue::try_from(value).unwrap()
-}
-
 #[derive(Clone)]
 struct StoredSms {
     path: OwnedObjectPath,

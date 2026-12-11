@@ -13,7 +13,6 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
 const MODEM_MANAGER: &str = "org.freedesktop.ModemManager1";
-const MODEM_MANAGER_PATH: &str = "/org/freedesktop/ModemManager1";
 const MODEM_MESSAGING: &str = "org.freedesktop.ModemManager1.Modem.Messaging";
 const SMS_INTERFACE: &str = "org.freedesktop.ModemManager1.Sms";
 const SMS_PATH_PREFIX: &str = "/org/freedesktop/ModemManager1/SMS/";
@@ -467,6 +466,3 @@ pub(super) fn added_match_rule() -> zbus::MatchRule<'static> {
         .expect("Added member is valid")
         .build()
 }
-
-pub(super) const MODEM_MANAGER_SERVICE: &str = MODEM_MANAGER;
-pub(super) const MODEM_MANAGER_ROOT: &str = MODEM_MANAGER_PATH;
