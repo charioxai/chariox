@@ -42,6 +42,19 @@ under `lib/chariox/call-audio/`, and `../provision-phone.sh` installs them.
    across calls and applied whenever a call runs.
 5. `ASoC: qcom: sdm845: add the back ends of the voice call pseudo ports`: the card adds the three back end links
    itself, so no device tree or boot image change is needed.
+6. `ASoC: qdsp6: q6afe: restart a port the DSP still runs`: a fix of the stock driver. When two sound servers
+   probe the card at once (the greeter's and the kernel owner's, whose user manager runs from boot because the
+   kernel needs lingering), the DSP is left running SLIMBUS_2_TX (0x4005, headset microphone) without the driver
+   knowing. Every later start then fails with ADSP_EALREADY ("cmd = 0x100e5 returned error = 0x9"), PipeWire drops
+   the whole HiFi verb because its headset microphone cannot be opened, the card loses its Speaker port, the
+   ringtone has no loudspeaker, and callaudiod finds no card it can drive ("lacks speaker and/or earpiece port"), so
+   every SelectMode and MuteMic answers false. Seen on stock modules too, from the first boot with lingering on;
+   the boot before it had the HiFi profile all day. The patch stops such a port and starts it again.
+
+The proven live call (2026-12-11) ran modules built from 0002-0005 plus a DEBUG patch (q6cvs module parameters for
+other record/playback ports, defaults equal to the code here, and a log line per start command). That patch is not
+part of the series, and 0006 is new, so `q6cvs.ko` and `q6afe.ko` differ from the proven build: the next boot (cell
+2) and the next live call prove this set again.
 
 ## How the kernel uses them
 
@@ -52,7 +65,9 @@ uplink, for echo checks) and MultiMedia4 to `VOICE_PLAYBACK_TX` (`hw:0,3`, what 
 microphone at the codec (`CDC_IF TX7 MUX` = `ZERO`; the "Voice Call" verb sets `DEC7`). q6routing keeps one back
 end per front end, so routes of other back ends on those three front ends are disconnected first and connected
 again after the call. At hang-up it puts every control back, checks that the mixer equals the saved one, and asks
-callaudiod for normal mode (`SelectMode 0`). The DSP resamples: the ports run at 48 kHz, the PCMs at 8, 16 or
+callaudiod for normal mode (`SelectMode 0`). The bridge's own audio does not need callaudiod: when it refuses or
+does not answer, the call goes on, the refusal is logged and shown on the call (`call_audio_mode` =
+`audio_mode_refused` with the reason), and a person who takes over may not have the earpiece routes. The DSP resamples: the ports run at 48 kHz, the PCMs at 8, 16 or
 48 kHz.
 
 ## Install and remove (on the phone, as root)

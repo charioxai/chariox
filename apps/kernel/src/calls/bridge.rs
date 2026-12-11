@@ -17,6 +17,21 @@ pub struct BridgeHandle {
     pub capture_source: String,
     pub sample_rate_hz: u32,
     pub channels: u16,
+    pub call_audio_mode: CallAudioModeState,
+}
+
+/// Whether the phone shell's call audio daemon (callaudiod) put the sound card in call mode for the call: the
+/// earpiece and microphone routes a person needs who takes the call over. The bridge's own audio does not depend on
+/// it, so a refusal does not stop the call; it stays visible on the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CallAudioModeState {
+    Call,
+    AudioModeRefused {
+        reason: String,
+    },
+    /// The bridge has no phone shell audio (the test loopback).
+    NotUsed,
 }
 
 pub trait CallAudioBridge: Send + Sync {
@@ -126,6 +141,7 @@ impl CallAudioBridge for LoopbackCallBridge {
             capture_source: format!("loopback://in/{call_id}"),
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
+            call_audio_mode: CallAudioModeState::NotUsed,
         };
         state.active.insert(call_id.to_string(), handle.clone());
         state.started_calls.push(call_id.to_string());

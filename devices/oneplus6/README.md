@@ -30,6 +30,17 @@ restart is due. On a phone whose kernel build differs from the one the modules w
 installs none of them, says which kernel they need and to rebuild them, and goes on: the phone keeps its stock
 sound and its calls work, without an agent on them.
 
+## Limits
+
+- The kernel sets the sound card's mixer only while the kernel's owner (the phone user) holds the seat, that is,
+  is signed in: the owner is not in the `audio` group, and the card's ACL goes to the signed-in user. Before the
+  first sign-in after a start (greeter, SIM PIN), agent call audio cannot start. Booting straight into the owner's
+  session (row 840) settles this.
+- The call-audio modules match one kernel build (see `call-audio/README.md`).
+- Without the call-audio modules (install refused, or `remove`), the stock sound driver keeps the fault patch 0006
+  fixes: the kernel's lingering user manager and the greeter start their sound servers together at boot, and the
+  phone can come up without its HiFi profile (no loudspeaker, so no ringtone; callaudiod finds no card).
+
 ## Validation cells
 
 Row 1036 cells run on the real phone: fresh provision installs the modules (checksums from the image), boot loads

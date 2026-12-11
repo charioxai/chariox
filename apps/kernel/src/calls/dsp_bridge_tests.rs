@@ -171,6 +171,7 @@ async fn answered_call_owns_the_dsp_routes_and_callaudiod_mode_and_hangup_gives_
 
     assert_eq!(handle.capture_source, CALLER_CAPTURE_PCM);
     assert_eq!(handle.playback_target, CALL_PLAYBACK_PCM);
+    assert_eq!(handle.call_audio_mode, CallAudioModeState::Call);
     let during = phone.mixer();
     for control in [
         "MultiMedia6 Mixer VOICE_RECORD_RX",
@@ -241,28 +242,48 @@ async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
 }
 
 #[tokio::test]
-async fn callaudiod_refusing_call_mode_fails_the_call_with_its_reason_and_changes_no_route() {
+async fn callaudiod_refusing_call_mode_leaves_the_call_on_with_the_refusal_visible() {
     let phone = Phone::new("calls-dsp-bridge-refused", PATCHED_CARD, "b false\n");
     let (service, backend) = phone.service();
     let before = phone.mixer();
     let call = backend.simulate_incoming_call("0", "+14155550101").unwrap();
 
-    let error = service
+    let (answered, handle) = service
         .answer_call("0", &call.id)
         .await
-        .expect_err("callaudiod refused");
+        .expect("the agent's audio does not depend on callaudiod");
 
-    assert_eq!(error_code(&error), "calls_audio_mode_refused");
-    assert!(
-        error.to_string().contains("speaker and an earpiece port"),
-        "{error}"
-    );
-    assert_eq!(phone.mixer(), before);
-    assert!(phone.log("cset.log").is_empty());
-    assert!(service.active_calls().is_empty());
+    assert_eq!(answered.state, CallState::Active);
+    let CallAudioModeState::AudioModeRefused { reason } = &handle.call_audio_mode else {
+        panic!("refusal not recorded: {:?}", handle.call_audio_mode);
+    };
+    assert!(reason.contains("speaker and an earpiece port"), "{reason}");
+    let shown = service.active_calls();
     assert_eq!(
-        backend.get_call("0", &call.id).unwrap().state,
-        CallState::Terminated
+        shown[0]
+            .bridge
+            .as_ref()
+            .map(|bridge| &bridge.call_audio_mode),
+        Some(&handle.call_audio_mode),
+        "the refusal is part of the call's state"
+    );
+    assert_eq!(
+        serde_json::to_value(&handle.call_audio_mode).unwrap()["state"],
+        "audio_mode_refused"
+    );
+    let during = phone.mixer();
+    assert_eq!(during["VOICE_PLAYBACK_TX Audio Mixer MultiMedia4"], "on");
+    assert_eq!(during[MIC_MUX], "ZERO");
+
+    service
+        .hangup_call("0", &call.id)
+        .await
+        .expect("hang-up does not fail on callaudiod either");
+
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)]
     );
 }
 

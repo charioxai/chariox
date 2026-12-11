@@ -27,7 +27,10 @@ pub use agent_loop::{
     InterruptibleReplyOutcome, LocalWhisperCallTranscriber, OutboundFrameResult,
     PreparedOutboundReply, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
 };
-pub use bridge::{BridgeHandle, CallAudioBridge, LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
+pub use bridge::{
+    BridgeHandle, CallAudioBridge, CallAudioModeState, LoopbackCallBridge,
+    DEFAULT_CALL_SAMPLE_RATE_HZ,
+};
 pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,

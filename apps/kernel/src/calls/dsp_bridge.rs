@@ -5,11 +5,14 @@
 //! the length of a call the bridge owns three front ends no UCM verb of the phone uses during a call:
 //! MultiMedia6 records what the caller says, MultiMedia5 records what goes to the caller (the uplink, for echo
 //! checks), MultiMedia4 plays into the uplink. It cuts the phone's microphone at the codec, so the caller hears
-//! only what is played, and puts callaudiod in call mode. At the end it puts back every control it changed.
+//! only what is played, and asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
+//! goes on. At the end it puts back every control it changed.
 
 use std::sync::{Mutex, MutexGuard};
 
-use super::bridge::{BridgeHandle, CallAudioBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
+use super::bridge::{
+    BridgeHandle, CallAudioBridge, CallAudioModeState, DEFAULT_CALL_SAMPLE_RATE_HZ,
+};
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
@@ -93,6 +96,24 @@ impl DspCallBridge {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Asks callaudiod for a mode. Its answer does not decide the call: the DSP routes carry the bridge's audio
+    /// without it. A refusal is logged and its reason returned.
+    fn ask_call_audio(&self, call_id: &str, mode: CallAudioMode) -> Result<(), String> {
+        self.call_audio.select_mode(mode).map_err(|error| {
+            let reason = error.to_string();
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "callaudiod did not switch the call audio mode",
+                serde_json::json!({
+                    "call_id": call_id,
+                    "mode": format!("{mode:?}"),
+                    "error": reason,
+                }),
+            );
+            reason
+        })
     }
 
     fn take_over(&self, saved: &MixerValues, displaced: &[String]) -> Result<(), DaemonError> {
@@ -226,18 +247,21 @@ impl CallAudioBridge for DspCallBridge {
         }
         // Checked before anything changes: a phone without the modules keeps its state.
         plan(&self.mixer.read()?)?;
-        self.call_audio.select_mode(CallAudioMode::Call)?;
+        let call_audio_mode = match self.ask_call_audio(call_id, CallAudioMode::Call) {
+            Ok(()) => CallAudioModeState::Call,
+            Err(reason) => CallAudioModeState::AudioModeRefused { reason },
+        };
         // Saved after the switch to call mode: the "Voice Call" verb sets the controls it owns.
         let (saved, displaced) = match self.mixer.read().and_then(|now| plan(&now)) {
             Ok(planned) => planned,
             Err(error) => {
-                let _ = self.call_audio.select_mode(CallAudioMode::Default);
+                let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
                 return Err(error);
             }
         };
         if let Err(error) = self.take_over(&saved, &displaced) {
             let _ = self.give_back(&saved, &displaced);
-            let _ = self.call_audio.select_mode(CallAudioMode::Default);
+            let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
             return Err(error);
         }
         *active = Some(ActiveCallAudio {
@@ -251,6 +275,7 @@ impl CallAudioBridge for DspCallBridge {
             capture_source: CALLER_CAPTURE_PCM.to_string(),
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
+            call_audio_mode,
         })
     }
 
@@ -264,7 +289,7 @@ impl CallAudioBridge for DspCallBridge {
             return Ok(());
         };
         let restored = self.give_back(&saved, &displaced);
-        let mode = self.call_audio.select_mode(CallAudioMode::Default);
-        restored.and(mode)
+        let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+        restored
     }
 }
