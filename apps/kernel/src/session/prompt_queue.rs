@@ -225,6 +225,11 @@ pub(crate) struct DurablePromptPrivateState {
     pub(crate) delivery_provider_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) delivery_provider_session_id: Option<String>,
+    /// The substitutes this turn has run on, in order, when its delivery run is
+    /// a substitute's (the last one serves it). A restart continues the turn on
+    /// that substitute, never on the agent's configured profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) delivery_substitutes: Vec<crate::agent::AgentSubstituteProfile>,
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub(crate) delivery_reconciliation_pending: bool,
     #[serde(default, skip_serializing_if = "is_false_bool")]
@@ -283,6 +288,7 @@ struct PromptPrivateMetadata {
     delivery_phase: Option<DurablePromptDeliveryPhase>,
     delivery_provider_run_id: Option<String>,
     delivery_provider_session_id: Option<String>,
+    delivery_substitutes: Vec<crate::agent::AgentSubstituteProfile>,
     delivery_reconciliation_pending: bool,
     delivery_failure_pending: bool,
     delivery_failure_owner_cancelled: bool,
@@ -355,6 +361,7 @@ impl DurablePromptPrivateState {
             delivery_phase: metadata.delivery_phase,
             delivery_provider_run_id: metadata.delivery_provider_run_id,
             delivery_provider_session_id: metadata.delivery_provider_session_id,
+            delivery_substitutes: metadata.delivery_substitutes,
             delivery_reconciliation_pending: metadata.delivery_reconciliation_pending,
             delivery_failure_pending: metadata.delivery_failure_pending,
             delivery_failure_owner_cancelled: metadata.delivery_failure_owner_cancelled,
@@ -1088,6 +1095,23 @@ impl PromptQueueItem {
             .and_then(|metadata| metadata.delivery_provider_session_id.as_deref())
     }
 
+    /// The substitutes this turn has run on when its delivery run is a
+    /// substitute's; empty when it runs on the agent's configured profile.
+    pub(crate) fn durable_delivery_substitutes(&self) -> &[crate::agent::AgentSubstituteProfile] {
+        self.private_metadata
+            .as_ref()
+            .map_or(&[], |metadata| metadata.delivery_substitutes.as_slice())
+    }
+
+    pub(crate) fn set_durable_delivery_substitutes(
+        &mut self,
+        substitutes: Vec<crate::agent::AgentSubstituteProfile>,
+    ) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .delivery_substitutes = substitutes;
+    }
+
     pub(crate) fn durable_delivery_failure_pending(&self) -> bool {
         self.private_metadata
             .as_ref()
@@ -1172,6 +1196,10 @@ impl PromptQueueItem {
             .private_metadata
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()));
         metadata.delivery_phase = Some(phase);
+        // The substitutes belong to the run that delivers the turn.
+        if metadata.delivery_provider_run_id != provider_run_id {
+            metadata.delivery_substitutes.clear();
+        }
         metadata.delivery_provider_run_id = provider_run_id;
         metadata.delivery_provider_session_id = provider_session_id;
         if phase == DurablePromptDeliveryPhase::Delivered {
@@ -1253,6 +1281,7 @@ impl PromptQueueItem {
             && private.leased_skill_context.is_none()
             && private.operation_id.is_none()
             && private.delivery_phase.is_none()
+            && private.delivery_substitutes.is_empty()
             && !private.delivery_reconciliation_pending
             && !private.delivery_failure_pending
             && !private.delivery_failure_owner_cancelled
@@ -1285,6 +1314,7 @@ impl PromptQueueItem {
             delivery_phase: private.delivery_phase,
             delivery_provider_run_id: private.delivery_provider_run_id.clone(),
             delivery_provider_session_id: private.delivery_provider_session_id.clone(),
+            delivery_substitutes: private.delivery_substitutes.clone(),
             delivery_reconciliation_pending: private.delivery_reconciliation_pending,
             delivery_failure_pending: private.delivery_failure_pending,
             delivery_failure_owner_cancelled: private.delivery_failure_owner_cancelled,

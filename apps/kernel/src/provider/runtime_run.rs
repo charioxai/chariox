@@ -654,6 +654,19 @@ impl RuntimeProviderRun {
         self.turn_substitute.as_ref()
     }
 
+    /// The substitutes the turn of `prompt` has run on when this run is the
+    /// substitute serving it; empty otherwise.
+    pub(crate) fn substitutes_serving(
+        &self,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Vec<crate::agent::AgentSubstituteProfile> {
+        self.turn_substitute
+            .as_ref()
+            .filter(|turn| turn.serves(prompt))
+            .map(|turn| turn.tried.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn project_environment_revision(&self) -> Option<&str> {
         self.project_environment_revision.as_deref()
     }
