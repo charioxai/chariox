@@ -49,6 +49,7 @@ async fn a_room_collaborator_over_the_relay_cannot_use_kernel_global_requests() 
         serde_json::json!({ "UpdateNotificationSubscription": { "subscription_id": "any", "change": { "paused": { "paused": true } } } }),
         serde_json::json!({ "ConfigureRelay": {} }),
         serde_json::json!({ "SkipComponentUpdate": { "install_id": "any", "expected_available_version": "1.0.0" } }),
+        serde_json::json!({ "ApplyComponentUpdate": { "install_id": "any", "expected_available_version": "1.0.0" } }),
         serde_json::json!({ "SetUserConfigValue": { "path": "relay.url", "value": "ws://elsewhere" } }),
     ];
     let mut requests: Vec<LocalDaemonRequest> = kernel_global

@@ -455,11 +455,15 @@ fn owner_vault_is_not_a_kernel_access_operation() {
 #[cfg(test)]
 #[test]
 fn provider_updates_are_the_owners_alone() {
-    let requests: [LocalDaemonRequest; 2] = [
+    let requests: [LocalDaemonRequest; 3] = [
         serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
             .unwrap(),
         serde_json::from_value(serde_json::json!({
             "SkipComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "ApplyComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
         }))
         .unwrap(),
     ];

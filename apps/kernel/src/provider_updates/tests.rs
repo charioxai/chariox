@@ -149,7 +149,11 @@ fn a_check_offers_each_newer_release_the_way_its_install_method_allows() {
 
     let listed = first.list().unwrap();
     assert!(listed.changed, "the first list records the installs");
-    assert_eq!(listed.entries.len(), 4);
+    assert_eq!(
+        listed.entries.len(),
+        5,
+        "four provider installs and this kernel"
+    );
     assert!(listed.entries.iter().all(|entry| {
         entry.status == ComponentUpdateStatus::Current
             && entry.available_version.is_none()
