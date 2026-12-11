@@ -416,6 +416,16 @@ pub struct ProviderAccountUsageSnapshot {
 
 /// The source of a meter the kernel set from a provider's refusal of a turn.
 pub(crate) const PROVIDER_REFUSAL_SOURCE: &str = "provider.refusal";
+/// A refusal meter's id is this prefix and the model the provider refused.
+const PROVIDER_REFUSAL_METER_PREFIX: &str = "provider_refusal/";
+
+/// The model a refusal meter is kept under: the requested id, `default` for none.
+fn refusal_model_key(model: Option<&str>) -> &str {
+    model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("default")
+}
 
 /// Subscription usage is provider-observed during runs, so a persisted
 /// snapshot that has not been re-observed within this horizon must no longer
@@ -546,6 +556,12 @@ fn usage_meter_applies_to_model(
     model: Option<&str>,
     meter: &ProviderAccountUsageMeter,
 ) -> bool {
+    if meter.source == PROVIDER_REFUSAL_SOURCE {
+        return meter
+            .meter_id
+            .strip_prefix(PROVIDER_REFUSAL_METER_PREFIX)
+            .is_some_and(|refused| refused == refusal_model_key(model));
+    }
     if provider == "codex" && meter.meter_id.starts_with("rolling/") {
         if let Some(model) = model
             .map(str::trim)
@@ -593,10 +609,11 @@ fn provider_account_usage_block(
                 .resets_at_ms
                 .is_none_or(|resets_at_ms| resets_at_ms > now_ms)
     };
-    let relevant_meters = usage
-        .meters
-        .iter()
-        .filter(|meter| usage_meter_applies_to_model(provider, model, meter));
+    // A refusal is no reading of what the provider holds now: the next turn asks it again.
+    let relevant_meters = usage.meters.iter().filter(|meter| {
+        meter.source != PROVIDER_REFUSAL_SOURCE
+            && usage_meter_applies_to_model(provider, model, meter)
+    });
     let exhausted = relevant_meters
         .filter(is_currently_exhausted)
         .collect::<Vec<_>>();
@@ -1908,48 +1925,22 @@ impl ProviderAccountProfileRegistry {
         Ok(result)
     }
 
-    /// The provider refused a turn because this account's usage is used up:
-    /// admission skips the account until `resets_at_ms` (or until the next
-    /// reading of its usage, which replaces this mark).
+    /// The provider refused a turn on `model` because its usage is used up. The
+    /// mark names that model's limit and when it resets, for the usage view and
+    /// the stopped turn's resume; it refuses no work, since a refusal of one model
+    /// says nothing of the others and the provider answers every later turn itself.
+    /// A later refusal of the same model replaces it; a reading of the account's
+    /// usage removes it.
     pub(crate) fn mark_usage_refused(
         &self,
         owner_user_id: &str,
         provider: &str,
         profile_id: &str,
+        model: &str,
         resets_at_ms: Option<u64>,
     ) -> Result<ProviderAccountProfile, DaemonError> {
         let now_ms = crate::session::unix_epoch_ms();
-        let meter = |meter_id: &str, label: &str, kind| ProviderAccountUsageMeter {
-            meter_id: meter_id.to_string(),
-            label: label.to_string(),
-            service_id: None,
-            kind,
-            scope: ProviderAccountUsageMeterScope::Account,
-            used_percent: Some(100.0),
-            used: None,
-            remaining: None,
-            total: None,
-            unit: None,
-            window_duration_minutes: None,
-            resets_at_ms,
-            state: ProviderAccountUsageMeterState::Exhausted,
-            source: PROVIDER_REFUSAL_SOURCE.to_string(),
-            observed_at_ms: now_ms,
-        };
-        // The provider refused the turn, so paid credits that could have carried it are gone
-        // too: the mark blocks the account for Codex and Claude alike.
-        let meters = vec![
-            meter(
-                "provider_refusal/allowance",
-                "Usage limit",
-                ProviderAccountUsageMeterKind::RollingLimit,
-            ),
-            meter(
-                "provider_refusal/credits",
-                "Credits",
-                ProviderAccountUsageMeterKind::CreditBalance,
-            ),
-        ];
+        let model = refusal_model_key(Some(model));
         self.update_usage(
             owner_user_id,
             provider,
@@ -1958,7 +1949,23 @@ impl ProviderAccountProfileRegistry {
                 profile_id: profile_id.to_string(),
                 provider: provider.to_string(),
                 availability: ProviderAccountUsageAvailability::Available,
-                meters,
+                meters: vec![ProviderAccountUsageMeter {
+                    meter_id: format!("{PROVIDER_REFUSAL_METER_PREFIX}{model}"),
+                    label: format!("{model} usage limit"),
+                    service_id: None,
+                    kind: ProviderAccountUsageMeterKind::RollingLimit,
+                    scope: ProviderAccountUsageMeterScope::Model,
+                    used_percent: Some(100.0),
+                    used: None,
+                    remaining: None,
+                    total: None,
+                    unit: None,
+                    window_duration_minutes: None,
+                    resets_at_ms,
+                    state: ProviderAccountUsageMeterState::Exhausted,
+                    source: PROVIDER_REFUSAL_SOURCE.to_string(),
+                    observed_at_ms: now_ms,
+                }],
                 observed_at_ms: Some(now_ms),
                 source: PROVIDER_REFUSAL_SOURCE.to_string(),
                 management_url: None,
@@ -1981,12 +1988,8 @@ impl ProviderAccountProfileRegistry {
         usage.provider = provider.to_string();
         if usage.availability != ProviderAccountUsageAvailability::Unavailable {
             let mut merged = profile.public.usage.meters.clone();
-            if usage.source == PROVIDER_REFUSAL_SOURCE {
-                // The provider refused a turn after those readings: its word is the account's
-                // state, and an older healthy credit or spend meter must not admit it again.
-                merged.clear();
-            } else {
-                // A reading from the provider supersedes the mark a refusal left.
+            if usage.source != PROVIDER_REFUSAL_SOURCE {
+                // A reading from the provider supersedes the marks refusals left.
                 merged.retain(|meter| meter.source != PROVIDER_REFUSAL_SOURCE);
             }
             for meter in usage.meters.drain(..) {

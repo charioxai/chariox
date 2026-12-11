@@ -566,6 +566,53 @@ async fn the_next_turn_starts_on_the_primary_again() {
 }
 
 #[tokio::test]
+async fn after_a_usage_limit_the_next_turn_asks_the_primary_again() {
+    crate::test_support::isolated_env_test!();
+    let turn = failing_turn_with(
+        &[("dev-stub", SUBSTITUTE_A, None)],
+        false,
+        "codex",
+        crate::config::DaemonConfig::for_tests(),
+    )
+    .await;
+    crate::test_support::authenticate_provider_account(
+        &turn.runtime.owned.provider_account_profiles,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "codex",
+        "default",
+    )
+    .unwrap();
+    turn.fail_run(
+        &turn.failed_run_id,
+        "Provider prompt dispatch failed: Codex error [usage_limit_exceeded]: \
+         You've hit your usage limit.",
+    )
+    .await;
+    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &substitute, true, false, true)
+        .await
+        .expect("the substitute completes the turn");
+
+    // The primary may reset at any time: its provider, not a mark the refusal
+    // left, says whether it runs the next turn.
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .admit_agent_account(&agent, None, "next turn")
+            .expect("the next turn is admitted"),
+        "the next turn starts on the primary, not on the substitute"
+    );
+}
+
+#[tokio::test]
 async fn a_finished_substitute_run_is_never_reused_for_another_turn() {
     let turn = failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await;
     turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
