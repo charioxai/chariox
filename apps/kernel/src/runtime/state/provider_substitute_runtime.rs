@@ -178,9 +178,9 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
-    /// A provider that refused a turn because the account's usage is used up
-    /// says so for every later turn on that account: admission skips it until
-    /// the reset the provider named, or until a reading of its usage says otherwise.
+    /// A provider that refused a turn because the usage of its model is used up
+    /// leaves a mark on the account under that model with the reset it named,
+    /// which the stopped turn resumes at. Later turns still go to the provider.
     pub(super) fn mark_account_refused_by_provider(
         &self,
         run: &crate::provider::RuntimeProviderRun,
@@ -200,8 +200,6 @@ impl KernelRuntimeOwnedState {
         )
         .and_then(|owner| {
             let now = crate::session::unix_epoch_ms();
-            // Preserve the exact run/model's fresh exhausted-window evidence
-            // before the refusal mark replaces older account readings.
             let observed_reset = self
                 .provider_account_profiles
                 .get(&owner, provider, run.account_profile())?
@@ -215,6 +213,7 @@ impl KernelRuntimeOwnedState {
                 &owner,
                 provider,
                 run.account_profile(),
+                run.model(),
                 reset,
             )
         });
