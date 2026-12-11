@@ -13,98 +13,14 @@ use crate::durable_state::agent_lifecycle::{
     AgentTaskExecution, AgentWake, ExecutionState, Operation, DEFAULT_WAIT_TIMEOUT_MS,
 };
 
+mod stated_wait;
+use self::stated_wait::stated_wait;
+
 /// What a backstop timer's label starts with; the delivery of its firing reads it.
 pub(super) const BACKSTOP_LABEL: &str = "backstop for a stated wait";
 
 fn is_kernel_backstop(wake: &AgentWake) -> bool {
     wake.kind == "timer" && wake.detail["kernel_origin"] == "stated_wait_backstop"
-}
-/// How much of the end of a turn's answer is read for a stated wait.
-const ANSWER_TAIL_CHARS: usize = 1200;
-/// The longest stated wait quoted back to the agent.
-const PHRASE_CHARS: usize = 140;
-
-/// Words that say the agent waits for something.
-const WAIT_PHRASES: &[&str] = &[
-    "waiting for",
-    "waiting on",
-    "awaiting",
-    "will wait for",
-    "will wake me",
-    "will be woken",
-    "wake me when",
-];
-/// Negated waits and statements that the agent or its lane is parked.
-/// Parked work, such as a branch, does not veto the agent's own wait.
-const NOT_WAITING: &[&str] = &[
-    "not waiting",
-    "no longer waiting",
-    "isn't waiting",
-    "isnt waiting",
-    "nothing to wait",
-    "without waiting",
-    "no need to wait",
-    "don't need to wait",
-    "not awaiting",
-    "nothing was waiting",
-    "nothing is waiting",
-    "waiting for nothing",
-    "i'm parked",
-    "im parked",
-    "i am parked",
-    "we are parked",
-    "this agent is parked",
-    "the agent is parked",
-    "this lane is parked",
-    "the lane is parked",
-    "my lane is parked",
-    "i stay parked",
-    "i'm staying parked",
-    "i am staying parked",
-    "i remain parked",
-    "this lane remains parked",
-    "the lane remains parked",
-];
-
-/// The sentence of the end of `answer` that says the agent waits, if one does.
-pub(super) fn stated_wait(answer: &str) -> Option<String> {
-    let start = answer
-        .char_indices()
-        .rev()
-        .nth(ANSWER_TAIL_CHARS)
-        .map_or(0, |(at, _)| at);
-    answer[start..]
-        .split(['.', '!', '?', '\n'])
-        .rev()
-        .map(str::trim)
-        .find(|sentence| {
-            let lower = unquoted(sentence).to_lowercase();
-            WAIT_PHRASES.iter().any(|phrase| lower.contains(phrase))
-                && !NOT_WAITING.iter().any(|phrase| lower.contains(phrase))
-        })
-        .map(|sentence| match sentence.char_indices().nth(PHRASE_CHARS) {
-            Some((cut, _)) => format!("{}…", &sentence[..cut]),
-            None => sentence.to_string(),
-        })
-}
-
-/// `sentence` without what it quotes: an answer that quotes "Waiting on: …" (a label, a UI
-/// text, a command) does not say that its agent waits.
-fn unquoted(sentence: &str) -> String {
-    let mut kept = String::with_capacity(sentence.len());
-    let mut closing: Option<char> = None;
-    for ch in sentence.chars() {
-        match closing {
-            Some(close) if ch == close => closing = None,
-            Some(_) => {}
-            None => match ch {
-                '"' | '`' => closing = Some(ch),
-                '“' => closing = Some('”'),
-                _ => kept.push(ch),
-            },
-        }
-    }
-    kept
 }
 
 /// `HH:MM` UTC of a Unix time in milliseconds.
@@ -491,5 +407,336 @@ mod tests {
     fn only_the_end_of_a_long_answer_is_read() {
         let long = format!("Waiting for the review. {}", "All done. ".repeat(300));
         assert_eq!(stated_wait(&long), None);
+    }
+
+    /// Row 825: PR bodies, status reports, coordination handoffs, bullet lists and tables
+    /// mentioning "waiting" are finished answers, not stated waits.
+    #[test]
+    fn pr_bodies_and_status_reports_mentioning_waiting_state_no_wait() {
+        let cases = [
+            "Fixes a bug where tasks waiting for a wake leaked timers.",
+            "Added a regression test for helpers waiting on child completion.",
+            "This PR fixes spurious backstop timers when waiting for review.",
+            "Ensures the parent will be woken when the child finishes.",
+            "The worker will wait for the lock before writing.",
+            "Handles sessions awaiting approval cleanly.",
+            "Avoids waiting for stale heartbeats during reconnect.",
+            "Before this fix, the helper was waiting on an orphaned timer.",
+            "Waiting for a lock caused a deadlock in the relay.",
+            "Waiting on review should not arm a backstop timer.",
+            "Waiting on a stale lock blocks the relay.",
+            "Waiting for the reply runs the backstop twice.",
+            "PR #1851 is open and waiting on review.",
+            "PR #1851: waiting on review.",
+            "PR #1851 — waiting on review.",
+            "Opened PR #1851 (waiting on review).",
+            "Row 825 complete on branch `rt18/825`.\n\n## Draft PR\nTitle: Fix wake backstop\nBody:\nFixes spurious wakes on completed turns.\nWaiting on review.",
+            "Committed on branch `rt18/825`.\n\n**Draft PR body:**\nFixes spurious wakes on idle turns. Waiting on review.",
+            "PR body: Fixes row 825. Waiting on review.",
+            "COORDINATION_REQUEST (L17-B):\n- PR #1844: ready to merge\n- PR #1845: waiting on review\n- All helpers finished.",
+            "- Committed fix on branch rt18/825\n- Waiting on review",
+            "| Row | PR | Status |\n| --- | --- | --- |\n| 825 | #1901 | Waiting on review |",
+            "## Waiting on review\nAll helpers finished and cleaned up.",
+            "Opened PR #1851. Waiting on review.\n\n## Cleanup\nStopped kernel PID 12345 and removed temp state.",
+        ];
+        for answer in cases {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "finished report or PR body must not arm a backstop: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 825: quoted text, code blocks, questions, conditionals, past tense and negations
+    /// are not stated waits.
+    #[test]
+    fn quoted_code_questions_conditionals_and_past_tense_state_no_wait() {
+        let long_fence = format!(
+            "Draft PR body:\n```markdown\n{}\nWaiting for the review.\n```",
+            "Details about the patch. ".repeat(80)
+        );
+        let cases = [
+            "Draft PR:\n```markdown\nWaiting for the review.\n```",
+            long_fence.as_str(),
+            "> Waiting for the review.",
+            "Tested `Waiting for the review.` in the unit suite.",
+            "The PR body contained \"waiting for\" and 'Waiting on review'.",
+            "Are you waiting for anything else?",
+            "Should I be waiting on CI?",
+            "Will I be woken when it finishes?",
+            "If I am waiting for a child, the kernel arms a timer.",
+            "When I am waiting on a build, it wakes me.",
+            "I was waiting for the build earlier, now it is done.",
+            "We were waiting on CI before the fix.",
+            "Done waiting for CI.",
+            "Finished waiting for the build.",
+            "Don't wake me when it finishes.",
+            "Waiting on nothing else.",
+        ];
+        for answer in cases {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "non-authorial, past, conditional or interrogative text must not arm a backstop: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 554 + Row 825: genuine stated waits at turn end still match cleanly.
+    #[test]
+    fn genuine_stated_waits_still_match() {
+        let cases = [
+            (
+                "Pushed the PR. Waiting for the review.",
+                "Waiting for the review",
+            ),
+            (
+                "Waiting for the child to finish.",
+                "Waiting for the child to finish",
+            ),
+            (
+                "Still waiting on CI to pass.",
+                "Still waiting on CI to pass",
+            ),
+            (
+                "Now waiting for @worker-1's reply.",
+                "Now waiting for @worker-1's reply",
+            ),
+            (
+                "I am waiting for the deploy to finish.",
+                "I am waiting for the deploy to finish",
+            ),
+            (
+                "I'm waiting on the build result.",
+                "I'm waiting on the build result",
+            ),
+            (
+                "We are awaiting the farm run.",
+                "We are awaiting the farm run",
+            ),
+            (
+                "Started the build and am waiting for it to finish.",
+                "Started the build and am waiting for it to finish",
+            ),
+            (
+                "Kicked off the deploy; I will wait for it to finish.",
+                "Kicked off the deploy; I will wait for it to finish",
+            ),
+            (
+                "Triggered the job, I'll wait on the worker.",
+                "Triggered the job, I'll wait on the worker",
+            ),
+            ("Will wait for the review.", "Will wait for the review"),
+            (
+                "I will be woken when the child finishes.",
+                "I will be woken when the child finishes",
+            ),
+            (
+                "I'll be woken when the job ends.",
+                "I'll be woken when the job ends",
+            ),
+            (
+                "Wake me when the tests pass.",
+                "Wake me when the tests pass",
+            ),
+            (
+                "The timer will wake me when it finishes.",
+                "The timer will wake me when it finishes",
+            ),
+            (
+                "Waiting for \"deploy-prod\" to finish.",
+                "Waiting for \"deploy-prod\" to finish",
+            ),
+            (
+                "## Summary\nPushed the branch and started the job.\n\nI am waiting for the build to finish.",
+                "I am waiting for the build to finish",
+            ),
+            (
+                "Waiting for CI runs to finish.",
+                "Waiting for CI runs to finish",
+            ),
+            (
+                "Still waiting on the farm runs.",
+                "Still waiting on the farm runs",
+            ),
+            (
+                "Waiting for the provider runs to finish.",
+                "Waiting for the provider runs to finish",
+            ),
+            (
+                "Waiting for the nightly builds and test runs.",
+                "Waiting for the nightly builds and test runs",
+            ),
+        ];
+        for (answer, expected) in cases {
+            assert_eq!(
+                stated_wait(answer).as_deref(),
+                Some(expected),
+                "genuine stated wait must still match: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 825 review P2 (#1): stripped code, quote, and parenthetical placeholders must remain
+    /// tokens so third-person subjects and negations cannot vanish into an empty prefix.
+    #[test]
+    fn stripped_placeholders_do_not_drop_subjects_or_negations() {
+        let non_waits = [
+            "`worker-1` waiting for approval.",
+            "`PR #1851` waiting on review.",
+            "`child` will be woken when it finishes.",
+            "I am `not` waiting for anything.",
+            "\"worker-1\" waiting for approval.",
+            "(PR #1851) waiting on review.",
+        ];
+        for answer in non_waits {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "stripped code/quote/paren subject or negation must not arm a backstop: {answer:?}"
+            );
+        }
+
+        let real_waits = [
+            (
+                "Waiting for `deploy-prod` to finish.",
+                "Waiting for `deploy-prod` to finish",
+            ),
+            (
+                "I am waiting for `deploy-prod`.",
+                "I am waiting for `deploy-prod`",
+            ),
+        ];
+        for (answer, expected) in real_waits {
+            assert_eq!(
+                stated_wait(answer).as_deref(),
+                Some(expected),
+                "quoted/code object must still match genuine wait: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 825 review P2 (#2): sub-headed and multi-paragraph draft PR / artifact sections remain
+    /// suppressed until an equal/higher-level heading or horizontal rule ends them.
+    #[test]
+    fn subheaded_and_multiparagraph_artifact_sections_stay_suppressed() {
+        let non_waits = [
+            "Row 825 complete on branch `rt18/825`.\n\n## Draft PR\n\n### Summary\nFixes spurious backstops.\n\n### Verification\nRan unit tests.\n\n### Status\nWaiting on review.",
+            "# Draft PR\n\nSummary\n-------\nFixes spurious backstops.\n\nWaiting on review.",
+            "Committed on branch `rt18/825`.\n\n**Draft PR body:**\nTitle: Fix wake backstop\n\nWaiting on review.",
+            "Committed on branch `rt18/825`.\n\nPR body: Title: Fix wake backstop\n\nWaiting on review.",
+            "Committed on branch `rt18/825`.\n\n**Draft PR body:**\n### Summary\nFixes wake backstop.\n\n### Status\nWaiting on review.",
+        ];
+        for answer in non_waits {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "sub-headed or multi-paragraph artifact section must not arm a backstop: {answer:?}"
+            );
+        }
+
+        let real_waits = [
+            (
+                "## Draft PR\n\n### Summary\nFixes wake backstop.\n\n## Next steps\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+            (
+                "## Draft PR\n\n### Summary\nFixes wake backstop.\n\n---\n\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+            (
+                "**Draft PR body:**\nTitle: Fix wake backstop\n\n## Next steps\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+        ];
+        for (answer, expected) in real_waits {
+            assert_eq!(
+                stated_wait(answer).as_deref(),
+                Some(expected),
+                "wait after exiting an artifact section must still match: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 825 review P2 (#3): conditional lead-in clauses ("If X, <wait>", "When X, <wait>")
+    /// must exclude the consequence clause while preserving genuine "While X, I'm waiting" waits.
+    #[test]
+    fn conditional_leadin_clauses_exclude_consequence_waits() {
+        let non_waits = [
+            "If a child is running, the kernel will wake me.",
+            "When a wake fires, I will be woken.",
+            "If CI fails, I'll wait for the retry.",
+            "If nothing is armed, I am waiting for the backstop.",
+            "Unless the build passes, we will wait for the next run.",
+            "In case the job stalls, the timer will wake me.",
+            "Whenever a job exits, the kernel wakes me when it finishes.",
+            "Assuming the timer fires, I will be woken.",
+            "So if CI fails, I'll wait for the retry.",
+        ];
+        for answer in non_waits {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "conditional consequence clause must not arm a backstop: {answer:?}"
+            );
+        }
+
+        let real_waits = [
+            (
+                "While CI runs, I'm waiting for it.",
+                "While CI runs, I'm waiting for it",
+            ),
+            (
+                "If the old test failed, I fixed it; I am waiting for CI.",
+                "If the old test failed, I fixed it; I am waiting for CI",
+            ),
+        ];
+        for (answer, expected) in real_waits {
+            assert_eq!(
+                stated_wait(answer).as_deref(),
+                Some(expected),
+                "non-conditional wait after while/semicolon must still match: {answer:?}"
+            );
+        }
+    }
+
+    /// Row 825 review P3 (#4): a bare `PR: <url>` or `Pull request: <url>` line must not suppress
+    /// a following explicit wait, while clause-separated `PR: waiting` and `## PR` stay rejected.
+    #[test]
+    fn pr_url_label_does_not_suppress_following_genuine_wait() {
+        let real_waits = [
+            (
+                "PR: https://github.com/charioxai/chariox/pull/1965\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+            (
+                "Pull request: https://github.com/charioxai/chariox/pull/1965\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+            (
+                "PR: https://github.com/charioxai/chariox/pull/1965\n\nI am waiting for the review.",
+                "I am waiting for the review",
+            ),
+        ];
+        for (answer, expected) in real_waits {
+            assert_eq!(
+                stated_wait(answer).as_deref(),
+                Some(expected),
+                "genuine wait after a PR URL line must match: {answer:?}"
+            );
+        }
+
+        let non_waits = [
+            "PR: waiting on review.",
+            "## PR\nTitle: Fix wake backstop\n\nWaiting on review.",
+        ];
+        for answer in non_waits {
+            assert_eq!(
+                stated_wait(answer),
+                None,
+                "PR status line or ## PR section must still be rejected: {answer:?}"
+            );
+        }
     }
 }
