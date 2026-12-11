@@ -84,7 +84,7 @@ impl DeviceCommand {
                 | Self::Display(DisplayCommand::Status)
                 | Self::Power(PowerCommand::Status)
                 | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
-                | Self::Messaging(MessagingCommand::List)
+                | Self::Messaging(MessagingCommand::List {})
         )
     }
 
@@ -731,7 +731,7 @@ impl fmt::Debug for Contact {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessagingCommand {
     /// Lists SMS messages currently stored in the modem.
-    List,
+    List {},
     /// Creates and sends an SMS to `number` with body `text`.
     Send { number: String, text: String },
     /// Deletes an SMS from modem storage by its ModemManager object path.
@@ -741,7 +741,7 @@ pub enum MessagingCommand {
 impl fmt::Debug for MessagingCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::List => formatter.write_str("List"),
+            Self::List {} => formatter.write_str("List"),
             Self::Send { text, .. } => formatter
                 .debug_struct("Send")
                 .field("text_chars", &text.chars().count())

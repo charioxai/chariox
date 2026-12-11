@@ -88,7 +88,7 @@ impl<'a> Messaging<'a> {
         command: MessagingCommand,
     ) -> Result<MessagingResult, DaemonError> {
         match command {
-            MessagingCommand::List => self.list().await,
+            MessagingCommand::List {} => self.list().await,
             MessagingCommand::Send { number, text } => self.send(&number, &text).await,
             MessagingCommand::Delete { id } => self.delete(&id).await,
         }

@@ -9,7 +9,7 @@ use crate::test_support::TestTempDir;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 
 const MODEM: &str = "/org/freedesktop/ModemManager1/Modem/0";
 
@@ -356,7 +356,7 @@ async fn messaging_send_list_and_delete_round_trip() {
 
     let listed = rig
         .services
-        .handle(DeviceCommand::Messaging(MessagingCommand::List))
+        .handle(DeviceCommand::Messaging(MessagingCommand::List {}))
         .await
         .unwrap();
     match listed {
@@ -385,7 +385,7 @@ async fn messaging_send_list_and_delete_round_trip() {
 
     let after = rig
         .services
-        .handle(DeviceCommand::Messaging(MessagingCommand::List))
+        .handle(DeviceCommand::Messaging(MessagingCommand::List {}))
         .await
         .unwrap();
     match after {
@@ -428,7 +428,7 @@ async fn messaging_rejects_invalid_inputs_and_maps_polkit_denial() {
     rig.shared.0.lock().unwrap().list_access_denied = true;
     let denied = rig
         .services
-        .handle(DeviceCommand::Messaging(MessagingCommand::List))
+        .handle(DeviceCommand::Messaging(MessagingCommand::List {}))
         .await
         .unwrap_err();
     assert!(matches!(

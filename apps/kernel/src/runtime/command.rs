@@ -317,7 +317,7 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         }) => {
             use crate::local::MessagingCommand;
             let command = match command {
-                MessagingCommand::List => serde_json::json!({
+                MessagingCommand::List {} => serde_json::json!({
                     "op": "messaging", "action": "list"
                 }),
                 MessagingCommand::Send { .. } => serde_json::json!({
