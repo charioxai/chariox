@@ -78,9 +78,10 @@ test("account-limits wire shapes match the kernel protocol snapshot and types", 
   assert.equal(withUsage.account?.spend_today_micros, 2_500_000)
   assert.equal(withUsage.no_ask.clamped, true)
   assert.equal(minimal.account?.machines_in_use, undefined)
-  assert.deepEqual(minimal.no_ask.classes, ["small", "medium"])
+  // The daily budget is the one no-ask limit (o#2116): the reading names no machine classes.
+  assert.equal("classes" in minimal.no_ask, false)
   assert.equal(minimal.no_ask.clamped, false)
   assert.equal(noAccount.account, null)
-  assert.deepEqual(noAccount.no_ask.classes, [])
+  assert.equal("classes" in noAccount.no_ask, false)
   assert.equal(noAccount.no_ask.effective_spend_per_day_micros, null)
 })
