@@ -281,6 +281,15 @@ impl KernelRuntimeState {
                         }
                     }
 
+                    if reason.is_none()
+                        && self
+                            .owned
+                            .durable_state_store
+                            .agent_has_live_wakes(node.session_id(), node.id())?
+                    {
+                        reason = Some("scheduled wake".to_string());
+                    }
+
                     if reason.is_none() {
                         let unread = self.owned.durable_state_store.agent_unread_inbox(
                             node.session_id(),

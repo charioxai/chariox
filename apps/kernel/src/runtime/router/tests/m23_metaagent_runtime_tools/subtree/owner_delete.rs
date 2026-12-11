@@ -433,3 +433,223 @@ async fn atomic_fence_blocks_cross_room_admission() {
         "fence must be cleared after deletion completes"
     );
 }
+
+#[test]
+fn finished_cleanup_preserves_agent_with_scheduled_wake_after_turn_ends() {
+    run_large_stack_async_test(
+        "finished-cleanup-scheduled-wake",
+        finished_cleanup_preserves_scheduled_wake,
+    );
+}
+
+async fn finished_cleanup_preserves_scheduled_wake() {
+    use crate::durable_state::agent_lifecycle::{AgentWake, ExecutionState, Operation, Outcome};
+
+    let mut world = world("finished-cleanup-scheduled-wake").await;
+    let (top, mid, wdone, wtimer) = {
+        let mut app = world.app.lock().await;
+        let top = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&world.room, "dev-stub").with_alias("wroot"),
+            )
+            .unwrap()
+            .id()
+            .to_owned();
+        let mid = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&world.room, "dev-stub").with_alias("wmid"),
+            )
+            .unwrap()
+            .id()
+            .to_owned();
+        let wdone = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&world.room, "dev-stub").with_alias("wdone"),
+            )
+            .unwrap()
+            .id()
+            .to_owned();
+        let wtimer = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&world.other_room, "dev-stub")
+                    .with_alias("wtimer"),
+            )
+            .unwrap()
+            .id()
+            .to_owned();
+        app.agents()
+            .set_parent_agent(&mid, Some(crate::agent::AgentRef::local(top.clone())))
+            .unwrap();
+        app.agents()
+            .set_parent_agent(&wdone, Some(crate::agent::AgentRef::local(top.clone())))
+            .unwrap();
+        app.agents()
+            .set_parent_agent(&wtimer, Some(crate::agent::AgentRef::local(mid.clone())))
+            .unwrap();
+        (top, mid, wdone, wtimer)
+    };
+    world.ids.insert("wroot", top.clone());
+    world.ids.insert("wmid", mid.clone());
+    world.ids.insert("wdone", wdone.clone());
+    world.ids.insert("wtimer", wtimer.clone());
+
+    let store = world.app.lock().await.durable_state_store();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "owner".into(),
+            room: world.other_room.clone(),
+            agent: wtimer.clone(),
+            prompt: "p-timer".into(),
+            run: Some("run-timer".into()),
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: "p-timer".into(),
+            prompt: "p-timer".into(),
+            wake: AgentWake {
+                id: "wake-heartbeat".into(),
+                task_id: "p-timer".into(),
+                room_id: world.other_room.clone(),
+                agent_id: wtimer.clone(),
+                registration_id: "completion-wake-heartbeat".into(),
+                kind: "timer".into(),
+                label: "timer wake-heartbeat".into(),
+                state: String::new(),
+                created_at_ms: 10,
+                verified_at_ms: Some(10),
+                next_due_ms: Some(60_000),
+                interval_ms: Some(60_000),
+                command: vec![],
+                match_text: None,
+                matched_at_ms: None,
+                pid: None,
+                exit_code: None,
+                summary: String::new(),
+                detail: serde_json::Value::Null,
+                fire_count: 0,
+                missed_fires: 0,
+                last_fired_at_ms: None,
+                last_sequence: None,
+                last_delivery: None,
+                last_delivered_at_ms: None,
+                last_acknowledged_at_ms: None,
+                alerted_sequence: None,
+            },
+        })
+        .unwrap();
+    let Outcome::Settled { task, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: world.other_room.clone(),
+            agent: wtimer.clone(),
+            prompt: "p-timer".into(),
+            run: "run-timer".into(),
+            has_answer: true,
+            cancelled: false,
+            now: 30,
+        })
+        .unwrap()
+    else {
+        panic!("timer turn did not settle");
+    };
+    assert_eq!(task.state, ExecutionState::Done);
+    assert!(
+        store
+            .agent_unfinished_tasks(&world.other_room, Some(&wtimer))
+            .unwrap()
+            .is_empty(),
+        "completed turn has no unfinished tasks"
+    );
+    assert!(
+        store
+            .agent_unread_inbox(&world.other_room, &wtimer, 0, i64::MAX as u64, None)
+            .unwrap()
+            .is_empty(),
+        "completed turn has no unread inbox events before timer fires"
+    );
+
+    let applied = room_command(&world, "peer", &format!("agent delete {top} --finished")).await;
+    assert!(applied.ok, "{applied:?}");
+    let resp = &applied.payload["response"];
+    assert_eq!(names(&resp["deleted"]), ["wdone"], "{applied:?}");
+    assert_eq!(
+        names(&resp["kept"]),
+        ["wmid", "wroot", "wtimer"],
+        "{applied:?}"
+    );
+    let kept_reasons: std::collections::BTreeMap<&str, &str> = resp["kept"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["alias"].as_str().unwrap(),
+                entry["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(kept_reasons.get("wtimer"), Some(&"scheduled wake"));
+    assert_eq!(
+        kept_reasons.get("wmid"),
+        Some(&"has active descendant `wtimer`")
+    );
+    assert_eq!(
+        kept_reasons.get("wroot"),
+        Some(&"has active descendant `wmid`")
+    );
+    assert!(!exists(&world, "wdone").await, "wdone should be deleted");
+    for kept in ["wroot", "wmid", "wtimer"] {
+        assert!(exists(&world, kept).await, "{kept} should be kept");
+    }
+    let wake_after = store
+        .agent_wakes(Some(&world.other_room), Some(&wtimer))
+        .unwrap();
+    assert_eq!(wake_after.len(), 1);
+    assert_eq!(
+        wake_after[0].state, "scheduled",
+        "scheduled wake must survive finished cleanup"
+    );
+
+    // Once the scheduled wake is cancelled in a successor turn, finished cleanup deletes the tree.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "owner".into(),
+            room: world.other_room.clone(),
+            agent: wtimer.clone(),
+            prompt: "p-cancel".into(),
+            run: Some("run-cancel".into()),
+            now: 40,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::CancelWake {
+            id: "wake-heartbeat".into(),
+            task: "p-cancel".into(),
+            prompt: Some("p-cancel".into()),
+            pending: false,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: world.other_room.clone(),
+            agent: wtimer.clone(),
+            prompt: "p-cancel".into(),
+            run: "run-cancel".into(),
+            has_answer: true,
+            cancelled: false,
+            now: 50,
+        })
+        .unwrap();
+    let after_cancel =
+        room_command(&world, "peer", &format!("agent delete {top} --finished")).await;
+    assert!(after_cancel.ok, "{after_cancel:?}");
+    assert_eq!(
+        names(&after_cancel.payload["response"]["deleted"]),
+        ["wmid", "wroot", "wtimer"],
+        "{after_cancel:?}"
+    );
+    for gone in ["wroot", "wmid", "wtimer"] {
+        assert!(!exists(&world, gone).await, "{gone} should now be deleted");
+    }
+}
