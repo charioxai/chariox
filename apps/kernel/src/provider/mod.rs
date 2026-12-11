@@ -39,6 +39,11 @@ pub(crate) use codex::configured_session_capacity as configured_codex_session_ca
 mod codex_client;
 mod codex_runtime;
 mod command_catalog;
+mod descriptors;
+pub(crate) use descriptors::{
+    provider_default_rank, provider_descriptor, provider_descriptor_for_launch_id, PROVIDERS,
+    PROVIDER_IDS,
+};
 mod credential_environment;
 #[cfg(test)]
 pub(crate) use credential_environment::{
@@ -289,13 +294,7 @@ pub(crate) fn provider_id_for_launch(provider: &str) -> &str {
 }
 
 pub(crate) fn canonical_provider_family(provider: &str) -> Option<&'static str> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "claude" | "claude-headless" | "claude-p" => Some("claude"),
-        "antigravity" => Some("antigravity"),
-        _ => None,
-    }
+    provider_descriptor_for_launch_id(provider).map(|descriptor| descriptor.id)
 }
 
 /// First-party harness windows: Codex's effective 258,400-token window and
@@ -438,7 +437,11 @@ pub(crate) fn provider_run_refreshes_selection_on_read(run: &RuntimeProviderRun)
 pub(crate) fn provider_run_waits_for_workflow_publication_completion(
     run: &RuntimeProviderRun,
 ) -> bool {
-    matches!(run.adapter_key(), "codex" | "claude" | "antigravity")
+    provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .waits_for_workflow_publication_completion
+    })
 }
 
 // A notification handler alone does not guarantee visibility in an active turn.
@@ -455,7 +458,7 @@ pub(crate) fn provider_run_reuses_run_for_mcp_continuation_reload(
 }
 
 pub(crate) fn provider_adapter_supports_policy_reload(adapter_key: &str) -> bool {
-    matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity")
+    provider_descriptor(adapter_key).is_some()
 }
 
 pub(crate) fn provider_batch_launch_concurrency_limit(
@@ -466,13 +469,9 @@ pub(crate) fn provider_batch_launch_concurrency_limit(
     if adapter_key == "dev-stub" || provider == "dev-stub" {
         return 64;
     }
-    if matches!(
-        adapter_key,
-        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
-    ) || matches!(
-        provider,
-        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
-    ) {
+    // `claude-code` is the name some callers give the Claude adapter.
+    let is_harness = |id: &str| provider_descriptor(id).is_some() || id == "claude-code";
+    if is_harness(adapter_key) || is_harness(provider) {
         return 16;
     }
     default_limit

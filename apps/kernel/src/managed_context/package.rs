@@ -2628,10 +2628,7 @@ fn validate_provider_account_materializations(
                 "managed context provider-account payload does not match the launch plan",
             ));
         }
-        if !matches!(
-            crate::provider::canonical_provider_family(&profile.provider),
-            Some("codex" | "claude" | "opencode" | "antigravity")
-        ) {
+        if crate::provider::canonical_provider_family(&profile.provider).is_none() {
             return Err(package_error(
                 "managed context provider-account payload names an unsupported provider",
             ));

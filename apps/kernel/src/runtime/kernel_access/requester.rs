@@ -40,7 +40,7 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
     }
     if nested(peer) {
         return Err(std::io::Error::other(
-            "no installed Codex, Claude Code or OpenCode runs this sandbox; \
+            "no installed provider harness runs this sandbox; \
              pass --holder-pid with the host pid of the program that holds the grant",
         ));
     }

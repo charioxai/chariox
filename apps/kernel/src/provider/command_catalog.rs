@@ -37,42 +37,18 @@ pub struct ProviderCommandCatalog {
 }
 
 pub fn default_provider_command_catalogs() -> BTreeMap<String, ProviderCommandCatalog> {
-    BTreeMap::from([
-        (
-            "opencode".to_string(),
-            ProviderCommandCatalog {
-                provider: "opencode".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "claude".to_string(),
-            ProviderCommandCatalog {
-                provider: "claude".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "codex".to_string(),
-            ProviderCommandCatalog {
-                provider: "codex".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "antigravity".to_string(),
-            ProviderCommandCatalog {
-                provider: "antigravity".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-    ])
+    super::PROVIDER_IDS
+        .iter()
+        .map(|provider| {
+            (
+                provider.to_string(),
+                ProviderCommandCatalog {
+                    provider: provider.to_string(),
+                    source: ProviderCommandCatalogSource::Shipped,
+                    discovery: ProviderCommandCatalogDiscovery::None,
+                    commands: Vec::new(),
+                },
+            )
+        })
+        .collect()
 }

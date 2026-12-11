@@ -162,9 +162,11 @@ impl KernelRuntimeState {
                     else {
                         continue;
                     };
-                    if !crate::provider_account_copy::provider_supports_account_copy(
-                        &profile.provider,
-                    ) || profile.state != "authenticated"
+                    if crate::provider::provider_descriptor(&profile.provider).is_none()
+                        || !crate::provider_account_copy::provider_supports_account_copy(
+                            &profile.provider,
+                        )
+                        || profile.state != "authenticated"
                         || !profile.copyable
                         || !crate::provider_account_copy::kernel_handles_copy_of(
                             &profile.provider,

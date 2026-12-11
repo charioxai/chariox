@@ -48,12 +48,10 @@ pub(crate) use authority::{
 };
 
 const REGISTRY_VERSION: u32 = 1;
-const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn provider_supports_managed_account_profiles(provider: &str) -> bool {
-    crate::provider::canonical_provider_family(provider)
-        .is_some_and(|family| SUPPORTED_PROVIDERS.contains(&family))
+    crate::provider::canonical_provider_family(provider).is_some()
 }
 
 /// Relative paths (under `materialization_destination`) that hold a provider's
@@ -144,12 +142,7 @@ pub(crate) fn resolve_placeholder_provider(
         );
         Vec::new()
     });
-    let rank = |provider: &str| {
-        ["claude", "codex", "opencode", "antigravity"]
-            .iter()
-            .position(|candidate| *candidate == provider)
-            .unwrap_or(usize::MAX)
-    };
+    let rank = crate::provider::provider_default_rank;
     accounts
         .iter()
         .filter(|account| {
@@ -1469,7 +1462,7 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<Vec<ProviderAccountProfile>, DaemonError> {
         let mut document = self.write_document()?;
         let mut changed = false;
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in crate::provider::PROVIDER_IDS {
             if let Some(profile) = document.profiles.iter_mut().find(|profile| {
                 profile.public.owner_user_id == owner_user_id && profile.public.provider == provider
             }) {
@@ -4685,7 +4678,6 @@ pub(crate) fn native_sign_in_advice(profile: &ProviderAccountProfile) -> String 
 
 fn normalize_provider(provider: &str) -> Result<&'static str, DaemonError> {
     crate::provider::canonical_provider_family(provider)
-        .filter(|provider| SUPPORTED_PROVIDERS.contains(provider))
         .ok_or_else(|| unsupported_provider(provider))
 }
 
@@ -8079,8 +8071,8 @@ mod tests {
             .migrate_effective_defaults("owner-a", &home)
             .unwrap();
 
-        assert_eq!(first.len(), SUPPORTED_PROVIDERS.len());
-        assert_eq!(second.len(), SUPPORTED_PROVIDERS.len());
+        assert_eq!(first.len(), crate::provider::PROVIDER_IDS.len());
+        assert_eq!(second.len(), crate::provider::PROVIDER_IDS.len());
         assert!(first.iter().all(|profile| profile.profile_id != "default"));
         assert!(first
             .iter()
@@ -8096,7 +8088,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert!(first.iter().all(|profile| profile.is_default));
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in crate::provider::PROVIDER_IDS {
             let environment = registry
                 .resolve_environment("owner-a", provider, "default")
                 .unwrap();
