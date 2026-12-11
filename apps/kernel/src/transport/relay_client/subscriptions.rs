@@ -158,6 +158,27 @@ pub(super) async fn handle_relay_subscribe(
         }
     };
     let paired = grant.is_some();
+    if subscription_scope.as_deref()
+        != Some(crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE)
+        && router.is_device_screen_locked(
+            &subscriber_caller(router, grant.clone(), caller_identity.clone()),
+            false,
+        )
+    {
+        send_outgoing_envelope(
+            outgoing_tx,
+            RelayEnvelope::DaemonResponse {
+                relay_request_id,
+                encrypted_response: None,
+                error: Some(relay_error(
+                    "device_locked",
+                    "This device is locked. Enter your PIN to unlock.",
+                    false,
+                )),
+            },
+        )?;
+        return Ok(());
+    }
     if chariox_relay::frame_transport::is_display_scope(subscription_scope.as_deref()) {
         return super::browser_display::handle_subscribe(
             router,

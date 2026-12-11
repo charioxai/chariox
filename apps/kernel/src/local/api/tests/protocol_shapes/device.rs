@@ -115,6 +115,56 @@ fn device_1034_snapshot() {
 }
 
 #[test]
+fn device_1035_lock_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1035);
+    };
+    let bytes = include_bytes!("device-1035.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "88702c64d3b2c99c5eb1da000214bed984b062b90c4287c35b768dbad2ab1508"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    for key in [
+        "lock_status_request",
+        "lock_now_request",
+        "lock_unlock_request",
+        "lock_set_pin_request",
+        "lock_change_pin_request",
+        "lock_clear_pin_request",
+        "lock_set_auto_lock_request",
+        "lock_disable_auto_lock_request",
+        "device_lock_watch_request",
+    ] {
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+    for key in ["lock_state_unlocked", "lock_state_locked_backoff"] {
+        let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+    let event: crate::transport::kernel_protocol::KernelEvent =
+        serde_json::from_value(snapshot["device_lock_changed_event"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        snapshot["device_lock_changed_event"]
+    );
+    assert_eq!(
+        snapshot["device_lock_changed_event"]["body"]["snapshot"]["data"],
+        snapshot["lock_state_locked_backoff"]["Device"]
+    );
+}
+
+#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
@@ -141,6 +191,12 @@ fn device_rejects_unknown_operations_and_fields() {
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "set_enabled", "enabled": true, "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "bluetooth", "action": "pair"}}}),
         serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim"}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock"}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock", "action": "unlock"}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock", "action": "set_pin"}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock", "action": "clear_pin"}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock", "action": "set_auto_lock", "seconds": -5}}}),
+        serde_json::json!({"Device": {"command": {"op": "lock", "action": "set_auto_lock", "seconds": 60, "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "areas"}, "extra": true}}),
     ] {
         assert!(

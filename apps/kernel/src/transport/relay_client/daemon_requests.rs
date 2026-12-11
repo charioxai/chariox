@@ -249,12 +249,25 @@ pub(super) async fn handle_prepared_daemon_request(
                 }
             }
             if let Some(answered) = super::ui_surface::answer(router, &caller, &request.request) {
-                return kernel_resources_outcome(answered, &daemon_private_key, &client_public_key);
+                let outcome = if router.is_device_screen_locked(&caller, same_computer) {
+                    Err(relay_error(
+                        "device_locked",
+                        "This device is locked. Enter your PIN to unlock.",
+                        false,
+                    ))
+                } else {
+                    answered
+                };
+                return kernel_resources_outcome(outcome, &daemon_private_key, &client_public_key);
             }
             if let LocalDaemonRequest::WatchKernelResources(watch) = &request.request {
-                let watched =
-                    super::kernel_resources::watch(display_subscriptions, caller, watch.clone())
-                        .await;
+                let watched = super::kernel_resources::watch(
+                    display_subscriptions,
+                    caller,
+                    same_computer,
+                    watch.clone(),
+                )
+                .await;
                 return kernel_resources_outcome(watched, &daemon_private_key, &client_public_key);
             }
             let request_kind = relay_request_kind(&request.request);

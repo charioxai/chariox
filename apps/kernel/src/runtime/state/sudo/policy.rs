@@ -240,6 +240,13 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::UnlockCredentialVault(_)
             | LocalDaemonRequest::CreateCredentialVault(_)
             | LocalDaemonRequest::SealCredentialVaultKey(_)
+            | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::SetPin { .. }
+                        | crate::local::LockCommand::ClearPin { .. }
+                )
+            })
             | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
             | LocalDaemonRequest::ListCredentials(_)

@@ -84,7 +84,8 @@ impl KernelRuntimeState {
                 }
             }
         };
-        tokio::join!(watch, take);
+        let lock_watch = self.device_services().watch_lock_state();
+        tokio::join!(watch, take, lock_watch);
     }
 
     /// Puts one report of the device services where it belongs.

@@ -410,6 +410,13 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::UnlockCredentialVault(_)
                 | LocalDaemonRequest::CreateCredentialVault(_)
                 | LocalDaemonRequest::SealCredentialVaultKey(_)
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Unlock { .. }
+                            | crate::local::LockCommand::SetPin { .. }
+                            | crate::local::LockCommand::ClearPin { .. }
+                    )
+                })
                 // Raw credential configs can contain literal injection headers.
                 | LocalDaemonRequest::GetCredential(_)
                 | LocalDaemonRequest::ListCredentials(_)

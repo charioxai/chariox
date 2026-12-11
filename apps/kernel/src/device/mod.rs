@@ -28,6 +28,9 @@ mod event_kinds;
 mod events;
 #[cfg(test)]
 mod events_tests;
+pub(crate) mod lock;
+#[cfg(test)]
+mod lock_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
@@ -80,6 +83,8 @@ pub struct DeviceEnvironment {
     pub rfkill: PathBuf,
     /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
     pub rfkill_dir: PathBuf,
+    /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
+    pub lock_state_path: PathBuf,
     pub waits: DeviceWaits,
 }
 
@@ -140,6 +145,7 @@ impl DeviceEnvironment {
             tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
+            lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
             waits: DeviceWaits::default(),
         }
     }
@@ -158,6 +164,7 @@ impl DeviceEnvironment {
             tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
+            lock_state_path: dir.join("device-lock.json"),
             waits: DeviceWaits::default(),
         }
     }
@@ -172,6 +179,7 @@ enum Bus {
 pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
+    lock: lock::LockController,
     panels: Panels,
 }
 
@@ -188,21 +196,57 @@ const ADDRESS_BOOK: (&str, &str) = (
 
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
+        let lock = lock::LockController::new(environment.lock_state_path.clone());
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            lock,
             environment,
             panels: Panels::new(),
         }
     }
 
+    pub(crate) fn is_locked(&self) -> bool {
+        self.lock.is_locked()
+    }
+
+    pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
+        self.lock.record_screen_thumbprint(thumbprint);
+    }
+
+    pub(crate) fn is_device_screen_thumbprint(&self, thumbprint: &str) -> bool {
+        self.lock.is_screen_thumbprint(thumbprint)
+    }
+
+    pub(crate) async fn watch_lock_state(&self) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let tell = Tell::from_sender(tx);
+        let watch = lock::linux::watch_shell_lock(&self.environment, &self.lock, tell);
+        let forward = async {
+            while rx.recv().await.is_some() {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
+            }
+        };
+        tokio::join!(watch, forward);
+    }
+
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         let changes = command.area().filter(|_| !command.is_read());
+        let changes_areas = matches!(
+            command,
+            DeviceCommand::Lock(
+                crate::local::LockCommand::SetPin { .. }
+                    | crate::local::LockCommand::ClearPin { .. }
+            )
+        );
         let result = self.run(command).await;
         // Said whether the change went through or not: a refused one may have changed part of
         // what the panel shows, and the service itself says nothing of a change made here in
         // some areas.
         if let Some(area) = changes {
             self.panels.tell(Followed::Area(area));
+        }
+        if changes_areas {
+            self.panels.tell(Followed::Areas);
         }
         result
     }
@@ -211,8 +255,9 @@ impl DeviceServices {
     /// Nothing of an area is followed while nobody watches it.
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
         let environment = self.environment.clone();
+        let lock = self.lock.clone();
         self.panels.follow(followed, move |tell| async move {
-            follow_source(&environment, followed, &tell).await
+            follow_source(&environment, &lock, followed, &tell).await
         })
     }
 
@@ -278,6 +323,25 @@ impl DeviceServices {
                 let contacts = contacts::Contacts::new(&session).run(command).await?;
                 Ok(DeviceResult::Contacts { contacts })
             }
+            DeviceCommand::Lock(command) => {
+                let system = self.connect(Bus::System, waits.call).await.ok();
+                let session = self.connect(Bus::Session, waits.call).await.ok();
+                let observed = lock::linux::probe_shell_and_screen(
+                    system.as_ref(),
+                    session.as_ref(),
+                    &self.environment.backlight_dir,
+                )
+                .await;
+                let lock = self
+                    .lock
+                    .run_command(
+                        command,
+                        Some(observed),
+                        lock::linux::lock_desktop_shell(system.as_ref(), session.as_ref()),
+                    )
+                    .await?;
+                Ok(DeviceResult::Lock { lock })
+            }
         }
     }
 
@@ -314,10 +378,45 @@ impl DeviceServices {
                     Err(missing) => absent(missing.reason()),
                 },
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
+                DeviceArea::Lock => self.lock_availability(&system, &session).await,
             };
             areas.push(DeviceAreaStatus { area, availability });
         }
         areas
+    }
+
+    async fn lock_availability(
+        &self,
+        system: &Result<DBusProxy<'static>, String>,
+        session: &Result<DBusProxy<'static>, String>,
+    ) -> DeviceAvailability {
+        if self.lock.is_pin_configured() {
+            return DeviceAvailability::Available {
+                service: "Chariox lock".into(),
+            };
+        }
+        if matches!(
+            running(session, lock::linux::SCREENSAVER).await,
+            DeviceAvailability::Available { .. }
+        ) {
+            return DeviceAvailability::Available {
+                service: "Chariox lock (ScreenSaver)".into(),
+            };
+        }
+        if display::Panel::find(&self.environment.backlight_dir).is_some()
+            && matches!(
+                running(system, (LOGIND, "logind")).await,
+                DeviceAvailability::Available { .. }
+            )
+        {
+            return DeviceAvailability::Available {
+                service: "Chariox lock (logind)".into(),
+            };
+        }
+        if let Err(reason) = system {
+            return absent(reason);
+        }
+        absent("This machine has no screen lock or backlight.")
     }
 
     async fn display(&self, system: &Result<DBusProxy<'static>, String>) -> DeviceAvailability {
@@ -371,7 +470,12 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 
 /// Says every change of what the panel of `followed` shows, from the source that costs the
 /// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
-async fn follow_source(environment: &DeviceEnvironment, followed: Followed, tell: &Tell) {
+async fn follow_source(
+    environment: &DeviceEnvironment,
+    lock: &lock::LockController,
+    followed: Followed,
+    tell: &Tell,
+) {
     let on_system = |watched: &'static [signals::Watched]| {
         signals::tell_changes(environment, Bus::System, watched, tell)
     };
@@ -400,6 +504,9 @@ async fn follow_source(environment: &DeviceEnvironment, followed: Followed, tell
             {
                 contacts::follow(&session, tell).await;
             }
+        }
+        Followed::Area(DeviceArea::Lock) => {
+            lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
         }
     }
 }

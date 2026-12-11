@@ -21,6 +21,7 @@ impl CommandRouter {
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
+        self.authorize_device_lock(&command, &request)?;
         let mut router = self.clone();
         router.runtime_state = self
             .runtime_state
@@ -94,10 +95,82 @@ impl CommandRouter {
         {
             self.finish_created_peers_in_background();
         }
-        if may_change_resources {
+        if may_change_resources
+            || matches!(
+                follow_request,
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Lock | crate::local::LockCommand::Unlock { .. }
+                    )
+                })
+            )
+        {
             self.kernel_resource_changes.notify();
         }
         crate::runtime::external_response::finish_response(&response_command, response)
+    }
+
+    /// True when `caller` comes from this device's own screen (loopback/local direct transport or
+    /// a persisted screen browser thumbprint).
+    pub(crate) fn is_device_screen_caller(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+        same_computer: bool,
+    ) -> bool {
+        let is_terminal = matches!(
+            caller.connection_class,
+            None | Some(crate::local::KernelConnectionClass::Terminal)
+        );
+        if !is_terminal {
+            return false;
+        }
+        let device = self.runtime_state.device_services();
+        same_computer
+            || caller
+                .public_key_thumbprint
+                .as_deref()
+                .is_some_and(|thumbprint| device.is_device_screen_thumbprint(thumbprint))
+    }
+
+    /// True when `caller` comes from this device's own screen (loopback/local direct transport or
+    /// a persisted screen browser thumbprint) and the device screen lock is currently engaged.
+    pub(crate) fn is_device_screen_locked(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+        same_computer: bool,
+    ) -> bool {
+        self.runtime_state.device_services().is_locked()
+            && self.is_device_screen_caller(caller, same_computer)
+    }
+
+    fn authorize_device_lock(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.is_device_screen_locked(&command.caller, command.same_computer) {
+            return Ok(());
+        }
+        let allowed_while_locked = matches!(
+            request,
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Areas
+                    | crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Status
+                            | crate::local::LockCommand::Lock
+                            | crate::local::LockCommand::Unlock { .. }
+                    )
+            }) | LocalDaemonRequest::RelayStatus(_)
+                | LocalDaemonRequest::GetDaemonHealth(_)
+                | LocalDaemonRequest::WatchKernelResources(_)
+        );
+        if allowed_while_locked {
+            return Ok(());
+        }
+        Err(DaemonError::MachineRequest {
+            code: "device_locked".into(),
+            message: "This device is locked. Enter your PIN to unlock.".into(),
+        })
     }
 
     async fn dispatch_authorized(
