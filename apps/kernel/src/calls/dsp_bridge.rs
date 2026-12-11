@@ -193,7 +193,11 @@ fn plan(before: &MixerValues) -> Result<(MixerValues, Vec<String>), DaemonError>
         .map(|(control, _)| control.clone())
         .collect();
     let mut saved = MixerValues::new();
-    for control in wanted.iter().copied().chain(displaced.iter().map(String::as_str)) {
+    for control in wanted
+        .iter()
+        .copied()
+        .chain(displaced.iter().map(String::as_str))
+    {
         saved.insert(control.to_string(), before[control].clone());
     }
     Ok((saved, displaced))

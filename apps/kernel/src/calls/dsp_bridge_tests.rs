@@ -199,8 +199,15 @@ async fn answered_call_owns_the_dsp_routes_and_callaudiod_mode_and_hangup_gives_
 
     service.hangup_call("0", &call.id).await.expect("hang up");
 
-    assert_eq!(phone.mixer(), before, "the mixer after the call is the mixer before it");
-    assert_eq!(phone.log("busctl.log"), vec![select_mode(1), select_mode(0)]);
+    assert_eq!(
+        phone.mixer(),
+        before,
+        "the mixer after the call is the mixer before it"
+    );
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)]
+    );
     assert!(service.active_calls().is_empty());
 }
 

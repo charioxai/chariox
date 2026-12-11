@@ -62,13 +62,18 @@ impl CallAudioDaemon {
             "u",
             mode.wire_value(),
         ]);
-        let output = command.output_with_deadline(CALL_TIMEOUT).map_err(|error| {
-            super::refuse(
-                "calls_audio_mode_unavailable",
-                format!("callaudiod could not be asked for {}: {error}.", mode.describe()),
-                true,
-            )
-        })?;
+        let output = command
+            .output_with_deadline(CALL_TIMEOUT)
+            .map_err(|error| {
+                super::refuse(
+                    "calls_audio_mode_unavailable",
+                    format!(
+                        "callaudiod could not be asked for {}: {error}.",
+                        mode.describe()
+                    ),
+                    true,
+                )
+            })?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
             return Err(super::refuse(
