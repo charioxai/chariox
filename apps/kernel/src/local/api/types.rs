@@ -763,4 +763,6 @@ pub use workspace::*;
 /// Local 1028 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
 /// (`provider_run_id`, `provider`, `model`, `account_profile`); a node no provider run served has none.
 /// Local 1030 (rows 883/908): Archived Rooms kernel resource, RestoreSession, and full 182-action Shell UI catalogue.
+/// Local 1033 (App trust tiers, relay peer unchanged): `ClientAppViewDescriptor.tier`, decided by the kernel from
+/// the package signer: `trusted` (a Chariox publisher key; carries the approved `allowed_origins`) or `untrusted`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;

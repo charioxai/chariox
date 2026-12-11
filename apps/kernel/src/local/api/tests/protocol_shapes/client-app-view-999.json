@@ -75,6 +75,41 @@
             "keyId": "test",
             "contentDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             "publicKey": "key"
+          },
+          "tier": {
+            "kind": "trusted",
+            "allowed_origins": [
+              "https://api.example.com"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ClientAppView": {
+        "Opened": {
+          "view_id": "client-app-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installation_id": "installed",
+          "generation": "7",
+          "package_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "bundle": {
+            "manifest": "{}",
+            "inventory": "{}",
+            "signature": {
+              "algorithm": "ed25519",
+              "key_id": "test",
+              "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "value": "signature"
+            }
+          },
+          "trust": {
+            "publisherId": "com.example",
+            "keyId": "test",
+            "contentDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "publicKey": "key"
+          },
+          "tier": {
+            "kind": "untrusted"
           }
         }
       }

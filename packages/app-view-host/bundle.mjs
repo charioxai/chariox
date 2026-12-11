@@ -97,3 +97,13 @@ export async function verifyView(bundle, trust) {
   validateSource(source);
   return Object.freeze({ ...source });
 }
+
+const ORIGIN = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[1-9][0-9]{0,4})?$/;
+export const MAX_ALLOWED_ORIGINS = 64;
+/** The kernel's allowed origins, checked again here because they become policy text. */
+export function allowedOriginsOf(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_ALLOWED_ORIGINS || new Set(value).size !== value.length
+      || !value.every(origin => typeof origin === 'string' && ORIGIN.test(origin))) throw new Error('Invalid App allowed origins');
+  return value;
+}

@@ -1292,6 +1292,19 @@ pub struct ClientAppViewDescriptor {
     pub package_digest: String,
     pub bundle: chariox_app_package::v2::SignedViewControls,
     pub trust: ClientAppViewTrust,
+    pub tier: ClientAppViewTier,
+}
+
+/// Where an App's view may run. The kernel decides it from the key that signed the package,
+/// never from anything the package says about itself; clients only follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientAppViewTier {
+    /// Signed by a Chariox publisher key: opens in every client, in a sandboxed frame that may
+    /// reach only these origins (the manifest's https network destinations the owner approved).
+    Trusted { allowed_origins: Vec<String> },
+    /// Any other signer: opens only in Chariox Desktop's AV1 containment.
+    Untrusted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
