@@ -535,9 +535,11 @@ async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kern
         [("relay_link_lost", "this kernel")]
     );
 
-    // Back: the first list is compared with the last one before the loss, so the kernel that
-    // really went away meanwhile is told once and the one still there not at all.
+    // Back: the lists are compared with the last one before the loss, so the kernel that really
+    // went away meanwhile is told once and the one still there not at all. The first list may
+    // come before the others registered again, so the absence is told by the next one.
     set_relay_link(&kernel, true).await;
+    projection.update(Default::default(), vec![studio.clone()]);
     projection.update(Default::default(), vec![studio.clone()]);
     assert_eq!(
         told(&delivered(&router, &grant, 3).await),
@@ -763,6 +765,34 @@ async fn kernels_listed_for_one_enrolled_account_are_not_told_after_another_enro
     assert_eq!(
         told(&delivered(&router, &grant, 1).await),
         [("offline", "laptop")]
+    );
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn a_kernel_not_listed_again_yet_after_this_kernels_link_returned_is_not_told_offline() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let (studio, laptop) = (
+        listed_kernel("kernel-b", "studio"),
+        listed_kernel("kernel-c", "laptop"),
+    );
+    projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
+    // The relay restarted: this kernel's link went and came back, and its first list came
+    // before laptop registered again.
+    projection.retain_remembered(Default::default());
+    projection.update(Default::default(), vec![studio.clone()]);
+    projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
+    // Nothing was told about laptop; studio leaving afterwards is the first record.
+    projection.update(Default::default(), vec![laptop.clone()]);
+    assert_eq!(
+        told(&delivered(&router, &grant, 1).await),
+        [("offline", "studio")]
     );
     drop((follower, router, kernel));
     cleanup(f);

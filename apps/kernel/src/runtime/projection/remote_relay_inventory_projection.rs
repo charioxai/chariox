@@ -458,6 +458,9 @@ impl RemoteRelayInventoryProjectionStore {
         state.directory_reads.clear();
         state.machine_directory_reads.clear();
         state.fresh_linked_kernels = None;
+        // Row 682: reported under the lock, so the feed keeps it in order with the lists.
+        self.presence_feed
+            .report([crate::runtime::kernel_presence::KernelPresenceSeen::Remembered]);
     }
 }
 

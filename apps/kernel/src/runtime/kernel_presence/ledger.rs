@@ -33,6 +33,8 @@ pub(crate) struct KernelPresenceLedger {
     link_lost_at_ms: Option<u64>,
     /// Whether this kernel was told degraded.
     degraded: bool,
+    /// The projection gave up its live list since the last list: the next one tells no absence.
+    settling: bool,
 }
 
 impl KernelPresenceLedger {
@@ -78,6 +80,10 @@ impl KernelPresenceLedger {
         };
         match *seen {
             KernelPresenceSeen::List { ref kernels, at_ms } => self.listed(kernels, at_ms),
+            KernelPresenceSeen::Remembered => {
+                self.settling = true;
+                Vec::new()
+            }
             KernelPresenceSeen::MachineRemoved { ref machine_id } => {
                 self.kernels
                     .retain(|_, told| &told.machine_id != machine_id);
@@ -124,7 +130,11 @@ impl KernelPresenceLedger {
 
     fn listed(&mut self, listed: &[ListedKernel], now_ms: u64) -> Vec<KernelPresenceChange> {
         let mut changes = Vec::new();
-        for (kernel_id, told) in self.kernels.iter_mut() {
+        // The first list after the live list was given up tells returns and restarts only: a
+        // kernel it lacks may not have registered again yet. The next list tells it offline,
+        // since the last list that held it.
+        let settling = std::mem::take(&mut self.settling);
+        for (kernel_id, told) in self.kernels.iter_mut().filter(|_| !settling) {
             if told.online && !listed.iter().any(|kernel| &kernel.kernel_id == kernel_id) {
                 told.online = false;
                 changes.push(KernelPresenceChange {
@@ -300,6 +310,27 @@ mod tests {
             [(KernelPresenceEvent::Offline, "laptop".to_string(), 50, 10)]
         );
         assert!(list(&mut ledger, &[b], 60).is_empty());
+    }
+
+    #[test]
+    fn the_first_list_after_the_live_list_was_given_up_tells_no_absence() {
+        let mut ledger = KernelPresenceLedger::default();
+        let (b, c) = (kernel("b", "studio"), kernel("c", "laptop"));
+        list(&mut ledger, &[b.clone(), c.clone()], 10);
+        ledger.apply(OWN, &KernelPresenceSeen::Remembered);
+        ledger.apply(OWN, &KernelPresenceSeen::Remembered);
+        assert!(list(&mut ledger, &[b.clone()], 20).is_empty());
+        // Still away at the next list: offline since the last list that held it.
+        assert_eq!(
+            list(&mut ledger, &[b.clone()], 30),
+            [(KernelPresenceEvent::Offline, "laptop".to_string(), 30, 10)]
+        );
+        // A return is told by the first list all the same.
+        ledger.apply(OWN, &KernelPresenceSeen::Remembered);
+        assert_eq!(
+            list(&mut ledger, &[b, c], 40),
+            [(KernelPresenceEvent::Online, "laptop".to_string(), 40, 40)]
+        );
     }
 
     #[test]

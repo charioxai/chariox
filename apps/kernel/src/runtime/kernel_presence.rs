@@ -138,6 +138,10 @@ pub(crate) enum KernelPresenceSeen {
     },
     /// The owner removed this machine: its kernels' absence from the next list is no news.
     MachineRemoved { machine_id: String },
+    /// The projection gave up its live list: this kernel's relay link is down, or not up yet.
+    /// The first list after it may come before the others are back (a relay that restarted
+    /// lists each kernel as it registers again), so that list tells no kernel offline.
+    Remembered,
     /// This kernel's relay link is up, or down after it was up.
     RelayLink { connected: bool, at_ms: u64 },
     /// One operation holds this kernel and nothing would start it again, or that ended.
