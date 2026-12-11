@@ -14,7 +14,7 @@
           }
         }
       },
-      "sha256": "e9e23c2913d9bd47bfb3826832565bea7f5ed54fbe5a8906f9d7dd99f4c7a740"
+      "sha256": "301b8294157e76f748ce2a251a98c2a75ae424cbcfe67e8e697219d3eaa679d5"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -30,7 +30,7 @@
           }
         }
       },
-      "sha256": "f0fbf3f13c322f2807293098c806eb6949632a117a063112824e234a3980283c"
+      "sha256": "ed5a1c1f61f4789564ecdb0726c8f551f5e7e9ea234ce6e1536fff9d642a95fe"
     },
     "provider-catalog.json": {
       "kernel": "a kernel with no provider CLI",
