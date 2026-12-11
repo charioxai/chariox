@@ -12,12 +12,15 @@ use super::executable_resolution::ExecutableResolutionState;
 
 mod catalog;
 mod mcp_config;
+mod usage;
 
 pub use catalog::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
     logout_antigravity, shutdown_antigravity_account_catalogs,
 };
 pub(crate) use mcp_config::antigravity_acp_mcp_servers;
+pub use usage::read_antigravity_account_usage;
+pub(crate) use usage::ANTIGRAVITY_USAGE_MANAGEMENT_URL;
 
 pub(crate) const ANTIGRAVITY_STRUCTURED_ENDPOINT: &str = "stdio://antigravity";
 

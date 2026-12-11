@@ -102,6 +102,40 @@ pub fn opencode_usage(value: &Value) -> Option<Usage> {
     })
 }
 
+/// Antigravity ACP `session/prompt` result usage reports per-turn counters where
+/// `inputTokens` excludes cached reads/writes (`cachedReadTokens`,
+/// `cachedWriteTokens`) while `outputTokens` already includes `thoughtTokens`.
+pub fn antigravity_usage(value: &Value) -> Option<Usage> {
+    let base = value
+        .get("inputTokens")
+        .or_else(|| value.get("input_tokens"))?
+        .as_u64()?;
+    let output = value
+        .get("outputTokens")
+        .or_else(|| value.get("output_tokens"))?
+        .as_u64()?;
+    let cached = counter_any(value, &["cachedReadTokens", "cached_read_tokens"])?;
+    let write = counter_any(value, &["cachedWriteTokens", "cached_write_tokens"])?;
+    let reasoning = counter_any(value, &["thoughtTokens", "thought_tokens"])?;
+    if reasoning.is_some_and(|n| n > output) {
+        return None;
+    }
+    let total = counter_any(value, &["totalTokens", "total_tokens"])?;
+    let input = match (cached, write) {
+        (Some(cached), Some(write)) => Some(base.checked_add(cached)?.checked_add(write)?),
+        (None, None) if total.is_none() || total == base.checked_add(output) => Some(base),
+        _ => None,
+    };
+    Some(Usage {
+        input,
+        cached_input: cached,
+        cache_write: write,
+        output: Some(output),
+        reasoning,
+        ..Usage::default()
+    })
+}
+
 impl Usage {
     pub fn zero() -> Self {
         Self {
@@ -138,6 +172,15 @@ fn counter(value: &Value, key: &str) -> Option<Option<u64>> {
         None => Some(None),
         Some(value) => value.as_u64().map(Some),
     }
+}
+
+fn counter_any(value: &Value, keys: &[&str]) -> Option<Option<u64>> {
+    for key in keys {
+        if let Some(found) = value.get(*key) {
+            return found.as_u64().map(Some);
+        }
+    }
+    Some(None)
 }
 
 #[cfg(test)]

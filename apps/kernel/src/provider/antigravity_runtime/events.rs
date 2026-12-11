@@ -6,12 +6,13 @@ use serde_json::{json, Value};
 
 use crate::error::DaemonError;
 use crate::provider::{
-    AgentPermissionLevel, ProviderAssistantCompletion, ProviderNativeInteractionBridge,
-    ProviderPromptChunk, ProviderPromptSignalBatch, ProviderResumeState, ProviderRunTokenUsage,
-    RuntimeProviderRun,
+    AgentPermissionLevel, ModelTurnUsage, ProviderAssistantCompletion,
+    ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
+    ProviderResumeState, ProviderRunTokenUsage, RuntimeProviderRun,
 };
 use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use crate::terminal::TerminalOutputKind;
+use crate::usage_accounting::{antigravity_usage, Usage as AccountingUsage};
 
 use super::protocol::{current_config_value, send_request, send_response};
 use super::state::{
@@ -49,7 +50,7 @@ pub(super) fn apply_antigravity_message(
             state.active_prompt_retry = None;
             state.active_tool_ids.clear();
             state.turn_watchdog.settle();
-            apply_prompt_response(state, &message, was_cancelling, batch);
+            apply_prompt_response(run, state, &message, was_cancelling, batch);
         }
         return Ok(());
     }
@@ -162,12 +163,18 @@ fn apply_session_update(
         "usage_update" => {
             let used = update.get("used").and_then(Value::as_u64);
             let size = update.get("size").and_then(Value::as_u64);
+            if let Some(window) = size.filter(|value| *value > 0) {
+                state.last_context_window = Some(window);
+            }
             if let Some(total) = used.filter(|value| *value > 0) {
                 batch.resolved_usage_tokens_total = Some(total);
                 let usage = batch.resolved_usage.get_or_insert_with(Default::default);
                 usage.total_tokens = Some(total);
                 usage.context_tokens = Some(total);
-                if let Some(window) = size.filter(|value| *value > 0) {
+                if let Some(window) = size
+                    .filter(|value| *value > 0)
+                    .or(state.last_context_window)
+                {
                     usage.context_window = Some(window);
                 }
             }
@@ -177,6 +184,7 @@ fn apply_session_update(
 }
 
 fn apply_prompt_response(
+    run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
     message: &Value,
     was_cancelling: bool,
@@ -209,13 +217,10 @@ fn apply_prompt_response(
             .unwrap_or_default();
         if !unclaimed.is_empty() {
             if !has_error && !provider_cancelled {
-                if let Some(usage) = message
-                    .get("result")
-                    .and_then(|result| result.get("usage"))
-                    .and_then(parse_usage)
+                if let Some(usage_value) =
+                    message.get("result").and_then(|result| result.get("usage"))
                 {
-                    batch.resolved_usage_tokens_total = usage.total_tokens;
-                    batch.resolved_usage = Some(usage);
+                    record_prompt_usage(run, state, usage_value, batch);
                 }
                 let prompt_blocks = build_unclaimed_steer_prompt_blocks(&unclaimed);
                 if !prompt_blocks.is_empty() {
@@ -288,11 +293,13 @@ fn apply_prompt_response(
             batch.terminal_failure = Some(formatted);
         }
     } else if let Some(result) = message.get("result") {
-        if let Some(usage) = result.get("usage").and_then(parse_usage) {
-            batch.resolved_usage_tokens_total = usage.total_tokens;
-            batch.resolved_usage = Some(usage);
+        if let Some(usage_value) = result.get("usage") {
+            record_prompt_usage(run, state, usage_value, batch);
         }
     }
+
+    state.active_prompt_accounting = None;
+    state.active_prompt_model_usage.clear();
 
     if let Some(session_id) = state.session_id.as_ref() {
         batch.resolved_resume_state = Some(ProviderResumeState::from_antigravity_session_id(
@@ -878,33 +885,126 @@ fn extract_content_text(content: Option<&Value>) -> Option<String> {
     None
 }
 
-fn parse_usage(value: &Value) -> Option<ProviderRunTokenUsage> {
-    let input = value
-        .get("inputTokens")
-        .or_else(|| value.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output = value
-        .get("outputTokens")
-        .or_else(|| value.get("output_tokens"))
-        .and_then(Value::as_u64);
+fn record_prompt_usage(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    usage_value: &Value,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    let context_window = batch
+        .resolved_usage
+        .and_then(|usage| usage.context_window)
+        .or(state.last_context_window);
+    let Some(mut usage) = parse_usage(usage_value, context_window) else {
+        return;
+    };
+
+    let model = state
+        .active_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let requested = run.model().trim();
+            (!requested.is_empty() && requested != "default").then_some(requested)
+        })
+        .map(|value| value.strip_prefix("antigravity/").unwrap_or(value))
+        .map(str::to_string);
+
+    if let Some(turn_accounting) = usage.turn_accounting {
+        let combined = match state.active_prompt_accounting {
+            Some(existing) => add_accounting_usage(existing, turn_accounting),
+            None => Some(turn_accounting),
+        };
+        state.active_prompt_accounting = combined;
+        usage.turn_accounting = combined;
+        usage.accounting = combined;
+
+        if let (Some(model_name), Some(input_tokens), Some(output_tokens)) = (
+            model.as_deref(),
+            turn_accounting.input,
+            turn_accounting.output,
+        ) {
+            let entry = state
+                .active_prompt_model_usage
+                .entry(model_name.to_string())
+                .or_default();
+            entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+            entry.cached_input_tokens = entry
+                .cached_input_tokens
+                .saturating_add(turn_accounting.cached_input.unwrap_or(0));
+            entry.cache_write_input_tokens = entry
+                .cache_write_input_tokens
+                .saturating_add(turn_accounting.cache_write.unwrap_or(0));
+            batch.model_usage = state
+                .active_prompt_model_usage
+                .iter()
+                .map(|(model, tokens)| ModelTurnUsage {
+                    model: model.clone(),
+                    tokens: *tokens,
+                })
+                .collect();
+        }
+    }
+
+    if let Some(model_name) = model {
+        batch.accounting_model = Some(model_name);
+    }
+    batch.resolved_usage_tokens_total = usage.total_tokens;
+    batch.resolved_usage = Some(usage);
+}
+
+fn add_accounting_usage(a: AccountingUsage, b: AccountingUsage) -> Option<AccountingUsage> {
+    fn add_opt(left: Option<u64>, right: Option<u64>) -> Option<Option<u64>> {
+        match (left, right) {
+            (Some(l), Some(r)) => l.checked_add(r).map(Some),
+            _ => Some(None),
+        }
+    }
+    Some(AccountingUsage {
+        input: add_opt(a.input, b.input)?,
+        cached_input: add_opt(a.cached_input, b.cached_input)?,
+        cache_write: add_opt(a.cache_write, b.cache_write)?,
+        cache_write_5m: add_opt(a.cache_write_5m, b.cache_write_5m)?,
+        cache_write_1h: add_opt(a.cache_write_1h, b.cache_write_1h)?,
+        output: add_opt(a.output, b.output)?,
+        reasoning: add_opt(a.reasoning, b.reasoning)?,
+    })
+}
+
+fn parse_usage(value: &Value, context_window: Option<u64>) -> Option<ProviderRunTokenUsage> {
+    let accounting = antigravity_usage(value);
+    let input = accounting.and_then(|usage| usage.input).or_else(|| {
+        value
+            .get("inputTokens")
+            .or_else(|| value.get("input_tokens"))
+            .and_then(Value::as_u64)
+    });
+    let output = accounting.and_then(|usage| usage.output).or_else(|| {
+        value
+            .get("outputTokens")
+            .or_else(|| value.get("output_tokens"))
+            .and_then(Value::as_u64)
+    });
     let total = value
         .get("totalTokens")
         .or_else(|| value.get("total_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| match (input, output) {
-            (Some(i), Some(o)) => Some(i + o),
+            (Some(i), Some(o)) => i.checked_add(o),
             _ => None,
         });
-    if total.is_none() && input.is_none() && output.is_none() {
+    if accounting.is_none() && total.is_none() && input.is_none() && output.is_none() {
         return None;
     }
     Some(ProviderRunTokenUsage {
-        accounting: None,
-        turn_accounting: None,
+        accounting,
+        turn_accounting: accounting,
         total_tokens: total,
         last_tokens: output.or(total),
         context_tokens: total,
-        context_window: None,
+        context_window,
     })
 }
 
@@ -1183,5 +1283,33 @@ mod tests {
         let foreign_payload: Value =
             serde_json::from_slice(&foreign_batch.chunks[0].bytes).unwrap();
         assert_eq!(foreign_payload["tool"], "call_mcp_tool");
+    }
+
+    #[test]
+    fn parse_usage_populates_turn_accounting_and_preserves_context_window() {
+        let usage = parse_usage(
+            &json!({
+                "inputTokens": 2169,
+                "outputTokens": 16,
+                "cachedReadTokens": 7260,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 12,
+                "totalTokens": 9445
+            }),
+            Some(1_048_576),
+        )
+        .expect("usage should parse");
+        assert_eq!(usage.total_tokens, Some(9445));
+        assert_eq!(usage.context_tokens, Some(9445));
+        assert_eq!(usage.context_window, Some(1_048_576));
+        let accounting = usage
+            .turn_accounting
+            .expect("turn_accounting should be populated");
+        assert_eq!(accounting.input, Some(9429));
+        assert_eq!(accounting.cached_input, Some(7260));
+        assert_eq!(accounting.cache_write, Some(0));
+        assert_eq!(accounting.output, Some(16));
+        assert_eq!(accounting.reasoning, Some(12));
+        assert_eq!(usage.accounting, Some(accounting));
     }
 }

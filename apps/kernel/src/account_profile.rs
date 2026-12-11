@@ -468,6 +468,9 @@ impl ProviderAccountUsageSnapshot {
                 "codex" => Some("https://chatgpt.com/codex/settings/usage".to_string()),
                 "claude" => Some("https://claude.ai/settings/usage".to_string()),
                 "opencode" => Some("https://opencode.ai/console".to_string()),
+                "antigravity" => {
+                    Some(crate::provider::ANTIGRAVITY_USAGE_MANAGEMENT_URL.to_string())
+                }
                 _ => None,
             },
         }
@@ -557,6 +560,25 @@ fn usage_meter_applies_to_model(
             }
         }
     }
+    if provider == "antigravity" && meter.meter_id.starts_with("rolling/") {
+        if let Some(model) = model
+            .map(str::trim)
+            .map(|model| model.strip_prefix("antigravity/").unwrap_or(model))
+            .filter(|model| !model.is_empty() && *model != "default")
+        {
+            let lower = model.to_ascii_lowercase();
+            let selected = if lower.starts_with("claude") || lower.starts_with("gpt") {
+                "3p"
+            } else {
+                "gemini"
+            };
+            if let Some((_, bucket)) = meter.meter_id.rsplit_once('/') {
+                if matches!(bucket, "gemini" | "3p") {
+                    return bucket == selected;
+                }
+            }
+        }
+    }
     true
 }
 
@@ -597,7 +619,7 @@ fn provider_account_usage_block(
         return None;
     }
 
-    if matches!(provider, "codex" | "claude") {
+    if matches!(provider, "codex" | "claude" | "antigravity") {
         let exhausted_usage = exhausted
             .iter()
             .copied()
@@ -7254,6 +7276,59 @@ mod tests {
         profile.usage.meters.clear();
         assert!(!profile.usage_capacity_observed_after(Some("gpt-5.6-luna"), now - 1, now));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_usage_admission_separates_gemini_and_third_party_allowances() {
+        let now = PROVIDER_USAGE_STALE_AFTER_MS * 2;
+        let gemini_weekly = ProviderAccountUsageMeter {
+            meter_id: "rolling/10080/gemini".to_string(),
+            ..capacity_meter(
+                "Gemini weekly",
+                ProviderAccountUsageMeterKind::RollingLimit,
+                ProviderAccountUsageMeterState::Healthy,
+                now,
+                Some(now + 60_000),
+            )
+        };
+        let third_party_weekly = ProviderAccountUsageMeter {
+            meter_id: "rolling/10080/3p".to_string(),
+            ..capacity_meter(
+                "Claude/GPT weekly",
+                ProviderAccountUsageMeterKind::RollingLimit,
+                ProviderAccountUsageMeterState::Exhausted,
+                now,
+                Some(now + 120_000),
+            )
+        };
+        let credits = capacity_meter(
+            "AI Credits",
+            ProviderAccountUsageMeterKind::CreditBalance,
+            ProviderAccountUsageMeterState::Exhausted,
+            now,
+            None,
+        );
+        let usage = capacity_snapshot(
+            "antigravity",
+            ProviderAccountUsageAvailability::Available,
+            vec![gemini_weekly, third_party_weekly, credits],
+            now,
+        );
+        assert!(
+            provider_account_usage_block("antigravity", Some("gemini-4-carbon"), &usage, now)
+                .is_none(),
+            "exhausted 3p quota must not block Gemini models"
+        );
+        assert!(
+            provider_account_usage_block("antigravity", Some("claude-opus-5-5"), &usage, now)
+                .is_some(),
+            "exhausted 3p quota with exhausted credits should block Claude/GPT models"
+        );
+        let unavailable = ProviderAccountUsageSnapshot::unavailable("default", "antigravity");
+        assert_eq!(
+            unavailable.management_url.as_deref(),
+            Some(crate::provider::ANTIGRAVITY_USAGE_MANAGEMENT_URL)
+        );
     }
 
     #[test]

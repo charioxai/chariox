@@ -61,6 +61,10 @@ impl ProviderUsageReader for KernelUsageSources {
                 }
                 Ok(read?)
             }
+            Some("antigravity") => Ok(crate::provider::read_antigravity_account_usage(
+                &account.profile_id,
+                &environment,
+            )?),
             _ => Err(ProviderUsageReadError::new(
                 "this provider has no account usage source",
             )),

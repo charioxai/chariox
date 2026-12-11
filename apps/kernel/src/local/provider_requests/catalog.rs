@@ -617,10 +617,25 @@ fn refresh_provider_account_profile_observation(
                 &profile.profile_id,
                 &environment,
             )?;
-            let usage = crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
-                &profile.profile_id,
-                "antigravity",
-            );
+            let usage = if status.auth_state == "authenticated" {
+                crate::provider::read_antigravity_account_usage(&profile.profile_id, &environment)
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(
+                            profile_id = %profile.profile_id,
+                            %error,
+                            "Antigravity account usage read unavailable during profile refresh"
+                        );
+                        crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                            &profile.profile_id,
+                            "antigravity",
+                        )
+                    })
+            } else {
+                crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                    &profile.profile_id,
+                    "antigravity",
+                )
+            };
             (status, usage)
         }
         _ => {
