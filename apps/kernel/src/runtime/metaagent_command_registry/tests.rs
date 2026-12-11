@@ -589,3 +589,63 @@ fn row603_agent_settings_set_is_discoverable_with_intents_and_cost_note() {
         "expected authority guidance in description: {description}"
     );
 }
+
+#[test]
+fn search_commands_returns_only_exact_match_for_exact_name_or_alias() {
+    let search = |query: &str, mutates: Option<bool>| {
+        search_commands(MetaCommandSearchArgs {
+            query: Some(query.to_string()),
+            tag: None,
+            scope: None,
+            mutates,
+            policy: None,
+            limit: Some(5),
+        })
+    };
+
+    for (query, expected) in [
+        ("agent ls", "agent list"),
+        ("  AGENT   LS  ", "agent list"),
+        ("agent list", "agent list"),
+        ("agent destroy", "agent delete"),
+        ("agent name", "agent alias"),
+        ("move-agent-to-kernel", "agent move"),
+        ("mcp revoke", "mcp revoke"),
+        ("workflow start", "workflow run"),
+        ("prompt", "prompt"),
+        ("context", "session overview"),
+    ] {
+        let matches = search(query, None);
+        let names = matches
+            .iter()
+            .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![expected],
+            "exact query `{query}` should return only `{expected}`, got: {matches:?}"
+        );
+        assert!(matches[0]
+            .get("search_score")
+            .and_then(serde_json::Value::as_i64)
+            .is_some());
+    }
+
+    // Filters still apply before exact matching.
+    let mutating_agent_ls = search("agent ls", Some(true));
+    assert!(
+        mutating_agent_ls
+            .iter()
+            .all(|item| item.get("name").and_then(serde_json::Value::as_str) != Some("agent list")),
+        "mutates=true must not return non-mutating `agent list`: {mutating_agent_ls:?}"
+    );
+
+    // Single-word family prefixes keep multi-command discovery instead of collapsing to `<family> list`.
+    for family in ["workflow", "mcp"] {
+        let matches = search(family, None);
+        assert!(
+            matches.len() > 1,
+            "family query `{family}` should keep discovering subcommands: {matches:?}"
+        );
+    }
+}
