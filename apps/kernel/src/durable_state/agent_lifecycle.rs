@@ -74,6 +74,7 @@ mod settled_waits;
 mod steered_turn_tests;
 mod subscriptions;
 mod supervision;
+pub(in crate::durable_state) use supervision::HANDING_OVER_REASON;
 #[cfg(test)]
 mod sweep_set_retirement_tests;
 #[cfg(test)]
