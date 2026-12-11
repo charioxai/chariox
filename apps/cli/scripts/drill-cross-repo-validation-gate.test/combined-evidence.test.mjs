@@ -1,3 +1,4 @@
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../lib/drill-validation-gate-preset-data.mjs"
 import {
   assert,
   execFile,
@@ -48,7 +49,8 @@ test("cross repo validation gate combines OSS and Cloud matrix evidence", async 
       matrix: "slice-runtime-matrix",
       metadata: {
         deploymentPresets: "local,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("slice-lifecycle", "slice-runtime", ["slice-runtime-state"]),
@@ -62,13 +64,13 @@ test("cross repo validation gate combines OSS and Cloud matrix evidence", async 
       matrix: "cloud-slice-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud",
-        providerCount: 3,
-        providers: "claude,codex,opencode",
+        providerCount: IMPLEMENTED_MATRIX_PROVIDER_IDS.length,
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
         defaultModel: "provider-default",
         providerModelOverrides: "",
       },
       scenarios: [
-        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: ["claude", "codex", "opencode"] }),
+        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
       ],
     })
     await writeValidationSuiteArtifact(path.join(cloudRoot, ".artifacts", "validation-suite"), {
@@ -160,7 +162,7 @@ test("cross repo validation gate combines OSS and Cloud matrix evidence", async 
     assert.equal(report.checks.matrices.aggregate.matrixNames["cloud-slice-runtime-matrix"], 1)
     assert.deepEqual(
       report.checks.matrices.aggregate.reports.find((entry) => entry.matrix === "cloud-slice-runtime-matrix").providers,
-      ["claude", "codex", "opencode"],
+      [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
     )
     assert.equal(report.checks.matrices.aggregate.deploymentPresets["hosted-cloud"], 1)
     assert.equal(report.checks.matrices.aggregate.deploymentPresets["local"], 1)

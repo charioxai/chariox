@@ -1,3 +1,4 @@
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../drill-validation-gate-preset-data.mjs"
 import {
   assert,
   describeDrillValidationGatePresets,
@@ -63,7 +64,7 @@ test("describes validation gate presets", () => {
   )
   assert.deepEqual(
     describeDrillValidationGatePresets({ names: ["slice-runtime"] })[0].requiredProviders,
-    ["claude", "codex", "opencode"],
+    [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
   )
   assert.throws(
     () => describeDrillValidationGatePresets({ names: ["workspace-live-synch"] }),
@@ -91,13 +92,13 @@ test("passes with valid platform bundle and complete matrix reports", async () =
     assert.equal(report.checks.configuration.status, "passed")
     assert.equal(report.checks.platformBundle.status, "passed")
     assert.deepEqual(report.checks.platformBundle.validationSuite, {
-      testCount: 98,
+      testCount: 101,
       coverageAreas: [
         { id: "distributed-observability", testCount: 5 },
         { id: "artifact-contracts", testCount: 20 },
         { id: "failure-diagnostics", testCount: 4 },
-        { id: "matrix-validation", testCount: 37 },
-        { id: "runtime-fixtures", testCount: 30 },
+        { id: "matrix-validation", testCount: 39 },
+        { id: "runtime-fixtures", testCount: 31 },
         { id: "suite-contract", testCount: 2 },
       ],
       validationPresets: platformValidationPresetSummaries(),
@@ -109,7 +110,7 @@ test("passes with valid platform bundle and complete matrix reports", async () =
     assert.deepEqual(report.nextActions, [])
     assert.doesNotThrow(() => validateDrillValidationGateReport(report))
     assert.match(formatDrillValidationGateSummary(report), /status=passed/)
-    assert.match(formatDrillValidationGateSummary(report), /platform_validation_suite_tests=98 coverage=distributed-observability:5/)
+    assert.match(formatDrillValidationGateSummary(report), /platform_validation_suite_tests=101 coverage=distributed-observability:5/)
   } finally {
     await rm(rootDir, { recursive: true, force: true })
   }
@@ -535,7 +536,8 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
       matrix: "slice-runtime-matrix",
       metadata: {
         deploymentPresets: "local,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("slice-lifecycle", "passed", { classification: "slice-runtime", runtimeSignals: ["slice-runtime-state"] }),
@@ -550,7 +552,8 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
       matrix: "cloud-slice-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("hosted-slice-browser-e2e", "passed", { classification: "ui-client-projection", runtimeSignals: ["client-projection-health", "runtime-projection-health"] }),
@@ -570,7 +573,7 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
     assert.deepEqual(report.checks.matrices.missingMatrices, [])
     assert.deepEqual(report.checks.matrices.requiredDeploymentPresets, ["hosted-cloud", "local", "self-hosted-relay"])
     assert.deepEqual(report.checks.matrices.missingDeploymentPresets, [])
-    assert.deepEqual(report.checks.matrices.requiredProviders, ["claude", "codex", "opencode"])
+    assert.deepEqual(report.checks.matrices.requiredProviders, [...IMPLEMENTED_MATRIX_PROVIDER_IDS])
     assert.deepEqual(report.checks.matrices.missingProviders, [])
     assert.deepEqual(report.checks.matrices.missingMatrixRuntimeSignals, [])
     assert.deepEqual(report.checks.matrices.requiredScenarios, ["agent-reuse", "provider-auth", "session-start", "slice-lifecycle", "ui-projection"])

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "./drill-validation-gate-preset-data.mjs"
 import {
   DRILL_ARTIFACT_VALIDATION_PRESETS,
   DRILL_VALIDATION_GATE_PRESETS,
@@ -129,7 +130,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["cloud-runtime", "docker-runtime", "kernel-authority", "provider-auth", "provider-error", "relay-runtime", "relay-target-freshness", "remote-extension-sync", "slice-auth", "slice-runtime", "ui-client-projection", "worker-execution", "workspace-live-sync-conflict"],
       requiredMatrixRuntimeSignals: ["agent-lifecycle", "client-projection-health", "home-extension-manifest-sync", "lease-health", "permission-interaction", "provider-run-lifecycle", "relay-target-freshness", "runtime-projection-health", "session-authority", "slice-auth-state", "slice-runtime-state", "workspace-live-sync-state"],
       requiredDeploymentPresets: ["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["agent-reuse", "collab-remote-agent", "remote-kernel-collab", "remote-kernel-collaborator-reconnect-authority", "remote-kernel-collab-remote-agent", "remote-kernel-single", "remote-kernel-single-user-remote-agent", "hosted-browser-relay-kernel-reconnect", "hosted-cloud-relay-second-kernel-reconnect", "hosted-collab-remote-agent", "hosted-single-user-remote-agent", "lease-reconnect", "local-browser-relay-kernel-reconnect", "local-collab", "local-kernel-restart-durable-state", "local-kernel-websocket-drop", "local-managed-codex", "local-native-tui", "local-relay-restart-reconnect", "local-single", "local-tracked-codex", "local-tui-web-terminal-parity", "permission-visibility", "provider-auth", "provider-run-binding", "remote-managed-codex", "remote-native-tui", "remote-prompt-dispatch", "remote-tracked-codex", "same-host-remote-worker-restart", "session-start", "single-user-remote-agent", "slice-lifecycle", "slice-native-tui", "transcript-parity", "ui-projection", "worker-provider-resume-codex", "worker-provider-resume-opencode"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],
@@ -176,7 +177,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["kernel-authority", "relay-target-freshness", "remote-extension-sync", "slice-auth", "slice-runtime", "worker-execution", "workspace-live-sync-conflict"],
       requiredMatrixRuntimeSignals: ["home-extension-manifest-sync", "lease-health", "provider-run-lifecycle", "relay-target-freshness", "runtime-projection-health", "slice-auth-state", "slice-runtime-state", "workspace-live-sync-state"],
       requiredDeploymentPresets: ["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["agent-reuse", "hosted-single-user-remote-agent", "lease-reconnect", "local-collab", "local-managed-codex", "local-single", "local-tracked-codex", "provider-auth", "remote-kernel-collab", "remote-kernel-single", "remote-kernel-single-user-remote-agent", "remote-managed-codex", "remote-tracked-codex", "remote-tracked-restart-codex", "session-start", "slice-lifecycle"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],
@@ -283,7 +284,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["docker-runtime", "kernel-authority", "slice-auth", "slice-runtime", "ui-client-projection", "worker-execution"],
       requiredMatrixRuntimeSignals: ["agent-lifecycle", "client-projection-health", "provider-run-lifecycle", "runtime-projection-health", "session-authority", "slice-auth-state", "slice-runtime-state"],
       requiredDeploymentPresets: ["hosted-cloud", "local", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["agent-reuse", "provider-auth", "session-start", "slice-lifecycle", "ui-projection"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],
@@ -330,7 +331,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "ui-client-projection", "worker-execution"],
       requiredMatrixRuntimeSignals: ["client-projection-health", "permission-interaction", "provider-run-lifecycle", "runtime-projection-health", "session-authority"],
       requiredDeploymentPresets: ["local", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["local-native-tui", "permission-visibility", "remote-native-tui", "slice-native-tui", "transcript-parity"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],
@@ -377,7 +378,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "ui-client-projection", "worker-execution"],
       requiredMatrixRuntimeSignals: ["agent-lifecycle", "client-projection-health", "lease-health", "permission-interaction", "provider-run-lifecycle", "runtime-projection-health", "session-authority"],
       requiredDeploymentPresets: ["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["agent-reuse", "collab-remote-agent", "hosted-collab-remote-agent", "hosted-single-user-remote-agent", "lease-reconnect", "local-native-tui", "permission-visibility", "provider-run-binding", "remote-kernel-collab-remote-agent", "remote-kernel-single-user-remote-agent", "remote-native-tui", "remote-prompt-dispatch", "session-start", "single-user-remote-agent", "slice-native-tui", "transcript-parity", "ui-projection"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],
@@ -424,7 +425,7 @@ test("describes stable validation gate presets", () => {
       requiredMatrixClassifications: ["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "relay-target-freshness", "ui-client-projection", "worker-execution"],
       requiredMatrixRuntimeSignals: ["agent-lifecycle", "client-projection-health", "lease-health", "provider-run-lifecycle", "relay-target-freshness", "runtime-projection-health", "session-authority"],
       requiredDeploymentPresets: ["hosted-cloud", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-      requiredProviders: ["claude", "codex", "opencode"],
+      requiredProviders: [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
       requiredScenarios: ["collab-remote-agent", "hosted-collab-remote-agent", "hosted-single-user-remote-agent", "lease-reconnect", "provider-run-binding", "remote-kernel-collab-remote-agent", "remote-kernel-single-user-remote-agent", "remote-prompt-dispatch", "single-user-remote-agent"],
       requiredGeneratedEvidenceKinds: [],
       requiredGeneratedMatrixArtifactIndexes: [],

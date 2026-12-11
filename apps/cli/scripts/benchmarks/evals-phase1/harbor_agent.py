@@ -15,8 +15,14 @@ install()
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.options import AgentOptions
-from pydantic import Field
+from pydantic import Field, field_validator
 from typing import Literal
+
+PROVIDER_REGISTRY_FIXTURE = Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json'
+PROVIDER_IDS = tuple(
+    entry['id']
+    for entry in json.loads(PROVIDER_REGISTRY_FIXTURE.read_text())['providers']
+)
 
 
 class CharioxOptions(AgentOptions):
@@ -34,8 +40,15 @@ class CharioxOptions(AgentOptions):
     source_commit: str = Field(pattern=r'^[0-9a-f]{40}$')
     kernel_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     local_protocol: int = Field(gt=0)
-    provider: Literal['codex', 'claude', 'opencode'] = 'codex'
+    provider: str = 'codex'
     profile_probe_only: bool = False
+
+    @field_validator('provider')
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        if value not in PROVIDER_IDS:
+            raise ValueError(f'provider must be one of {PROVIDER_IDS}')
+        return value
 
 
 class CharioxAgent(BaseAgent):
@@ -88,6 +101,8 @@ class CharioxAgent(BaseAgent):
         for name in ['turn.py', 'contract.py', 'product_status.mjs', 'usage_status.mjs', 'terminal_screen.py', 'relay_target.mjs']:
             await environment.upload_file(source_path=Path(__file__).with_name(name),
                                           target_path=f'{self._runner_root}/{name}')
+        await environment.upload_file(source_path=PROVIDER_REGISTRY_FIXTURE,
+                                      target_path=f'{self._runner_root}/provider-registry.json')
         # Runner-only dependencies live outside the task workspace. Official
         # task files, test instructions and verifier remain untouched.
         venv_root = '/tmp/chariox-evals-python-' + uuid4().hex

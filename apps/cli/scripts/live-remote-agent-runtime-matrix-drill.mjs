@@ -2,6 +2,12 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import {
+  SORTED_PROVIDER_IDS,
+  isRegisteredProviderOrBackend,
+  partitionDrillProviders,
+  providerFamilyForLaunchId,
+} from "../../../scripts/lib/provider-registry.mjs"
+import {
   defaultDrillMatrixArtifactIndexPath,
   defaultDrillMatrixReportPath,
   parseDrillScenarioIds,
@@ -322,7 +328,7 @@ function applyScenarioProviderOverride(target, value) {
   if (!scenario || scenario.script !== remoteMachineDrill) {
     throw new Error(`scenario provider override is not supported for ${scenarioId}`)
   }
-  if (!["codex", "opencode", "claude-headless"].includes(provider)) {
+  if (!isRegisteredProviderOrBackend(provider)) {
     throw new Error(`unsupported remote scenario provider: ${provider}`)
   }
   target[scenarioId] = provider
@@ -333,7 +339,7 @@ function scenarioWithProviderOverride(scenario, provider) {
   return {
     ...scenario,
     provider,
-    providerFamily: provider === "claude-headless" ? "claude" : provider,
+    providerFamily: providerFamilyForLaunchId(provider) ?? provider,
     args: ["--provider", provider],
   }
 }
@@ -346,7 +352,14 @@ function modelForScenario(scenario, options) {
     ? DEFAULT_CODEX_MODEL
     : providerFamily === "opencode"
       ? DEFAULT_OPENCODE_MODEL
-      : DEFAULT_CLAUDE_MODEL
+      : providerFamily === "claude"
+        ? DEFAULT_CLAUDE_MODEL
+        : null
+  if (!defaultModel) {
+    throw new Error(
+      `no default remote agent runtime model for provider ${scenario.provider}; pass --provider-model ${scenario.provider}=<model>`,
+    )
+  }
   return resolveProviderModel(scenario.provider, {
     defaultModel,
     providerModels: options.providerModels,
@@ -369,11 +382,24 @@ function metadataFor(selected, options) {
   const providers = [...new Set(selected
     .map((scenario) => scenario.providerFamily ?? scenario.provider)
     .filter((provider) => provider && provider !== "dev-stub"))].sort()
+  const implementedProviders = [...new Set([
+    ...MATRIX.map((scenario) => scenario.providerFamily ?? scenario.provider),
+    ...providers,
+  ].filter((provider) => provider && provider !== "dev-stub"))].sort()
+  const { skipped } = partitionDrillProviders(
+    SORTED_PROVIDER_IDS,
+    implementedProviders,
+    { reason: (provider) => `${provider}: no remote agent runtime scenario implemented` },
+  )
   return {
     includeRemoteKernel: options.includeRemoteKernel,
     includeHostedCloud: options.includeHostedCloud,
     generatedMatrixNames: "remote-agent-runtime-matrix",
     generatedMatrixRepos: "oss",
+    ...(skipped.length > 0 ? {
+      skippedProviders: skipped.map((entry) => entry.provider).sort().join(","),
+      skippedProviderReasons: Object.fromEntries(skipped.map((entry) => [entry.provider, entry.reason])),
+    } : {}),
     ...drillDeploymentPresetMetadata([
       "same-host-remote",
       "self-hosted-relay",
@@ -382,6 +408,7 @@ function metadataFor(selected, options) {
     ], { remoteKernelPassthrough: options.passthrough }),
     ...providerProfileMetadata({
       providers,
+      skippedProviders: skipped.map((entry) => entry.provider),
       defaultModel: "per-provider",
       providerAccounts: options.providerAccounts,
       providerModels: options.providerModels,

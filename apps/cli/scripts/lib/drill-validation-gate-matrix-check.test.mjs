@@ -257,6 +257,40 @@ test("reports missing matrix coverage dimensions from otherwise valid evidence",
   }
 })
 
+test("skippedProviders in matrix report metadata cannot satisfy requiredProviders", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-validation-gate-matrix-skipped-"))
+  try {
+    const reportPath = path.join(rootDir, "remote-agent-runtime-matrix.json")
+    await writeMatrixReport(reportPath, matrixReport({
+      matrix: "remote-agent-runtime-matrix",
+      metadata: {
+        deploymentPresets: "same-host-remote",
+        providers: "codex",
+        skippedProviders: "antigravity,claude,opencode",
+      },
+      scenarios: [scenario("single-user-remote-agent", "passed", {
+        classification: "relay-runtime",
+        runtimeSignals: ["session-authority"],
+      })],
+    }))
+
+    for (const requireComplete of [false, true]) {
+      const check = await matrixValidationGateCheck({
+        matrixReports: [reportPath],
+        matrixRoots: [],
+      }, matrixOptions({
+        requireComplete,
+        requiredProviders: ["codex", "claude", "opencode"],
+      }))
+
+      assert.equal(check.status, "failed")
+      assert.deepEqual(check.missingProviders, ["claude", "opencode"])
+    }
+  } finally {
+    await rm(rootDir, { recursive: true, force: true })
+  }
+})
+
 function matrixOptions(overrides = {}) {
   return {
     maxDepth: 8,

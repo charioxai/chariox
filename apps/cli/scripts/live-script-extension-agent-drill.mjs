@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { PROVIDER_BACKEND_IDS, partitionDrillProviders } from '../../../scripts/lib/provider-registry.mjs'
 import { publicRuntimeDiagnostic, publicProviderRun } from "../../kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs"
 import { spawn } from 'node:child_process'
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -9,7 +10,7 @@ import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artif
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
-const DEFAULT_PROVIDERS = ['codex', 'opencode', 'claude-p', 'claude-headless']
+const DEFAULT_PROVIDERS = [...PROVIDER_BACKEND_IDS]
 const DEFAULT_MODEL = 'gpt-5.2'
 const DEFAULT_TIMEOUT_MS = 420_000
 const DEFAULT_POLL_MS = 1_000
@@ -169,12 +170,15 @@ function unwrapOne(response, ...keys) {
   throw new Error(`expected one of ${keys.join(', ')}, got ${publicRuntimeDiagnostic(response)}`)
 }
 
+const DEFAULT_MODEL_PROVIDERS = ['claude', 'claude-p', 'claude-headless', 'codex', 'opencode']
+
 function modelForProvider(provider, options) {
   const explicit = options.providerModels[provider]
   if (explicit) return explicit
   if (provider === 'claude' || provider === 'claude-p' || provider === 'claude-headless') return 'sonnet'
   if (provider === 'opencode' && !options.model.includes('/')) return `opencode/${options.model}`
-  return options.model
+  if (provider === 'codex' || provider === 'opencode') return options.model
+  throw new Error(`no default model configured for provider ${provider}; pass --provider-model ${provider}=<model>`)
 }
 
 async function createScripts(root, tokens) {
@@ -420,7 +424,14 @@ async function main() {
       'SessionAttached',
     ).attachment
     attachmentId = attachment.id
-    for (const provider of options.providers) {
+    const supportedProviders = [...new Set([...DEFAULT_MODEL_PROVIDERS, ...Object.keys(options.providerModels)])]
+    const { runnable: runnableProviders, skipped: skippedProviders } = partitionDrillProviders(
+      options.providers,
+      supportedProviders,
+      { reason: (provider) => `${provider}: no default model configured; pass --provider-model ${provider}=<model> to run` },
+    )
+    for (const entry of skippedProviders) log('provider-skipped', entry)
+    for (const provider of runnableProviders) {
       await runProviderScenario({ client, session, attachment, workspace, outputsDir, provider, options, pyEnv, nodeEnv, tokens, scriptNames })
       completedProviders.push(provider)
     }

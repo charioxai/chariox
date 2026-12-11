@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { SORTED_PROVIDER_IDS } from "../../../scripts/lib/provider-registry.mjs"
 import {
   parseDrillMaxDepth,
   parseDrillNonNegativeInteger,
@@ -41,7 +42,7 @@ import { writeDrillPlatformBundle } from "./lib/drill-platform-bundle.mjs"
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const defaultOssRoot = path.resolve(scriptDir, "..", "..", "..")
 const defaultCloudRoot = path.resolve(defaultOssRoot, "..", "chariox-cloud")
-const DISTRIBUTED_RUNTIME_PROVIDER_ACCOUNT_PROVIDERS = Object.freeze(["claude", "codex", "opencode"])
+const DISTRIBUTED_RUNTIME_PROVIDER_ACCOUNT_PROVIDERS = SORTED_PROVIDER_IDS
 
 function printHelp() {
   console.log([

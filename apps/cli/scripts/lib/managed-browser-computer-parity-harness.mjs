@@ -1,3 +1,4 @@
+import { PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import { syntheticVaultEvidenceFailure } from "./managed-parity-credential-evidence.mjs"
 import {
   isSensitiveDrillKey,
@@ -9,7 +10,7 @@ export const MANAGED_BROWSER_COMPUTER_PARITY_SCHEMA = "chariox.browser_computer.
 export const MANAGED_BROWSER_COMPUTER_PARITY_MINIMUM_PROTOCOL = 322
 
 const CLIENTS = Object.freeze(["web", "local_tui", "remote_tui"])
-const PROVIDERS = Object.freeze(["codex", "opencode", "claude"])
+const PROVIDERS = PROVIDER_IDS
 const DEFAULT_STEP_TIMEOUT_MS = 10 * 60_000
 
 export async function runManagedBrowserComputerParityHarness({
