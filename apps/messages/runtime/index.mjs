@@ -50,11 +50,12 @@ export default {
     messages_rule_delete: (input) => actions.messagesRuleDelete(input),
     messages_activity_log: (input) => actions.messagesActivityLog(input),
   },
+  events: {},
   lifecycle: {
-    async start() {
+    async startup() {
       await actions.messagesSync().catch(() => {});
     },
-    stop() {
+    shutdown() {
       db.close();
     },
   },
