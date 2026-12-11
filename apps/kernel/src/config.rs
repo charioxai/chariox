@@ -924,6 +924,14 @@ fn load_user_config_from_path(path: &PathBuf) -> CharioxUserConfig {
             serde_json::json!({ "user_config_path": path.display().to_string() }),
         );
     }
+    if let Some(notice) = config.providers.workspace_live_sync.clamp_discontinued() {
+        eprintln!("warning: {notice} ({})", path.display());
+        crate::logging::warn_with_fields(
+            "config.providers",
+            notice,
+            serde_json::json!({ "user_config_path": path.display().to_string() }),
+        );
+    }
     reject_test_persistence_paths_in_default_user_config(path, &config);
     config
 }
