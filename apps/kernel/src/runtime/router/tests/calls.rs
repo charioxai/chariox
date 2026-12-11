@@ -74,7 +74,7 @@ fn wait_until(harness: &LocalRouterTestHarness, what: &str, mut done: impl FnMut
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        harness.block_on_test_task(tokio::time::sleep(Duration::from_millis(20)));
+        harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(20)).await });
     }
 }
 
@@ -141,7 +141,7 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
         card.message()
     );
     let choices: Vec<&str> = card.choices().iter().map(|choice| choice.id()).collect();
-    assert_eq!(choices, ["answer", "decline"]);
+    assert_eq!(choices, ["answer", "decline", "agent_answers"]);
     let ringing = open_calls(&harness).remove(0);
     assert_eq!(ringing.state, CallState::RingingIn);
 
@@ -420,4 +420,79 @@ fn only_the_kernel_owner_uses_the_phone() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("owner"), "{error}");
+}
+
+#[test]
+fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringing_with_the_reason()
+{
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    let (scope, card) = ringing_cards(&harness, "laptop").remove(0);
+    let agent_answers = card
+        .choices()
+        .iter()
+        .find(|choice| choice.id() == "agent_answers")
+        .expect("Agent answers is offered");
+    assert_eq!(agent_answers.label(), "Agent answers");
+
+    harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope,
+                interaction_id: card.id().into(),
+                choice_id: "agent_answers".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            client("laptop"),
+        )
+        .expect("the choice is taken");
+
+    wait_until(&harness, "the plain state", || {
+        open_calls(&harness)
+            .first()
+            .is_some_and(|call| call.agent_unavailable.is_some())
+    });
+    let ringing = open_calls(&harness).remove(0);
+    assert_eq!(
+        ringing.state,
+        CallState::RingingIn,
+        "the call keeps ringing"
+    );
+    assert_eq!(
+        ringing.agent_unavailable.as_deref(),
+        Some("the agent can't answer calls on this phone yet")
+    );
+    // The card is up again with all its choices, and Answer still works.
+    wait_until(&harness, "the card again", || {
+        ringing_cards(&harness, "phone").len() == 1
+    });
+    let (scope, again) = ringing_cards(&harness, "phone").remove(0);
+    let choices: Vec<&str> = again.choices().iter().map(|choice| choice.id()).collect();
+    assert_eq!(choices, ["answer", "decline", "agent_answers"]);
+    harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope,
+                interaction_id: again.id().into(),
+                choice_id: "answer".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            client("phone"),
+        )
+        .expect("answer on the card");
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .first()
+            .is_some_and(|call| call.state == CallState::Active)
+    });
 }

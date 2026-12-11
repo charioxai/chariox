@@ -221,7 +221,12 @@
   {
     "id": "miguel-20261211-incoming-call",
     "approved_by": "Miguel",
-    "source": "Miguel 2026-12-11 15:10 Berlin, via Mac coordinator chat: incoming_call card approved; one kernel-wide card, Answer/Decline, closes on first answer or call end, no passkey",
+    "source": "Miguel 2026-12-11 15:10 Berlin, via Mac coordinator chat: incoming_call card approved; one kernel-wide card, Answer/Decline, closes on first answer or call end, no passkey | Miguel 2026-12-11 16:03 Berlin, via Mac coordinator chat: incoming_call gets a third choice 'Agent answers' on every client",
+    "choices": [
+      "Answer",
+      "Decline",
+      "Agent answers"
+    ],
     "types": [
       {
         "type": "incoming_call",

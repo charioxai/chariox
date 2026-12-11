@@ -15,6 +15,8 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeIntera
 const RING_CARD_SECONDS: u64 = 180;
 pub(crate) const CALL_CARD_TYPE: &str = "incoming_call";
 pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
+/// What the call shows when "Agent answers" cannot be done on this kernel (row 1029 B5 brings the agent).
+pub(crate) const AGENT_UNAVAILABLE_REASON: &str = "the agent can't answer calls on this phone yet";
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
 
@@ -189,6 +191,12 @@ impl KernelRuntimeState {
                     "decline",
                     Some(RuntimeInteractionChoiceStyle::Danger),
                 ),
+                RuntimeInteractionChoice::new(
+                    "agent_answers",
+                    "Agent answers",
+                    "agent_answers",
+                    None,
+                ),
             ],
         )
         .with_timeout_sec(RING_CARD_SECONDS);
@@ -241,6 +249,7 @@ impl KernelRuntimeState {
                         .await
                 }
                 Some("decline") => calls.decline(&call_id, actor).await,
+                Some("agent_answers") => state.agent_answers_from_card(&call_id),
                 _ => return,
             };
             match changed {
@@ -252,6 +261,21 @@ impl KernelRuntimeState {
                 ),
             }
         });
+    }
+
+    /// "Agent answers" on the ringing card. No agent talks on calls on this kernel yet: the call keeps ringing and
+    /// shows why, and publishing the still-ringing call raises its card again with all its choices (a card closes on
+    /// any answer).
+    fn agent_answers_from_card(&self, call_id: &str) -> Result<CallSnapshot, DaemonError> {
+        crate::logging::warn_with_fields(
+            "calls.card",
+            "the person chose Agent answers; no agent can take calls on this kernel yet",
+            serde_json::json!({ "call_id": call_id, "reason": AGENT_UNAVAILABLE_REASON }),
+        );
+        self.owned
+            .calls
+            .mark_agent_unavailable(call_id, AGENT_UNAVAILABLE_REASON)
+            .ok_or_else(|| call_error("call_not_ringing", "This call is no longer ringing."))
     }
 
     /// Brings the calls in line with ModemManager after one of its signals.

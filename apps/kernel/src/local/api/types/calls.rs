@@ -212,6 +212,10 @@ pub struct CallSnapshot {
     pub answered_at_ms: Option<u64>,
     pub ended_at_ms: Option<u64>,
     pub audit: CallAudit,
+    /// The person chose "Agent answers" and no agent could take the call: why, in plain words. The call goes on
+    /// ringing for Answer or Decline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

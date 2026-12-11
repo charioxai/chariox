@@ -66,6 +66,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             summary: None,
             audio_kept: false,
         },
+        agent_unavailable: None,
     }
 }
 
@@ -139,6 +140,17 @@ impl CallService {
             .calls
             .get(call_id)
             .map(|tracked| tracked.snapshot.clone())
+    }
+
+    /// The person's "Agent answers" could not be done: the call keeps ringing and shows why.
+    pub fn mark_agent_unavailable(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state
+            .calls
+            .get_mut(call_id)
+            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn)?;
+        tracked.snapshot.agent_unavailable = Some(reason.to_string());
+        Some(tracked.snapshot.clone())
     }
 
     /// The modem identity of an open call, for the card's operation id.
