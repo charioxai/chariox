@@ -613,6 +613,37 @@ fn registered_machine_name_is_shared_by_every_presence_projection() {
     }
 }
 
+// A name the owner chose on a newer kernel of the computer is the machine's name for all its
+// kernels, though the oldest kernel still registers the OS's name; the OS's name stays beside it.
+#[test]
+fn a_chosen_machine_name_beats_the_os_name_every_kernel_of_the_computer_shows() {
+    let mut registry = RelayRegistry::default();
+    for (id, started, port, chosen) in [
+        ("studio.43119", 20, 11001, false),
+        ("studio.43120", 30, 11002, true),
+    ] {
+        let mut registration = test_registration(id, "machine-studio", "macOS", started);
+        registration.machine_alias = Some(
+            if chosen {
+                "Studio Mac"
+            } else {
+                "MacBook-Pro-3"
+            }
+            .into(),
+        );
+        registration.os_machine_name = Some("MacBook-Pro-3".into());
+        registration.machine_name_chosen = chosen;
+        insert_live_registration(&mut registry, DEFAULT_RELAY_REALM_ID, registration, port);
+    }
+    let machine = &registry.live_machines()[0];
+    assert_eq!(machine.machine_alias.as_deref(), Some("Studio Mac"));
+    assert_eq!(machine.os_machine_name.as_deref(), Some("MacBook-Pro-3"));
+    assert!(machine.machine_name_chosen);
+    for kernel in registry.live_kernels_for_machine("machine-studio") {
+        assert_eq!(kernel.machine_alias.as_deref(), Some("Studio Mac"));
+    }
+}
+
 // MP-08 / MP-11: an unnamed machine shows a plain label, never its raw machine id.
 #[test]
 fn unnamed_machine_label_is_friendly_and_does_not_depend_on_inventory_order() {

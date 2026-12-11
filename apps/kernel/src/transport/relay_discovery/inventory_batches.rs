@@ -159,6 +159,8 @@ mod tests {
             machines: Some(vec![RelayMachinePresence {
                 machine_id: "machine".into(),
                 machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: count,
                 available_providers: vec!["codex".into()],
                 provider_accounts: vec![RelayProviderAccountSummary {

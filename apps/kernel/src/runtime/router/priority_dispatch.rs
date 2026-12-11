@@ -420,7 +420,8 @@ impl CommandRouter {
                 )
                 .await
             }),
-            request @ LocalDaemonRequest::ConfigureRelay(_) => boxed_handler(|| async move {
+            request @ (LocalDaemonRequest::ConfigureRelay(_)
+            | LocalDaemonRequest::SetMachineName(_)) => boxed_handler(|| async move {
                 execute_relay_config_request(
                     &self.runtime_state,
                     Arc::clone(&self.relay_state),

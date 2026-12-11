@@ -67,6 +67,8 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
                         daemon_id: worker_config.daemon_id.clone(),
                         machine_id: worker_config.host_machine_id.clone(),
                         machine_alias: Some("termination-machine".to_string()),
+                        os_machine_name: None,
+                        machine_name_chosen: false,
                         os_name: Some("Linux".to_string()),
                         kernel_started_at_ms: crate::session::unix_epoch_ms(),
                         daemon_alias: None,

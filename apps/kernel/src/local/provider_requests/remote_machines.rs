@@ -50,6 +50,8 @@ fn remote_machine_record(
         directory: None,
         machine_id: machine.machine_id,
         machine_alias: machine.machine_alias,
+        os_machine_name: machine.os_machine_name,
+        machine_name_chosen: machine.machine_name_chosen,
         display_name,
         trust_status: if approved {
             RemoteMachineTrustStatus::Approved

@@ -2543,6 +2543,39 @@ async fn an_owners_agent_needs_no_sudo_for_kernel_requests() {
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 
+// The owner's agent names every kernel, or a list: one entry per kernel, this one included, and a
+// kernel that cannot be reached is its own failed entry beside the answered one.
+#[tokio::test]
+async fn an_owners_agent_applies_one_request_to_all_its_kernels() {
+    let f = fixture();
+    let call = |kernel: serde_json::Value| {
+        f.router.dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({ "request": {"ListProjects": {"include_archived": false}}, "kernel": kernel }),
+        )
+    };
+    let all = call(serde_json::json!("all")).await.expect("all kernels");
+    let results = all.payload["GatewayFanOut"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{all:?}");
+    assert_eq!(results[0]["outcome"], "answered", "{all:?}");
+    assert!(results[0]["response"]["ProjectsListed"].is_object() || results[0]["response"].is_object());
+
+    let own = f.router.kernel_gateway().own_name();
+    let mixed = call(serde_json::json!([own, "b3"])).await.expect("a list");
+    let results = mixed.payload["GatewayFanOut"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{mixed:?}");
+    assert_eq!(results[0]["outcome"], "answered", "{mixed:?}");
+    assert_eq!(results[1]["kernel"], "b3");
+    assert_eq!(results[1]["outcome"], "failed", "{mixed:?}");
+
+    let empty = call(serde_json::json!([])).await;
+    assert!(
+        empty.is_err_and(|error| error.to_string().contains("at least one kernel")),
+        "an empty list names no kernel"
+    );
+}
+
 // Row 405 (PA3): an agent of another owner gets none of this kernel owner's authority.
 #[tokio::test]
 async fn another_owners_agent_gets_no_owner_authority() {

@@ -174,6 +174,24 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// The kernels of one computer share the name; this one's projection is refreshed here and
+    /// the others read it on their next check-in.
+    pub(crate) async fn set_machine_name(
+        &self,
+        name: Option<String>,
+    ) -> Result<crate::config::DaemonConfig, DaemonError> {
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.set_machine_name(name.as_deref())?;
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
+    }
+
     pub(crate) async fn configure_managed_slice_relay(
         &self,
         relay_url: String,

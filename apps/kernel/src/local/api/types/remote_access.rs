@@ -198,6 +198,12 @@ pub struct RemoteMachineRecord {
     pub machine_id: String,
     #[serde(default)]
     pub machine_alias: Option<String>,
+    /// The OS's own name for the machine, so a client can offer "Use the computer's name".
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// `machine_alias` is a name the owner chose, not the OS's.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
     pub display_name: String,
     pub trust_status: RemoteMachineTrustStatus,
     pub presence: RemoteMachinePresence,

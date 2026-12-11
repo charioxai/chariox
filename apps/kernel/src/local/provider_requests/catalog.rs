@@ -2749,6 +2749,8 @@ exit 2
             RelayMachinePresence {
                 machine_id: "machine-local".to_string(),
                 machine_alias: Some("home".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: 1,
                 available_providers: vec!["codex".to_string()],
                 provider_accounts: Vec::new(),
@@ -2757,6 +2759,8 @@ exit 2
             RelayMachinePresence {
                 machine_id: "machine-remote-a".to_string(),
                 machine_alias: Some("builder-west".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: 1,
                 available_providers: vec!["codex".to_string(), "opencode".to_string()],
                 provider_accounts: Vec::new(),
@@ -2765,6 +2769,8 @@ exit 2
             RelayMachinePresence {
                 machine_id: "machine-remote-b".to_string(),
                 machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: 1,
                 available_providers: vec!["codex".to_string()],
                 provider_accounts: Vec::new(),
@@ -2801,6 +2807,8 @@ exit 2
             RelayMachinePresence {
                 machine_id: "machine-local".to_string(),
                 machine_alias: Some("home".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: 1,
                 available_providers: vec!["codex".to_string()],
                 provider_accounts: Vec::new(),
@@ -2809,6 +2817,8 @@ exit 2
             RelayMachinePresence {
                 machine_id: "machine-remote".to_string(),
                 machine_alias: Some("builder".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 kernel_count: 1,
                 available_providers: vec![
                     "codex".to_string(),

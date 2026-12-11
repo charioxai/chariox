@@ -62,6 +62,8 @@ fn registration(
         daemon_id: id.to_owned(),
         machine_id: machine.to_owned(),
         machine_alias: None,
+        os_machine_name: None,
+        machine_name_chosen: false,
         os_name: Some("Linux".to_owned()),
         kernel_started_at_ms: now * 1000,
         daemon_alias: parent.map(|_| "slice:drill".to_owned()),

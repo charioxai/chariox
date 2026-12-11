@@ -654,7 +654,7 @@ pub(super) fn command_cache_id(peer: &ProcessIdentity, command: &KernelCommand) 
 pub(super) enum GatewayRoute {
     List,
     Forward {
-        kernel: String,
+        target: crate::local::KernelTarget,
         request: Box<crate::local::LocalDaemonRequest>,
     },
 }
@@ -859,11 +859,21 @@ pub(super) fn serve_gateway(
         let command_id = command_id.unwrap_or_else(|| request_id.clone());
         let origin = crate::runtime::kernel_gateway::Origin { grant_id, harness };
         let echoed = match &route {
-            GatewayRoute::Forward { kernel, .. } => Some(kernel.clone()),
-            GatewayRoute::List => None,
+            GatewayRoute::Forward {
+                target: crate::local::KernelTarget::One(kernel),
+                ..
+            } => Some(kernel.clone()),
+            GatewayRoute::Forward {
+                target: crate::local::KernelTarget::Several(_),
+                ..
+            }
+            | GatewayRoute::List => None,
         };
         let outcome = match route {
-            GatewayRoute::Forward { kernel, request } => {
+            GatewayRoute::Forward {
+                target: crate::local::KernelTarget::One(kernel),
+                request,
+            } => {
                 crate::runtime::kernel_gateway::forward_audited(
                     &router,
                     &origin,
@@ -873,6 +883,28 @@ pub(super) fn serve_gateway(
                     &request,
                 )
                 .await
+            }
+            // The kernel a grant holder asks is not in the gateway's list and answers a
+            // request without `kernel`, so the entries are the other kernels.
+            GatewayRoute::Forward {
+                target: crate::local::KernelTarget::Several(several),
+                request,
+            } => {
+                crate::runtime::kernel_gateway::FanOut {
+                    router: &router,
+                    origin: &origin,
+                    follow_origin: &origin,
+                    command_id: &command_id,
+                    request: &request,
+                }
+                .run(&several, None)
+                .await
+                .map(|results| {
+                    serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut {
+                        results,
+                    })
+                    .expect("fan-out answer serializes")
+                })
             }
             GatewayRoute::List => router.kernel_gateway().kernels().await.map(|kernels| {
                 serde_json::to_value(crate::local::LocalDaemonResponse::GatewayKernelsListed {

@@ -56,6 +56,7 @@ mod kernel_restart;
 mod kernel_trash;
 mod landing8;
 mod machine_acquire;
+mod machine_name;
 mod machine_presence;
 mod managed_activity;
 mod managed_context;

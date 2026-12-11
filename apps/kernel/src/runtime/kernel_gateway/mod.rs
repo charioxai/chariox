@@ -8,6 +8,7 @@ mod directory;
 mod error;
 mod events;
 mod events_created;
+mod fan_out;
 mod forward;
 mod hosted;
 mod identity;
@@ -44,6 +45,7 @@ use directory::{is_gateway_ready, Directory};
 pub(crate) use error::GatewayError;
 #[cfg(test)]
 pub(crate) use events::Added;
+pub(crate) use fan_out::{FanOut, RunHere};
 pub(crate) use forward::{forward_audited, forward_with_retry};
 use identity::GatewayIdentity;
 use inventory::RelayInventory;

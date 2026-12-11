@@ -378,6 +378,8 @@ async fn eighty_six_targets_use_bounded_metadata_grants() {
                         machines: Some(vec![RelayMachinePresence {
                             machine_id: "shared-machine".into(),
                             machine_alias: None,
+                            os_machine_name: None,
+                            machine_name_chosen: false,
                             kernel_count: count,
                             available_providers: vec![],
                             provider_accounts: vec![],

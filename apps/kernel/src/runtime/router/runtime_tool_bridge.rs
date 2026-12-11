@@ -242,30 +242,37 @@ impl CommandRouter {
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
         let request = parse_kernel_request(&arguments)?;
-        let kernel = arguments
-            .get("kernel")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|kernel| !kernel.is_empty());
-        let response = match kernel {
-            Some(kernel) => {
+        let target = parse_kernel_target(&arguments)?;
+        let response = match target {
+            Some(target) => {
                 self.runtime_state
                     .authorize_gateway_request(&reach.id, &request)?;
                 let origin = reach.origin();
                 let command_id = format!("{}:{}", reach.id, rand::random::<u64>());
-                crate::runtime::kernel_gateway::forward_audited(
-                    self,
-                    &origin,
-                    &origin,
-                    &command_id,
-                    kernel,
-                    &request,
-                )
-                .await
-                .map_err(|failure| DaemonError::LocalTransport {
-                    operation: "chariox_kernel_request",
-                    message: failure.message(),
-                })?
+                match target {
+                    crate::local::KernelTarget::One(kernel) => {
+                        crate::runtime::kernel_gateway::forward_audited(
+                            self,
+                            &origin,
+                            &origin,
+                            &command_id,
+                            &kernel,
+                            &request,
+                        )
+                        .await
+                        .map_err(|failure| DaemonError::LocalTransport {
+                            operation: "chariox_kernel_request",
+                            message: failure.message(),
+                        })?
+                    }
+                    crate::local::KernelTarget::Several(several) => self
+                        .fan_out_as_owner_agent(&reach, &origin, &command_id, &several, &request)
+                        .await
+                        .map_err(|failure| DaemonError::LocalTransport {
+                            operation: "chariox_kernel_request",
+                            message: failure.message(),
+                        })?,
+                }
             }
             None => self.dispatch_as_owner_agent(&reach, request).await?,
         };
@@ -273,6 +280,44 @@ impl CommandRouter {
             ok: true,
             payload: response,
         })
+    }
+
+    /// The request on every kernel the owner's agent named, this one included; each answer is
+    /// its own entry and a kernel without the request is skipped, never an error.
+    async fn fan_out_as_owner_agent(
+        &self,
+        reach: &crate::runtime::state::reach::ReachCaller,
+        origin: &crate::runtime::kernel_gateway::Origin,
+        command_id: &str,
+        target: &crate::local::KernelSet,
+        request: &crate::local::LocalDaemonRequest,
+    ) -> Result<serde_json::Value, crate::runtime::kernel_gateway::GatewayError> {
+        let here: crate::runtime::kernel_gateway::RunHere<'_> = Box::pin(async {
+            self.dispatch_as_owner_agent(reach, request.clone())
+                .await
+                .map_err(|error| {
+                    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                    crate::runtime::kernel_gateway::GatewayError::Remote {
+                        name: "this kernel".into(),
+                        code: mapped.code,
+                        message: mapped.message,
+                        retryable: mapped.retryable,
+                    }
+                })
+        });
+        let results = crate::runtime::kernel_gateway::FanOut {
+            router: self,
+            origin,
+            follow_origin: origin,
+            command_id,
+            request,
+        }
+        .run(target, Some(here))
+        .await?;
+        Ok(serde_json::to_value(
+            crate::local::LocalDaemonResponse::GatewayFanOut { results },
+        )
+        .expect("fan-out answer serializes"))
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.
@@ -631,4 +676,22 @@ fn parse_kernel_request(
         crate::runtime::kernel_access::error("kernel_request needs request")
     })?)
     .map_err(|_| crate::runtime::kernel_access::error("invalid kernel request: use externally tagged JSON in request, for example {\"AliasSession\":{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}; do not use method/params or type fields"))
+}
+
+/// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list
+/// of names or `"all"`.
+fn parse_kernel_target(
+    arguments: &serde_json::Value,
+) -> Result<Option<crate::local::KernelTarget>, DaemonError> {
+    let named = match arguments.get("kernel") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(name)) if name.trim().is_empty() => return Ok(None),
+        Some(serde_json::Value::String(name)) => serde_json::Value::String(name.trim().to_owned()),
+        Some(other) => other.clone(),
+    };
+    serde_json::from_value(named).map(Some).map_err(|error| {
+        crate::runtime::kernel_access::error(format!(
+            "invalid kernel: {error}. Name one kernel, a list of kernel names, or \"all\"."
+        ))
+    })
 }

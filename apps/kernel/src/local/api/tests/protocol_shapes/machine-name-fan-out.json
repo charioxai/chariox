@@ -1,0 +1,42 @@
+{
+  "local": 1099,
+  "requests": [
+    { "SetMachineName": { "name": "Studio Mac" } },
+    { "SetMachineName": { "name": null } }
+  ],
+  "responses": [
+    {
+      "MachineNameSet": {
+        "status": {
+          "local_daemon_protocol_version": 1099,
+          "capabilities": [],
+          "configured": true,
+          "connected": true,
+          "relay_url": "wss://relay.example.test",
+          "relay_token_configured": true,
+          "daemon_id": "kernel-a",
+          "machine_id": "machine-a",
+          "machine_alias": "Studio Mac",
+          "os_machine_name": "MacBook-Pro-3",
+          "machine_name_chosen": true
+        }
+      }
+    },
+    {
+      "GatewayFanOut": {
+        "results": [
+          { "kernel": "b3", "kernel_id": "kernel-b3", "outcome": "answered", "response": { "MachineNameSet": {} } },
+          { "kernel": "mac", "outcome": "not_applicable", "reason": "this computer has no modem" },
+          { "kernel": "pi", "outcome": "failed", "error": { "code": "kernel_offline", "message": "Kernel \"pi\" is offline.", "retryable": false } }
+        ]
+      }
+    }
+  ],
+  "frames": [
+    { "type": "request", "request_id": "r1", "kernel": ["b3", "mac"], "request": { "SetMachineName": { "name": null } } },
+    { "type": "request", "request_id": "r2", "kernel": "all", "request": { "SetMachineName": { "name": null } } },
+    { "type": "request", "request_id": "r3", "kernel": "b3", "request": { "SetMachineName": { "name": null } } }
+  ],
+  "refused_kernel_targets": [[], [""], ["all", "b3"]],
+  "not_applicable_code": "request_not_applicable"
+}

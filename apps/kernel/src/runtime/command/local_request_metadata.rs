@@ -933,6 +933,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SkillsV2(_) => "skills.v2",
         LocalDaemonRequest::RelayStatus(_) => "relay.status",
         LocalDaemonRequest::ConfigureRelay(_) => "relay.configure",
+        LocalDaemonRequest::SetMachineName(_) => "machine.set_name",
         LocalDaemonRequest::CloudRelayStatus(_) => "cloud_relay.status",
         LocalDaemonRequest::StartCloudRelayLogin(_) => "cloud_relay.login.start",
         LocalDaemonRequest::PollCloudRelayLogin(_) => "cloud_relay.login.poll",
