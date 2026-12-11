@@ -291,6 +291,27 @@ impl HttpTransport {
     }
 }
 
+/// An account's answer, read whole (at most `ANSWER_BYTES`), checked to be
+/// text (JSON, a diff, a log) and scrubbed of the account's value, so the
+/// credential cannot straddle two chunks and a refused answer hands on nothing.
+async fn account_answer(
+    mut body: Incoming,
+    scrub: &crate::secret::HttpSecretBoundary,
+) -> Result<String> {
+    let mut answer = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| HttpError::Network)?;
+        if let Ok(bytes) = frame.into_data() {
+            if (answer.len() + bytes.len()) as u64 > scrub::ANSWER_BYTES {
+                return Err(HttpError::Limit);
+            }
+            answer.extend_from_slice(&bytes);
+        }
+    }
+    let answer = String::from_utf8(answer).map_err(|_| HttpError::AnswerNotText)?;
+    Ok(scrub.scrub(&answer))
+}
+
 /// The handshake with the checked peer, verified against the URL's host. Any
 /// failure (certificate, name, protocol version, or a peer that does not
 /// speak TLS) is `Tls`, so the App can tell it from a network failure.
@@ -460,37 +481,30 @@ impl Exchange {
             headers,
             url: target.url().to_string(),
         };
+        let body = response.into_body();
+        match scrub {
+            // Nothing of a refused answer, its head included, is handed on.
+            Some(scrub) => {
+                let answer = account_answer(body, &scrub).await?;
+                self.hand_on_head(head)?;
+                self.hand_on_answer(&answer).await?;
+            }
+            None => {
+                self.hand_on_head(head)?;
+                self.download(body).await?;
+            }
+        }
+        Ok(None)
+    }
+    fn hand_on_head(&mut self, head: ResponseHead) -> Result<()> {
         self.headers
             .take()
             .ok_or(HttpError::Invalid)?
             .send(Ok(head))
-            .map_err(|_| HttpError::Cancelled)?;
-        match scrub {
-            Some(scrub) => self.download_scrubbed(response.into_body(), &scrub).await,
-            None => self.download(response.into_body()).await,
-        }?;
-        Ok(None)
+            .map_err(|_| HttpError::Cancelled)
     }
-    /// An account's answer is read whole (at most `ANSWER_BYTES`), scrubbed,
-    /// and only then handed on, so the credential cannot straddle two chunks.
-    async fn download_scrubbed(
-        &self,
-        mut body: Incoming,
-        scrub: &crate::secret::HttpSecretBoundary,
-    ) -> Result<()> {
-        let mut answer = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| HttpError::Network)?;
-            if let Ok(bytes) = frame.into_data() {
-                if (answer.len() + bytes.len()) as u64 > scrub::ANSWER_BYTES {
-                    return Err(HttpError::Limit);
-                }
-                answer.extend_from_slice(&bytes);
-            }
-        }
-        // The answer to an account's call is text: JSON, a diff, a log.
-        let answer = String::from_utf8(answer).map_err(|_| HttpError::Invalid)?;
-        for chunk in scrub.scrub(&answer).as_bytes().chunks(CHUNK_BYTES) {
+    async fn hand_on_answer(&self, answer: &str) -> Result<()> {
+        for chunk in answer.as_bytes().chunks(CHUNK_BYTES) {
             self.chunks
                 .send(Ok(Bytes::copy_from_slice(chunk)))
                 .await

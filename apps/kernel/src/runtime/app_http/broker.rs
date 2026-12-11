@@ -272,6 +272,10 @@ fn remote(failure: HttpError) -> RemoteError {
             "APP_HTTP_REDIRECT_UNRECORDED",
             "The redirect was not followed because the kernel could not record it in the App log; try the call again",
         ),
+        HttpError::AnswerNotText => (
+            "APP_HTTP_ANSWER_NOT_TEXT",
+            "An account's answer must be text (JSON, a diff, a log); this one is not, so it was not handed on. Fetch binary files without the account",
+        ),
     };
     error(code, message)
 }

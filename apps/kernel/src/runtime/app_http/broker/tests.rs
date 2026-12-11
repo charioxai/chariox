@@ -18,6 +18,19 @@ fn tls_failures_have_their_own_code_in_the_same_error_shape() {
     );
 }
 #[test]
+fn a_non_text_account_answer_reaches_the_app_by_its_own_code() {
+    let refused = remote(HttpError::AnswerNotText);
+    assert_eq!(
+        (refused.code.as_str(), refused.retryable),
+        ("APP_HTTP_ANSWER_NOT_TEXT", Some(false))
+    );
+    assert!(
+        refused.message.contains("must be text"),
+        "{}",
+        refused.message
+    );
+}
+#[test]
 fn inherited_worker_channel_streams_binary_bytes_through_backend_and_writer() {
     let mut fixture = Fixture::new(false);
     fixture.event("worker.fixture.http_complete");

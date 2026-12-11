@@ -77,6 +77,9 @@ pub(crate) enum HttpError {
     /// A redirect's legs could not be put on the App log, so it was not followed.
     #[error("app_http_redirect_unrecorded")]
     RedirectUnrecorded,
+    /// An account's answer was not UTF-8 text, so it could not be filtered.
+    #[error("app_http_answer_not_text")]
+    AnswerNotText,
 }
 type Result<T> = std::result::Result<T, HttpError>;
 

@@ -597,6 +597,36 @@ async fn a_not_modified_answer_and_an_answer_over_the_cap_are_each_handled() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn an_accounts_answer_that_is_not_text_is_refused_by_name_and_not_handed_on() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (client, mut server) = sockets().await;
+        let (_upload, mut receive, exchange) = channels(false);
+        let (_stop, signal) = watch::channel(false);
+        let driver = tokio::spawn(drive_account(client, exchange, signal));
+        let server_task = tokio::spawn(async move {
+            request_head(&mut server).await;
+            // The start of a gzip archive: not UTF-8.
+            let body = [0x1f_u8, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x00, 0x01];
+            let mut reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            reply.extend_from_slice(&body);
+            server.write_all(&reply).await.unwrap();
+        });
+        assert_eq!(driver.await.unwrap().unwrap_err(), HttpError::AnswerNotText);
+        assert!(receive.headers.await.is_err(), "not even the head is handed on");
+        while let Some(chunk) = receive.chunks.recv().await {
+            assert!(chunk.is_err(), "no byte of the answer is handed on");
+        }
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// One account GET over a plain socket: the origin's answer, and what the exchange decided.
 async fn account_get(
     target: &ApprovedTarget,
