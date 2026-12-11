@@ -18,6 +18,7 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 pub(crate) struct Registries {
     npm: String,
     homebrew: String,
+    chariox_feed: String,
 }
 
 impl Registries {
@@ -25,7 +26,12 @@ impl Registries {
         Self {
             npm: "https://registry.npmjs.org".into(),
             homebrew: "https://formulae.brew.sh".into(),
+            chariox_feed: super::chariox::official_feed_url(),
         }
+    }
+
+    pub(crate) fn chariox_feed_url(&self) -> &str {
+        &self.chariox_feed
     }
 
     #[cfg(test)]
@@ -33,6 +39,7 @@ impl Registries {
         Self {
             npm: base.into(),
             homebrew: base.into(),
+            chariox_feed: format!("{}/latest.json", base.trim_end_matches('/')),
         }
     }
 }
@@ -79,6 +86,9 @@ pub(super) fn latest_release(
                 .next()
                 .unwrap_or_default()
                 .to_string())
+        }
+        Ownership::CharioxSetup(setup) => {
+            super::chariox::latest_release(&registries.chariox_feed, setup)
         }
         Ownership::Unknown => Err("nothing proves who installed this CLI".into()),
     }
