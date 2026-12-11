@@ -9,6 +9,11 @@ pub(crate) fn environment_test_isolated() -> bool {
     std::env::var_os(CHILD_TEST).is_some()
 }
 
+/// For the one test that proves tests wait for `env_lock`, which an isolated child skips.
+pub(crate) fn leave_environment_isolation() {
+    std::env::remove_var(CHILD_TEST);
+}
+
 pub(crate) fn isolate_environment_test(timeout: Duration) -> bool {
     let thread = std::thread::current();
     let name = thread

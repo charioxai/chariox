@@ -34,6 +34,7 @@ pub(crate) use crate::test_temp_dir::{TestTempDir, TestTempFile, TestTempPath};
 #[cfg(unix)]
 pub(crate) use environment::{
     child_skip_lines, environment_test_isolated, isolate_environment_test,
+    leave_environment_isolation,
 };
 #[cfg(unix)]
 pub(crate) use pre_exec_child::PreExecChild;
