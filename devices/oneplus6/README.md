@@ -5,9 +5,11 @@ its phone shell, and gives the phone's kernel the cellular call audio (`call-aud
 
 | Path | What |
 | --- | --- |
-| `provision-phone.sh` | Runs as root on the phone from the unpacked image: packages, pinned provider CLIs, the kernel as the product's systemd `--user` unit, the polkit rule, no suspend, the call-audio modules, the web app as an app of the phone shell (or `--kiosk`), and `--enroll`. `--dry-run` prints every change. |
+| `provision-phone.sh` | Runs as root on the phone from the unpacked image: packages, pinned provider CLIs, the kernel as the product's systemd `--user` unit, the polkit rule, no suspend, the call-audio modules, the web app as an app of the phone shell (or full screen with `--lockdown`), and `--enroll`. `--dry-run` prints every change. |
+| `lockdown.sh` | `--lockdown product\|dev`: the phone boots from the Chariox boot screen straight into full-screen Chariox (see Lockdown). Idempotent: a second run changes nothing. |
 | `pack-bundle.sh` | Assembles `chariox-phone-arm64.tar.xz` from the arm64 builds, the display codecs, the call-audio modules and the files of one commit. |
-| `bundle/` | Files the image carries: `app/` (app grid entry and `chariox-app.service`), `kiosk/` (`chariox-kiosk.service`, PAM, headless drop-in), `polkit/` (`50-chariox-device.rules`: Wi-Fi, mobile data, SIM PIN and voice calls for the kernel's owner). |
+| `bundle/` | Files the image carries: `app/` (app grid entry and `chariox-app.service`), `lockdown/` (the full-screen unit and session, phoc config, Chromium policies, logind and sshd drop-ins, on-screen keyboard default, Plymouth theme `chariox`), `polkit/` (`50-chariox-device.rules`: Wi-Fi, mobile data, SIM PIN and voice calls for the kernel's owner). |
+| `test/lockdown-container-test.sh` | `lockdown.sh` against a scratch Debian trixie root in a container: dry run changes nothing, first run applies, second run changes nothing, both profiles, shellcheck. |
 | `call-audio/` | Kernel patches (GPL-2.0), the module build, install/remove and the live call test. See its README. |
 
 ## Build an image
@@ -30,12 +32,32 @@ restart is due. On a phone whose kernel build differs from the one the modules w
 installs none of them, says which kernel they need and to rebuild them, and goes on: the phone keeps its stock
 sound and its calls work, without an agent on them.
 
+## Lockdown
+
+`provision-phone.sh --lockdown product|dev` (`lockdown.sh`) turns the phone into a Chariox device. It needs the
+Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-calls).
+
+- Full screen: `chariox-kiosk.service` starts phoc (the phone's compositor) on tty1 in a PAM session of the kernel's
+  owner, with squeekboard (on-screen keyboard, on by a locked dconf default) and Chromium `--kiosk` on the web app.
+  Chromium comes back within a second when it ends, phoc within a second when it ends. phosh, greetd and the
+  in-shell app are disabled.
+- Chromium managed policies (`/etc/chromium/policies/managed/chariox.json`): no `chrome://`, `file://`,
+  `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, sign-in, extensions or printing.
+- No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`.
+- Login: the passwords of root and the owner are locked. product: sshd masked and stopped. dev: sshd with keys only
+  (refused when no authorized key exists).
+- Boot screen: Plymouth theme `chariox` in the initramfs, and `quiet splash loglevel=3` in the kernel command line.
+  On the OnePlus 6 the command line is part of the Android boot image: the active slot's image is kept once under
+  `/var/lib/chariox/boot-backup/` (fastboot flash it to undo), its command line edited, and Mobian's
+  `zz-qcom-bootimg` writes the rebuilt initramfs into it.
+- The way back is physical: fastboot (reflash). `provision-phone.sh` without `--lockdown` refuses on a locked-down
+  phone.
+
 ## Limits
 
-- The kernel sets the sound card's mixer only while the kernel's owner (the phone user) holds the seat, that is,
-  is signed in: the owner is not in the `audio` group, and the card's ACL goes to the signed-in user. Before the
-  first sign-in after a start (greeter, SIM PIN), agent call audio cannot start. Booting straight into the owner's
-  session (row 840) settles this.
+- The kernel sets the sound card's mixer only while the kernel's owner (the phone user) holds the seat: the owner
+  is not in the `audio` group, and the card's ACL goes to the user of the active seat session. In the phone shell
+  that is after sign-in; with `--lockdown` the full-screen session is the owner's from boot.
 - The call-audio modules match one kernel build (see `call-audio/README.md`).
 - Without the call-audio modules (install refused, or `remove`), the stock codec driver keeps the fault patch 0006
   fixes: after a shutdown that stored a mixer state with HiFi active, the phone starts without its HiFi profile (no
