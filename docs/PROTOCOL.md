@@ -435,6 +435,15 @@ include bootstrap credentials, provider authentication state files or clients.
 Older kernels use the preexisting catalog requests rather than receiving a
 protocol534 request.
 
+What a client receives for these reads is recorded from a real kernel in
+`apps/kernel/tests/client-wire/` (`apps/kernel/tests/client_wire.rs`): the
+catalog snapshot with no provider signed in and with Codex signed in, the
+provider command catalogs, the provider catalog and a new Room's session state.
+Cloud copies the files when it moves its pin and its tests read them instead of
+shapes typed by hand. A change to one of these replies fails that test until the
+files are recorded again (`CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test -p
+chariox-kernel --test client_wire`) and the diff is committed with it.
+
 
 MP-08 / MP-10: complete owned output/thought groups in initial history pages
 also compact repeated delta metadata. `sequence_end`, `sequence_byte_lengths`
