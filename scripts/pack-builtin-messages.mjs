@@ -133,47 +133,101 @@ function signAndValidateStage(stageDir) {
   if (!fs.existsSync(packBin)) {
     throw new Error(`chariox-app-package binary not found at ${packBin}`);
   }
-  fs.mkdirSync(outDir, { recursive: true });
-  const archiveOut = path.join(outDir, 'com.chariox.messages.chariox-app');
-  const pinOut = path.join(outDir, 'com.chariox.messages.publisher.json');
-  const tempKeyDir = ephemeralDevKey ? fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-messages-key-')) : null;
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-messages-sign-'));
 
   try {
     let keyPath = keyArg ? path.resolve(keyArg) : null;
     let trustPath = trustArg ? path.resolve(trustArg) : null;
     if (ephemeralDevKey) {
-      keyPath = path.join(tempKeyDir, 'builtin.key');
-      trustPath = path.join(tempKeyDir, 'builtin.trust.json');
+      keyPath = path.join(workDir, 'dev.key');
+      trustPath = path.join(workDir, 'dev.trust.json');
+      const keygenJson = JSON.parse(
+        execFileSync(
+          packBin,
+          [
+            'keygen',
+            '--publisher-id', 'com.chariox',
+            '--publisher-name', 'Chariox',
+            '--key-out', keyPath,
+            '--trust-out', trustPath,
+          ],
+          { encoding: 'utf8' },
+        ),
+      );
+      if (!keygenJson.ok) {
+        throw new Error(`chariox-app-package keygen failed: ${JSON.stringify(keygenJson)}`);
+      }
+    }
+
+    const trust = JSON.parse(fs.readFileSync(trustPath, 'utf8'));
+    const manifest = JSON.parse(fs.readFileSync(path.join(stageDir, 'app.json'), 'utf8'));
+    manifest.publisher = {
+      id: trust.publisher.id,
+      keyId: trust.publisher.keyId,
+      name: trust.publisher.name,
+    };
+    const manifestOut = path.join(workDir, 'app.json');
+    fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+    const protocolVersion = resolveKernelProtocolVersion();
+    fs.mkdirSync(outDir, { recursive: true });
+    const archiveOut = path.join(outDir, 'com.chariox.messages.chariox-app');
+    const pinOut = path.join(outDir, 'com.chariox.messages.publisher.json');
+
+    const packJson = JSON.parse(
       execFileSync(
         packBin,
-        ['keygen', '--publisher-id', 'com.chariox', '--key-id', 'builtin-1', '--key-out', keyPath, '--trust-out', trustPath],
-        { stdio: 'inherit' },
-      );
-    }
-    execFileSync(packBin, ['pack', stageDir, '--key', keyPath, '--out', archiveOut], { stdio: 'inherit' });
-    const protocolVersion = resolveKernelProtocolVersion();
-    execFileSync(
-      packBin,
-      ['validate', archiveOut, '--trust', trustPath, '--kernel-protocol', protocolVersion],
-      { stdio: 'inherit' },
+        [
+          'pack',
+          '--bundle', stageDir,
+          '--manifest', manifestOut,
+          '--key', keyPath,
+          '--output', archiveOut,
+          '--kernel-protocol', protocolVersion,
+        ],
+        { encoding: 'utf8' },
+      ),
     );
-    const trustJson = JSON.parse(fs.readFileSync(trustPath, 'utf8'));
-    const entry = Array.isArray(trustJson) ? trustJson[0] : trustJson;
+    if (!packJson.ok) {
+      throw new Error(`chariox-app-package pack failed: ${JSON.stringify(packJson)}`);
+    }
+
+    const validateJson = JSON.parse(
+      execFileSync(
+        packBin,
+        ['validate', archiveOut, '--trust', trustPath, '--kernel-protocol', protocolVersion],
+        { encoding: 'utf8' },
+      ),
+    );
+    if (!validateJson.ok) {
+      throw new Error(`chariox-app-package validate failed: ${JSON.stringify(validateJson)}`);
+    }
+
     fs.writeFileSync(
       pinOut,
       JSON.stringify(
         {
-          publisher_id: entry.publisher_id,
-          key_id: entry.key_id,
-          public_key_base64: entry.public_key_base64,
+          publisher_id: trust.publisher.id,
+          key_id: trust.publisher.keyId,
+          public_key_base64: trust.publicKey,
         },
         null,
         2,
       ) + '\n',
+      'utf8',
     );
-    console.log(`Built and verified ${archiveOut}`);
+    console.log(
+      JSON.stringify({
+        ok: true,
+        archive: archiveOut,
+        pin: pinOut,
+        packageDigest: packJson.result?.packageDigest,
+        keyId: trust.publisher.keyId,
+        protocolVersion: Number(protocolVersion),
+      }),
+    );
   } finally {
-    if (tempKeyDir) fs.rmSync(tempKeyDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 }
 
