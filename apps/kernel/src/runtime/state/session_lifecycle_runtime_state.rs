@@ -593,10 +593,13 @@ impl KernelRuntimeState {
             let (request, checkout) = self.prepare_local_agent_worktree_placement(request)?;
             #[cfg(test)]
             crate::agent::authority_limit::run_hook_before_spawn_commit(&request.session_id);
-            return self
-                .owned
-                .spawn_agent(request)
-                .map_err(|error| self.discard_unused_checkouts(checkout, error));
+            return match self.owned.spawn_agent(request) {
+                Ok(agent) => {
+                    self.record_spawned_worktree_base(agent.id(), checkout.as_ref());
+                    Ok(agent)
+                }
+                Err(error) => Err(self.discard_unused_checkouts(checkout, error)),
+            };
         }
         if let Some(worker_ref) = request.kernel_ref.clone() {
             self.prepare_claude_login_for_worker(&request, &worker_ref)

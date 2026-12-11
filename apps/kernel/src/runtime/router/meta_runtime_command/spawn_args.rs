@@ -202,12 +202,12 @@ pub(super) fn parse_meta_agent_spawn_args(
             "--worktree" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err(meta_command_error(
-                        "usage: agent spawn --worktree <directory> [--branch <branch>] [--from <ref>]",
+                        "usage: agent spawn --worktree <directory> [--branch <branch>] [--base <ref>]",
                     ));
                 };
                 if value.starts_with("--") {
                     return Err(meta_command_error(
-                        "usage: agent spawn --worktree <directory> [--branch <branch>] [--from <ref>]",
+                        "usage: agent spawn --worktree <directory> [--branch <branch>] [--base <ref>]",
                     ));
                 }
                 git_worktree = Some(value.clone());
@@ -223,12 +223,18 @@ pub(super) fn parse_meta_agent_spawn_args(
                 branch = Some(value.clone());
                 index += 2;
             }
-            "--from" => {
+            "--base" | "--from" => {
+                if from_ref.is_some() {
+                    return Err(meta_command_error(
+                        "usage: agent spawn uses either --base or --from once",
+                    ));
+                }
+                let usage = format!("usage: agent spawn {arg} <ref>");
                 let Some(value) = args.get(index + 1) else {
-                    return Err(meta_command_error("usage: agent spawn --from <ref>"));
+                    return Err(meta_command_error(usage));
                 };
                 if value.starts_with("--") {
-                    return Err(meta_command_error("usage: agent spawn --from <ref>"));
+                    return Err(meta_command_error(usage));
                 }
                 from_ref = Some(value.clone());
                 index += 2;
@@ -395,7 +401,7 @@ pub(super) fn parse_meta_agent_spawn_args(
     }
     if (branch.is_some() || from_ref.is_some()) && git_worktree.is_none() {
         return Err(meta_command_error(
-            "usage: agent spawn --branch/--from require --worktree",
+            "usage: agent spawn --branch/--base/--from require --worktree",
         ));
     }
     if let (Some(slice), None) = (slice_ref.as_deref(), slice_create.as_ref()) {

@@ -83,7 +83,7 @@ export function parsePlacementOptions(
     if (arg === "--worktree") {
       const value = args[index + 1]
       if (!value || value.startsWith("--")) {
-        error = `usage: ${commandName} --worktree <directory> [--branch <branch>] [--from <ref>]`
+        error = `usage: ${commandName} --worktree <directory> [--branch <branch>] [--base <ref>]`
         break
       }
       gitWorktree = value
@@ -93,17 +93,21 @@ export function parsePlacementOptions(
     if (arg === "--branch") {
       const value = args[index + 1]
       if (!value || value.startsWith("--")) {
-        error = `usage: ${commandName} [--worktree <directory>] --branch <branch> [--from <ref>]`
+        error = `usage: ${commandName} [--worktree <directory>] --branch <branch> [--base <ref>]`
         break
       }
       branch = value
       index += 1
       continue
     }
-    if (arg === "--from") {
+    if (arg === "--base" || arg === "--from") {
+      if (fromRef !== undefined) {
+        error = `usage: ${commandName} uses either --base or --from once`
+        break
+      }
       const value = args[index + 1]
       if (!value || value.startsWith("--")) {
-        error = `usage: ${commandName} [--worktree <directory>] [--branch <branch>] --from <ref>`
+        error = `usage: ${commandName} [--worktree <directory>] [--branch <branch>] ${arg} <ref>`
         break
       }
       fromRef = value
@@ -306,7 +310,7 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
     throw new Error(`git did not report a repository root for ${baseDirectory}`)
   }
 
-  const fromRef = options.fromRef ?? "HEAD"
+  const fromRef = options.fromRef ?? (await defaultWorktreeBaseRef(repoRoot))
   const targetDirectory = options.targetDirectory
     ? resolvePath(baseDirectory, options.targetDirectory)
     : resolvePath(dirname(repoRoot), defaultWorktreeDirectoryBase(basename(repoRoot), options.branch ?? fromRef))
@@ -318,7 +322,7 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
       ? ["worktree", "add", targetDirectory, options.branch]
       : ["worktree", "add", "-b", options.branch, targetDirectory, fromRef]
   } else {
-    args = ["worktree", "add", targetDirectory, fromRef]
+    args = ["worktree", "add", "--detach", targetDirectory, fromRef]
   }
 
   await runGit(repoRoot, args)
@@ -327,6 +331,37 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
     throw new Error(`created git worktree is not a directory: ${targetDirectory}`)
   }
   return targetDirectory
+}
+
+async function gitCommitExists(repoRoot: string, ref: string): Promise<boolean> {
+  try {
+    await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function defaultWorktreeBaseRef(repoRoot: string): Promise<string> {
+  try {
+    const originHead = (await runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])).trim()
+    if (originHead && (await gitCommitExists(repoRoot, originHead))) {
+      return originHead
+    }
+  } catch {
+    // origin/HEAD may not be set
+  }
+  for (const [fullRef, shortRef] of [
+    ["refs/remotes/origin/main", "origin/main"],
+    ["refs/remotes/origin/master", "origin/master"],
+    ["refs/heads/main", "main"],
+    ["refs/heads/master", "master"],
+  ] as const) {
+    if (await gitCommitExists(repoRoot, fullRef)) {
+      return shortRef
+    }
+  }
+  return "HEAD"
 }
 
 async function gitBranchExists(repoRoot: string, branch: string): Promise<boolean> {

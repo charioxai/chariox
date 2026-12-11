@@ -107,6 +107,125 @@ async fn create_sibling() {
 }
 
 #[test]
+fn a_worktree_child_defaults_to_origin_main_and_reports_its_base() {
+    run_large_stack_async_test("authority-worktree-default-base", worktree_default_base);
+}
+
+async fn worktree_default_base() {
+    let world = world("authority-worktree-default-base").await;
+    let origin = world._env.root.join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main", "-q"]);
+
+    let seed = world._env.root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-b", "main", "-q"]);
+    git(&seed, &["commit", "-q", "--allow-empty", "-m", "main base"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&seed, &["push", "-q", "-u", "origin", "main"]);
+    let main_commit = git(&seed, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let workspace = world._env.root.join("workspace");
+    git(
+        &world._env.root,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            workspace.to_str().unwrap(),
+        ],
+    );
+    git(&workspace, &["checkout", "-q", "-b", "feature/parent-work"]);
+    git(
+        &workspace,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "parent feature commit",
+        ],
+    );
+    let feature_commit = git(&workspace, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(main_commit, feature_commit);
+
+    // Omitting --base/--from must branch from origin/main, not the parent's feature HEAD,
+    // and report the base ref and base commit in the spawn response.
+    let child_default = world._env.root.join("workers").join("child-default");
+    let default_result = room_command(
+        &world,
+        "a",
+        &format!(
+            "agent spawn child-default --provider dev-stub --worktree {} --branch feat/child-default",
+            child_default.display()
+        ),
+    )
+    .await;
+    assert!(default_result.ok, "{default_result:?}");
+    assert_eq!(
+        git(&child_default, &["branch", "--show-current"]).trim(),
+        "feat/child-default"
+    );
+    assert_eq!(
+        git(&child_default, &["rev-parse", "HEAD"]).trim(),
+        main_commit,
+        "default worktree spawn must start from origin/main rather than the parent feature HEAD"
+    );
+    assert_eq!(
+        default_result.payload["response"]["agent"]["base_ref"],
+        serde_json::json!("origin/main")
+    );
+    assert_eq!(
+        default_result.payload["response"]["agent"]["base_commit"],
+        serde_json::json!(main_commit)
+    );
+
+    // Passing --base HEAD overrides the default and starts from the parent's feature commit.
+    let child_explicit = world._env.root.join("workers").join("child-explicit");
+    let explicit_result = room_command(
+        &world,
+        "a",
+        &format!(
+            "agent spawn child-explicit --provider dev-stub --worktree {} --branch feat/child-explicit --base HEAD",
+            child_explicit.display()
+        ),
+    )
+    .await;
+    assert!(explicit_result.ok, "{explicit_result:?}");
+    assert_eq!(
+        git(&child_explicit, &["branch", "--show-current"]).trim(),
+        "feat/child-explicit"
+    );
+    assert_eq!(
+        git(&child_explicit, &["rev-parse", "HEAD"]).trim(),
+        feature_commit
+    );
+    assert_eq!(
+        explicit_result.payload["response"]["agent"]["base_ref"],
+        serde_json::json!("HEAD")
+    );
+    assert_eq!(
+        explicit_result.payload["response"]["agent"]["base_commit"],
+        serde_json::json!(feature_commit)
+    );
+
+    // Passing both --base and --from is refused cleanly.
+    let conflict_result = room_command(
+        &world,
+        "a",
+        &format!(
+            "agent spawn child-conflict --provider dev-stub --worktree {} --branch feat/conflict --base HEAD --from origin/main",
+            world._env.root.join("workers").join("child-conflict").display()
+        ),
+    )
+    .await;
+    assert!(!conflict_result.ok, "{conflict_result:?}");
+}
+
+#[test]
 fn a_sub_agent_still_refuses_unrelated_directories_and_repositories() {
     run_large_stack_async_test("authority-unrelated-worktree", unrelated);
 }

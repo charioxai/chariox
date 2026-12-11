@@ -32,6 +32,8 @@ pub(super) fn summarize_spawned_agent(
     summary["deadline_ms"] = serde_json::json!(facts.deadline_ms);
     summary["worktree"] = serde_json::json!(facts.worktree);
     summary["branch"] = serde_json::json!(facts.branch);
+    summary["base_ref"] = serde_json::json!(facts.base_ref);
+    summary["base_commit"] = serde_json::json!(facts.base_commit);
     summary
 }
 
