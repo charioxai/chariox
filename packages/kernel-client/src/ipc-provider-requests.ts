@@ -136,6 +136,11 @@ export function skipComponentUpdateRequest(installId: string, expectedAvailableV
   return { SkipComponentUpdate: { install_id: installId, expected_available_version: expectedAvailableVersion } }
 }
 
+/** Answers at once with the row `applying`; the outcome arrives as `component_updates_changed`. */
+export function applyComponentUpdateRequest(installId: string, expectedAvailableVersion: string) {
+  return { ApplyComponentUpdate: { install_id: installId, expected_available_version: expectedAvailableVersion } }
+}
+
 export function linkProviderAccountProfileRequest(provider: string, label: string, path: string) {
   return { LinkProviderAccountProfile: { provider, label, path } }
 }

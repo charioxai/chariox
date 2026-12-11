@@ -10,16 +10,16 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
+    ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,
+    InstallMethod, ListComponentUpdatesRequest, SkipComponentUpdateRequest,
+};
+pub use api::{
     AttachWorkflowNotificationRequest, DetachWorkflowNotificationRequest,
     ListWorkflowNotificationsRequest, NotificationOptionValue, NotificationSourceKind,
     NotificationSourceOption, NotificationTraceOutcome, RegisterWorkflowNotificationSourceRequest,
     WorkflowNotificationAck, WorkflowNotificationDiagnostic, WorkflowNotificationEnvelope,
     WorkflowNotificationSource, WorkflowNotificationSourceSummary,
     WorkflowNotificationSubscription, WorkflowNotificationTargetKind, NOTIFICATION_RETENTION_MS,
-};
-pub use api::{
-    ComponentId, ComponentUpdateEntry, ComponentUpdateStatus, InstallMethod,
-    ListComponentUpdatesRequest, SkipComponentUpdateRequest,
 };
 pub use api::{CreatedResource, CreatedResourceState, ResourceRevokeMethod};
 pub use api::{

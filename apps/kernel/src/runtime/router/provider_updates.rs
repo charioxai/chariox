@@ -1,14 +1,18 @@
 //! Row 989: the release checks of the provider CLI installs this kernel launches, at start,
-//! every six hours and when a client asks, and the owner's list and skip requests.
+//! every six hours and when a client asks, and the owner's list, skip and apply requests.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng as _;
 use tokio::sync::watch;
 
 use crate::error::DaemonError;
-use crate::local::{ListComponentUpdatesRequest, LocalDaemonResponse, SkipComponentUpdateRequest};
+use crate::local::{
+    ApplyComponentUpdateRequest, ComponentUpdateEntry, ListComponentUpdatesRequest,
+    LocalDaemonResponse, SkipComponentUpdateRequest,
+};
 use crate::provider_updates::{Outcome, Registries, ServingKernel};
 
 use super::provider_discovery::stopped;
@@ -82,12 +86,49 @@ impl CommandRouter {
         Ok(LocalDaemonResponse::ComponentUpdates { entries })
     }
 
+    /// Answers at once with the install `applying`; the installer runs on, and its outcome
+    /// reaches the owner's feeds as `component_updates_changed`.
+    pub(super) async fn apply_component_update(
+        &self,
+        request: ApplyComponentUpdateRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let kernel = self.serving_kernel()?;
+        let starting = kernel.clone();
+        let (outcome, update) = run_blocking("apply component update", move || {
+            starting.apply(&request.install_id, &request.expected_available_version)
+        })
+        .await?;
+        let entries = self.provider_updates.publish(outcome);
+        if let Some(update) = update {
+            let provider_updates = Arc::clone(&self.provider_updates);
+            tokio::spawn(async move {
+                match run_blocking("provider update", move || kernel.finish(update)).await {
+                    Ok(outcome) => {
+                        provider_updates.publish(outcome);
+                    }
+                    Err(error) => crate::logging::warn_with_fields(
+                        "daemon.provider_updates",
+                        "provider update did not record its end; the next list settles it",
+                        serde_json::json!({ "error": error.to_string() }),
+                    ),
+                }
+            });
+        }
+        Ok(LocalDaemonResponse::ComponentUpdates { entries })
+    }
+
     /// Runs one operation on the shared records off the async workers, then publishes its rows.
     async fn component_update_operation(
         &self,
         name: &'static str,
         operation: impl FnOnce(&ServingKernel) -> Result<Outcome, DaemonError> + Send + 'static,
-    ) -> Result<Vec<crate::local::ComponentUpdateEntry>, DaemonError> {
+    ) -> Result<Vec<ComponentUpdateEntry>, DaemonError> {
+        let kernel = self.serving_kernel()?;
+        let outcome = run_blocking(name, move || operation(&kernel)).await?;
+        Ok(self.provider_updates.publish(outcome))
+    }
+
+    fn serving_kernel(&self) -> Result<ServingKernel, DaemonError> {
         let config = self.config_projection.snapshot();
         let home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
@@ -97,21 +138,28 @@ impl CommandRouter {
                 code: "component_updates_need_home".into(),
                 message: "this kernel has no absolute HOME, where the kernels of this machine share provider updates; restart it with HOME set".into(),
             })?;
-        let kernel = ServingKernel::new(&home, &config.host_machine_id, &config.daemon_id);
-        let outcome = crate::shutdown::spawn_blocking(name, move || operation(&kernel))
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: name,
-                message: error.to_string(),
-            })??;
-        Ok(self.provider_updates.publish(outcome))
+        Ok(ServingKernel::new(
+            &home,
+            &config.host_machine_id,
+            &config.daemon_id,
+        ))
     }
 
-    pub(crate) fn follow_component_updates(
-        &self,
-    ) -> watch::Receiver<Vec<crate::local::ComponentUpdateEntry>> {
+    pub(crate) fn follow_component_updates(&self) -> watch::Receiver<Vec<ComponentUpdateEntry>> {
         self.provider_updates.follow()
     }
+}
+
+async fn run_blocking<T: Send + 'static>(
+    name: &'static str,
+    operation: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
+) -> Result<T, DaemonError> {
+    crate::shutdown::spawn_blocking(name, operation)
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: name,
+            message: error.to_string(),
+        })?
 }
 
 #[cfg(test)]

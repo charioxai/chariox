@@ -755,5 +755,8 @@ pub use workspace::*;
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
 /// Local 1037 (row 989): `ListComponentUpdates { check_now }` and `SkipComponentUpdate { install_id,
 /// expected_available_version }` answer `ComponentUpdates { entries }`, one row per provider CLI install
-/// this kernel launches; the owner's subscriptions carry `component_updates_changed { entries }`.
+/// this kernel launches and one for this kernel itself (`chariox`); the owner's subscriptions carry
+/// `component_updates_changed { entries }`. `ApplyComponentUpdate { install_id, expected_available_version }`
+/// installs the release with the install's own installer: the row is `applying`, then `current` or `failed`
+/// with a plain `failure`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1037;

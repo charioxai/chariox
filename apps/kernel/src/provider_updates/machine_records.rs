@@ -1,6 +1,7 @@
 //! What the kernels of one OS user on this machine share about provider installs: one private
 //! file beside the provider locations. Up to nine kernels launch from one install, so its
-//! release check, its skipped release and the kernels it serves are kept once, for all of them.
+//! release check, its skipped release, its running update and the kernels it serves are kept
+//! once, for all of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,10 @@ pub(super) struct InstallRecord {
     pub(super) skipped_version: Option<String>,
     pub(super) last_checked_at_ms: Option<u64>,
     pub(super) serving_kernel_ids: BTreeSet<String>,
+    /// The update of this install that runs now: at most one per install on this machine.
+    pub(super) applying: Option<Applying>,
+    /// Why the last update did not install its release, until the installed version changes.
+    pub(super) failure: Option<String>,
     /// Rises with every change of this record, so clients keep the newest across kernels.
     pub(super) revision: u64,
 }
@@ -35,9 +40,18 @@ impl InstallRecord {
             skipped_version: None,
             last_checked_at_ms: None,
             serving_kernel_ids: BTreeSet::new(),
+            applying: None,
+            failure: None,
             revision: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Applying {
+    pub(super) version: String,
+    pub(super) kernel_id: String,
+    pub(super) started_at_ms: u64,
 }
 
 pub(super) type Records = BTreeMap<String, InstallRecord>;
@@ -48,6 +62,7 @@ struct RecordsFile {
     installs: Records,
 }
 
+#[derive(Clone)]
 pub(super) struct MachineRecords {
     home: PathBuf,
 }

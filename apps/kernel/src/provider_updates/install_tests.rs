@@ -1,7 +1,7 @@
 //! Each installer's layout, as it leaves it on disk, maps to one install with its version.
 use std::path::{Path, PathBuf};
 
-use super::{install_of, Install, Ownership};
+use super::{install_of, Install, Installer, Ownership, UpdatePath};
 use crate::local::ComponentId;
 use crate::test_temp_dir::TestTempDir;
 
@@ -52,6 +52,32 @@ fn the_codex_npm_launcher_and_its_nested_platform_binary_are_the_official_packag
     let on_path = link(&launcher, &temp.path().join("bin/codex"));
     assert_eq!(install_of(ComponentId::Codex, &on_path), expected);
     assert_eq!(install_of(ComponentId::Codex, &native), expected);
+    assert_eq!(
+        expected.update_path("0.177.1"),
+        UpdatePath::Kernel(Installer::Npm {
+            prefix: canonical(temp.path()),
+            package: "@openai/codex"
+        }),
+        "npm installs the release into the global prefix that holds the install"
+    );
+}
+
+/// npm runs as the kernel's user, so a prefix another user owns is the person's to update.
+#[test]
+fn an_npm_prefix_another_user_owns_is_updated_by_the_person() {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("SKIP giving a directory to another user needs root");
+        return;
+    }
+    let temp = TestTempDir::new("provider-install-npm-other-user");
+    let official = temp.path().join("lib/node_modules/@openai/codex");
+    package(&official, "@openai/codex", "0.170.0");
+    let launcher = file(&official.join("bin/codex.js"), "");
+    std::os::unix::fs::chown(temp.path().join("lib/node_modules"), Some(65534), None).unwrap();
+    assert_eq!(
+        install_of(ComponentId::Codex, &launcher).update_path("0.177.1"),
+        UpdatePath::Person(Some("npm install -g @openai/codex@0.177.1".into()))
+    );
 }
 
 #[test]
@@ -72,6 +98,11 @@ fn a_hoisted_platform_package_belongs_to_the_official_package_beside_it() {
     assert_eq!(install.root, canonical(&modules.join("@openai/codex")));
     assert_eq!(install.installed_version.as_deref(), Some("0.171.0"));
     assert_eq!(install.ownership.method(), crate::local::InstallMethod::Npm);
+    assert_eq!(
+        install.update_path("0.177.1"),
+        UpdatePath::Person(None),
+        "a project's node_modules is not a global install npm can update by itself"
+    );
 }
 
 #[test]
@@ -128,8 +159,8 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
         }
     );
     assert_eq!(
-        install.ownership.manual_instruction().as_deref(),
-        Some("brew upgrade opencode")
+        install.update_path("1.19.6"),
+        UpdatePath::Person(Some("brew upgrade opencode".into()))
     );
 
     let cask = file(
@@ -145,8 +176,8 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
     );
     assert_eq!(install.installed_version.as_deref(), Some("0.170.0"));
     assert_eq!(
-        install.ownership.manual_instruction().as_deref(),
-        Some("brew upgrade --cask codex")
+        install.update_path("0.177.1"),
+        UpdatePath::Person(Some("brew upgrade --cask codex".into()))
     );
 }
 
@@ -165,6 +196,13 @@ fn claude_native_keeps_one_identity_across_versions_and_unproven_installs_are_un
     );
     assert_eq!(install.installed_version.as_deref(), Some("2.1.327"));
     assert_eq!(install.root, install_of(ComponentId::Claude, &old).root);
+    assert_eq!(
+        install.update_path("2.1.341"),
+        UpdatePath::Kernel(Installer::ClaudeNative {
+            executable: canonical(&current)
+        }),
+        "Claude's installer runs from the version this kernel launches"
+    );
 
     // OpenCode's own installer and Antigravity leave no version a file read can prove.
     let opencode = file(&temp.path().join(".opencode/bin/opencode"), "");
@@ -176,6 +214,7 @@ fn claude_native_keeps_one_identity_across_versions_and_unproven_installs_are_un
         let install = install_of(component, &executable);
         assert_eq!(install.ownership, Ownership::Unknown);
         assert_eq!(install.installed_version, None);
+        assert_eq!(install.update_path("1.0.0"), UpdatePath::Person(None));
         assert_eq!(install.root, canonical(&executable));
     }
 }

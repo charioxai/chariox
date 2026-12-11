@@ -8,7 +8,8 @@ use serde::Deserialize;
 
 use crate::local::{ComponentId, InstallMethod};
 
-pub(super) const COMPONENTS: [ComponentId; 4] = [
+pub(super) const COMPONENTS: [ComponentId; 5] = [
+    ComponentId::Chariox,
     ComponentId::Claude,
     ComponentId::Codex,
     ComponentId::Opencode,
@@ -52,15 +53,76 @@ impl Ownership {
             Self::Unknown => InstallMethod::Unknown,
         }
     }
+}
 
-    /// Homebrew owns its installs: the person updates them with Homebrew.
-    pub(super) fn manual_instruction(&self) -> Option<String> {
-        match self {
-            Self::HomebrewFormula { name } => Some(format!("brew upgrade {name}")),
-            Self::HomebrewCask { name } => Some(format!("brew upgrade --cask {name}")),
-            Self::Npm { .. } | Self::ClaudeNative | Self::Unknown => None,
+/// How a newer release of an install gets installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UpdatePath {
+    /// The kernel runs the installer that owns the install.
+    Kernel(Installer),
+    /// The person installs it, with this command when one is known.
+    Person(Option<String>),
+}
+
+/// The installer that owns an install, as the kernel runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Installer {
+    /// npm installs the official package into the global prefix that holds the install.
+    Npm {
+        prefix: PathBuf,
+        package: &'static str,
+    },
+    /// Claude's native installer, run from the version this kernel launches.
+    ClaudeNative { executable: PathBuf },
+}
+
+impl Install {
+    /// Homebrew owns its installs, so the person updates them with Homebrew. npm runs as this
+    /// kernel's user and so updates only a global prefix that user owns.
+    pub(super) fn update_path(&self, version: &str) -> UpdatePath {
+        match &self.ownership {
+            Ownership::Npm { package } => match npm_global_prefix(&self.root, package) {
+                Some(prefix) if owned_by_kernel_user(&prefix.join("lib/node_modules")) => {
+                    UpdatePath::Kernel(Installer::Npm { prefix, package })
+                }
+                Some(_) => UpdatePath::Person(Some(format!("npm install -g {package}@{version}"))),
+                None => UpdatePath::Person(None),
+            },
+            Ownership::HomebrewFormula { name } => {
+                UpdatePath::Person(Some(format!("brew upgrade {name}")))
+            }
+            Ownership::HomebrewCask { name } => {
+                UpdatePath::Person(Some(format!("brew upgrade --cask {name}")))
+            }
+            Ownership::ClaudeNative => match &self.installed_version {
+                Some(installed) => UpdatePath::Kernel(Installer::ClaudeNative {
+                    executable: self.root.join(installed),
+                }),
+                None => UpdatePath::Person(None),
+            },
+            Ownership::Unknown => UpdatePath::Person(None),
         }
     }
+}
+
+/// `<prefix>/lib/node_modules/<package>`: where `npm install --global` puts a package.
+fn npm_global_prefix(root: &Path, package: &str) -> Option<PathBuf> {
+    let modules = root.ancestors().nth(package.split('/').count())?;
+    let lib = modules.parent()?;
+    (root.ends_with(package) && modules.file_name()? == "node_modules" && lib.file_name()? == "lib")
+        .then(|| lib.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+#[cfg(unix)]
+fn owned_by_kernel_user(directory: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(directory).is_ok_and(|metadata| metadata.uid() == unsafe { libc::geteuid() })
+}
+
+#[cfg(not(unix))]
+fn owned_by_kernel_user(directory: &Path) -> bool {
+    directory.is_dir()
 }
 
 /// The official npm package of a component and the name prefix of its per-platform packages.
@@ -83,13 +145,14 @@ fn npm_package(component: ComponentId) -> Option<NpmPackage> {
             official: "opencode-ai",
             platform_prefix: "opencode-",
         }),
-        ComponentId::Antigravity => None,
+        ComponentId::Chariox | ComponentId::Antigravity => None,
     }
 }
 
 /// The install of the executable this kernel launches for `component`, if it has one.
 pub(super) fn launched_install(component: ComponentId) -> Option<Install> {
     let executable = match component {
+        ComponentId::Chariox => return Some(this_kernel()),
         ComponentId::Claude => crate::provider::resolve_claude_executable(),
         ComponentId::Codex => crate::provider::resolve_codex_executable(),
         ComponentId::Opencode => crate::provider::resolve_opencode_executable(),
@@ -97,6 +160,18 @@ pub(super) fn launched_install(component: ComponentId) -> Option<Install> {
     }
     .ok()?;
     Some(install_of(component, &executable))
+}
+
+/// This kernel itself, at its own version. Nothing on the machine proves how it was installed
+/// and no source of Chariox releases exists, so it is never offered one.
+fn this_kernel() -> Install {
+    let executable = std::env::current_exe().unwrap_or_default();
+    Install {
+        component: ComponentId::Chariox,
+        root: executable,
+        ownership: Ownership::Unknown,
+        installed_version: Some(crate::release_version().to_string()),
+    }
 }
 
 pub(super) fn install_of(component: ComponentId, executable: &Path) -> Install {

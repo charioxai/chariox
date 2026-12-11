@@ -280,6 +280,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             // Row 989: which provider CLI the machine runs is the owner's to decide.
             | LocalDaemonRequest::ListComponentUpdates(_)
             | LocalDaemonRequest::SkipComponentUpdate(_)
+            | LocalDaemonRequest::ApplyComponentUpdate(_)
     ) || matches!(request, LocalDaemonRequest::SetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::SubmitPrompt(prompt) if is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt))

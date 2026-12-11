@@ -1,6 +1,6 @@
-//! Local 1037 (row 989): the provider CLIs this kernel launches, one row per install on its
-//! machine, with the newest official release and whether the person can update it. The kernel
-//! only reports; nothing installs without an explicit update (a later slice).
+//! Local 1037 (row 989): the provider CLIs this kernel launches and this kernel itself, one row per
+//! install on its machine, with the newest official release and whether the person can update it.
+//! Nothing installs without the person's explicit `ApplyComponentUpdate`.
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +20,14 @@ pub struct SkipComponentUpdateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyComponentUpdateRequest {
+    pub install_id: String,
+    /// The release the person saw; any other answers the current state unchanged.
+    pub expected_available_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentUpdateEntry {
     /// Stable per machine and install; never a path.
     pub install_id: String,
@@ -32,8 +40,11 @@ pub struct ComponentUpdateEntry {
     pub available_version: Option<String>,
     pub install_method: InstallMethod,
     pub status: ComponentUpdateStatus,
-    /// What to run, for a `manual` row only.
+    /// What to run, for a `manual` row only; null when the kernel knows no command.
     pub manual_instruction: Option<String>,
+    /// Why the last update did not install `available_version`, for a `failed` row only: a short
+    /// sentence for the person, never an installer log or a path.
+    pub failure: Option<String>,
     /// The last successful release check of this install, from any kernel serving it.
     pub last_checked_at_ms: Option<u64>,
     /// Rises with every change of this install's shared record; the newest wins across kernels.
@@ -43,6 +54,8 @@ pub struct ComponentUpdateEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentId {
+    /// This kernel itself.
+    Chariox,
     Claude,
     Codex,
     Opencode,
@@ -64,6 +77,11 @@ pub enum ComponentUpdateStatus {
     Current,
     /// The kernel can install the newer release on the person's request.
     Available,
-    /// A newer release exists, installed by the person with `manual_instruction`.
+    /// A newer release exists that the kernel cannot install; the person installs it, with
+    /// `manual_instruction` when one is known.
     Manual,
+    /// The kernel is installing `available_version`.
+    Applying,
+    /// The last update did not install `available_version`; `failure` says why. Update retries.
+    Failed,
 }

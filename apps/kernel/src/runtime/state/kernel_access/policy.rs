@@ -437,6 +437,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 // Row 989: which provider CLI the machine runs is the owner's to decide.
                 | LocalDaemonRequest::ListComponentUpdates(_)
                 | LocalDaemonRequest::SkipComponentUpdate(_)
+                | LocalDaemonRequest::ApplyComponentUpdate(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))

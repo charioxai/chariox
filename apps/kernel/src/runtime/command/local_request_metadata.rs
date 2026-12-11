@@ -891,6 +891,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetAgentReleaseNotes { .. } => "agent_release_notes.read",
         LocalDaemonRequest::ListComponentUpdates(_) => "component_updates.list",
         LocalDaemonRequest::SkipComponentUpdate(_) => "component_updates.skip",
+        LocalDaemonRequest::ApplyComponentUpdate(_) => "component_updates.apply",
         LocalDaemonRequest::GetTerminalCommandCatalog(_) => "terminal.command_catalog.get",
         LocalDaemonRequest::GetProviderCatalog(_) => "provider.catalog.get",
         LocalDaemonRequest::GetClientCatalogSnapshot(_) => "client.catalog_snapshot.get",
