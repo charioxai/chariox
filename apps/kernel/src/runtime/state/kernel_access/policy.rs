@@ -146,10 +146,22 @@ impl KernelRuntimeState {
                     .is_gateway_owner(&window.owner_user_id)
                     .then_some(window.agent_id);
             }
+            if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                let reach = self.reach_for_id(&grant_id)?;
+                return self
+                    .is_gateway_owner(&reach.owner_user_id)
+                    .then_some(reach.agent_id);
+            }
             let grant = self.access_grant_summary(&grant_id)?;
             return self
                 .is_gateway_owner(&grant.owner_user_id)
                 .then_some(grant.grant_id);
+        }
+        if let Some(reach_id) = command.reach_caller_id() {
+            let reach = self.reach_for_id(&reach_id)?;
+            return self
+                .is_gateway_owner(&reach.owner_user_id)
+                .then_some(reach.agent_id);
         }
         if command.caller.caller_kind != crate::runtime::command::KernelCallerKind::Metaagent {
             return None;

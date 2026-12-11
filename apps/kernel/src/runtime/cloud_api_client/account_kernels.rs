@@ -17,6 +17,10 @@ struct DirectoryEntry {
     name: Option<String>,
     status: DirectoryStatus,
     last_heartbeat_at: Option<String>,
+    #[serde(default)]
+    removed_at: Option<String>,
+    #[serde(default)]
+    undo_until: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +30,23 @@ enum DirectoryStatus {
     Offline,
     Stale,
     Draining,
+    PendingRemoval,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountKernelUnlinkReceipt {
+    pub(crate) target_id: String,
+    #[serde(default)]
+    pub(crate) removed_at: Option<String>,
+    #[serde(default)]
+    pub(crate) undo_until: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoUnlinkResponse {
+    target_id: String,
 }
 
 pub(crate) async fn list_account_kernels(
@@ -50,8 +71,11 @@ pub(crate) async fn list_account_kernels(
                     DirectoryStatus::Offline => AccountKernelStatus::Offline,
                     DirectoryStatus::Stale => AccountKernelStatus::Stale,
                     DirectoryStatus::Draining => AccountKernelStatus::Draining,
+                    DirectoryStatus::PendingRemoval => AccountKernelStatus::PendingRemoval,
                 },
                 last_seen_at: target.last_heartbeat_at,
+                removed_at: target.removed_at,
+                undo_until: target.undo_until,
             })
             .collect())
     })
@@ -63,20 +87,32 @@ pub(crate) async fn unlink_account_kernel(
     profile: PersistedCloudRelayProfile,
     target_id: String,
     agent_id: String,
-) -> Result<(), DaemonError> {
+) -> Result<AccountKernelUnlinkReceipt, DaemonError> {
     tokio::task::spawn_blocking(move || {
         let response = post_with_kernel_enrollment(
             &profile,
             "/kernels/account/unlink",
             &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
         )?;
-        if response.status() != 204 {
-            return Err(DaemonError::LocalTransport {
-                operation: "unlink account kernel",
-                message: "The connected service did not acknowledge the unlink; list the account's kernels before retrying".into(),
-            });
-        }
-        Ok(())
+        decode_cloud_response(response)
+    })
+    .await
+    .map_err(join_error)?
+}
+
+pub(crate) async fn undo_unlink_account_kernel(
+    profile: PersistedCloudRelayProfile,
+    target_id: String,
+    agent_id: String,
+) -> Result<String, DaemonError> {
+    tokio::task::spawn_blocking(move || {
+        let response = post_with_kernel_enrollment(
+            &profile,
+            "/kernels/account/undo-unlink",
+            &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
+        )?;
+        let undone: UndoUnlinkResponse = decode_cloud_response(response)?;
+        Ok(undone.target_id)
     })
     .await
     .map_err(join_error)?

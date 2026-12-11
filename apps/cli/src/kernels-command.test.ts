@@ -656,3 +656,63 @@ test("a stalled connection-loss probe still settles within the request timeout",
     await kernel.close()
   }
 })
+
+test("row 11: kernels list --all, kernels unlink, and kernels undo-unlink route to CloudAccountKernels", async () => {
+  const kernels = [
+    { target_id: "t-online", kernel_id: "k-online", name: "Home", status: "online", last_seen_at: "2026-12-11T06:00:00.000Z" },
+    { target_id: "t-offline", kernel_id: "k-offline", name: "Lab", status: "offline", last_seen_at: "2026-12-10T06:00:00.000Z" },
+    { target_id: "t-pending", kernel_id: "k-pending", name: "Old", status: "pending_removal", last_seen_at: "2026-12-09T06:00:00.000Z", removed_at: "2026-12-11T05:00:00.000Z", undo_until: "2026-12-12T05:00:00.000Z" },
+  ]
+  const kernel = await startFakeKernel((socket, frame) => {
+    const req = frame.request.CloudAccountKernels as { action: string; target_id?: string } | undefined
+    if (req?.action === "list") return replyWith(socket, frame, { response: { AccountKernelsListed: { kernels } } })
+    if (req?.action === "unlink") return replyWith(socket, frame, { response: { AccountKernelUnlinked: { target_id: req.target_id, removed_at: "2026-12-11T06:00:00.000Z", undo_until: "2026-12-12T06:00:00.000Z" } } })
+    if (req?.action === "undo_unlink") return replyWith(socket, frame, { response: { AccountKernelRemovalUndone: { target_id: req.target_id } } })
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, { response: { GatewayKernelsListed: { kernels: [{ name: "Home" }] } } })
+    throw new Error(`unexpected request: ${JSON.stringify(frame.request)}`)
+  })
+  const printed: string[] = []
+  const errors: string[] = []
+  const savedLog = console.log
+  const savedErr = process.stderr.write.bind(process.stderr)
+  const savedCode = process.exitCode
+  console.log = (line: string) => { printed.push(line) }
+  process.stderr.write = ((chunk: string | Uint8Array) => { errors.push(String(chunk)); return true }) as typeof process.stderr.write
+  try {
+    process.exitCode = undefined
+    await runKernelsCommand(["kernels", "list", "--all", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels })
+
+    await runKernelsCommand(["kernels", "--all", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels })
+
+    await runKernelsCommand(["kernels", "list", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels: [{ name: "Home" }] })
+
+    await runKernelsCommand(["kernels", "unlink", "t-offline", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), {
+      target_id: "t-offline",
+      removed_at: "2026-12-11T06:00:00.000Z",
+      undo_until: "2026-12-12T06:00:00.000Z",
+    })
+
+    await runKernelsCommand(["kernels", "undo-unlink", "t-offline", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { target_id: "t-offline" })
+
+    // Missing target ID fails with usage error (exit 2).
+    errors.length = 0
+    await runKernelsCommand(["kernels", "unlink", "--socket", kernel.path])
+    assert.equal(process.exitCode, 2)
+    assert.match(errors.join(""), /usage/i)
+  } finally {
+    console.log = savedLog
+    process.stderr.write = savedErr
+    process.exitCode = savedCode
+    await kernel.close()
+  }
+})

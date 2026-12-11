@@ -5,7 +5,14 @@ use super::*;
 pub enum LocalDaemonResponse {
     AgentReleaseNotes { landing: u32, text: String },
     AccountKernelsListed { kernels: Vec<AccountKernel> },
-    AccountKernelUnlinked { target_id: String },
+    AccountKernelUnlinked {
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_until: Option<String>,
+    },
+    AccountKernelRemovalUndone { target_id: String },
     ControlPlane { result: ControlPlaneResponse },
     MachineAcquisition { result: MachineAcquisitionResult },
     SessionProcessesStopped { result: crate::runtime::process_resources::ProcessControlResult },

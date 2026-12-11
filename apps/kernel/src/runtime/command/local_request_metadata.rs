@@ -1320,5 +1320,6 @@ fn account_kernels_command_type(request: &crate::local::AccountKernelsRequest) -
     match request {
         crate::local::AccountKernelsRequest::List {} => "account_kernels.list",
         crate::local::AccountKernelsRequest::Unlink { .. } => "account_kernels.unlink",
+        crate::local::AccountKernelsRequest::UndoUnlink { .. } => "account_kernels.undo_unlink",
     }
 }

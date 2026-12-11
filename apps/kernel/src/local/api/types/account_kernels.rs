@@ -5,6 +5,7 @@ use super::*;
 pub enum AccountKernelsRequest {
     List {},
     Unlink { target_id: String },
+    UndoUnlink { target_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,12 @@ pub struct AccountKernel {
     pub status: AccountKernelStatus,
     /// RFC 3339 timestamp of the last heartbeat, if the kernel has reported one.
     pub last_seen_at: Option<String>,
+    /// RFC 3339 timestamp when a pending removal started (present while in the 24-hour Undo window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<String>,
+    /// RFC 3339 deadline until which a pending removal can be undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_until: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,4 +32,5 @@ pub enum AccountKernelStatus {
     Offline,
     Stale,
     Draining,
+    PendingRemoval,
 }
