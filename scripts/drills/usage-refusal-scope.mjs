@@ -4,7 +4,7 @@
 // (CLAUDE_TOKEN_FILE, default /root/.claude-lanes/oauth-token.chariox):
 //   node scripts/drills/usage-refusal-scope.mjs --state-root ~/.chariox/dev/<task>/drill \
 //     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> \
-//     [--refused-model claude-fable-5]
+//     [--refused-model claude-fable-5-2]
 // The refused model must be one Claude refuses on the account for usage (for example Fable
 // without usage credits); the drill records NOT RUN when Claude answers it instead.
 // Cells:
@@ -23,7 +23,7 @@ import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 flags.set("--provider", "claude")
-const refusedModel = flags.get("--refused-model") ?? "claude-fable-5"
+const refusedModel = flags.get("--refused-model") ?? "claude-fable-5-2"
 const d = await createDrill(flags, { copyClaudeAccount: false })
 const { a, room, profile, model, record, save } = d
 const results = { refusedModel, otherModel: model, cells: {} }

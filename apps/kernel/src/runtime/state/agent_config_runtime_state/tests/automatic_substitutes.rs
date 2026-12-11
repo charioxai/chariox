@@ -588,7 +588,12 @@ async fn after_a_usage_limit_the_next_turn_asks_the_primary_again() {
          You've hit your usage limit.",
     )
     .await;
-    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    let substitute = turn
+        .live_run()
+        .filter(|run| run.model() == SUBSTITUTE_A && run.turn_substitute().is_some())
+        .expect("the turn reruns on the substitute")
+        .id()
+        .to_string();
     turn.runtime
         .settle_owned_provider_prompt(&turn.session_id, &substitute, true, false, true)
         .await
