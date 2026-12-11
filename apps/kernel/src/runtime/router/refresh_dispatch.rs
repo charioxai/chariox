@@ -29,7 +29,8 @@ impl CommandRouter {
         // temporaries while polling its selected child. The normal dispatcher
         // can then overflow an ordinary thread even when its future is boxed.
         match request {
-            request @ LocalDaemonRequest::ConfigureRelay(_) => boxed_handler(|| async move {
+            request @ (LocalDaemonRequest::ConfigureRelay(_)
+            | LocalDaemonRequest::SetMachineName(_)) => boxed_handler(|| async move {
                 execute_relay_config_request(
                     &self.runtime_state,
                     Arc::clone(&self.relay_state),

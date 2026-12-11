@@ -1516,12 +1516,20 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
     let frame = match serde_json::from_slice::<KernelIncomingFrame>(payload) {
         Ok(mut frame) => {
             // Records name the kernel they come from by its id: that is this kernel, not another.
-            if let KernelIncomingFrame::Request { kernel, .. }
-            | KernelIncomingFrame::Subscribe { kernel, .. } = &mut frame
-            {
-                if kernel.as_deref() == Some(router.local_daemon_id().as_str()) {
-                    *kernel = None;
+            let local_id = router.local_daemon_id();
+            match &mut frame {
+                KernelIncomingFrame::Request { kernel, .. } => {
+                    if matches!(kernel, Some(crate::local::KernelTarget::One(name)) if *name == local_id)
+                    {
+                        *kernel = None;
+                    }
                 }
+                KernelIncomingFrame::Subscribe { kernel, .. } => {
+                    if kernel.as_deref() == Some(local_id.as_str()) {
+                        *kernel = None;
+                    }
+                }
+                KernelIncomingFrame::Unsubscribe { .. } => {}
             }
             frame
         }
@@ -1565,8 +1573,8 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
         } => {
             runtime.transport_health.record_incoming_request();
             let route = match (kernel, &request) {
-                (Some(kernel), _) => Some(unix_access::GatewayRoute::Forward {
-                    kernel,
+                (Some(target), _) => Some(unix_access::GatewayRoute::Forward {
+                    target,
                     request: Box::new(request.clone()),
                 }),
                 // A terminal's listing is answered by the router like any request.

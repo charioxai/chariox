@@ -69,6 +69,8 @@ fn test_registration_with_token(
         daemon_id: daemon_id.to_string(),
         machine_id: machine_id.to_string(),
         machine_alias: None,
+        os_machine_name: None,
+        machine_name_chosen: false,
         os_name: Some(os_name.to_string()),
         kernel_started_at_ms,
         daemon_alias: None,

@@ -5942,6 +5942,24 @@ authority for its own sessions, agents, terminals and files.
 - Unix-socket frames: `request` frames take an optional `kernel` (the name `ListGatewayKernels` shows: the computer's name, `<name>-2`, `<name>-3` for its later kernels; a kernel id or a machine name also works when it fits exactly one kernel, else `kernel_ambiguous` lists the candidates).
   The response frame echoes it (`kernel`, absent for local answers). A frame with `kernel` on a connection
   that is not a grant holder's is refused; a kernel request is never answered locally.
+- Several kernels (local 1099): `kernel` may also be a list of names (`["b3","mac"]`) or `"all"` (every other
+  kernel of the owner; a kernel really named `all` is addressed by its kernel id), whatever any screen has
+  selected. The answer frame has no `kernel` and its response is `GatewayFanOut { results: [entry] }`, one
+  entry per kernel: `{kernel, kernel_id?, outcome: "answered", response}`, `{kernel, outcome: "not_applicable",
+  reason}` or `{kernel, outcome: "failed", error: {code, message, retryable}}`. `not_applicable` is a kernel that
+  has no such request or setting: one that does not know the request's name (an older kernel) or answers
+  `request_not_applicable` (a capability or hardware area absent there, for example a modem on a server). It is
+  skipped, never an error; offline and refused kernels keep their own `failed` code. Each target is the same
+  gateway forward a single `kernel` uses, with the command id `<command_id>:<kernel id>`; no kernel asks another.
+  An empty list, a blank name or `"all"` inside a list is refused as `invalid_request`. The tool
+  `chariox_kernel_request` takes the same `kernel` and includes this kernel in `"all"`; the CLI takes
+  `--kernel all` or `--kernel` repeated (this kernel answers the request without `--kernel`).
+- Machine name (local 1099): `SetMachineName { name: string | null }` -> `MachineNameSet { status }`, the new
+  `RelayStatus`. The name is trimmed, 1 to 64 characters, without control characters; `null` goes back to the
+  OS's name. It is kept in the config the kernels of one computer share, so all of them take it at their next
+  check-in. `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `machine_alias` (the name in
+  use), `os_machine_name` (the OS's own name) and `machine_name_chosen` (true: the owner chose `machine_alias`),
+  so a client can offer "Use the computer's name". The relay names a machine by a chosen name before any OS name.
 - Subscriptions: a `subscribe` frame with `kernel` starts the same event stream on that kernel (a relay
   `ClientSubscribe` from the gateway key; the target heartbeats the attachment itself). The ack is the target's;
   each `event` frame carries `kernel`, and its `event_id` counts on the target's stream, so a resume sends

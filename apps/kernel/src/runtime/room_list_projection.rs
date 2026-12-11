@@ -1516,6 +1516,8 @@ mod tests {
             daemon_id: "daemon".to_string(),
             machine_id: "machine".to_string(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
         }
     }
 
@@ -2329,6 +2331,8 @@ mod tests {
             daemon_id: "daemon".to_string(),
             machine_id: "machine".to_string(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
         };
         let build = |revision, generated_at_ms| {
             build_room_list_snapshot_from_cached_shared(
@@ -2460,11 +2464,15 @@ mod tests {
                 daemon_id: "daemon".to_string(),
                 machine_id: "machine".to_string(),
                 machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
             },
             vec![RemoteMachineRecord {
                 directory: None,
                 machine_id: "machine-peer".to_string(),
                 machine_alias: Some("peer".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 display_name: "peer".to_string(),
                 trust_status: RemoteMachineTrustStatus::Approved,
                 presence: crate::local::RemoteMachinePresence::Online,

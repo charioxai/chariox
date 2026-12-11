@@ -123,6 +123,8 @@ fn daemon_registration(daemon_id: &str) -> DaemonRegistration {
         daemon_id: daemon_id.to_string(),
         machine_id: "machine-1".to_string(),
         machine_alias: None,
+        os_machine_name: None,
+        machine_name_chosen: false,
         os_name: None,
         kernel_started_at_ms: 0,
         daemon_alias: None,

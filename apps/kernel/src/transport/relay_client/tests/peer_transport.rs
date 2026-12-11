@@ -720,6 +720,8 @@ impl ControlledWorkspaceLiveSyncWorker {
             daemon_id: target_config.daemon_id.clone(),
             machine_id: target_config.host_machine_id.clone(),
             machine_alias: Some("public-live-sync-machine".to_string()),
+            os_machine_name: None,
+            machine_name_chosen: false,
             os_name: Some(target_config.os_name.clone()),
             kernel_started_at_ms: crate::session::unix_epoch_ms(),
             daemon_alias: Some("public-live-sync-target".to_string()),

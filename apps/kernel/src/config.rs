@@ -21,6 +21,7 @@ pub(crate) use env_loader::kernel_listen_address;
 mod identity;
 mod kernel_access;
 mod kernel_cloud_state;
+mod machine_name;
 pub(crate) mod os_machine;
 mod pairings;
 mod paths;
@@ -228,13 +229,23 @@ impl DaemonConfig {
             .is_some_and(|profile| normalize_relay_url_for_match(&profile.relay_url) == relay_url)
     }
 
-    /// The OS's name for this computer, read live so renaming the computer in the OS
-    /// renames it everywhere on the next check-in.
+    /// What this computer is called: the name the owner chose, else the OS's name. Both are
+    /// read live, so renaming the computer in the OS or in Chariox renames it on the next check-in.
     pub(crate) fn machine_name(&self) -> Option<String> {
+        machine_name::chosen().or_else(|| self.os_machine_name())
+    }
+
+    /// The OS's own name for this computer, kept apart from the chosen one so a client can
+    /// offer "Use the computer's name".
+    pub(crate) fn os_machine_name(&self) -> Option<String> {
         #[cfg(test)]
         return self.machine_name_for_tests.clone();
         #[cfg(not(test))]
         os_machine::machine_name()
+    }
+
+    pub(crate) fn machine_name_chosen(&self) -> bool {
+        machine_name::chosen().is_some()
     }
 
     pub(crate) fn apply_remote_relay_override(&mut self, relay_url: String, relay_token: String) {

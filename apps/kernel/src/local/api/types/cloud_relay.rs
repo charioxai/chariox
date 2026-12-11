@@ -162,7 +162,20 @@ pub struct RelayStatus {
     pub relay_token_configured: bool,
     pub daemon_id: String,
     pub machine_id: String,
+    /// What the computer is called: the name the owner chose, else the OS's name.
     pub machine_alias: Option<String>,
+    /// The OS's own name for the computer, so a client can offer "Use the computer's name".
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// The owner chose `machine_alias`; false: it is the OS's name.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMachineNameRequest {
+    /// The new name of the computer; `null` goes back to the OS's name.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

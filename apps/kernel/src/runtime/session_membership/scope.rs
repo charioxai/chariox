@@ -911,6 +911,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::TestConnector(_)
         | LocalDaemonRequest::RelayStatus(_)
         | LocalDaemonRequest::ConfigureRelay(_)
+        | LocalDaemonRequest::SetMachineName(_)
         | LocalDaemonRequest::CloudRelayStatus(_)
         | LocalDaemonRequest::StartCloudRelayLogin(_)
         | LocalDaemonRequest::PollCloudRelayLogin(_)

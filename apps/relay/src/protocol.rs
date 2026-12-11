@@ -101,6 +101,12 @@ pub struct DaemonRegistration {
     pub machine_alias: Option<String>,
     #[serde(default)]
     pub os_name: Option<String>,
+    /// The OS's own name for the computer, beside `machine_alias`, the name in use.
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// `machine_alias` is a name the owner chose, not the OS's.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
     #[serde(default)]
     pub kernel_started_at_ms: u64,
     #[serde(default)]
@@ -131,6 +137,12 @@ pub struct RelayMachinePresence {
     pub machine_id: String,
     #[serde(default)]
     pub machine_alias: Option<String>,
+    /// The OS's own name for the machine, so a client can offer "Use the computer's name".
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// `machine_alias` is a name the owner chose, not the OS's.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
     pub kernel_count: usize,
     #[serde(default)]
     pub available_providers: Vec<String>,
@@ -533,6 +545,8 @@ mod tests {
                 daemon_id: "daemon-1".to_string(),
                 machine_id: "machine-1".to_string(),
                 machine_alias: Some("workstation".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 os_name: Some("macOS".to_string()),
                 kernel_started_at_ms: 10,
                 daemon_alias: Some("mbp".to_string()),

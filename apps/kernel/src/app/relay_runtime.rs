@@ -62,6 +62,8 @@ impl DaemonApp {
             machine_id: self.config.host_machine_id.clone(),
             machine_alias: self.config.machine_name(),
             os_name: Some(self.config.os_name.clone()),
+            os_machine_name: self.config.os_machine_name(),
+            machine_name_chosen: self.config.machine_name_chosen(),
             kernel_started_at_ms: self.started_at_ms,
             daemon_alias: None,
             kernel_alias: None,

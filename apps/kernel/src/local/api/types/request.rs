@@ -257,6 +257,7 @@ pub enum LocalDaemonRequest {
     TestConnector(TestConnectorRequest),
     RelayStatus(RelayStatusRequest),
     ConfigureRelay(ConfigureRelayRequest),
+    SetMachineName(SetMachineNameRequest),
     CloudRelayStatus(CloudRelayStatusRequest),
     StartCloudRelayLogin(StartCloudRelayLoginRequest),
     PollCloudRelayLogin(PollCloudRelayLoginRequest),

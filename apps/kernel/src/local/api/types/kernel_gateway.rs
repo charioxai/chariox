@@ -141,3 +141,101 @@ pub struct GatewayKernel {
     /// Computed by this kernel from `protocol`; see [`GatewayKernelUpdate`].
     pub update: GatewayKernelUpdate,
 }
+
+/// The word that names every kernel of the owner. A kernel really named `all` is addressed by
+/// its kernel id.
+pub const ALL_KERNELS: &str = "all";
+
+/// Which kernels a gateway request goes to: one name (`"b3"`), several (`["b3", "mac"]`) or
+/// every kernel of the owner (`"all"`), whatever any screen shows as selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelTarget {
+    One(String),
+    Several(KernelSet),
+}
+
+/// A target that is answered one entry per kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelSet {
+    Named(Vec<String>),
+    All,
+}
+
+impl Serialize for KernelTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::One(name) => serializer.serialize_str(name),
+            Self::Several(KernelSet::Named(names)) => names.serialize(serializer),
+            Self::Several(KernelSet::All) => serializer.serialize_str(ALL_KERNELS),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for KernelTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Names(Vec<String>),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Name(name) if name == ALL_KERNELS => Ok(Self::Several(KernelSet::All)),
+            Wire::Name(name) => Ok(Self::One(name)),
+            Wire::Names(names) => {
+                let mut kept: Vec<String> = Vec::new();
+                for name in names {
+                    let name = name.trim().to_string();
+                    if name.is_empty() || name == ALL_KERNELS {
+                        return Err(serde::de::Error::custom(
+                            "a kernel list names kernels one by one; use \"all\" alone for every kernel, and no blank names",
+                        ));
+                    }
+                    if !kept.contains(&name) {
+                        kept.push(name);
+                    }
+                }
+                if kept.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "a kernel list needs at least one kernel; use \"all\" for every kernel",
+                    ));
+                }
+                Ok(Self::Several(KernelSet::Named(kept)))
+            }
+        }
+    }
+}
+
+/// The code a kernel answers with when the request names something that does not exist there
+/// (a modem on a server, a capability the machine lacks): not a failure, the machine has
+/// nothing to change.
+pub const NOT_APPLICABLE_CODE: &str = "request_not_applicable";
+
+/// The answer to a request sent to several kernels: one entry per kernel it was meant for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayFanOutEntry {
+    /// What `--kernel` accepts for the kernel, or what this kernel is called to its owner.
+    pub kernel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_id: Option<String>,
+    #[serde(flatten)]
+    pub outcome: GatewayFanOutOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum GatewayFanOutOutcome {
+    /// The kernel ran the request; `response` is its own answer.
+    Answered { response: serde_json::Value },
+    /// The kernel has no such request or setting: skipped, never an error.
+    NotApplicable { reason: String },
+    /// The kernel could not run it (offline, refused): its own code and the next step.
+    Failed { error: GatewayFanOutFailure },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayFanOutFailure {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}

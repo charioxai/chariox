@@ -131,6 +131,8 @@ pub(crate) fn reconcile(
                 directory: entry.directory.clone(),
                 machine_id: entry.machine_id.clone(),
                 machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
                 display_name,
                 trust_status: if entry.approved {
                     RemoteMachineTrustStatus::Approved
@@ -240,6 +242,8 @@ mod tests {
             directory: None,
             machine_id: machine_id.into(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: format!("{machine_id} name"),
             trust_status: RemoteMachineTrustStatus::Approved,
             presence: RemoteMachinePresence::Online,
