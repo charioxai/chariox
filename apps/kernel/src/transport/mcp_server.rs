@@ -35,6 +35,11 @@ pub(crate) use handover::{
     current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
 };
 mod lean_tools;
+
+#[cfg(test)]
+pub(crate) fn lean_tools_find_spec_for_test() -> crate::transport::runtime_tools::RuntimeToolSpec {
+    lean_tools::find_spec()
+}
 pub(crate) use lean_tools::LeanLoads;
 mod terminal_pane;
 #[cfg(test)]
