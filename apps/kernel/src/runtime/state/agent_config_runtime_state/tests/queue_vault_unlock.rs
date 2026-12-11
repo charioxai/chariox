@@ -365,3 +365,388 @@ async fn a_cancelled_vault_unlock_fails_the_workflow_run_whose_step_was_queued()
     );
     drop(app);
 }
+
+async fn attach_full_terminal(runtime: &KernelRuntimeState, session_id: &str) -> String {
+    runtime
+        .with_app_side_effect(|app| {
+            crate::app::KernelSessionService::new(app).attach(
+                crate::attachment::AttachRequest::new(
+                    session_id,
+                    "queue-vault-cancel-observer",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )
+        })
+        .await
+        .unwrap()
+        .id()
+        .to_string()
+}
+
+async fn wait_for_vault_unlock_card(runtime: &KernelRuntimeState, session_id: &str) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let session = runtime.owned.session_store.get_session(session_id).unwrap();
+            if let Some(card) = session
+                .active_interactions()
+                .iter()
+                .find(|card| card.id().starts_with("vault-unlock-"))
+            {
+                return card.id().to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("vault-unlock card should appear in the Room")
+}
+
+fn owner_caller(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+) -> crate::runtime::command::KernelCaller {
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(session_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    crate::runtime::command::KernelCaller {
+        user_id: Some(owner),
+        ..crate::runtime::command::KernelCaller::for_source(
+            &crate::runtime::command::KernelCommandSource::LocalIpc,
+        )
+    }
+}
+
+fn inbox_vault_card_ids(runtime: &KernelRuntimeState, session_id: &str) -> Vec<String> {
+    let caller = owner_caller(runtime, session_id);
+    match crate::runtime::person_inbox::execute_person_inbox_request(runtime, &caller).unwrap() {
+        crate::local::LocalDaemonResponse::PersonInbox { cards, .. } => cards
+            .into_iter()
+            .filter(|card| card.card_id.starts_with("vault-unlock-"))
+            .map(|card| card.card_id)
+            .collect(),
+        other => panic!("unexpected PersonInbox response: {other:?}"),
+    }
+}
+
+fn queue_prompts_returning_ids(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+    prompts: Vec<crate::session::PromptQueueItem>,
+) -> Vec<String> {
+    let session = runtime.owned.session_store.get_session(session_id).unwrap();
+    let mut ids = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        match runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, true)
+            .unwrap()
+        {
+            crate::session::PromptSubmissionOutcome::Queued { prompt } => {
+                ids.push(prompt.id().to_string());
+            }
+            other => panic!("expected queued prompt, got {other:?}"),
+        }
+    }
+    runtime
+        .owned
+        .mirror_prompt_owner_agent_state(session_id, agent_id)
+        .unwrap();
+    ids
+}
+
+#[tokio::test]
+async fn cancelling_the_only_queued_prompt_closes_its_vault_unlock_card_even_if_snoozed() {
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault("queue-vault-cancel-only").await;
+    let attachment_id = attach_full_terminal(&runtime, &session_id).await;
+    let prompt_ids = queue_prompts_returning_ids(
+        &runtime,
+        &session_id,
+        &agent_id,
+        vec![crate::session::PromptQueueItem::new(
+            "only-prompt",
+            &attachment_id,
+            &agent_id,
+            "needs locked vault",
+            crate::session::PromptStatus::Queued,
+        )],
+    );
+    let only_prompt_id = &prompt_ids[0];
+
+    let promotion_runtime = runtime.clone();
+    let promotion_session = session_id.clone();
+    let promotion_agent = agent_id.clone();
+    let promotion = tokio::spawn(async move {
+        promotion_runtime
+            .advance_project_queued_prompt_after_settlement(&promotion_session, &promotion_agent)
+            .await
+    });
+
+    let card_id = wait_for_vault_unlock_card(&runtime, &session_id).await;
+    assert_eq!(
+        inbox_vault_card_ids(&runtime, &session_id),
+        vec![card_id.clone()]
+    );
+
+    // Snooze the card (exact repro from the phone drill), then cancel the queued prompt.
+    let caller = owner_caller(&runtime, &session_id);
+    let until_ms = crate::session::unix_epoch_ms().saturating_add(30 * 60 * 1000);
+    crate::runtime::person_inbox::execute_set_inbox_card_state(
+        &runtime,
+        crate::local::SetInboxCardStateRequest {
+            card_ids: vec![card_id.clone()],
+            change: crate::local::InboxCardChange::Snooze {
+                until_ms: Some(until_ms),
+            },
+        },
+        &caller,
+    )
+    .unwrap();
+
+    runtime
+        .cancel_queued_prompt(&session_id, &agent_id, &attachment_id, only_prompt_id)
+        .await
+        .unwrap();
+
+    let started = tokio::time::timeout(std::time::Duration::from_secs(5), promotion)
+        .await
+        .expect("cancelling the only queued prompt must end its Vault unlock wait")
+        .unwrap();
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap();
+            if session
+                .active_interactions()
+                .iter()
+                .all(|card| card.id() != card_id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelling the queued prompt must close its vault-unlock card");
+
+    // Card is gone from PersonInbox and cannot return even if the snooze is cleared/expired.
+    assert!(
+        inbox_vault_card_ids(&runtime, &session_id).is_empty(),
+        "vault-unlock card must not remain in PersonInbox after CancelQueuedPrompt"
+    );
+    let _ = crate::runtime::person_inbox::execute_set_inbox_card_state(
+        &runtime,
+        crate::local::SetInboxCardStateRequest {
+            card_ids: vec![card_id],
+            change: crate::local::InboxCardChange::Snooze { until_ms: None },
+        },
+        &caller,
+    );
+    assert!(
+        inbox_vault_card_ids(&runtime, &session_id).is_empty(),
+        "clearing the snooze must never bring back a cancelled prompt's vault-unlock card"
+    );
+    drop(app);
+}
+
+#[tokio::test]
+async fn cancelling_one_of_two_queued_prompts_keeps_the_vault_unlock_card_open_until_the_last_is_cancelled(
+) {
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault("queue-vault-cancel-two").await;
+    let attachment_id = attach_full_terminal(&runtime, &session_id).await;
+    let prompt_ids = queue_prompts_returning_ids(
+        &runtime,
+        &session_id,
+        &agent_id,
+        [("head-a", "first"), ("head-b", "second")]
+            .into_iter()
+            .map(|(id, text)| {
+                crate::session::PromptQueueItem::new(
+                    id,
+                    &attachment_id,
+                    &agent_id,
+                    text,
+                    crate::session::PromptStatus::Queued,
+                )
+            })
+            .collect(),
+    );
+    let head_a_id = &prompt_ids[0];
+    let head_b_id = &prompt_ids[1];
+
+    let promotion_runtime = runtime.clone();
+    let promotion_session = session_id.clone();
+    let promotion_agent = agent_id.clone();
+    let promotion = tokio::spawn(async move {
+        promotion_runtime
+            .advance_project_queued_prompt_after_settlement(&promotion_session, &promotion_agent)
+            .await
+    });
+
+    let card_id = wait_for_vault_unlock_card(&runtime, &session_id).await;
+
+    // Cancel the first queued prompt: head-b still waits, so the same card stays open.
+    runtime
+        .cancel_queued_prompt(&session_id, &agent_id, &attachment_id, head_a_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        inbox_vault_card_ids(&runtime, &session_id),
+        vec![card_id.clone()],
+        "the same vault-unlock card must stay open while head-b is still queued"
+    );
+
+    // Cancel the last queued prompt: now the card closes and promotion finishes.
+    runtime
+        .cancel_queued_prompt(&session_id, &agent_id, &attachment_id, head_b_id)
+        .await
+        .unwrap();
+    let started = tokio::time::timeout(std::time::Duration::from_secs(5), promotion)
+        .await
+        .expect("cancelling the last queued prompt must end promotion")
+        .unwrap();
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if inbox_vault_card_ids(&runtime, &session_id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("vault-unlock card must close once the last queued prompt is cancelled");
+    drop(app);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_prompt_keeps_the_vault_unlock_card_open_while_another_agent_waits() {
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault("queue-vault-cancel-shared").await;
+    let second_agent_id = runtime
+        .with_app_side_effect(|app| {
+            crate::app::KernelSessionService::new(app)
+                .spawn_agent(crate::agent::CreateAgentRequest::new(
+                    &session_id,
+                    "dev-stub",
+                ))
+                .map(|agent| agent.id().to_string())
+        })
+        .await
+        .unwrap();
+    let attachment_id = attach_full_terminal(&runtime, &session_id).await;
+    let prompt_ids = queue_prompts_returning_ids(
+        &runtime,
+        &session_id,
+        &agent_id,
+        vec![crate::session::PromptQueueItem::new(
+            "agent1-prompt",
+            &attachment_id,
+            &agent_id,
+            "needs locked vault",
+            crate::session::PromptStatus::Queued,
+        )],
+    );
+    let agent1_prompt_id = &prompt_ids[0];
+
+    let promotion_runtime = runtime.clone();
+    let promotion_session = session_id.clone();
+    let promotion_agent = agent_id.clone();
+    let promotion = tokio::spawn(async move {
+        promotion_runtime
+            .advance_project_queued_prompt_after_settlement(&promotion_session, &promotion_agent)
+            .await
+    });
+
+    let card_id = wait_for_vault_unlock_card(&runtime, &session_id).await;
+
+    // Second agent in the same Room joins the open unlock card for a Vault tool call.
+    let tool_runtime = runtime.clone();
+    let tool_session = session_id.clone();
+    let tool_agent = second_agent_id.clone();
+    let tool_wait = tokio::spawn(async move {
+        tool_runtime
+            .ensure_vault_unlocked_for_agent(&tool_session, &tool_agent, "vault_use_env")
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Cancelling agent 1's queued prompt ends agent 1's wait, while the Room's card stays open for agent 2.
+    runtime
+        .cancel_queued_prompt(&session_id, &agent_id, &attachment_id, agent1_prompt_id)
+        .await
+        .unwrap();
+    let started = tokio::time::timeout(std::time::Duration::from_secs(5), promotion)
+        .await
+        .expect("agent 1's promotion must exit once its queued prompt is cancelled")
+        .unwrap();
+    assert_queue_ended_idle(&runtime, &session_id, &agent_id, started);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        inbox_vault_card_ids(&runtime, &session_id),
+        vec![card_id],
+        "the Room's vault-unlock card must stay open while agent 2 still waits on it"
+    );
+    tool_wait.abort();
+    drop(app);
+}
+
+#[tokio::test]
+async fn submit_prompt_behind_locked_vault_then_cancel_queued_prompt_closes_card() {
+    let (_root, app, runtime, session_id, agent_id) =
+        agent_behind_a_locked_vault("submit-vault-cancel").await;
+    let attachment_id = attach_full_terminal(&runtime, &session_id).await;
+
+    let submitted = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                "submitted-queued",
+                &attachment_id,
+                &agent_id,
+                "prompt queued behind locked vault",
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .unwrap();
+    let prompt_id = match submitted.outcome {
+        crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_string(),
+        other => panic!("expected queued prompt behind locked vault, got {other:?}"),
+    };
+
+    let card_id = wait_for_vault_unlock_card(&runtime, &session_id).await;
+    assert_eq!(inbox_vault_card_ids(&runtime, &session_id), vec![card_id]);
+
+    runtime
+        .cancel_queued_prompt(&session_id, &agent_id, &attachment_id, &prompt_id)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if inbox_vault_card_ids(&runtime, &session_id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelling a prompt submitted behind a locked Vault must close its vault-unlock card");
+    drop(app);
+}

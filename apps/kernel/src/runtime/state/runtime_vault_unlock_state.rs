@@ -1,6 +1,7 @@
 use super::vault_unlock_requests::{
-    notify_vault_unlocked, room_unlock, vault_unlock_notifications, RoomUnlock, RoomUnlockEnd,
-    VaultUnlockWait,
+    notify_vault_unlocked, room_unlock, vault_unlock_notifications,
+    withdraw_room_unlock_if_unwaited, RoomUnlock, RoomUnlockEnd, RoomUnlockWaitGuard,
+    VaultUnlockSignals, VaultUnlockWait,
 };
 use super::*;
 
@@ -721,6 +722,41 @@ impl KernelRuntimeState {
         claim_holder: &str,
         operation: &'static str,
     ) -> Result<VaultUnlockGuard, DaemonError> {
+        self.ensure_vault_unlocked_for_agent_holder_with_wait(
+            session_id,
+            agent_id,
+            claim_holder,
+            operation,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn ensure_vault_unlocked_for_queued_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        operation: &'static str,
+        wait: QueuedPromptVaultWait<'_>,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
+        self.ensure_vault_unlocked_for_agent_holder_with_wait(
+            session_id,
+            agent_id,
+            agent_id,
+            operation,
+            Some(wait),
+        )
+        .await
+    }
+
+    async fn ensure_vault_unlocked_for_agent_holder_with_wait(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        claim_holder: &str,
+        operation: &'static str,
+        mut queued_wait: Option<QueuedPromptVaultWait<'_>>,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
         let vault_config = self
             .owned
             .config_projection
@@ -745,9 +781,24 @@ impl KernelRuntimeState {
                     return Ok(guard);
                 }
             }
+            if let Some(wait) = queued_wait.as_ref() {
+                if !self
+                    .owned
+                    .prompt_is_still_queued(session_id, agent_id, wait.prompt_id)
+                {
+                    if !self.owned.room_has_any_queued_prompt_by_id(session_id) {
+                        withdraw_room_unlock_if_unwaited(&vault_path, session_id);
+                    }
+                    return Err(vault_unlock_withdrawn(operation));
+                }
+            }
             let mut end = match room_unlock(&vault_path, session_id) {
-                RoomUnlock::Joined(end) => end,
-                RoomUnlock::Opened(sender, end) => {
+                RoomUnlock::Joined { end } => end,
+                RoomUnlock::Opened {
+                    sender,
+                    end,
+                    withdraw,
+                } => {
                     let state = self.clone();
                     let (session_id, agent_id) = (session_id.to_owned(), agent_id.to_owned());
                     let (vault_path, vault_config) = (vault_path.clone(), vault_config.clone());
@@ -758,6 +809,7 @@ impl KernelRuntimeState {
                             operation,
                             &vault_path,
                             &vault_config,
+                            withdraw,
                         ))
                         .await
                         {
@@ -769,16 +821,56 @@ impl KernelRuntimeState {
                     end
                 }
             };
+            let mut wait_guard = RoomUnlockWaitGuard::enter(&vault_path, session_id, end.clone());
             let _waiting =
                 super::vault_unlock_requests::AgentVaultWait::begin(session_id, agent_id);
-            let ended = end.wait_for(Option::is_some);
-            let ended = match deadline {
-                None => ended.await,
-                Some(deadline) => tokio::select! {
-                    biased;
-                    ended = ended => ended,
-                    () = tokio::time::sleep_until(deadline) => {
-                        return Err(vault_unlock_card_open(operation));
+            let ended: Result<Option<RoomUnlockEnd>, _> = match (deadline, queued_wait.as_mut()) {
+                (None, None) => end.wait_for(Option::is_some).await.map(|v| (*v).clone()),
+                (Some(deadline), _) => {
+                    let ended = end.wait_for(Option::is_some);
+                    tokio::select! {
+                        biased;
+                        ended = ended => ended.map(|v| (*v).clone()),
+                        () = tokio::time::sleep_until(deadline) => {
+                            if operation != VAULT_ADMIT_PROMPT {
+                                wait_guard.leave_open_for_retry();
+                            }
+                            return Err(vault_unlock_card_open(operation));
+                        }
+                    }
+                }
+                (None, Some(wait)) => loop {
+                    if !self
+                        .owned
+                        .prompt_is_still_queued(session_id, agent_id, wait.prompt_id)
+                    {
+                        if !self.owned.room_has_any_queued_prompt_by_id(session_id) {
+                            wait_guard.withdraw_if_last();
+                        }
+                        return Err(vault_unlock_withdrawn(operation));
+                    }
+                    let outcome = {
+                        let ended = end.wait_for(Option::is_some);
+                        tokio::select! {
+                            biased;
+                            ended = ended => Some(ended.map(|v| (*v).clone())),
+                            changed = wait.cancellations.changed() => {
+                                if changed.is_ok() {
+                                    let _ = *wait.cancellations.borrow_and_update();
+                                    None
+                                } else {
+                                    Some(Ok(None))
+                                }
+                            }
+                        }
+                    };
+                    match outcome {
+                        Some(Ok(Some(ended))) => break Ok(Some(ended)),
+                        Some(Ok(None)) => {
+                            break end.wait_for(Option::is_some).await.map(|v| (*v).clone());
+                        }
+                        Some(Err(err)) => break Err(err),
+                        None => {}
                     }
                 },
             };
@@ -786,7 +878,7 @@ impl KernelRuntimeState {
                 operation,
                 message: "the Vault unlock card ended without an answer".into(),
             })?;
-            match (*ended).clone() {
+            match ended {
                 Some(RoomUnlockEnd::Unlocked(via)) => {
                     if turn_ended(&asking_turn, &self.active_turn(session_id, agent_id)) {
                         return Err(DaemonError::LocalTransport {
@@ -844,10 +936,14 @@ impl KernelRuntimeState {
         operation: &'static str,
         vault_path: &std::path::Path,
         vault_config: &crate::config::UserCredentialVaultConfig,
+        mut withdraw: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<crate::local::VaultUnlockSurface>, DaemonError> {
         let mut unlocks = vault_unlock_notifications(vault_path);
         if vault_open_to_every_use(vault_path)? {
             return Ok(None);
+        }
+        if *withdraw.borrow() {
+            return Err(vault_unlock_withdrawn(operation));
         }
         let mut problem: Option<String> = None;
         // One card serves every attempt; it closes with this wait, whichever way it ends.
@@ -868,14 +964,18 @@ impl KernelRuntimeState {
                     session_id,
                     interaction.clone(),
                     operation,
-                    vault_path,
-                    &mut unlocks,
+                    VaultUnlockSignals {
+                        vault_path,
+                        unlocks: &mut unlocks,
+                        withdraw: &mut withdraw,
+                    },
                     &mut card,
                 )
                 .await?
             {
                 VaultUnlockWait::Answered(resolution) => resolution,
                 VaultUnlockWait::UnlockedElsewhere(surface) => return Ok(Some(surface)),
+                VaultUnlockWait::Withdrawn => return Err(vault_unlock_withdrawn(operation)),
             };
             let (passphrase, duration) = vault_unlock_answer(&interaction, resolution, operation)?;
             // "Just this once" belongs to the next use, whichever of the waiting uses takes it.
@@ -1143,8 +1243,76 @@ const VAULT_UNLOCK_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_
 pub(super) const VAULT_ADMIT_PROMPT: &str = "admit prompt";
 /// A queued prompt's start waits on the card for as long as the person needs.
 pub(super) const VAULT_START_QUEUED_PROMPT: &str = "start queued prompt";
+pub(super) const VAULT_UNLOCK_WITHDRAWN: &str = "vault_unlock_withdrawn";
 const VAULT_UNLOCK_CARD_OPEN: &str = "vault_unlock_card_open";
 const VAULT_PASSPHRASE_CHANGE: &str = "credential_vault_change_passphrase";
+
+pub(super) struct QueuedPromptVaultWait<'a> {
+    pub(super) prompt_id: &'a str,
+    pub(super) cancellations: &'a mut tokio::sync::watch::Receiver<u64>,
+}
+
+fn vault_unlock_withdrawn(operation: &'static str) -> DaemonError {
+    DaemonError::VaultUnlock {
+        code: VAULT_UNLOCK_WITHDRAWN,
+        message: format!("The queued prompt waiting on {operation} was cancelled."),
+        retryable: false,
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    pub(super) fn prompt_is_still_queued(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        queued.iter().any(|prompt| prompt.id() == prompt_id)
+    }
+
+    pub(super) fn room_has_any_queued_prompt_by_id(&self, session_id: &str) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        self.room_has_any_queued_prompt(&session)
+    }
+
+    pub(super) fn room_has_any_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> bool {
+        self.agent_store
+            .get_session_agents(session.id())
+            .into_iter()
+            .any(|agent| {
+                self.prompt_state_owner
+                    .peek_next_queued_prompt(session, agent.id())
+                    .is_some()
+            })
+            || session.prompt_states().keys().any(|agent_id| {
+                self.prompt_state_owner
+                    .peek_next_queued_prompt(session, agent_id)
+                    .is_some()
+            })
+    }
+
+    pub(super) fn withdraw_room_vault_unlock_if_unwaited(&self, session_id: &str) {
+        let vault_config = self
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if vault_config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return;
+        }
+        let vault_path = expand_vault_path(&vault_config.path);
+        withdraw_room_unlock_if_unwaited(&vault_path, session_id);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VaultPassphraseChangeStep {

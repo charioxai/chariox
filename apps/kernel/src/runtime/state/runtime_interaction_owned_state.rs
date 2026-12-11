@@ -212,6 +212,7 @@ impl KernelRuntimeOwnedState {
         drop(sessions);
         activity_mutation.record();
         self.session_snapshot(session_id)?;
+        self.person_inbox_changes.record_change();
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
         Ok(())
@@ -934,6 +935,7 @@ impl KernelRuntimeOwnedState {
         drop(sessions);
         activity_mutation.record();
         self.session_snapshot(session_id)?;
+        self.person_inbox_changes.record_change();
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
         Ok(receiver)
@@ -1178,6 +1180,7 @@ impl KernelRuntimeOwnedState {
             }),
         );
         self.session_snapshot(session_id)?;
+        self.person_inbox_changes.record_change();
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
         Ok(())

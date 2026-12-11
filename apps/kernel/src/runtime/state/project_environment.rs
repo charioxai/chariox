@@ -657,6 +657,36 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
         vault_use: &'static str,
+        operation: impl FnMut(&mut DaemonApp) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        self.with_project_prompt_environment_inner(session_id, agent_id, vault_use, None, operation)
+            .await
+    }
+
+    pub(super) async fn with_project_prompt_environment_until_cancelled<T>(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        vault_use: &'static str,
+        queued_wait: super::runtime_vault_unlock_state::QueuedPromptVaultWait<'_>,
+        operation: impl FnMut(&mut DaemonApp) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        self.with_project_prompt_environment_inner(
+            session_id,
+            agent_id,
+            vault_use,
+            Some(queued_wait),
+            operation,
+        )
+        .await
+    }
+
+    async fn with_project_prompt_environment_inner<T>(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        vault_use: &'static str,
+        mut queued_wait: Option<super::runtime_vault_unlock_state::QueuedPromptVaultWait<'_>>,
         mut operation: impl FnMut(&mut DaemonApp) -> Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
@@ -665,10 +695,18 @@ impl KernelRuntimeState {
             .load(session.project_id())?
             .is_some_and(|record| !record.secrets.is_empty());
         let _vault = if has_secrets {
-            Some(
-                self.ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
-                    .await?,
-            )
+            Some(match queued_wait.take() {
+                Some(wait) => {
+                    self.ensure_vault_unlocked_for_queued_prompt(
+                        session_id, agent_id, vault_use, wait,
+                    )
+                    .await?
+                }
+                None => {
+                    self.ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
+                        .await?
+                }
+            })
         } else {
             None
         };
@@ -676,9 +714,18 @@ impl KernelRuntimeState {
             Err(error)
                 if _vault.is_none() && crate::secret::is_chariox_vault_locked_error(&error) =>
             {
-                let _vault = self
-                    .ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
-                    .await?;
+                let _vault = match queued_wait.take() {
+                    Some(wait) => {
+                        self.ensure_vault_unlocked_for_queued_prompt(
+                            session_id, agent_id, vault_use, wait,
+                        )
+                        .await?
+                    }
+                    None => {
+                        self.ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
+                            .await?
+                    }
+                };
                 self.with_authorized_app_side_effect(operation).await
             }
             result => result,
