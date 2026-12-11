@@ -333,10 +333,18 @@ another use). The App calls `http.fetch` with `connection-id: "account:<label>"`
    and allows at least the route's safety (`APP_HTTP_ACCOUNT_NOT_ALLOWED`);
 3. only then reads the Vault value (`APP_HTTP_ACCOUNT_UNAVAILABLE` if it cannot) and adds
    `Authorization` and a `User-Agent` to the request itself;
-4. sends it (no redirects, public addresses only) and buffers the answer, at most 1 MiB
+4. sends it (public addresses only) and buffers the answer, at most 1 MiB
    (`APP_HTTP_LIMIT`), with the value removed from the body and the headers, and only the
    headers `content-type, etag, last-modified, link, location, retry-after,
    x-poll-interval, x-github-request-id, x-ratelimit-*`. A 304 answer carries its `etag`.
+
+A read route may declare `redirectHosts` (host suffixes like `*.blob.core.windows.net`). A
+redirect answer to an https host under one of them is followed once, as a GET without
+`Authorization` (its answer is still filtered as the account's); any other redirect is the
+answer. Before the redirected leg is sent, the kernel puts one entry per leg on the App's log
+(`app logs`, marked `kernel`): method, origin and path (no query), and whether the account's
+`Authorization` was sent. If it cannot record them, it does not follow the redirect
+(`APP_HTTP_REDIRECT_UNRECORDED`).
 
 The same origin without an account (`APP_HTTP_ACCOUNT_REQUIRED`) and an account call to an
 origin without credentials (`APP_HTTP_ACCOUNT_UNKNOWN`) are refused. The App never sees the

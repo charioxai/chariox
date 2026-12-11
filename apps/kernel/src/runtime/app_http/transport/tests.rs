@@ -272,6 +272,7 @@ async fn run_once(transport: &HttpTransport, url: &str) -> Result<()> {
             stopped,
             limits.acquire("alice", "app").unwrap(),
             Instant::now(),
+            &(Arc::new(|_: &_| Ok(())) as super::super::redirect_log::RedirectLog),
         )
         .await
 }
@@ -482,6 +483,7 @@ async fn single_address_keeps_connecting_while_a_syn_is_retried() {
                 stopped,
                 limits.acquire("alice", "app").unwrap(),
                 started,
+                &(Arc::new(|_: &_| Ok(())) as super::super::redirect_log::RedirectLog),
             )
             .await;
         assert_eq!(result, Ok(()), "single-address request lost its TCP retry");

@@ -8,6 +8,7 @@ pub(crate) use requests::HttpJob;
 use super::{
     limits::{HttpLimits, LifetimeLease},
     policy::ApprovedTarget,
+    redirect_log::RedirectLog,
     transport::{self, Exchange, HttpTransport, ReceivePort, ResponseHead, UploadPort},
     HttpError, Result, STREAM_LIFETIME,
 };
@@ -46,6 +47,7 @@ fn stream_id() -> String {
 struct Scope {
     owner: String,
     catalog: Arc<AppCatalog>,
+    redirects: RedirectLog,
     // Derived only from the actual WorkerProcess. It pins that preparation
     // through tasks/readers even after the owning worker begins shutdown.
     _data: PrivateData,
@@ -117,6 +119,7 @@ impl HttpStreams {
         data: PrivateData,
         limits: Arc<HttpLimits>,
         runtime: Handle,
+        redirects: RedirectLog,
     ) -> Result<Self> {
         if owner.is_empty()
             || data.installation_id() != catalog.installation_id()
@@ -131,6 +134,7 @@ impl HttpStreams {
             scope: Arc::new(Scope {
                 owner,
                 catalog,
+                redirects,
                 _data: data,
             }),
             limits,

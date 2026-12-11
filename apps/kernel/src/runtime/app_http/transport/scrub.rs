@@ -25,7 +25,7 @@ pub(super) fn answer_header(name: &str) -> bool {
 
 /// The header value and its token (`Bearer <token>`), in every encoding the
 /// boundary knows.
-pub(super) fn boundary(authorization: &str) -> HttpSecretBoundary {
+pub(in crate::runtime::app_http) fn boundary(authorization: &str) -> HttpSecretBoundary {
     let mut boundary = HttpSecretBoundary::new(authorization);
     boundary.add(authorization.rsplit(' ').next().unwrap_or(authorization));
     boundary
