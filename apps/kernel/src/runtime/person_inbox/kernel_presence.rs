@@ -47,12 +47,14 @@ fn sentence(change: &KernelPresenceChange) -> Option<(String, String)> {
 
 /// What to raise and clear for `standing`, given the kernel presence cards already in the Inbox.
 /// One card per change that told the state, so a state that ends and comes again is a new card;
-/// a card that stays in the Inbox is never raised again, whether it was read or not.
+/// a card that stays in the Inbox is never raised again, whether it was read or not. New cards
+/// are raised only when `raise_new`: while somebody follows the source.
 pub(crate) fn plan(
     owner_user_id: &str,
     standing: &[KernelPresenceChange],
     existing_card_ids: &BTreeSet<String>,
     now_ms: u64,
+    raise_new: bool,
 ) -> KernelPresencePlan {
     let mut wanted = BTreeSet::new();
     let mut raise = Vec::new();
@@ -62,7 +64,7 @@ pub(crate) fn plan(
     {
         let id = format!("{KERNEL_PRESENCE_NOTICE_PREFIX}{}", change.occurrence_id());
         wanted.insert(id.clone());
-        if existing_card_ids.contains(&id) {
+        if existing_card_ids.contains(&id) || !raise_new {
             continue;
         }
         let Some((title, body)) = sentence(change) else {
@@ -92,10 +94,12 @@ pub(crate) fn plan(
 
 impl KernelRuntimeState {
     /// Raise and clear the owner's kernel presence cards for what the presence source of this
-    /// kernel, `kernel_id`, tells now.
+    /// kernel, `kernel_id`, tells now. A card is raised only while the source is `followed`; one
+    /// raised before is kept until what it tells ends.
     pub(crate) fn reconcile_kernel_presence_notices(
         &self,
         kernel_id: &str,
+        followed: bool,
     ) -> Result<(), DaemonError> {
         let enrolled = self.kernel_owner_user_id();
         let owner = self.provider_account_authority_owner_user_id(&enrolled);
@@ -113,7 +117,7 @@ impl KernelRuntimeState {
             .filter(StoredNotice::is_kernel_presence)
             .map(|notice| notice.card_id)
             .collect::<BTreeSet<_>>();
-        let plan = plan(&owner, &standing, &existing, now);
+        let plan = plan(&owner, &standing, &existing, now, followed);
         if plan.raise.is_empty() && plan.clear.is_empty() {
             return Ok(());
         }
@@ -175,7 +179,15 @@ mod tests {
                 ..change(KernelPresenceEvent::Degraded, NOW - 3)
             },
         ];
-        let raised = plan("owner", &standing, &BTreeSet::new(), NOW);
+        // Nobody follows the source: no card is raised.
+        assert_eq!(
+            plan("owner", &standing, &BTreeSet::new(), NOW, false),
+            KernelPresencePlan {
+                raise: Vec::new(),
+                clear: Vec::new()
+            }
+        );
+        let raised = plan("owner", &standing, &BTreeSet::new(), NOW, true);
         assert!(raised.clear.is_empty());
         let cards = raised
             .raise
@@ -219,13 +231,14 @@ mod tests {
             .map(|notice| notice.card_id.clone())
             .collect::<BTreeSet<_>>();
         assert_eq!(
-            plan("owner", &standing, &existing, NOW),
+            plan("owner", &standing, &existing, NOW, true),
             KernelPresencePlan {
                 raise: Vec::new(),
                 clear: Vec::new()
             }
         );
-        let kept = plan("owner", &standing[..1], &existing, NOW);
+        // A card raised before is kept current with nobody following.
+        let kept = plan("owner", &standing[..1], &existing, NOW, false);
         assert!(kept.raise.is_empty());
         assert_eq!(
             kept.clear,
@@ -234,7 +247,7 @@ mod tests {
                 "kernel-presence:kernel-a:relay_link_lost:1799999999995",
             ]
         );
-        let aged = plan("owner", &standing[..1], &existing, NOW + RETENTION_MS);
+        let aged = plan("owner", &standing[..1], &existing, NOW + RETENTION_MS, true);
         assert_eq!(aged.clear.len(), 3);
     }
 }

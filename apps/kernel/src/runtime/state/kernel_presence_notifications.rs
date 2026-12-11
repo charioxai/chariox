@@ -114,10 +114,34 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Whether somebody follows a presence source of this kernel.
+    fn kernel_presence_followed(&self) -> Result<bool, DaemonError> {
+        Ok(self
+            .kernel_presence_sources()?
+            .iter()
+            .any(|(_, followers)| *followers > 0))
+    }
+
+    /// Whether a kernel presence notice still stands in the Inbox of this kernel's owner: it is
+    /// kept current until it clears, so the list it is cleared by stays fresh meanwhile.
+    fn kernel_presence_notice_open(&self) -> Result<bool, DaemonError> {
+        let owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &self.config_projection.snapshot(),
+            &self.config_projection.local_owner_user_id(),
+        );
+        Ok(self
+            .durable_state_store
+            .person_inbox_state(&owner, crate::session::unix_epoch_ms())?
+            .notices
+            .iter()
+            .any(crate::durable_state::StoredNotice::is_kernel_presence))
+    }
+
     /// The changes about the other kernels come from refreshes of the machine list, and the list
-    /// is refreshed only while somebody follows it: this kernel follows it exactly while its
-    /// presence source has a follower. Called where a follow starts or ends, and after every
-    /// pass of the list, so a follow that ended any other way is noticed by the next pass.
+    /// is refreshed only while somebody wants it: this kernel follows it exactly while its
+    /// presence source has a follower or one of its notices stands in the owner's Inbox. Called
+    /// where a follow starts or ends, and after every pass of the follower, which is where the
+    /// notices are raised and cleared, so a follow that ended any other way is noticed too.
     /// No lock is held while the followers are read (up to two inventories, several queries).
     /// A call that changed the watch reads again and settles it again until what it read after
     /// its change agrees with the watch: of two calls that cross (a follow that starts while
@@ -125,8 +149,11 @@ impl KernelRuntimeOwnedState {
     /// follows.
     pub(super) fn sync_kernel_presence_watch(&self) {
         loop {
-            let followed = match self.kernel_presence_sources() {
-                Ok(sources) => sources.iter().any(|(_, followers)| *followers > 0),
+            let wanted = match self
+                .kernel_presence_followed()
+                .and_then(|followed| Ok(followed || self.kernel_presence_notice_open()?))
+            {
+                Ok(wanted) => wanted,
                 Err(error) => {
                     tracing::warn!(%error, "kernel presence followers not read; the machine list watch is kept as it is");
                     return;
@@ -136,7 +163,7 @@ impl KernelRuntimeOwnedState {
                 .kernel_presence_watch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match (followed, watch.is_some()) {
+            match (wanted, watch.is_some()) {
                 (true, false) => *watch = Some(self.notification_inventory_projection.watch()),
                 (false, true) => *watch = None,
                 _ => return,
@@ -207,10 +234,18 @@ impl KernelRuntimeState {
                     })
                     .count();
                 seen.drain(..recorded);
-                // The person's Inbox shows what is told now, also when nobody follows the source.
+                // The person's Inbox shows what is told now: a notice is raised while somebody
+                // follows the source, and one raised is kept current until it clears. The watch
+                // is settled right after, with the notices as they are now.
                 if recorded > 0 {
                     let kernel_id = runtime.owned.config_projection.snapshot().daemon_id;
-                    if let Err(error) = runtime.reconcile_kernel_presence_notices(&kernel_id) {
+                    let updated = runtime
+                        .owned
+                        .kernel_presence_followed()
+                        .and_then(|followed| {
+                            runtime.reconcile_kernel_presence_notices(&kernel_id, followed)
+                        });
+                    if let Err(error) = updated {
                         tracing::warn!(%error, "kernel presence notices not updated yet");
                     }
                 }

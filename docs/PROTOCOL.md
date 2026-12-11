@@ -8299,12 +8299,16 @@ it, and the first list after this kernel starts again is compared with what was 
 a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
 silently. What is told is kept for the account the kernel is enrolled with: enrolled with another one,
 it starts again from nothing, so the first account's kernels are never told to the second. A source
-nobody follows gets no record; what it tells is kept current all the same. What it tells and has not
+nobody follows gets no record; a list that still comes (a client watching the machine list, or a
+standing notice below) is compared all the same, so a follow that begins later starts from the present. What it tells and has not
 ended also stands in the owner's Person Inbox as a notice of the kernel (card type
 `notify_person_notice_origin_agent`, origin kernel, id `kernel-presence:<occurrence id>`): another kernel
-`offline`, this kernel's relay link lost, this kernel `degraded`. It is raised when the change is recorded,
-whether or not anybody follows the source, and goes when its end is (`online` or `restarted`,
-`relay_link_restored`, `recovered`) or past the notice retention. Their words are the card type's
+`offline`, this kernel's relay link lost, this kernel `degraded`. It is raised when the change is recorded
+while somebody follows the source. A raised notice is kept current until it clears, also after the last
+follower left: while one stands, the kernel keeps its machine list fresh as it does for a follower. It goes
+when its end is recorded (`online` or `restarted`, `relay_link_restored`, `recovered`) or past the notice
+retention. With no follower and no standing notice the kernel keeps no machine list fresh for presence
+and raises no notice. Their words are the card type's
 registered copy (`kernel_offline_*`, `kernel_relay_link_lost_*`, `kernel_degraded_*`).
 
 The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the

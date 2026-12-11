@@ -836,11 +836,12 @@ async fn inbox_titles(
 }
 
 #[tokio::test]
-async fn the_person_sees_a_kernel_offline_in_the_inbox_until_it_is_back() {
+async fn a_card_raised_while_followed_keeps_the_list_fresh_until_it_clears() {
     let mut f = Fixture::new();
     let router = router(&mut f);
     let kernel = router.runtime_state();
-    // Nobody follows the source: the person is told all the same.
+    let grant = following_grant(&router, &f).await;
+    let source = presence_sources(&router, &grant).await.remove(0).source_id;
     let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
     let projection = kernel.owned.notification_inventory_projection.clone();
     let studio = listed_kernel("kernel-b", "studio");
@@ -850,8 +851,29 @@ async fn the_person_sees_a_kernel_offline_in_the_inbox_until_it_is_back() {
         inbox_titles(&router, |titles| !titles.is_empty()).await,
         ["studio is offline"]
     );
-    projection.update(Default::default(), vec![studio]);
+
+    // The follower leaves; the card it saw raised still stands, so the list stays fresh.
+    dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"UnsubscribeEvents":{"sources":[source]}}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        projection.watched(),
+        "a standing card keeps the list it is cleared by fresh"
+    );
+    // The list's next refresh holds the kernel again: the card goes, and the watch with it.
+    projection.update(Default::default(), vec![studio.clone()]);
     inbox_titles(&router, <[String]>::is_empty).await;
+    until(|| !projection.watched()).await;
+
+    // Followed by nobody, a kernel that leaves raises no card.
+    let before = writes(&kernel);
+    projection.update(Default::default(), Vec::new());
+    until(|| writes(&kernel) > before).await;
+    assert!(inbox_titles(&router, |_| true).await.is_empty());
     drop((follower, router, kernel));
     cleanup(f);
 }
