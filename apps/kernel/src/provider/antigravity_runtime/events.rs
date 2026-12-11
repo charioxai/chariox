@@ -189,6 +189,14 @@ fn apply_prompt_response(
         .and_then(Value::as_str);
     let provider_cancelled = stop_reason == Some("cancelled");
 
+    if has_error || provider_cancelled || was_cancelling {
+        state.pending_hidden_base = None;
+    } else if message.get("result").is_some() {
+        if let Some(delivered) = state.pending_hidden_base.take() {
+            state.delivered_hidden_base = Some(delivered);
+        }
+    }
+
     if was_cancelling {
         if let Some(channel) = state.steer_channel.as_ref() {
             channel.clear_pending();
@@ -227,8 +235,10 @@ fn apply_prompt_response(
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
                                     prompt_blocks,
-                                    hidden_system_context: String::new(),
-                                    hidden_system_context_hash: None,
+                                    session_append_context: String::new(),
+                                    session_append_hash: None,
+                                    hidden_base: None,
+                                    pending_hidden_base: None,
                                 });
                                 state.active_tool_ids.clear();
                                 state.turn_watchdog.begin(Instant::now());

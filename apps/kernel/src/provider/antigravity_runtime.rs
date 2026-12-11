@@ -2263,4 +2263,325 @@ for line in sys.stdin:
             "background subagent launch must carry finished_at_ms=null: {completed}"
         );
     }
+
+    #[test]
+    fn system_prompt_append_delivers_hidden_base_once_and_only_turn_context_inline() {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-row60-hidden-base");
+        let script_path = dir.path().join("mock-acp-record.py");
+        let log_path = dir.path().join("requests.jsonl");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_LOG_PATH"]
+append_supported = os.environ.get("MOCK_APPEND_SUPPORTED", "1") == "1"
+fail_first_prompt = os.environ.get("MOCK_FAIL_FIRST_PROMPT", "0") == "1"
+prompt_count = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"method": method, "params": params}) + "\n")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Mock Antigravity ACP", "version": "1.5.24"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "_meta": {"antigravity": {"systemPrompt": {"append": append_supported}}},
+                },
+            },
+        })
+    elif method in ("session/new", "session/resume"):
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "ag-row60-sess",
+                "configOptions": [
+                    {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]},
+                    {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "low", "options": [{"value": "low", "name": "Low"}]},
+                    {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default", "name": "Default"}]},
+                ],
+            },
+        })
+    elif method == "session/prompt":
+        prompt_count += 1
+        if fail_first_prompt and prompt_count == 1:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": "transient prompt failure"},
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"stopReason": "end_turn"},
+            })
+"#;
+        fs::write(&script_path, script).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod mock script");
+
+        let make_run = |append_supported: bool, fail_first: bool, log: &std::path::Path| {
+            let req = LaunchProviderRequest::new(
+                "session-row60",
+                "antigravity",
+                "antigravity",
+                "default",
+                "gemini-4-neon",
+            )
+            .with_working_directory(dir.path().to_path_buf())
+            .with_execution_mode(AgentExecutionMode::Build)
+            .with_permission_level(AgentPermissionLevel::Yolo);
+            let mut env = BTreeMap::new();
+            env.insert("MOCK_LOG_PATH".to_string(), log.display().to_string());
+            env.insert(
+                "MOCK_APPEND_SUPPORTED".to_string(),
+                if append_supported { "1" } else { "0" }.to_string(),
+            );
+            env.insert(
+                "MOCK_FAIL_FIRST_PROMPT".to_string(),
+                if fail_first { "1" } else { "0" }.to_string(),
+            );
+            let launch = ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script_path.display().to_string()),
+                pty_args: Vec::new(),
+                pty_env: env,
+                pty_env_remove: Vec::new(),
+                working_directory: Some(dir.path().to_path_buf()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            };
+            RuntimeProviderRun::new("run-ag-row60", &req, launch)
+        };
+        let make_envelope = |base: &str, turn_ctx: &str, user: &str| {
+            let mut envelope = PromptEnvelope::new(
+                user.to_string(),
+                format!("{base}\n\n{turn_ctx}"),
+                Vec::new(),
+                Default::default(),
+            );
+            envelope.hidden_base = base.to_string();
+            envelope
+        };
+        let drain_turn = |run: &RuntimeProviderRun, state: &mut super::AntigravityRuntimeState| {
+            for _ in 0..50 {
+                let batch = drain_antigravity_events(run, state, None).expect("drain");
+                if batch.prompt_completed {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("turn did not complete");
+        };
+
+        // Case 1: ACP advertises systemPrompt.append = true.
+        let run = make_run(true, false, &log_path);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init append=true");
+        let base_v1 = "RUNTIME_BASE_BLOCK_5KB_EQUIVALENT";
+        let base_v2 = "UPDATED_RUNTIME_BASE_BLOCK";
+
+        submit_antigravity_prompt(
+            &run,
+            &mut binding.state,
+            &make_envelope(base_v1, "<turn-1-work>", "hello turn 1"),
+        )
+        .expect("turn 1");
+        drain_turn(&run, &mut binding.state);
+
+        submit_antigravity_prompt(
+            &run,
+            &mut binding.state,
+            &make_envelope(base_v1, "<turn-2-work>", "hello turn 2"),
+        )
+        .expect("turn 2");
+        drain_turn(&run, &mut binding.state);
+
+        submit_antigravity_prompt(
+            &run,
+            &mut binding.state,
+            &make_envelope(base_v2, "<turn-3-work>", "hello turn 3"),
+        )
+        .expect("turn 3");
+        drain_turn(&run, &mut binding.state);
+
+        submit_antigravity_prompt(
+            &run,
+            &mut binding.state,
+            &make_envelope(base_v2, "<turn-4-work>", "hello turn 4"),
+        )
+        .expect("turn 4");
+        drain_turn(&run, &mut binding.state);
+        drop(binding);
+
+        let recorded: Vec<serde_json::Value> = fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        let session_news: Vec<&serde_json::Value> = recorded
+            .iter()
+            .filter(|entry| entry["method"] == "session/new")
+            .collect();
+        assert_eq!(session_news.len(), 1);
+        assert_eq!(
+            session_news[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"], base_v1,
+            "session/new must receive only conversation-stable hidden_base, not per-turn tags"
+        );
+        let prompts: Vec<String> = recorded
+            .iter()
+            .filter(|entry| entry["method"] == "session/prompt")
+            .map(|entry| {
+                entry["params"]["prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[0].contains("<turn-1-work>"), "{}", prompts[0]);
+        assert!(
+            !prompts[0].contains(base_v1),
+            "turn 1 must not duplicate hidden_base inline: {}",
+            prompts[0]
+        );
+        assert!(prompts[1].contains("<turn-2-work>"), "{}", prompts[1]);
+        assert!(
+            !prompts[1].contains(base_v1),
+            "turn 2 must not re-send hidden_base inline: {}",
+            prompts[1]
+        );
+        assert!(
+            prompts[2].contains(base_v2) && prompts[2].contains("<turn-3-work>"),
+            "changed hidden_base must be delivered inline once: {}",
+            prompts[2]
+        );
+        assert!(
+            prompts[3].contains("<turn-4-work>") && !prompts[3].contains(base_v2),
+            "turn 4 must not re-send updated hidden_base: {}",
+            prompts[3]
+        );
+
+        // Case 2: ACP advertises systemPrompt.append = false (inline fallback still delivers hidden_base only once).
+        let log_fallback = dir.path().join("requests-fallback.jsonl");
+        let run_fb = make_run(false, false, &log_fallback);
+        let mut binding_fb = initialize_antigravity_runtime(&run_fb).expect("init append=false");
+        submit_antigravity_prompt(
+            &run_fb,
+            &mut binding_fb.state,
+            &make_envelope(base_v1, "<fb-turn-1>", "fb 1"),
+        )
+        .expect("fb turn 1");
+        drain_turn(&run_fb, &mut binding_fb.state);
+        submit_antigravity_prompt(
+            &run_fb,
+            &mut binding_fb.state,
+            &make_envelope(base_v1, "<fb-turn-2>", "fb 2"),
+        )
+        .expect("fb turn 2");
+        drain_turn(&run_fb, &mut binding_fb.state);
+        drop(binding_fb);
+
+        let fb_prompts: Vec<String> = fs::read_to_string(&log_fallback)
+            .expect("read fb log")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .filter(|entry| entry["method"] == "session/prompt")
+            .map(|entry| {
+                entry["params"]["prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert_eq!(fb_prompts.len(), 2);
+        assert!(fb_prompts[0].contains(base_v1) && fb_prompts[0].contains("<fb-turn-1>"));
+        assert!(!fb_prompts[1].contains(base_v1) && fb_prompts[1].contains("<fb-turn-2>"));
+
+        // Case 3: Failed session/prompt JSON-RPC error must not mark hidden_base delivered.
+        let log_err = dir.path().join("requests-err.jsonl");
+        let run_err = make_run(false, true, &log_err);
+        let mut binding_err = initialize_antigravity_runtime(&run_err).expect("init err");
+        submit_antigravity_prompt(
+            &run_err,
+            &mut binding_err.state,
+            &make_envelope(base_v1, "<err-turn-1>", "err 1"),
+        )
+        .expect("err turn 1 submit");
+        drain_turn(&run_err, &mut binding_err.state);
+        assert!(
+            binding_err.state.delivered_hidden_base.is_none(),
+            "failed session/prompt must not mark hidden_base delivered"
+        );
+        submit_antigravity_prompt(
+            &run_err,
+            &mut binding_err.state,
+            &make_envelope(base_v1, "<err-turn-2>", "err 2"),
+        )
+        .expect("err turn 2 submit");
+        drain_turn(&run_err, &mut binding_err.state);
+        assert_eq!(
+            binding_err.state.delivered_hidden_base.as_deref(),
+            Some(base_v1)
+        );
+        submit_antigravity_prompt(
+            &run_err,
+            &mut binding_err.state,
+            &make_envelope(base_v1, "<err-turn-3>", "err 3"),
+        )
+        .expect("err turn 3 submit");
+        drain_turn(&run_err, &mut binding_err.state);
+        drop(binding_err);
+
+        let err_prompts: Vec<String> = fs::read_to_string(&log_err)
+            .expect("read err log")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .filter(|entry| entry["method"] == "session/prompt")
+            .map(|entry| {
+                entry["params"]["prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert_eq!(err_prompts.len(), 3);
+        assert!(err_prompts[0].contains(base_v1));
+        assert!(
+            err_prompts[1].contains(base_v1),
+            "retry turn after failed session/prompt must still include hidden_base: {}",
+            err_prompts[1]
+        );
+        assert!(
+            !err_prompts[2].contains(base_v1),
+            "subsequent turn after successful delivery must omit hidden_base: {}",
+            err_prompts[2]
+        );
+    }
 }

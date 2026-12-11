@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::runtime::router::CommandRouter;
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
-const SERVER_PREFIX: &str = "mcp_chariox_";
+pub(super) const SERVER_PREFIX: &str = "mcp_chariox_";
 const MAX_AGY_FULL_TOOL_NAME_LEN: usize = 64;
 const MAX_WIRE_NAME_LEN: usize = MAX_AGY_FULL_TOOL_NAME_LEN - SERVER_PREFIX.len();
 const HASH_SUFFIX_LEN: usize = 8;
