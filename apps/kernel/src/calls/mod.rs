@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
+pub mod voice_driver;
 
 #[cfg(test)]
 mod agent_loop_tests;
@@ -48,6 +49,9 @@ pub use policy::{
     save_policy, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
     DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
     POLICY_FILE_NAME,
+};
+pub use voice_driver::{
+    run_call_voice_duplex_owned, AlsaCharioxVoiceFactory, CallVoiceFactory, CallVoiceSessionParts,
 };
 
 use crate::error::DaemonError;
@@ -104,14 +108,27 @@ pub enum OutboundCallOutcome {
 struct CallServiceState {
     policy: CallPolicy,
     active_calls: BTreeMap<(String, String), ActiveCall>,
+    voice_tasks: BTreeMap<(String, String), voice_driver::ActiveCallVoiceTask>,
 }
 
-/// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
+/// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], [`CallAudioBridge`], and an optional
+/// [`CallVoiceFactory`] that drives full-duplex Chariox voice while a call is active.
 pub struct CallService {
     dir: PathBuf,
     backend: Arc<dyn ModemBackend>,
     bridge: Arc<dyn CallAudioBridge>,
+    voice_factory: Option<Arc<dyn CallVoiceFactory>>,
     state: Mutex<CallServiceState>,
+}
+
+impl Drop for CallService {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            for (_, task) in std::mem::take(&mut state.voice_tasks) {
+                task.abort_immediately();
+            }
+        }
+    }
 }
 
 impl CallService {
@@ -123,13 +140,19 @@ impl CallService {
         )
     }
 
-    /// Creates a call service wired to ModemManager and the real ALSA DSP call-audio bridge
-    /// (OnePlus 6 sdm845 q6voice pseudo-ports).
-    pub fn new_with_mmcli_alsa(dir: PathBuf, alsa_config: AlsaCallConfig) -> Arc<Self> {
-        Self::with_parts(
+    /// Creates a call service wired to ModemManager, the real ALSA DSP call-audio bridge
+    /// (OnePlus 6 sdm845 q6voice pseudo-ports), and a [`CallVoiceFactory`] that opens capture,
+    /// playback, Piper speech, and Whisper transcription whenever a call is answered or placed.
+    pub fn new_with_mmcli_alsa(
+        dir: PathBuf,
+        alsa_config: AlsaCallConfig,
+        voice_factory: Arc<dyn CallVoiceFactory>,
+    ) -> Arc<Self> {
+        Self::with_parts_and_voice(
             dir,
             Arc::new(MmcliModemBackend::new()),
             Arc::new(AlsaCallBridge::new(alsa_config)),
+            voice_factory,
         )
     }
 
@@ -137,6 +160,25 @@ impl CallService {
         dir: PathBuf,
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
+    ) -> Arc<Self> {
+        Self::build(dir, backend, bridge, None)
+    }
+
+    /// Creates a call service with custom modem, audio bridge, and live voice driver factory.
+    pub fn with_parts_and_voice(
+        dir: PathBuf,
+        backend: Arc<dyn ModemBackend>,
+        bridge: Arc<dyn CallAudioBridge>,
+        voice_factory: Arc<dyn CallVoiceFactory>,
+    ) -> Arc<Self> {
+        Self::build(dir, backend, bridge, Some(voice_factory))
+    }
+
+    fn build(
+        dir: PathBuf,
+        backend: Arc<dyn ModemBackend>,
+        bridge: Arc<dyn CallAudioBridge>,
+        voice_factory: Option<Arc<dyn CallVoiceFactory>>,
     ) -> Arc<Self> {
         let policy = match policy::load_policy(&dir) {
             Ok(policy) => policy,
@@ -156,9 +198,11 @@ impl CallService {
             dir,
             backend,
             bridge,
+            voice_factory,
             state: Mutex::new(CallServiceState {
                 policy,
                 active_calls: BTreeMap::new(),
+                voice_tasks: BTreeMap::new(),
             }),
         })
     }
@@ -191,6 +235,53 @@ impl CallService {
 
     pub fn active_calls(&self) -> Vec<ActiveCall> {
         self.lock().active_calls.values().cloned().collect()
+    }
+
+    pub fn has_active_voice_driver(&self, modem_id: &str, call_id: &str) -> bool {
+        self.lock()
+            .voice_tasks
+            .contains_key(&(modem_id.to_string(), call_id.to_string()))
+    }
+
+    async fn start_voice_driver_if_configured(
+        &self,
+        modem_id: &str,
+        call: &CallRecord,
+        bridge: &BridgeHandle,
+    ) -> Result<(), DaemonError> {
+        let Some(factory) = self.voice_factory.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let max_duration = self.policy().max_call_duration_secs;
+        let modem_owned = modem_id.to_string();
+        let call_owned = call.clone();
+        let bridge_owned = bridge.clone();
+        let parts = tokio::task::spawn_blocking(move || {
+            factory.build_session(&modem_owned, &call_owned, &bridge_owned, max_duration)
+        })
+        .await
+        .map_err(|error| {
+            refuse(
+                "calls_voice_start_failed",
+                format!("Call voice session setup task failed: {error}."),
+                true,
+            )
+        })??;
+        let task = voice_driver::ActiveCallVoiceTask::spawn(parts);
+        let key = (modem_id.to_string(), call.id.clone());
+        let previous = self.lock().voice_tasks.insert(key, task);
+        if let Some(prev) = previous {
+            let _ = prev.stop().await;
+        }
+        Ok(())
+    }
+
+    async fn stop_voice_driver(&self, modem_id: &str, call_id: &str) {
+        let key = (modem_id.to_string(), call_id.to_string());
+        let task = self.lock().voice_tasks.remove(&key);
+        if let Some(task) = task {
+            let _ = task.stop().await;
+        }
     }
 
     /// Evaluates policy for an incoming call and either auto-answers, waits for the owner, or declines.
@@ -300,6 +391,15 @@ impl CallService {
             .unwrap_or_else(crate::session::unix_epoch_ms);
         accepted.started_at_ms = Some(started_at_ms);
 
+        if let Err(error) = self
+            .start_voice_driver_if_configured(modem_id, &accepted, &bridge)
+            .await
+        {
+            let _ = self.stop_bridge_blocking(call_id).await;
+            let _ = self.backend.hangup_call(modem_id, call_id).await;
+            return Err(error);
+        }
+
         self.lock().active_calls.insert(
             (modem_id.to_string(), call_id.to_string()),
             ActiveCall {
@@ -350,6 +450,15 @@ impl CallService {
                     .unwrap_or_else(crate::session::unix_epoch_ms);
                 call.started_at_ms = Some(started_at_ms);
 
+                if let Err(error) = self
+                    .start_voice_driver_if_configured(modem_id, &call, &bridge)
+                    .await
+                {
+                    let _ = self.stop_bridge_blocking(&call.id).await;
+                    let _ = self.backend.hangup_call(modem_id, &call.id).await;
+                    return Err(error);
+                }
+
                 self.lock().active_calls.insert(
                     (modem_id.to_string(), call.id.clone()),
                     ActiveCall {
@@ -367,19 +476,42 @@ impl CallService {
         }
     }
 
-    /// Hangs up a call and tears down its audio bridge without leaking state.
+    /// Hands an active agent-handled call over to the person: stops the voice driver and restores
+    /// the audio bridge (unmuting the handset microphone) without hanging up the cellular call.
+    pub async fn take_over_call(&self, modem_id: &str, call_id: &str) -> Result<(), DaemonError> {
+        validate_modem_id(modem_id)?;
+        validate_call_id(call_id)?;
+        let key = (modem_id.to_string(), call_id.to_string());
+        if !self.lock().active_calls.contains_key(&key) {
+            return Err(refuse(
+                "calls_not_found",
+                format!("Active call `{call_id}` on modem `{modem_id}` was not found."),
+                false,
+            ));
+        }
+        self.stop_voice_driver(modem_id, call_id).await;
+        self.stop_bridge_blocking(call_id).await?;
+        if let Some(active) = self.lock().active_calls.get_mut(&key) {
+            active.bridge = None;
+        }
+        Ok(())
+    }
+
+    /// Hangs up a call and tears down its voice driver and audio bridge without leaking state.
     pub async fn hangup_call(&self, modem_id: &str, call_id: &str) -> Result<(), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         let key = (modem_id.to_string(), call_id.to_string());
         match self.backend.hangup_call(modem_id, call_id).await {
             Ok(()) => {
+                self.stop_voice_driver(modem_id, call_id).await;
                 let bridge_result = self.stop_bridge_blocking(call_id).await;
                 self.lock().active_calls.remove(&key);
                 bridge_result?;
                 Ok(())
             }
             Err(error) if is_call_already_gone_error(&error) => {
+                self.stop_voice_driver(modem_id, call_id).await;
                 let removed = self.lock().active_calls.remove(&key).is_some();
                 if removed {
                     let _ = self.stop_bridge_blocking(call_id).await;

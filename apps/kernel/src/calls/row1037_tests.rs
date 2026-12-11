@@ -586,3 +586,593 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
         verify_text
     );
 }
+
+struct FailingSink {
+    fail_after_writes: usize,
+    writes: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl FailingSink {
+    fn new(fail_after_writes: usize) -> Self {
+        Self {
+            fail_after_writes,
+            writes: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        }
+    }
+
+    fn stop_count(&self) -> usize {
+        self.stops.load(Ordering::Acquire)
+    }
+}
+
+impl CallAudioSink for FailingSink {
+    fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        let count = self.writes.fetch_add(1, Ordering::AcqRel);
+        if count >= self.fail_after_writes {
+            return Err(refuse(
+                "calls_sink_write_failed",
+                "simulated aplay error",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+struct CountingStopCapture {
+    inner: SliceCallAudioCapture,
+    stops: Arc<AtomicUsize>,
+}
+
+impl CallAudioCapture for CountingStopCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        self.inner.read_16khz_frame(buf)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        self.inner.stop_capture()
+    }
+}
+
+struct FixedTranscriber(&'static str);
+
+impl CallTranscriber for FixedTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
+        let text = self.0.to_string();
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+#[tokio::test]
+async fn duplex_driver_tears_down_capture_and_playback_on_error_exit() {
+    let dir = TestTempDir::new("chariox-r1037-err-teardown");
+    let tts = Arc::new(RecordingTts::new(16_000, 3200));
+    let sink = Arc::new(FailingSink::new(1));
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "11",
+            "0",
+            "+14155550199",
+            CallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("ignored")),
+        Arc::new(StaticResponder {
+            reply: Ok("ignored".to_string()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let mut pcm = Vec::new();
+    for _ in 0..10 {
+        pcm.extend_from_slice(&silence_frame_20ms());
+    }
+    let stops = Arc::new(AtomicUsize::new(0));
+    let mut capture = CountingStopCapture {
+        inner: SliceCallAudioCapture::new(pcm),
+        stops: stops.clone(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    let err = run_call_voice_duplex(&mut session, &mut capture, &cancel, Some("Hello there."))
+        .await
+        .expect_err("expected simulated sink write failure");
+    assert!(err.to_string().contains("simulated aplay error"));
+    assert!(
+        stops.load(Ordering::Acquire) >= 1,
+        "capture.stop_capture() must run on error exit"
+    );
+    assert!(
+        sink.stop_count() >= 1,
+        "sink.stop_playback() must run on error exit"
+    );
+}
+
+struct SlowTts {
+    delay: std::time::Duration,
+    calls: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for SlowTts {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        std::thread::sleep(self.delay);
+        // 400 ms of 16 kHz audio (20 frames)
+        Ok(SynthesizedAudio {
+            pcm: vec![120u8; 16_000 * 2 * 4 / 10],
+            sample_rate_hz: 16_000,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+struct PacedChannelCapture {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl CallAudioCapture for PacedChannelCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        match self.rx.recv() {
+            Ok(frame) => {
+                let len = frame.len().min(buf.len());
+                buf[..len].copy_from_slice(&frame[..len]);
+                Ok(len)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn concurrent_duplex_driver_keeps_audio_moving_and_barges_in_during_slow_inference() {
+    let dir = TestTempDir::new("chariox-r1037-concurrent");
+    let slow_tts = Arc::new(SlowTts {
+        delay: std::time::Duration::from_millis(300),
+        calls: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let mut cfg = CallAgentConfig::new(
+        "12",
+        "0",
+        "+14155550199",
+        CallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    cfg.streaming_partials = true;
+    let session = CallAgentSession::new(
+        cfg,
+        Arc::new(FixedTranscriber("stop right now")),
+        Arc::new(StaticResponder {
+            reply: Ok("Stopping.".to_string()),
+        }),
+        slow_tts.clone(),
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture_stops = Arc::new(AtomicUsize::new(0));
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: capture_stops.clone(),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+
+    let driver = tokio::spawn(run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        cancel_notify.clone(),
+        Some("Sentence one plays now. Sentence two takes 300ms to synthesize. Sentence three never runs.".to_string()),
+    ));
+
+    // Wait until sentence 1 finishes synthesis and begins writing frames (while sentence 2 is
+    // synthesizing concurrently in the background for 300 ms).
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.pcm_bytes().is_empty() && std::time::Instant::now() < wait_deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let bytes_before = sink.pcm_bytes().len();
+    assert!(bytes_before > 0, "sentence 1 must start streaming");
+
+    // Send 3 paced silence frames while sentence 2 is mid-synthesis (300 ms) and confirm playback
+    // keeps advancing without stalling on TTS inference.
+    for _ in 0..3 {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let bytes_during_tts = sink.pcm_bytes().len();
+    assert!(
+        bytes_during_tts > bytes_before,
+        "playback must keep advancing while background TTS synthesizes next sentence"
+    );
+
+    // Inject caller barge-in speech and assert playback halts promptly (<150 ms, well under the
+    // 300 ms inference delay).
+    let barge_start = std::time::Instant::now();
+    for _ in 0..DEFAULT_MIN_SPEECH_FRAMES {
+        let _ = tx.send(speech_frame_20ms(6000));
+    }
+    while sink.stop_count() == 0 && barge_start.elapsed() < std::time::Duration::from_secs(2) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let barge_latency = barge_start.elapsed();
+    assert!(sink.stop_count() >= 1, "barge-in must call stop_playback");
+    assert!(
+        barge_latency < std::time::Duration::from_millis(150),
+        "barge-in latency {barge_latency:?} must stay well below 300ms inference duration"
+    );
+
+    cancel.store(true, Ordering::Release);
+    cancel_notify.notify_waiters();
+    drop(tx);
+    let summary = driver.await.unwrap().expect("clean cancel");
+    assert!(summary.cancelled);
+    assert_eq!(summary.barge_in_count, 1);
+    assert!(capture_stops.load(Ordering::Acquire) >= 1);
+    let synthesized_sentences = slow_tts.calls.lock().unwrap().clone();
+    assert!(
+        !synthesized_sentences
+            .iter()
+            .any(|s| s.contains("Sentence three")),
+        "barge-in must prevent unsynthesized sentence three from running: {synthesized_sentences:?}"
+    );
+}
+
+struct TestVoiceFactory {
+    fail_build: AtomicBool,
+    builds: AtomicUsize,
+    capture_stops: Arc<AtomicUsize>,
+    sink: Arc<BufferCallAudioSink>,
+}
+
+impl CallVoiceFactory for TestVoiceFactory {
+    fn build_session(
+        &self,
+        modem_id: &str,
+        call: &CallRecord,
+        _bridge: &BridgeHandle,
+        max_call_duration_secs: u32,
+    ) -> Result<CallVoiceSessionParts, DaemonError> {
+        self.builds.fetch_add(1, Ordering::AcqRel);
+        if self.fail_build.load(Ordering::Acquire) {
+            return Err(refuse(
+                "calls_voice_init_failed",
+                "simulated voice init error",
+                false,
+            ));
+        }
+        let dir = std::env::temp_dir();
+        let tts = Arc::new(RecordingTts::new(16_000, 1600));
+        let mut cfg = CallAgentConfig::new(
+            call.id.clone(),
+            modem_id,
+            call.number.clone(),
+            call.direction,
+            dir,
+        );
+        cfg.max_call_duration_secs = max_call_duration_secs;
+        let session = CallAgentSession::new(
+            cfg,
+            Arc::new(FixedTranscriber("hello")),
+            Arc::new(StaticResponder {
+                reply: Ok("Hello from agent.".to_string()),
+            }),
+            tts,
+            self.sink.clone(),
+        );
+        // Paced capture that stays open until cancelled/dropped.
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let capture = Box::new(BlockingUntilCancelCapture {
+            stops: self.capture_stops.clone(),
+            _rx: rx,
+        });
+        Ok(CallVoiceSessionParts {
+            session,
+            capture,
+            initial_greeting: Some("Hello, assistant speaking.".to_string()),
+        })
+    }
+}
+
+struct BlockingUntilCancelCapture {
+    stops: Arc<AtomicUsize>,
+    _rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl CallAudioCapture for BlockingUntilCancelCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let len = VAD_FRAME_BYTES.min(buf.len());
+        buf[..len].fill(0);
+        Ok(len)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn call_service_auto_answer_starts_voice_driver_and_hangup_and_take_over_stop_it_cleanly() {
+    let dir = TestTempDir::new("chariox-r1037-service-lifecycle");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let capture_stops = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let factory = Arc::new(TestVoiceFactory {
+        fail_build: AtomicBool::new(false),
+        builds: AtomicUsize::new(0),
+        capture_stops: capture_stops.clone(),
+        sink: sink.clone(),
+    });
+    let service = CallService::with_parts_and_voice(
+        dir.path().to_path_buf(),
+        backend.clone(),
+        bridge.clone(),
+        factory.clone(),
+    );
+    let mut policy = CallPolicy::default();
+    policy.inbound_mode = InboundCallMode::AutoAnswerAllowed;
+    policy.allowed_numbers = vec!["+14155550101".to_string()];
+    service.update_policy(policy).unwrap();
+
+    // 1. Incoming auto-answered call starts the bridge AND the live voice driver (greeting plays).
+    let c1 = backend
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate c1");
+    let outcome = service
+        .handle_incoming_call("0", &c1.id, 600)
+        .await
+        .expect("auto-answer succeeds");
+    assert!(matches!(outcome, IncomingCallOutcome::Answered { .. }));
+    assert!(service.has_active_voice_driver("0", &c1.id));
+    assert!(bridge.is_bridged(&c1.id));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sink.pcm_bytes().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        !sink.pcm_bytes().is_empty(),
+        "voice driver must actually speak greeting once call is answered"
+    );
+
+    // 2. Take-over stops the voice driver and restores the bridge WITHOUT hanging up the modem call.
+    service
+        .take_over_call("0", &c1.id)
+        .await
+        .expect("take over succeeds");
+    assert!(!service.has_active_voice_driver("0", &c1.id));
+    assert!(!bridge.is_bridged(&c1.id));
+    assert!(capture_stops.load(Ordering::Acquire) >= 1);
+    assert!(sink.stop_count() >= 1);
+    assert_eq!(
+        service.active_calls().len(),
+        1,
+        "take-over keeps call active"
+    );
+    service
+        .hangup_call("0", &c1.id)
+        .await
+        .expect("final hangup");
+
+    // 3. Hang-up stops the voice driver and restores the bridge cleanly.
+    let c2 = backend
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate c2");
+    service
+        .handle_incoming_call("0", &c2.id, 600)
+        .await
+        .unwrap();
+    assert!(service.has_active_voice_driver("0", &c2.id));
+    service.hangup_call("0", &c2.id).await.unwrap();
+    assert!(!service.has_active_voice_driver("0", &c2.id));
+    assert!(!bridge.is_bridged(&c2.id));
+    assert!(capture_stops.load(Ordering::Acquire) >= 2);
+
+    // 4. If voice driver setup fails, bridge is rolled back and modem call is hung up (no muted handset leak).
+    factory.fail_build.store(true, Ordering::Release);
+    let c3 = backend
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate c3");
+    let err = service
+        .handle_incoming_call("0", &c3.id, 600)
+        .await
+        .expect_err("voice setup error must fail answer_call cleanly");
+    assert!(err.to_string().contains("simulated voice init error"));
+    assert!(
+        !bridge.is_bridged(&c3.id),
+        "bridge must roll back on voice init error"
+    );
+    assert!(service.active_calls().is_empty());
+}
+
+struct LiveSlotResponder {
+    should_hangup: Arc<AtomicBool>,
+}
+
+impl CallAgentResponder for LiveSlotResponder {
+    fn reply(&self, turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let lower = turn.caller_transcript.to_ascii_lowercase();
+        let should_hangup = Arc::clone(&self.should_hangup);
+        let text = if lower.contains("goodbye")
+            || lower.contains("bye")
+            || lower.contains("hang up")
+        {
+            should_hangup.store(true, Ordering::Release);
+            "Got it, ending the call now. Goodbye!".to_string()
+        } else if lower.contains("stop") || lower.contains("quiet") || lower.contains("wait") {
+            "I heard your interruption and stopped right away. Say goodbye whenever you want to end the call.".to_string()
+        } else {
+            format!(
+                "I heard you say: {}. This is the Chariox assistant speaking from your OnePlus six with local Piper voice and streaming Whisper. You can interrupt me right now while I am still speaking to verify barge in, or say goodbye to finish.",
+                turn.caller_transcript.trim()
+            )
+        };
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+/// Real cellular call driver for Row 1037 on the OnePlus 6 (`--ignored --nocapture`).
+///
+/// Waits for an incoming call from `CHARIOX_CALL_TEST_ALLOW_NUMBER`, auto-answers via real
+/// `mmcli`, runs `CallService` + `AlsaCallBridge` + `AlsaCharioxVoiceFactory` (Piper + Whisper +
+/// concurrent full-duplex barge-in), records all transcript events, and tears down cleanly.
+#[tokio::test]
+#[ignore = "requires real OnePlus 6 cellular modem, patched q6voice modules, Piper, and Whisper"]
+async fn live_row1037_real_cellular_call_agent_voice_and_barge_in() {
+    let allow_number = std::env::var("CHARIOX_CALL_TEST_ALLOW_NUMBER")
+        .expect("set CHARIOX_CALL_TEST_ALLOW_NUMBER to the expected caller E.164 number");
+    let voice_dir = PathBuf::from(
+        std::env::var("CHARIOX_CALL_TEST_VOICE_DIR")
+            .expect("set CHARIOX_CALL_TEST_VOICE_DIR to the Piper voice directory"),
+    );
+    let whisper_model = PathBuf::from(
+        std::env::var("CHARIOX_CALL_TEST_WHISPER_MODEL")
+            .expect("set CHARIOX_CALL_TEST_WHISPER_MODEL to ggml-base-q5_1.bin"),
+    );
+    let wait_secs: u64 = std::env::var("CHARIOX_CALL_TEST_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let evidence_dir = std::env::var("CHARIOX_CALL_TEST_EVIDENCE_DIR")
+        .ok()
+        .map(PathBuf::from);
+
+    let dir = TestTempDir::new("chariox-r1037-live-call");
+    let observer = Arc::new(VecTranscriptObserver::new());
+    let should_hangup = Arc::new(AtomicBool::new(false));
+    let voice = VoiceSpec::default_en();
+    let factory = Arc::new(
+        AlsaCharioxVoiceFactory::new(
+            AlsaCallConfig::oneplus6_sdm845(),
+            voice_dir,
+            whisper_model,
+            voice,
+            Arc::new(LiveSlotResponder {
+                should_hangup: Arc::clone(&should_hangup),
+            }),
+        )
+        .with_transcript_observer(observer.clone())
+        .with_initial_greeting(
+            "Hello, this is the Chariox assistant on your OnePlus six. Ask me a question, and try interrupting me while I am speaking.",
+        ),
+    );
+    let service = CallService::new_with_mmcli_alsa(
+        dir.path().to_path_buf(),
+        AlsaCallConfig::oneplus6_sdm845(),
+        factory,
+    );
+    let mut policy = CallPolicy::default();
+    policy.inbound_mode = InboundCallMode::AutoAnswerAllowed;
+    policy.default_country_code = Some("+49".to_string());
+    policy.allowed_numbers = vec![allow_number.clone()];
+    policy.max_call_duration_secs = 180;
+    service.update_policy(policy).expect("save live policy");
+
+    let modems = service.list_modems().await.expect("list modems");
+    let modem = modems
+        .iter()
+        .find(|m| m.voice_capable)
+        .or_else(|| modems.first())
+        .expect("at least one modem present");
+    let modem_id = modem.id.clone();
+    eprintln!("ROW1037_ARMED modem_id={modem_id} allow={allow_number} wait_secs={wait_secs}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let incoming_call = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting {wait_secs}s for incoming cellular call"
+        );
+        if let Ok(calls) = service.list_calls(&modem_id).await {
+            if let Some(ringing) = calls
+                .into_iter()
+                .find(|c| c.direction == CallDirection::Incoming && c.state == CallState::RingingIn)
+            {
+                break ringing;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    };
+
+    let outcome = service
+        .handle_incoming_call(&modem_id, &incoming_call.id, 600)
+        .await
+        .expect("auto-answer real incoming call");
+    assert!(
+        matches!(outcome, IncomingCallOutcome::Answered { .. }),
+        "expected AutoAnswer, got {outcome:?}"
+    );
+    eprintln!(
+        "ROW1037_ANSWERED call_id={} number={}",
+        incoming_call.id, incoming_call.number
+    );
+
+    let call_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while std::time::Instant::now() < call_deadline {
+        if should_hangup.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let _ = service.hangup_call(&modem_id, &incoming_call.id).await;
+            break;
+        }
+        let still_active = service
+            .list_calls(&modem_id)
+            .await
+            .ok()
+            .is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|c| c.id == incoming_call.id && c.state != CallState::Terminated)
+            });
+        if !still_active {
+            let _ = service.hangup_call(&modem_id, &incoming_call.id).await;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    if service.has_active_voice_driver(&modem_id, &incoming_call.id) {
+        let _ = service.hangup_call(&modem_id, &incoming_call.id).await;
+    }
+
+    let events = observer.events();
+    if let Some(ev_dir) = evidence_dir {
+        let _ = std::fs::create_dir_all(&ev_dir);
+        let mut lines = String::new();
+        for ev in &events {
+            if let Ok(json) = serde_json::to_string(ev) {
+                lines.push_str(&json);
+                lines.push('\n');
+            }
+        }
+        let _ = std::fs::write(ev_dir.join("transcript.jsonl"), lines);
+    }
+    eprintln!(
+        "LIVE_ROW1037_REAL_CALL_OK call_id={} transcript_events={}",
+        incoming_call.id,
+        events.len()
+    );
+}

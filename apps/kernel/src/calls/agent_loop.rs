@@ -918,6 +918,323 @@ impl CallAgentSession {
         ))
     }
 
+    /// Aborts any active or queued outbound TTS playback immediately.
+    pub fn abort_outbound(&mut self) -> Result<(), DaemonError> {
+        self.abort_outbound_playback()
+    }
+
+    pub(crate) fn has_outbound_pcm(&self) -> bool {
+        self.outbound_offset < self.outbound_pcm.len()
+    }
+
+    pub(crate) fn pop_next_pending_sentence(&mut self) -> Option<String> {
+        self.pending_outbound_sentences.pop_front()
+    }
+
+    pub(crate) fn finish_outbound_idle_if_empty(&mut self, tts_in_flight: bool) {
+        if self.outbound_offset >= self.outbound_pcm.len()
+            && self.pending_outbound_sentences.is_empty()
+            && !tts_in_flight
+        {
+            self.outbound_pcm.clear();
+            self.outbound_offset = 0;
+            self.agent_speaking = false;
+        }
+    }
+
+    /// Appends newly synthesized 16 kHz mono s16le PCM to the outbound playback buffer without
+    /// discarding unread audio already queued for playback.
+    pub(crate) fn append_synthesized_pcm(&mut self, mut pcm_16khz_s16le: Vec<u8>) {
+        if self.ended {
+            return;
+        }
+        if !pcm_16khz_s16le.len().is_multiple_of(2) {
+            pcm_16khz_s16le.pop();
+        }
+        if pcm_16khz_s16le.is_empty() {
+            return;
+        }
+        if self.outbound_offset >= self.outbound_pcm.len() {
+            self.outbound_pcm = pcm_16khz_s16le;
+            self.outbound_offset = 0;
+        } else {
+            if self.outbound_offset > 0 {
+                self.outbound_pcm.drain(..self.outbound_offset);
+                self.outbound_offset = 0;
+            }
+            self.outbound_pcm.extend_from_slice(&pcm_16khz_s16le);
+        }
+        self.agent_speaking = true;
+    }
+
+    /// Splits a raw greeting or reply into spoken sentences, records the agent transcript, and
+    /// queues trailing sentences, returning the first sentence for asynchronous synthesis.
+    pub(crate) fn prepare_greeting_sentences(&mut self, raw_reply: &str) -> Option<String> {
+        if self.ended {
+            return None;
+        }
+        let spoken = prepare_spoken_text(raw_reply, self.config.max_spoken_chars);
+        if spoken.text.is_empty() {
+            return None;
+        }
+        let mut iter = split_spoken_sentences(&spoken.text).into_iter();
+        let first = iter.next()?;
+        self.pending_outbound_sentences = iter.collect();
+        self.agent_speaking = true;
+        self.emit_transcript(
+            CallTranscriptSpeaker::Agent,
+            &spoken.text,
+            &spoken.text,
+            true,
+        );
+        Some(first)
+    }
+
+    /// Fast synchronous VAD + barge-in pass used by the concurrent duplex driver so capture and
+    /// playback never stall while Whisper or Piper inference runs in the background.
+    pub(crate) fn ingest_caller_frame_nonblocking(
+        &mut self,
+        pcm_16khz_frame: &[u8],
+        elapsed_secs: u64,
+        inference_active: bool,
+    ) -> Result<NonBlockingFrameAction, DaemonError> {
+        if self.ended || elapsed_secs >= u64::from(self.config.max_call_duration_secs) {
+            self.end_call_for_max_duration()?;
+            return Ok(NonBlockingFrameAction::MaxDurationReached);
+        }
+
+        let events = self.vad.feed_pcm_events(pcm_16khz_frame);
+        let saw_onset = events.contains(&BargeInEvent::SpeechOnset);
+        let saw_ended = events.contains(&BargeInEvent::SpeechEnded);
+
+        if saw_onset {
+            self.pending_utterance_finish = false;
+            let interrupted = self.agent_speaking || inference_active;
+            if interrupted {
+                self.abort_outbound_playback()?;
+                self.barge_in_count += 1;
+            }
+            self.flush_pre_roll_into_utterance();
+            self.append_utterance(pcm_16khz_frame);
+
+            if interrupted {
+                if saw_ended && !self.vad.is_speaking() {
+                    self.pending_utterance_finish = true;
+                }
+                Ok(NonBlockingFrameAction::BargeInInterrupted)
+            } else if saw_ended && !self.vad.is_speaking() {
+                Ok(self.take_utterance_for_finish())
+            } else {
+                Ok(NonBlockingFrameAction::Continue)
+            }
+        } else if saw_ended {
+            self.pending_utterance_finish = false;
+            self.append_utterance(pcm_16khz_frame);
+            Ok(self.take_utterance_for_finish())
+        } else if self.vad.is_speaking() {
+            self.append_utterance(pcm_16khz_frame);
+            if let Some(req) = self.take_partial_window_if_due() {
+                Ok(req)
+            } else {
+                Ok(NonBlockingFrameAction::Continue)
+            }
+        } else if self.pending_utterance_finish {
+            self.pending_utterance_finish = false;
+            Ok(self.take_utterance_for_finish())
+        } else {
+            self.push_pre_roll(pcm_16khz_frame);
+            Ok(NonBlockingFrameAction::Continue)
+        }
+    }
+
+    fn take_partial_window_if_due(&mut self) -> Option<NonBlockingFrameAction> {
+        if !self.config.streaming_partials || self.transcript_observer.is_none() {
+            return None;
+        }
+        let total_bytes = self.utterance_pcm.len();
+        if total_bytes.saturating_sub(self.last_partial_bytes) < MIN_PARTIAL_DELTA_BYTES {
+            return None;
+        }
+        self.last_partial_bytes = total_bytes;
+        let window_start = total_bytes.saturating_sub(PARTIAL_WINDOW_BYTES) & !1;
+        let window = self.utterance_pcm[window_start..].to_vec();
+        Some(NonBlockingFrameAction::MaybePartial {
+            generation: self.utterance_generation,
+            total_bytes,
+            window,
+        })
+    }
+
+    fn take_utterance_for_finish(&mut self) -> NonBlockingFrameAction {
+        self.pending_utterance_finish = false;
+        let utterance = std::mem::take(&mut self.utterance_pcm);
+        self.pre_roll.clear();
+        self.last_partial_bytes = 0;
+        self.utterance_generation = self.utterance_generation.wrapping_add(1);
+        NonBlockingFrameAction::FinishUtterance { utterance }
+    }
+
+    pub(crate) fn record_partial_transcript(
+        &mut self,
+        generation: u64,
+        total_bytes: usize,
+        raw_text: &str,
+    ) {
+        if generation != self.utterance_generation || !self.vad.is_speaking() {
+            return;
+        }
+        let text = raw_text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let hypothesis = self.partial_tracker.record(
+            &self.config.modem_id,
+            &self.config.call_id,
+            generation,
+            total_bytes as u64,
+            text,
+            self.config.voice.language.as_str(),
+        );
+        self.emit_transcript(
+            CallTranscriptSpeaker::Caller,
+            &hypothesis.text,
+            &hypothesis.stable_prefix,
+            false,
+        );
+    }
+
+    pub(crate) fn spawn_transcribe(
+        &self,
+        pcm: Vec<u8>,
+    ) -> tokio::task::JoinHandle<Result<String, DaemonError>> {
+        let transcriber = Arc::clone(&self.transcriber);
+        tokio::spawn(async move { transcriber.transcribe_16khz_pcm(&pcm).await })
+    }
+
+    pub(crate) fn spawn_synthesize_sentence(
+        &self,
+        sentence: String,
+    ) -> tokio::task::JoinHandle<Result<Vec<u8>, DaemonError>> {
+        let engine = Arc::clone(&self.tts_engine);
+        let voice_dir = self.config.voice_dir.clone();
+        let voice = self.config.voice.clone();
+        tokio::spawn(async move {
+            let synthesized = tokio::task::spawn_blocking(move || {
+                engine.synthesize(&voice_dir, &voice, &sentence)
+            })
+            .await
+            .map_err(|error| {
+                super::refuse(
+                    "calls_tts_failed",
+                    format!("Call voice synthesis task stopped unexpectedly: {error}."),
+                    true,
+                )
+            })??;
+            Ok(resample_pcm16_linear(
+                &synthesized.pcm,
+                synthesized.sample_rate_hz,
+                DEFAULT_CALL_SAMPLE_RATE_HZ,
+            ))
+        })
+    }
+
+    pub(crate) fn spawn_turn_inference(
+        &self,
+        utterance: Vec<u8>,
+    ) -> tokio::task::JoinHandle<Result<Option<CompletedTurnInference>, DaemonError>> {
+        let transcriber = Arc::clone(&self.transcriber);
+        let responder = Arc::clone(&self.responder);
+        let engine = Arc::clone(&self.tts_engine);
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            let raw_transcript = transcriber.transcribe_16khz_pcm(&utterance).await?;
+            let caller_transcript = raw_transcript.trim().to_string();
+            if caller_transcript.is_empty() {
+                return Ok(None);
+            }
+            let turn = CallAgentTurn {
+                call_id: config.call_id.clone(),
+                modem_id: config.modem_id.clone(),
+                caller_number: config.caller_number.clone(),
+                direction: config.direction,
+                caller_transcript: caller_transcript.clone(),
+            };
+            let raw_reply = match responder.reply(turn).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if let Some(fallback) = config.offline_fallback_reply.as_ref() {
+                        fallback.clone()
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            let spoken = prepare_spoken_text(&raw_reply, config.max_spoken_chars);
+            if spoken.text.is_empty() {
+                return Ok(Some(CompletedTurnInference {
+                    caller_transcript,
+                    spoken_reply: String::new(),
+                    first_sentence_pcm: Vec::new(),
+                    remaining_sentences: Vec::new(),
+                }));
+            }
+            let mut sentences = split_spoken_sentences(&spoken.text).into_iter();
+            let Some(first_sentence) = sentences.next() else {
+                return Ok(Some(CompletedTurnInference {
+                    caller_transcript,
+                    spoken_reply: String::new(),
+                    first_sentence_pcm: Vec::new(),
+                    remaining_sentences: Vec::new(),
+                }));
+            };
+            let remaining_sentences: Vec<String> = sentences.collect();
+            let voice_dir = config.voice_dir.clone();
+            let voice = config.voice.clone();
+            let synthesized = tokio::task::spawn_blocking(move || {
+                engine.synthesize(&voice_dir, &voice, &first_sentence)
+            })
+            .await
+            .map_err(|error| {
+                super::refuse(
+                    "calls_tts_failed",
+                    format!("Call voice synthesis task stopped unexpectedly: {error}."),
+                    true,
+                )
+            })??;
+            let first_sentence_pcm = resample_pcm16_linear(
+                &synthesized.pcm,
+                synthesized.sample_rate_hz,
+                DEFAULT_CALL_SAMPLE_RATE_HZ,
+            );
+            Ok(Some(CompletedTurnInference {
+                caller_transcript,
+                spoken_reply: spoken.text,
+                first_sentence_pcm,
+                remaining_sentences,
+            }))
+        })
+    }
+
+    pub(crate) fn apply_completed_turn(&mut self, completed: CompletedTurnInference) {
+        self.emit_transcript(
+            CallTranscriptSpeaker::Caller,
+            &completed.caller_transcript,
+            &completed.caller_transcript,
+            true,
+        );
+        if completed.spoken_reply.is_empty() {
+            return;
+        }
+        self.pending_outbound_sentences = completed.remaining_sentences.into();
+        self.enqueue_outbound_pcm(completed.first_sentence_pcm);
+        self.emit_transcript(
+            CallTranscriptSpeaker::Agent,
+            &completed.spoken_reply,
+            &completed.spoken_reply,
+            true,
+        );
+    }
+
     fn abort_outbound_playback(&mut self) -> Result<(), DaemonError> {
         self.outbound_pcm.clear();
         self.outbound_offset = 0;
@@ -963,6 +1280,27 @@ impl CallAgentSession {
     }
 }
 
+pub(crate) enum NonBlockingFrameAction {
+    Continue,
+    MaxDurationReached,
+    BargeInInterrupted,
+    MaybePartial {
+        generation: u64,
+        total_bytes: usize,
+        window: Vec<u8>,
+    },
+    FinishUtterance {
+        utterance: Vec<u8>,
+    },
+}
+
+pub(crate) struct CompletedTurnInference {
+    pub caller_transcript: String,
+    pub spoken_reply: String,
+    pub first_sentence_pcm: Vec<u8>,
+    pub remaining_sentences: Vec<String>,
+}
+
 /// Summary returned when [`run_call_voice_duplex`] finishes or is cancelled cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplexCallRunSummary {
@@ -976,7 +1314,8 @@ pub struct DuplexCallRunSummary {
 
 /// Drives a full-duplex cellular call voice loop from a [`CallAudioCapture`] stream through
 /// [`CallAgentSession`] (VAD, barge-in, streaming Whisper, responder, sentence-chunked Piper)
-/// and out to the session's [`CallAudioSink`], tearing down both capture and playback cleanly.
+/// and out to the session's [`CallAudioSink`], tearing down both capture and playback
+/// unconditionally on success, error, max duration, or cancellation.
 pub async fn run_call_voice_duplex(
     session: &mut CallAgentSession,
     capture: &mut dyn CallAudioCapture,
@@ -992,59 +1331,64 @@ pub async fn run_call_voice_duplex(
         cancelled: false,
     };
 
-    if let Some(greeting) = initial_greeting {
-        if !greeting.trim().is_empty() {
-            session.start_reply_playback(greeting).await?;
-        }
-    }
-
-    let mut frame_buf = vec![0u8; VAD_FRAME_BYTES];
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            summary.cancelled = true;
-            break;
-        }
-        let read = capture.read_16khz_frame(&mut frame_buf)?;
-        if read == 0 {
-            break;
-        }
-        summary.frames_processed += 1;
-        let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
-
-        if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-            session.step_outbound_streaming().await?
-        {
-            summary.outbound_bytes_written += bytes_written;
-        }
-
-        let event = session
-            .feed_caller_frame(&frame_buf[..read], elapsed_secs)
-            .await?;
-        match event {
-            CallLoopEvent::TurnCompleted { .. } => {
-                summary.turns_completed += 1;
+    let run_result: Result<(), DaemonError> = async {
+        if let Some(greeting) = initial_greeting {
+            if !greeting.trim().is_empty() {
+                session.start_reply_playback(greeting).await?;
             }
-            CallLoopEvent::MaxDurationReached => {
-                summary.ended_by_max_duration = true;
+        }
+
+        let mut frame_buf = vec![0u8; VAD_FRAME_BYTES];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                summary.cancelled = true;
                 break;
             }
-            _ => {}
-        }
-    }
+            let read = capture.read_16khz_frame(&mut frame_buf)?;
+            if read == 0 {
+                break;
+            }
+            summary.frames_processed += 1;
+            let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
 
-    // Drain any remaining queued reply frames only when the call ended cleanly on input EOF
-    // (not when cancelled for hang-up / take-over or when max duration stopped the call).
-    if !summary.cancelled && !summary.ended_by_max_duration {
-        while let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-            session.step_outbound_streaming().await?
-        {
-            summary.outbound_bytes_written += bytes_written;
-        }
-    } else {
-        let _ = session.abort_outbound_playback();
-    }
+            if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                session.step_outbound_streaming().await?
+            {
+                summary.outbound_bytes_written += bytes_written;
+            }
 
+            let event = session
+                .feed_caller_frame(&frame_buf[..read], elapsed_secs)
+                .await?;
+            match event {
+                CallLoopEvent::TurnCompleted { .. } => {
+                    summary.turns_completed += 1;
+                }
+                CallLoopEvent::MaxDurationReached => {
+                    summary.ended_by_max_duration = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Drain any remaining queued reply frames only when the call ended cleanly on input EOF
+        // (not when cancelled for hang-up / take-over or when max duration stopped the call).
+        if !summary.cancelled && !summary.ended_by_max_duration {
+            while let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                session.step_outbound_streaming().await?
+            {
+                summary.outbound_bytes_written += bytes_written;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Unconditional teardown: stop playback and capture on success, error, max duration, or cancel.
+    let _ = session.abort_outbound_playback();
     let _ = capture.stop_capture();
     summary.barge_in_count = session.barge_in_count();
+    run_result?;
     Ok(summary)
 }
