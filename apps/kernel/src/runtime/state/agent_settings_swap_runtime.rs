@@ -156,11 +156,7 @@ impl KernelRuntimeState {
         owned.clear_active_provider_run_session_pointer(session_id, outcome.run().id())?;
         let ended = outcome.into_run();
         owned.provider_run_projection.update(ended.clone());
-        let (_, process_key) = self
-            .finish_provider_process_retirement(ended.id())
-            .await
-            .unwrap_or((false, None));
-        owned.remove_provider_process_tracking_for_run(ended.id(), process_key);
+        let _ = self.retire_provider_run_process(ended.id()).await;
         let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
         let continued = self
             .dispatch_prompt_continuation(

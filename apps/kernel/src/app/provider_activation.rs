@@ -94,12 +94,15 @@ impl ProviderRunActivationState {
                             let outcome = app
                                 .providers
                                 .terminate_run_provider_only(&session_id, active_run_id)?;
+                            let ended = outcome.into_run();
                             clear_active_provider_run_session_pointer(
                                 app,
                                 &session_id,
-                                outcome.run().id(),
+                                ended.id(),
                             )?;
-                            app.update_provider_run_projection(outcome.into_run());
+                            let _ = super::provider_runtime::ProviderProcessTracker::new(app)
+                                .remove_run(ended.id());
+                            app.update_provider_run_projection(ended);
                         }
                     }
                     ProviderRunState::Running => {
@@ -143,11 +146,14 @@ impl ProviderRunActivationState {
             let outcome = app
                 .providers
                 .terminate_run_provider_only(&session_id, run.id())?;
-            clear_active_provider_run_session_pointer(app, &session_id, outcome.run().id())?;
-            if previous_active_run_id.as_deref() == Some(outcome.run().id()) {
+            let ended = outcome.into_run();
+            clear_active_provider_run_session_pointer(app, &session_id, ended.id())?;
+            if previous_active_run_id.as_deref() == Some(ended.id()) {
                 previous_active_run_id = None;
             }
-            app.update_provider_run_projection(outcome.into_run());
+            let _ =
+                super::provider_runtime::ProviderProcessTracker::new(app).remove_run(ended.id());
+            app.update_provider_run_projection(ended);
         }
 
         let session = app.sessions.get_session(&session_id)?;
@@ -358,12 +364,11 @@ impl ProviderRunActivationState {
                             let outcome = app
                                 .providers
                                 .terminate_run_provider_only(session_id, active_run_id)?;
-                            clear_active_provider_run_session_pointer(
-                                app,
-                                session_id,
-                                outcome.run().id(),
-                            )?;
-                            app.update_provider_run_projection(outcome.into_run());
+                            let ended = outcome.into_run();
+                            clear_active_provider_run_session_pointer(app, session_id, ended.id())?;
+                            let _ = super::provider_runtime::ProviderProcessTracker::new(app)
+                                .remove_run(ended.id());
+                            app.update_provider_run_projection(ended);
                         }
                         ProviderRunState::Parked | ProviderRunState::Ended => {
                             app.sessions.set_active_provider_run(session_id, None)?;

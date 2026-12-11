@@ -618,4 +618,5 @@ mod catalog_continuation_restart;
 mod native_context_rejection;
 
 mod claude_native_turn_poll;
+mod ended_run_process_cleanup;
 mod native_startup_trust;

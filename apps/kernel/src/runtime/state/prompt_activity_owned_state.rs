@@ -413,17 +413,13 @@ impl KernelRuntimeOwnedState {
                 .provider_store
                 .terminate_run_provider_only(&finished.session_id, &finished.provider_run_id)
             {
-                let _ = self.clear_active_provider_run_session_pointer(
-                    &finished.session_id,
-                    outcome.run().id(),
-                );
-                if !outcome.already_ended() {
-                    follow_ups.retire_provider_before_launch(
-                        finished.provider_run_id.clone(),
-                        finished.provider_run_id.clone(),
-                    );
-                }
-                self.provider_run_projection.update(outcome.into_run());
+                let ended = outcome.into_run();
+                let _ = self
+                    .clear_active_provider_run_session_pointer(&finished.session_id, ended.id());
+                follow_ups
+                    .retired_provider_runs
+                    .push(ended.id().to_string());
+                self.provider_run_projection.update(ended);
             }
         }
         if let Ok(run) = self

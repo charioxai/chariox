@@ -1141,11 +1141,7 @@ impl KernelRuntimeState {
         // Listener refresh errors must not bypass the source Room's process cleanup.
         let notification_availability = self.sync_agent_notification_trigger_availability();
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
         self.detach_session_slices(&session).await?;
@@ -1223,11 +1219,7 @@ impl KernelRuntimeState {
             self.retry_slice_observation_revocations(&slice.id);
         }
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(

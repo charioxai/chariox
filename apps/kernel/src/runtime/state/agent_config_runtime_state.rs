@@ -859,12 +859,7 @@ impl KernelRuntimeState {
 
     async fn remove_terminated_provider_processes(&self, terminated_run_ids: Vec<String>) {
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            self.owned
-                .remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
     }
 

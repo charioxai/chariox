@@ -14,13 +14,7 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             let terminated_run_id_for_policy = terminated_run_id.clone();
             if let Some(terminated_run_id) = terminated_run_id.as_deref() {
-                let (_, process_key) = state
-                    .finish_provider_process_retirement(terminated_run_id)
-                    .await
-                    .unwrap_or((false, None));
-                state
-                    .owned
-                    .remove_provider_process_tracking_for_run(terminated_run_id, process_key);
+                let _ = state.retire_provider_run_process(terminated_run_id).await;
             }
             if launch_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(launch_delay_ms)).await;

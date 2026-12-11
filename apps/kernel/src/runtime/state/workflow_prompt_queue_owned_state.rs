@@ -331,8 +331,7 @@ impl KernelRuntimeOwnedState {
                     .provider_store
                     .terminate_run_provider_only(session_id, run.id())?
                     .into_run();
-                self.provider_run_projection.update(ended.clone());
-                self.remove_provider_process_tracking_for_run(ended.id(), None);
+                self.provider_run_projection.update(ended);
             }
         }
         self.clear_agent_prompt_runtime_state(session_id, agent_id);
