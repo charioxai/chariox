@@ -36,4 +36,19 @@ fn materializes_inline_prompt_attachments_to_local_files() {
     assert!(path.contains("session-one"));
     assert!(path.contains("agent-one"));
     assert!(path.contains(INLINE_PROMPT_ATTACHMENT_DIR));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let agent_dir = std::path::Path::new(path).parent().unwrap();
+        let session_dir = agent_dir.parent().unwrap();
+        let base_dir = session_dir.parent().unwrap();
+        for dir in [base_dir, session_dir, agent_dir] {
+            assert_eq!(
+                fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "prompt attachment directory {} should be 0700",
+                dir.display()
+            );
+        }
+    }
 }

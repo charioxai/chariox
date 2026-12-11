@@ -1893,15 +1893,15 @@ fn managed_prompt_attachment_root(
         return Ok(None);
     };
     let root =
-        crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+        crate::runtime::agent_actor::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
             &request.session_id,
             agent_id,
-        );
-    std::fs::create_dir_all(&root).map_err(|error| {
-        isolation_error(format!(
-            "managed provider prompt attachment directory could not be created: {error}"
-        ))
-    })?;
+        )
+        .map_err(|error| {
+            isolation_error(format!(
+                "managed provider prompt attachment directory could not be created: {error}"
+            ))
+        })?;
     let metadata = std::fs::symlink_metadata(&root).map_err(|error| {
         isolation_error(format!(
             "managed provider prompt attachment directory could not be inspected: {error}"
