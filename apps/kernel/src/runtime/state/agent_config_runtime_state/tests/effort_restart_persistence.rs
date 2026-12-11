@@ -115,6 +115,7 @@ async fn cold_restart_preserves_effort_after_variantless_provider_launch_without
             run: run.clone(),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: 0,
             provider_credential_env: Default::default(),
         };
         runtime
@@ -615,6 +616,7 @@ async fn mid_turn_profile_update_marks_starting_and_native_tui_runs_stale_synchr
         run: chariox_run.clone(),
         previous_active_run_id: None,
         older_launches: Vec::new(),
+        focus_generation: 0,
         provider_credential_env: Default::default(),
     };
     runtime
@@ -669,6 +671,7 @@ async fn mid_turn_profile_update_marks_starting_and_native_tui_runs_stale_synchr
         run: native_run,
         previous_active_run_id: None,
         older_launches: Vec::new(),
+        focus_generation: 0,
         provider_credential_env: Default::default(),
     };
     runtime

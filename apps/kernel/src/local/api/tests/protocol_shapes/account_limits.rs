@@ -88,16 +88,14 @@ fn account_limits_1023_snapshot_and_hash() {
             scope: LimitScope::Account,
             machines_at_once: Some(3),
             spend_per_day_micros: Some(7_500_000),
-            classes: None,
         })
     );
     assert_eq!(
         requests[6],
         LocalDaemonRequest::MachineAcquisition(MachineAcquisitionRequest::SetLimits {
             scope: LimitScope::NoAsk,
-            machines_at_once: Some(2),
+            machines_at_once: None,
             spend_per_day_micros: Some(5_000_000),
-            classes: Some(vec!["small".into(), "medium".into()]),
         })
     );
     assert_eq!(
@@ -106,7 +104,6 @@ fn account_limits_1023_snapshot_and_hash() {
             scope: LimitScope::NoAsk,
             machines_at_once: None,
             spend_per_day_micros: None,
-            classes: Some(Vec::new()),
         })
     );
 
@@ -187,10 +184,7 @@ fn account_limits_1023_snapshot_and_hash() {
             }),
             no_ask: NoAskLimitsReading {
                 enabled: true,
-                machines_at_once: 6,
-                spend_per_day_micros: None,
-                classes: None,
-                effective_machines_at_once: 4,
+                spend_per_day_micros: Some(15_000_000),
                 effective_spend_per_day_micros: Some(10_000_000),
                 clamped: true,
             },
@@ -211,10 +205,7 @@ fn account_limits_1023_snapshot_and_hash() {
             }),
             no_ask: NoAskLimitsReading {
                 enabled: true,
-                machines_at_once: 2,
                 spend_per_day_micros: Some(5_000_000),
-                classes: Some(vec!["small".into(), "medium".into()]),
-                effective_machines_at_once: 2,
                 effective_spend_per_day_micros: Some(5_000_000),
                 clamped: false,
             },
@@ -228,10 +219,7 @@ fn account_limits_1023_snapshot_and_hash() {
             account: None,
             no_ask: NoAskLimitsReading {
                 enabled: false,
-                machines_at_once: 4,
                 spend_per_day_micros: None,
-                classes: Some(Vec::new()),
-                effective_machines_at_once: 4,
                 effective_spend_per_day_micros: None,
                 clamped: false,
             },
@@ -255,7 +243,6 @@ fn account_limits_defaults_and_strict_wire_rejection() {
             scope: LimitScope::Account,
             machines_at_once: Some(2),
             spend_per_day_micros: None,
-            classes: None,
         })
     );
     assert_eq!(
@@ -302,9 +289,9 @@ fn account_limits_defaults_and_strict_wire_rejection() {
         serde_json::json!({"ControlPlane": {"result": {"kind": "capabilities", "machine_allocation": {"revision": "r", "actions": ["limits"], "offer": null, "account_machines": {"in_use": 1, "allowed": 4, "extra": 0}}}}}),
         serde_json::json!({"ControlPlane": {"result": {"kind": "capabilities", "machine_allocation": {"revision": "r", "actions": ["limits"], "offer": null, "account_spend": {"used_micros": 1, "allowed_micros": 2, "currency": "EUR", "extra": 0}}}}}),
         // Unknown fields inside MachineLimitsReading / AccountLimitsReading / NoAskLimitsReading.
-        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": null, "no_ask": {"enabled": false, "machines_at_once": 4, "spend_per_day_micros": null, "classes": null, "effective_machines_at_once": 4, "effective_spend_per_day_micros": null, "clamped": false}, "extra": true}}}}),
-        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": {"machines_at_once": 4, "spend_per_day_micros": 10_000_000, "currency": "EUR", "version": 1, "extra": true}, "no_ask": {"enabled": false, "machines_at_once": 4, "spend_per_day_micros": null, "classes": null, "effective_machines_at_once": 4, "effective_spend_per_day_micros": null, "clamped": false}}}}}),
-        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": null, "no_ask": {"enabled": false, "machines_at_once": 4, "spend_per_day_micros": null, "classes": null, "effective_machines_at_once": 4, "effective_spend_per_day_micros": null, "clamped": false, "extra": true}}}}}),
+        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": null, "no_ask": {"enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false}, "extra": true}}}}),
+        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": {"machines_at_once": 4, "spend_per_day_micros": 10_000_000, "currency": "EUR", "version": 1, "extra": true}, "no_ask": {"enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false}}}}}),
+        serde_json::json!({"MachineAcquisition": {"result": {"limits": {"account": null, "no_ask": {"enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false, "extra": true}}}}}),
     ] {
         assert!(
             serde_json::from_value::<LocalDaemonResponse>(invalid_response.clone()).is_err(),
