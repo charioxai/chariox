@@ -9,7 +9,8 @@
 //! | event          | held stop                                            | next stop                                    |
 //! |----------------|------------------------------------------------------|----------------------------------------------|
 //! | `Hit`          | none, Asking, Armed, Declined                        | a new stop: Armed when automatic, else Asking|
-//! | `Hit`          | Resuming (that resume was refused)                   | Armed at the next retry time, else Asking    |
+//! | `Hit`          | Resuming (that resume was refused)                   | Armed at the named reset while it is ahead,  |
+//! |                |                                                      | else at the next retry time, else Asking     |
 //! | `Arm`          | exactly the stop shown, Asking or Declined           | Armed at the time given                      |
 //! | `Decline`      | exactly the stop shown, Asking or Armed              | Declined                                     |
 //! | `ClaimDue`     | exactly the stop the scheduler selected, Armed, due  | Resuming, not sent                           |
@@ -147,10 +148,24 @@ impl AfterLimit {
         // A stop while a resume runs is that resume refused.
         let resumed_before =
             held.filter(|stop| matches!(stop.state, UsageLimitStopState::Resuming { .. }));
-        let refusals = resumed_before.map_or(0, |stop| stop.refused + 1);
+        let stated = reset_at_ms.filter(|at| *at > now);
+        // A resume taken before the reset the provider named, and refused before it, was no try
+        // at that reset: the stop waits for it (or for a later one the refusal states) and keeps
+        // its retries.
+        let before_reset = resumed_before.is_some_and(|stop| match stop.state {
+            UsageLimitStopState::Resuming { since_ms, .. } => stop
+                .resumes_at_ms
+                .is_some_and(|at| since_ms < at && now < at),
+            _ => false,
+        });
+        let refusals = match resumed_before {
+            Some(stop) if !before_reset => stop.refused + 1,
+            _ => 0,
+        };
         let named_reset = match resumed_before {
+            Some(stop) if before_reset => stop.resumes_at_ms.max(stated),
             Some(stop) => stop.resumes_at_ms,
-            None => reset_at_ms.filter(|at| *at > now),
+            None => stated,
         };
         let state = if automatic || resumed_before.is_some() {
             match next_resume_at(now, named_reset, refusals) {
@@ -399,6 +414,43 @@ mod tests {
             Asking,
             "it asks after the last retry"
         );
+    }
+
+    #[test]
+    fn a_resume_refused_before_the_named_reset_waits_for_it_and_keeps_its_retries() {
+        let o = origin();
+        let hit = |reset_at_ms, now| StopEvent::Hit {
+            origin: &o,
+            hit: LimitHit {
+                reset_at_ms,
+                automatic: false,
+                now,
+            },
+        };
+        // The stop named 5_000; a resume taken at 2_000 (the account read as back) is refused.
+        let held = stop(Resuming {
+            since_ms: 2_000,
+            sent: true,
+        });
+        let early = next(&held, &hit(Some(5_000), 2_500)).unwrap();
+        assert_eq!(early.state, Armed { at_ms: 5_000 });
+        assert_eq!((early.refused, early.resumes_at_ms), (0, Some(5_000)));
+        // A refusal that states a later reset waits for that one.
+        let later = next(&held, &hit(Some(9_000), 2_500)).unwrap();
+        assert_eq!(later.state, Armed { at_ms: 9_000 });
+        assert_eq!(later.resumes_at_ms, Some(9_000));
+        // A resume taken at the reset is a try at it, whatever the clock of the refusal: the
+        // retries run.
+        let at_reset = stop(Resuming {
+            since_ms: 5_000,
+            sent: true,
+        });
+        let retried = next(&at_reset, &hit(None, 4_000)).unwrap();
+        assert_eq!(retried.state, Armed { at_ms: 64_000 });
+        assert_eq!(retried.refused, 1);
+        // So is one refused after the reset passed.
+        let late = next(&held, &hit(None, 6_000)).unwrap();
+        assert_eq!((late.state, late.refused), (Armed { at_ms: 66_000 }, 1));
     }
 
     /// Which of the six held stops an event shown that very stop applies to.
