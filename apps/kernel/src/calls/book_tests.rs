@@ -437,3 +437,37 @@ async fn a_persons_answer_survives_missing_call_audio() {
         "the phone carries the person's call without the kernel's call audio"
     );
 }
+
+#[tokio::test]
+async fn a_call_already_answered_when_the_kernel_starts_is_the_persons_without_policy_or_card() {
+    let phone = Phone::new("calls-book-adopt").await;
+    phone
+        .service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::RejectAll,
+            ..CallPolicy::default()
+        })
+        .unwrap();
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+491701234567")
+        .unwrap();
+    phone.modem.accept_call("0", &incoming.id).await.unwrap();
+
+    let changed = phone.service.reconcile(12 * 60).await.unwrap();
+
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].state, CallState::Active);
+    assert_eq!(changed[0].handler, CallHandler::Person);
+    assert_eq!(
+        changed[0].audit.handler_chosen_by,
+        Some(CallActor::PhoneShell)
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &incoming.id).unwrap().state,
+        ModemCallState::Active,
+        "reject_all does not hang up a call the person is on"
+    );
+    assert!(phone.bridge.started_history().is_empty());
+    assert!(phone.service.reconcile(12 * 60).await.unwrap().is_empty());
+}

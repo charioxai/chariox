@@ -433,10 +433,13 @@ impl KernelRuntimeState {
             .calls
             .open_call(&call_id)
             .ok_or_else(|| refusal("call_not_active", "The call ended."))?;
+        let copy = |key: &str, values: &[(&str, &str)]| {
+            super::calls_runtime::card_copy(HAND_OVER_CARD_TYPE, key, values)
+        };
         let who = call
             .number
             .clone()
-            .unwrap_or_else(|| "Unknown caller".into());
+            .unwrap_or_else(|| copy("unknown_caller", &[]));
         let card_id = format!("{}{call_id}", super::calls_runtime::HAND_OVER_CARD_PREFIX);
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id,
@@ -445,19 +448,16 @@ impl KernelRuntimeState {
                 super::calls_runtime::CALL_OPERATION_PREFIX,
                 self.owned.config_projection.snapshot().daemon_id
             ),
-            "Take over the call?",
-            format!(
-                "The agent on your call with {who} asks you to take over: {}",
-                reason.trim()
-            ),
+            copy("title", &[]),
+            copy("message", &[("caller", &who), ("reason", reason.trim())]),
             vec![
                 RuntimeInteractionChoice::new(
                     "take_over",
-                    "Take over",
+                    copy("take_over", &[]),
                     "take_over",
                     Some(RuntimeInteractionChoiceStyle::Primary),
                 ),
-                RuntimeInteractionChoice::new("decline", "Decline", "decline", None),
+                RuntimeInteractionChoice::new("decline", copy("decline", &[]), "decline", None),
             ],
         )
         .with_timeout_sec(HAND_OVER_CARD_SECONDS);

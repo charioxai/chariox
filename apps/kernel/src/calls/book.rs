@@ -239,6 +239,25 @@ impl CallService {
                     continue;
                 }
                 match call.direction {
+                    // Already answered when the kernel first sees it (in the phone shell, or before the kernel
+                    // started): the person's call, with no policy and no ringing card.
+                    ModemCallDirection::Incoming if call.state == ModemCallState::Active => {
+                        let mut snapshot = new_snapshot(call, CallDirection::Incoming, now_ms);
+                        snapshot.state = CallState::Active;
+                        snapshot.handler = CallHandler::Person;
+                        snapshot.answered_at_ms = Some(now_ms);
+                        snapshot.audit.handler_chosen_by = Some(CallActor::PhoneShell);
+                        changed.push(snapshot.clone());
+                        state.calls.insert(
+                            snapshot.call_id.clone(),
+                            TrackedCall {
+                                modem_id: call.modem_id.clone(),
+                                modem_call_id: call.id.clone(),
+                                snapshot,
+                                acting: false,
+                            },
+                        );
+                    }
                     ModemCallDirection::Incoming => new_incoming.push(call.clone()),
                     ModemCallDirection::Outgoing => {
                         // Dialled in the phone shell.

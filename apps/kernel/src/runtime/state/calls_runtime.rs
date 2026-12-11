@@ -52,6 +52,17 @@ pub(crate) fn check_hand_over_answer(
     Ok(())
 }
 
+/// A call card's wording from its registered copy (docs/runtime-card-types.json), with its `{placeholders}` filled.
+pub(crate) fn card_copy(card_type: &str, key: &str, values: &[(&str, &str)]) -> String {
+    let template = crate::session::runtime_card_copy(card_type, key)
+        .unwrap_or_else(|| panic!("card {card_type} has no registered copy `{key}`"));
+    values
+        .iter()
+        .fold(template.to_string(), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        })
+}
+
 fn card_id(call_id: &str) -> String {
     format!("call-ring-{call_id}")
 }
@@ -84,17 +95,17 @@ fn call_reply(call: CallSnapshot, lines: Vec<CallTranscriptLine>) -> CallResult 
 /// asked, and the line the kernel says after the disclosure (design 1029, section 2). The first is the default.
 const AGENT_CHIPS: [(&str, &str, &str); 3] = [
     (
-        "Screen it",
+        "chip_screen",
         "Screen the call: find out who is calling and what it is about, then tell the person.",
         "Who is calling, and what is it about?",
     ),
     (
-        "Take a message",
+        "chip_message",
         "Take a message for the person.",
         "They can't take the call. Can I take a message?",
     ),
     (
-        "Say I'm busy",
+        "chip_busy",
         "Say the person is busy and will call back.",
         "They are busy and will call back.",
     ),
@@ -455,39 +466,40 @@ impl KernelRuntimeState {
         let Some((modem_id, modem_call_id)) = self.owned.calls.modem_identity(&call.call_id) else {
             return;
         };
+        let copy = |key: &str, values: &[(&str, &str)]| card_copy(CALL_CARD_TYPE, key, values);
         let caller = call
             .number
             .clone()
-            .unwrap_or_else(|| "Unknown caller".into());
+            .unwrap_or_else(|| copy("unknown_caller", &[]));
         // Every client of the owner shows the card: it names the phone that rings, and its operation the kernel.
         let config = self.owned.config_projection.snapshot();
         let phone = config
             .machine_name()
-            .unwrap_or_else(|| "this phone".to_string());
+            .unwrap_or_else(|| copy("this_phone", &[]));
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!(
                 "{CALL_OPERATION_PREFIX}{}:{modem_id}:{modem_call_id}",
                 config.daemon_id
             ),
-            format!("Incoming call on {phone}"),
-            format!("{caller} is calling {phone}."),
+            copy("title", &[("phone", &phone)]),
+            copy("message", &[("caller", &caller), ("phone", &phone)]),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
-                    "Answer",
+                    copy("answer", &[]),
                     "answer",
                     Some(RuntimeInteractionChoiceStyle::Primary),
                 ),
                 RuntimeInteractionChoice::new(
                     "decline",
-                    "Decline",
+                    copy("decline", &[]),
                     "decline",
                     Some(RuntimeInteractionChoiceStyle::Danger),
                 ),
                 RuntimeInteractionChoice::new(
                     "agent_answers",
-                    "Agent answers",
+                    copy("agent_answers", &[]),
                     "agent_answers",
                     None,
                 ),
@@ -497,8 +509,8 @@ impl KernelRuntimeState {
         // Agent answers may carry the instruction: a chip's text or the person's own words.
         .with_text_reply(crate::session::RuntimeInteractionCustomChoice::new(
             "instruction",
-            "Instruction for the agent",
-            Some("Screen it, Take a message, Say I'm busy, or your own words".into()),
+            copy("instruction_label", &[]),
+            Some(copy("instruction_placeholder", &[])),
             Some(1),
             Some(MAX_INSTRUCTION_CHARS),
         ));
@@ -606,7 +618,7 @@ impl KernelRuntimeState {
             ),
             Some(reply) => match AGENT_CHIPS
                 .iter()
-                .find(|(chip, ..)| chip.eq_ignore_ascii_case(reply))
+                .find(|(chip, ..)| card_copy(CALL_CARD_TYPE, chip, &[]).eq_ignore_ascii_case(reply))
             {
                 Some((_, instruction, opening)) => {
                     (instruction.to_string(), Some(opening.to_string()))
@@ -673,5 +685,47 @@ impl KernelRuntimeState {
             return;
         }
         follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)).await;
+    }
+}
+
+#[cfg(test)]
+mod card_copy_tests {
+    use super::*;
+
+    #[test]
+    fn every_call_card_word_comes_from_the_registry() {
+        for key in [
+            "title",
+            "message",
+            "unknown_caller",
+            "this_phone",
+            "answer",
+            "decline",
+            "agent_answers",
+            "instruction_label",
+            "instruction_placeholder",
+        ]
+        .into_iter()
+        .chain(AGENT_CHIPS.iter().map(|(chip, ..)| *chip))
+        {
+            assert!(
+                crate::session::runtime_card_copy(CALL_CARD_TYPE, key).is_some(),
+                "incoming_call copy `{key}`"
+            );
+        }
+        for key in ["title", "message", "unknown_caller", "take_over", "decline"] {
+            assert!(
+                crate::session::runtime_card_copy("call_hand_over", key).is_some(),
+                "call_hand_over copy `{key}`"
+            );
+        }
+        assert_eq!(
+            card_copy(
+                CALL_CARD_TYPE,
+                "message",
+                &[("caller", "+4930"), ("phone", "mobian")]
+            ),
+            "+4930 is calling mobian."
+        );
     }
 }

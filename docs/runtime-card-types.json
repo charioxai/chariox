@@ -113,11 +113,32 @@
   },
   {
     "type": "incoming_call",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "Incoming call on {phone}",
+      "message": "{caller} is calling {phone}.",
+      "unknown_caller": "Unknown caller",
+      "answer": "Answer",
+      "decline": "Decline",
+      "agent_answers": "Agent answers",
+      "instruction_label": "Instruction for the agent",
+      "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
+      "chip_screen": "Screen it",
+      "chip_message": "Take a message",
+      "chip_busy": "Say I'm busy",
+      "this_phone": "this phone"
+    }
   },
   {
     "type": "call_hand_over",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "Take over the call?",
+      "message": "The agent on your call with {caller} asks you to take over: {reason}",
+      "unknown_caller": "Unknown caller",
+      "take_over": "Take over",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_binding_permission",
