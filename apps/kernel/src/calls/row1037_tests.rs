@@ -369,16 +369,29 @@ fn alsa_call_streams_open_on_the_pcms_of_the_dsp_bridge_handle_and_stop_cleanly(
     capture.stop_capture().unwrap();
 
     // Stream PCM to fake aplay, stop (barge-in), and start a fresh utterance cleanly.
+    // Each playback is stopped once its aplay has started (stop kills it, maybe before its first line).
+    let aplay_started = |count: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.matches("aplay -D hw:0,3 ").count() >= count {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    };
     let sink = streams.open_sink(&handle).expect("open sink");
     let chunk = speech_frame_20ms(4_000);
     sink.write_16khz_pcm(&chunk).unwrap();
+    assert!(aplay_started(1), "first playback on hw:0,3");
     sink.stop_playback().unwrap();
     sink.write_16khz_pcm(&chunk).unwrap();
+    assert!(aplay_started(2), "a fresh playback after the barge-in stop");
     sink.stop_playback().unwrap();
 
     let log = std::fs::read_to_string(&log_path).unwrap();
     assert!(log.contains("arecord -D hw:0,5 "), "{log}");
-    assert_eq!(log.matches("aplay -D hw:0,3 ").count(), 2, "{log}");
     assert!(!log.contains("amixer"), "the streams never touch the mixer");
 }
 
