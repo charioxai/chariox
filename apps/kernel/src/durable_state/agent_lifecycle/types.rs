@@ -116,6 +116,7 @@ impl AgentTaskExecution {
             && [
                 super::supervision::OWNER_CANCELLED_REASON,
                 super::supervision::AGENT_CANCELLED_REASON,
+                super::supervision::DEADLINE_CANCELLED_REASON,
                 super::supervision::HANDING_OVER_REASON,
                 super::supervision::HANDED_OVER_REASON,
             ]
@@ -1234,11 +1235,13 @@ pub(crate) enum Operation {
     /// Kernel teardown of a Room (`agent: None`) or agent, without owner
     /// authority: cancels its unfinished tasks, settles its scheduled wakes
     /// (processes and other driver sources on their reported end) and expires
-    /// its unresolved deliveries.
+    /// its unresolved deliveries. When `deadline` is true, unfinished tasks
+    /// record the kernel deadline reason instead of Room/agent removal.
     RetireWakes {
         room: String,
         agent: Option<String>,
         now: u64,
+        deadline: bool,
     },
 }
 /// What the send boundary's cut undid of a batch's admission (row 619), rebuilt from the rows

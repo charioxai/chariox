@@ -59,6 +59,7 @@ fn source_lost_reply_survives_writer_restart_before_delete_once() {
             room: "room".into(),
             agent: Some("child".into()),
             now: 3,
+            deadline: false,
         });
     }
     assert_eq!(f.store.agent_inbox("room", "parent", 0).unwrap(), before);
@@ -90,6 +91,7 @@ fn deleting_recipient_preserves_successful_reply_and_settles_the_other_request()
             room: "room".into(),
             agent: Some("child".into()),
             now: 3,
+            deadline: false,
         });
     }
     let events = f.store.agent_inbox("room", "parent", 0).unwrap();

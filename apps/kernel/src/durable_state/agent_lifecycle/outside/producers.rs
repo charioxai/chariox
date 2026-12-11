@@ -16,7 +16,7 @@ pub(in crate::durable_state::agent_lifecycle) fn publish_deadline(
         session_id: deadline.session_id.clone(),
         agent_id: Some(deadline.agent_id.clone()),
         value: OutsideEventValue::Agent {
-            run_state: None,
+            run_state: Some(crate::local::EventRunState::Idle),
             task_state: None,
             reason: Some("deadline_reached".into()),
             prompt_id: None,
@@ -31,7 +31,12 @@ pub(in crate::durable_state::agent_lifecycle) fn publish_deadline(
         tx,
         &format!(
             "deadline:{}",
-            encode(&(&deadline.session_id, &deadline.agent_id))?
+            encode(&(
+                &deadline.session_id,
+                &deadline.agent_id,
+                deadline.deadline_ms,
+                deadline.stopped_at_ms,
+            ))?
         ),
         &event,
     )

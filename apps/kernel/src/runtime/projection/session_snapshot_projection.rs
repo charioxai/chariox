@@ -172,7 +172,8 @@ impl SessionSnapshotProjection {
         unread_for_user_id: Option<&str>,
     ) -> Result<Self, DaemonError> {
         let mut session = app.session_state_store().get_session(session_id)?;
-        let agents = app.agents().get_session_agents(session_id);
+        let mut agents = app.agents().get_session_agents(session_id);
+        clear_focus_on_stopped_deadline_agents(&app.durable_state_store(), session_id, &mut agents);
         session.set_agents(agents);
         session.project_room_interactions();
         app.project_session_runtime_view(&mut session);
@@ -238,6 +239,25 @@ impl SessionSnapshotProjection {
             agent_activity,
             agent_tree_revs: crate::agent::tree_rev::published_revs(session_id),
         })
+    }
+}
+
+/// Agents stopped by a kernel deadline never project as `Focused` in Room or agent listings.
+pub(crate) fn clear_focus_on_stopped_deadline_agents(
+    store: &crate::durable_state::DurableKernelStateStore,
+    session_id: &str,
+    agents: &mut [crate::agent::AgentInstance],
+) {
+    let Ok(stopped) = store.stopped_deadline_agents(session_id) else {
+        return;
+    };
+    if stopped.is_empty() {
+        return;
+    }
+    for agent in agents {
+        if agent.state() == AgentState::Focused && stopped.iter().any(|id| id == agent.id()) {
+            agent.set_state(AgentState::Idle);
+        }
     }
 }
 

@@ -1680,6 +1680,7 @@ impl KernelRuntimeState {
                             room,
                             agent: Some(agent),
                             now,
+                            deadline: false,
                         })?;
                 }
                 Ok(recipient) if recipient.state() == crate::agent::AgentState::Error => {

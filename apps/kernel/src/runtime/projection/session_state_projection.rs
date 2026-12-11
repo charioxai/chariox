@@ -492,6 +492,18 @@ impl SessionStateProjectionStore {
         self.session_change_signal(session_id).record_change();
     }
 
+    pub(crate) fn record_session_activity_change(&self, session_id: &str) {
+        {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.projection_revision = state.projection_revision.saturating_add(1);
+        }
+        self.changes.record_change();
+        self.session_change_signal(session_id).record_change();
+    }
+
     pub(crate) fn session_change_sequence(&self, session_id: &str) -> u64 {
         self.session_change_signal(session_id).sequence()
     }

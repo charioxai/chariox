@@ -3733,6 +3733,7 @@ fn deleted_child_settles_reply_without_an_admitted_receiver_task() {
         room: "room".into(),
         agent: Some("child".into()),
         now: 10,
+        deadline: false,
     });
     assert_eq!(
         f.task().obligations[0].status,
@@ -3800,6 +3801,7 @@ fn requested_reply_fails_when_recipient_is_removed_before_or_after_admission() {
                 room: "room".into(),
                 agent: Some("child".into()),
                 now,
+                deadline: false,
             });
         }
         let reply = f
@@ -3852,6 +3854,7 @@ fn removed_recipient_preserves_an_already_completed_requested_reply() {
         room: "room".into(),
         agent: Some("child".into()),
         now: 3,
+        deadline: false,
     });
     let reply = f
         .task()
