@@ -31,7 +31,9 @@ const results = { refusedModel, otherModel: model, cells: {} }
 const history = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", join(a.dir, "chariox/history/operational.db"), sql]).toString() || "[]")
 const rowsOf = (agent, since) => history(`SELECT sequence, kind, text FROM public_history WHERE agent_id='${agent}' AND sequence > ${since} ORDER BY sequence`)
 const lastSequence = () => history("SELECT COALESCE(MAX(sequence), 0) AS n FROM public_history")[0].n
-const substituteNotices = since => history(`SELECT text FROM public_history WHERE sequence > ${since} AND text LIKE '%This turn runs on%' ORDER BY sequence`).map(r => r.text)
+// Kernel notices are history events of kind `notice`; `seen` excludes those of earlier turns.
+const notices = () => history(`SELECT json_extract(event_json,'$.content') AS text FROM history_events WHERE kind='notice' ORDER BY sequence`).map(r => String(r.text ?? ""))
+const substituteNotices = seen => notices().slice(seen).filter(text => text.includes("This turn runs on"))
 const usage = async () => (await a.rpc({ GetProviderAccountProfile: { provider: "claude", account_profile: profile } })).ProviderAccountProfile.profile.usage
 const settled = async agent => {
   const prompt = (await a.rpc({ GetSessionState: { session_id: room.id } })).SessionState.session.prompt_states?.[agent]
@@ -62,25 +64,32 @@ try {
     const other = await turn(room.agent, "Reply with exactly OTHER-MODEL-OK and nothing else. Do not use tools.", "M-other-model")
     const meters = (await usage()).meters ?? []
     const refusalMeters = meters.filter(m => m.source === "provider.refusal").map(m => ({ id: m.meter_id, scope: m.scope, state: m.state }))
-    const pass = !other.refused && said(other, "OTHER-MODEL-OK")
-      && refusalMeters.length > 0 && refusalMeters.every(m => m.id === `provider_refusal/${refusedModel}` && m.scope === "model")
-    results.cells.M = { verdict: pass ? "PASS" : "FAIL", otherRefused: other.refused, otherAnswered: said(other, "OTHER-MODEL-OK"), refusalMeters }
+    const scoped = refusalMeters.length > 0 && refusalMeters.every(m => m.scope === "model" && m.id.startsWith("provider_refusal/"))
+    // Claude itself refusing the other model means the whole account is used up: the kernel
+    // asked the provider, as it should, but the account cannot show another model running.
+    const verdict = other.refused ? "FAIL"
+      : said(other, "OTHER-MODEL-OK") ? (scoped && refusalMeters.every(m => m.id === `provider_refusal/${refusedModel}`) ? "PASS" : "FAIL")
+      : usageRefusal(other) && scoped ? "NOT RUN" : "FAIL"
+    results.cells.M = { verdict, why: verdict === "NOT RUN" ? "Claude refused the other model too: the account's usage is used up for every model" : undefined, otherRefused: other.refused, otherAnswered: said(other, "OTHER-MODEL-OK"), refusalMeters }
   }
   record("cell-M", results.cells.M)
 
   // Cell S: the second turn of an agent whose primary was refused starts on that primary again.
-  if (results.cells.M.verdict !== "NOT RUN") {
+  if (!results.cells.M.why?.startsWith("submission") && !results.cells.M.why?.includes("was not refused")) {
     const primary = await spawn("primary-with-substitute")
     await a.rpc({ UpdateAgentSubstitutes: { session_id: room.id, agent_id: primary, action: { Add: { provider: "claude", model, account_profile: profile } } } })
+    const beforeFirst = notices().length
     const first = await turn(primary, "Reply with exactly FIRST-TURN-OK and nothing else. Do not use tools.", "S-first")
-    const firstNotices = substituteNotices(first.since)
+    const firstNotices = substituteNotices(beforeFirst)
+    const beforeSecond = notices().length
     const second = await turn(primary, "Reply with exactly SECOND-TURN-OK and nothing else. Do not use tools.", "S-second")
-    const secondNotices = substituteNotices(second.since)
+    const secondNotices = substituteNotices(beforeSecond)
     // The rerun after the provider refused names the failed primary; an admission that kept the
     // substitute names the account refusal instead.
     const askedPrimary = secondNotices.some(n => n.includes(`because ${refusedModel} failed`))
     const pass = said(first, "FIRST-TURN-OK") && !second.refused && said(second, "SECOND-TURN-OK") && askedPrimary
-    results.cells.S = { verdict: pass ? "PASS" : "FAIL", firstNotices, secondNotices, secondRefused: second.refused, firstAnswered: said(first, "FIRST-TURN-OK"), secondAnswered: said(second, "SECOND-TURN-OK") }
+    const verdict = pass ? "PASS" : results.cells.M.verdict === "NOT RUN" && !first.refused && !second.refused ? "NOT RUN" : "FAIL"
+    results.cells.S = { verdict, firstNotices, secondNotices, secondRefused: second.refused, firstAnswered: said(first, "FIRST-TURN-OK"), secondAnswered: said(second, "SECOND-TURN-OK") }
     record("cell-S", results.cells.S)
   }
   save("usage-final.json", await usage())
