@@ -751,4 +751,8 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1099 (placeholder number, relay peer unchanged): `SetMachineName` -> `MachineNameSet` (the owner names the
+/// computer; `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `os_machine_name` and
+/// `machine_name_chosen` beside `machine_alias`), and a gateway frame's `kernel` as a name, a list or `"all"`, answered
+/// by `GatewayFanOut` with one `answered`, `not_applicable` or `failed` entry per kernel.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1099;
