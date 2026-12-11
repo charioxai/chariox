@@ -47,6 +47,7 @@ pub(crate) use self::poller::{
     execute_external_provider_session_request,
     refresh_attached_external_provider_histories_for_session,
 };
+pub(crate) use self::targets::ExternalObserverStores;
 use self::targets::*;
 
 const EXTERNAL_PROVIDER_SESSION_DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);

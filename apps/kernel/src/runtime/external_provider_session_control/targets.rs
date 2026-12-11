@@ -20,10 +20,41 @@ pub(super) struct ExternalObserverRuntimeInputs {
     responsive_targets_only: bool,
 }
 
+/// The stores the observer scan reads. They are shared handles: the runtime reads them without
+/// the app lock, which the scan held for seconds on a kernel with many agents (row 1022).
+pub(crate) struct ExternalObserverStores {
+    pub(crate) agents: crate::agent::AgentServiceStore,
+    pub(crate) providers: crate::provider::ProviderProcessServiceStore,
+    pub(crate) attachments: crate::attachment::AttachmentServiceStore,
+    pub(crate) cursors: AttachedProviderTranscriptCursorStore,
+    pub(crate) sessions: crate::session::SessionStateStore,
+    pub(crate) projection: crate::runtime::projection::SessionStateProjectionStore,
+}
+
+impl ExternalObserverStores {
+    pub(super) fn of(app: &DaemonApp) -> Self {
+        Self {
+            agents: app.agents().clone(),
+            providers: app.providers().clone(),
+            attachments: app.attachments.clone(),
+            cursors: app.attached_provider_transcript_cursor_store(),
+            sessions: app.session_state_store(),
+            projection: app.session_state_projection_store(),
+        }
+    }
+}
+
 impl ExternalObserverRuntimeInputs {
     pub(super) fn capture(app: &DaemonApp, responsive_targets_only: bool) -> Self {
-        let agents = app.agents().list_agents();
-        let runs = app.providers().list_runs();
+        Self::capture_from(&ExternalObserverStores::of(app), responsive_targets_only)
+    }
+
+    pub(super) fn capture_from(
+        stores: &ExternalObserverStores,
+        responsive_targets_only: bool,
+    ) -> Self {
+        let agents = stores.agents.list_agents();
+        let runs = stores.providers.list_runs();
         let mut candidate_session_ids = agents
             .iter()
             .map(|agent| agent.session_id().to_string())
@@ -32,13 +63,14 @@ impl ExternalObserverRuntimeInputs {
         let live_attachment_sessions = candidate_session_ids
             .into_iter()
             .filter(|session_id| {
-                !app.attachments
+                !stores
+                    .attachments
                     .list_session_attachment_ids(session_id)
                     .is_empty()
             })
             .collect();
         Self {
-            cursor_store: app.attached_provider_transcript_cursor_store(),
+            cursor_store: stores.cursors.clone(),
             agents,
             runs,
             live_attachment_sessions,
@@ -60,6 +92,26 @@ pub(super) fn attached_external_observer_targets_from_inputs(
 ) -> Vec<AttachedExternalObserverTarget> {
     let cursor_store = &inputs.cursor_store;
     let mut targets = BTreeMap::<String, AttachedExternalObserverTarget>::new();
+    // One pass over the runs and one over the agents: this scan runs every two seconds, and a
+    // search of every run for every agent took seconds on a kernel with thousands of each.
+    let mut latest_runs = std::collections::HashMap::<(&str, &str), &RuntimeProviderRun>::new();
+    for run in &inputs.runs {
+        let Some(agent_id) = run.agent_instance_id() else {
+            continue;
+        };
+        let latest = latest_runs
+            .entry((run.session_id(), agent_id))
+            .or_insert(run);
+        if (run.last_activity_at_ms(), run.started_at_ms())
+            >= (latest.last_activity_at_ms(), latest.started_at_ms())
+        {
+            *latest = run;
+        }
+    }
+    let mut agents_by_id = std::collections::HashMap::<&str, &AgentInstance>::new();
+    for agent in &inputs.agents {
+        agents_by_id.entry(agent.id()).or_insert(agent);
+    }
     for agent in &inputs.agents {
         if inputs.responsive_targets_only && agent.external_provider_import().is_none() {
             continue;
@@ -68,14 +120,7 @@ pub(super) fn attached_external_observer_targets_from_inputs(
         if !session_store.has_session(session_id) || agent.remote_execution().is_some() {
             continue;
         }
-        let latest_run = inputs
-            .runs
-            .iter()
-            .filter(|run| {
-                run.session_id() == session_id && run.agent_instance_id() == Some(agent.id())
-            })
-            .max_by_key(|run| (run.last_activity_at_ms(), run.started_at_ms()))
-            .cloned();
+        let latest_run = latest_runs.get(&(session_id, agent.id())).copied().cloned();
         if !inputs.live_attachment_sessions.contains(session_id)
             && !latest_run.as_ref().is_some_and(provider_run_is_running)
         {
@@ -111,7 +156,7 @@ pub(super) fn attached_external_observer_targets_from_inputs(
         let Some(agent_id) = run.agent_instance_id() else {
             continue;
         };
-        let Some(agent) = inputs.agents.iter().find(|agent| agent.id() == agent_id) else {
+        let Some(agent) = agents_by_id.get(agent_id) else {
             continue;
         };
         if !session_store.has_session(run.session_id()) || agent.remote_execution().is_some() {
@@ -528,7 +573,13 @@ pub(super) fn reserve_external_observation_generations(
     app: &DaemonApp,
     targets: &mut [AttachedExternalObserverTarget],
 ) {
-    let projection = app.session_state_projection_store();
+    reserve_external_observation_generations_in(&app.session_state_projection_store(), targets);
+}
+
+pub(super) fn reserve_external_observation_generations_in(
+    projection: &crate::runtime::projection::SessionStateProjectionStore,
+    targets: &mut [AttachedExternalObserverTarget],
+) {
     for target in targets {
         target.observation_generation = projection.begin_external_observation(
             &target.session_id,
