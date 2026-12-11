@@ -135,6 +135,22 @@ fn current_starting_workflow_provider_run(
         .filter(|current| current.id() == provider_run_id)
 }
 
+async fn wait_until_starting_workflow_provider_run_retired(
+    state: &KernelRuntimeState,
+    provider_run_id: &str,
+    started_at_ms: u64,
+) {
+    loop {
+        let notified = state.owned.provider_run_projection.run_change_notified();
+        if current_starting_workflow_provider_run(&state.owned.provider_store, provider_run_id)
+            .is_none_or(|current| current.started_at_ms() != started_at_ms)
+        {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// MP-08 / MP-11: content-free facts at the actual native-dispatch guard.
 /// There is no content revision guard here: ownership and prompt identity fence writes.
 fn prompt_dispatch_guard_diagnostics(
@@ -1878,17 +1894,17 @@ impl KernelRuntimeState {
                 Some(run) => run,
                 None => return,
             };
-            let resolved_provider_credentials = if provider_credential_env.is_empty() {
-                Some(
-                    state
-                        .resolve_provider_account_credentials_for_run_with_vault(
-                            &run,
-                            "launch workflow provider run",
-                        )
-                        .await,
-                )
-            } else {
-                None
+            let resolved_launch_env = tokio::select! {
+                biased;
+                () = wait_until_starting_workflow_provider_run_retired(
+                    &state,
+                    &provider_run_id,
+                    launch_run.started_at_ms(),
+                ) => return,
+                result = state.resolve_workflow_provider_launch_environment_with_vault(
+                    &run,
+                    &mut provider_credential_env,
+                ) => result,
             };
             let run = match current_starting_workflow_provider_run(
                 &state.owned.provider_store,
@@ -1899,21 +1915,20 @@ impl KernelRuntimeState {
                 Some(run) => run,
                 None => return,
             };
-            if let Some(resolved_provider_credentials) = resolved_provider_credentials {
-                match resolved_provider_credentials {
-                    Ok(credentials) => provider_credential_env = credentials,
-                    Err(error) => {
-                        let started = crate::app::StartedProviderLaunch {
-                            run,
-                            previous_active_run_id: None,
-                            older_launches: Vec::new(),
-                            provider_credential_env,
-                        };
-                        state.fail_provider_launch(&started, &error).await;
-                        return;
-                    }
+            let run = match resolved_launch_env {
+                Ok(Some(updated)) => updated,
+                Ok(None) => run,
+                Err(error) => {
+                    let started = crate::app::StartedProviderLaunch {
+                        run,
+                        previous_active_run_id: None,
+                        older_launches: Vec::new(),
+                        provider_credential_env,
+                    };
+                    state.fail_provider_launch(&started, &error).await;
+                    return;
                 }
-            }
+            };
             let started = crate::app::StartedProviderLaunch {
                 run: run.clone(),
                 previous_active_run_id: None,

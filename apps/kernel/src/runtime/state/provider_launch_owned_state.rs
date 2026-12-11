@@ -179,11 +179,18 @@ impl KernelRuntimeOwnedState {
             request,
             runtime_mcp_url,
         )?;
-        if self.provider_launch_request_uses_vaulted_account_credential(&request)? {
-            return self.attach_project_environment(request);
+        let request = if self.provider_launch_request_uses_vaulted_account_credential(&request)? {
+            request
+        } else {
+            self.attach_provider_account_credentials(request)?
+        };
+        match self.attach_project_environment(request.clone()) {
+            Ok(attached) => Ok(attached),
+            // Defer Project Environment secrets when the Vault is locked so the detached workflow
+            // launch waits cleanly on the Room's unlock card instead of failing synchronously.
+            Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => Ok(request),
+            Err(error) => Err(error),
         }
-        let request = self.attach_provider_account_credentials(request)?;
-        self.attach_project_environment(request)
     }
 
     pub(super) fn prepare_provider_launch_account(
@@ -517,7 +524,7 @@ impl KernelRuntimeOwnedState {
         Ok(request)
     }
 
-    fn provider_launch_request_uses_vaulted_account_credential(
+    pub(super) fn provider_launch_request_uses_vaulted_account_credential(
         &self,
         request: &crate::provider::LaunchProviderRequest,
     ) -> Result<bool, DaemonError> {

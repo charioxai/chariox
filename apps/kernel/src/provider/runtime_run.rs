@@ -1057,6 +1057,18 @@ impl RuntimeProviderRun {
         self.workflow_fresh_context_node_run_id = Some(workflow_node_run_id.into());
     }
 
+    pub(crate) fn apply_deferred_project_environment(
+        &mut self,
+        revision: String,
+        missing_inputs_json: Option<String>,
+    ) {
+        self.project_environment_revision = Some(revision);
+        if let Some(missing_inputs_json) = missing_inputs_json {
+            self.pty_env
+                .insert("CHARIOX_PROJECT_MISSING_INPUTS".into(), missing_inputs_json);
+        }
+    }
+
     pub fn set_control_capabilities(&mut self, capabilities: Vec<ControlCapability>) {
         self.control_capabilities = capabilities;
     }

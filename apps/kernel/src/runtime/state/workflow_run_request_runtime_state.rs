@@ -432,6 +432,55 @@ impl KernelRuntimeState {
         if !pause {
             owned.release_unsent_agent_events(session_id, &unsent_prompts);
         }
+        // If interrupting this workflow run drained the last queued prompt of an idle Starting
+        // workflow provider run (for instance one waiting on a locked Vault), retire it now so a
+        // later unlock does not spawn a provider for a cancelled or paused run.
+        let mut drained_agent_ids: Vec<String> = unsent_prompts
+            .iter()
+            .map(|prompt| prompt.target_agent_id().to_string())
+            .chain(
+                workflow_run
+                    .node_runs()
+                    .iter()
+                    .map(|node| node.agent_id().to_string()),
+            )
+            .collect();
+        drained_agent_ids.sort();
+        drained_agent_ids.dedup();
+        if !drained_agent_ids.is_empty() {
+            let current_session = owned.session_store.get_session(session_id)?;
+            for agent_id in drained_agent_ids {
+                if owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&current_session, &agent_id)
+                    .is_some()
+                    || owned
+                        .prompt_state_owner
+                        .peek_next_queued_prompt(&current_session, &agent_id)
+                        .is_some()
+                {
+                    continue;
+                }
+                if let Some(starting_run) = owned
+                    .provider_store
+                    .get_run_for_agent(session_id, &agent_id)
+                    .filter(|run| {
+                        run.state() == crate::provider::ProviderRunState::Starting
+                            && run.workflow_tools_enabled()
+                    })
+                {
+                    if let Ok(outcome) = owned
+                        .provider_store
+                        .terminate_run_provider_only(session_id, starting_run.id())
+                    {
+                        let ended = outcome.into_run();
+                        let _ =
+                            owned.clear_active_provider_run_session_pointer(session_id, ended.id());
+                        owned.provider_run_projection.update(ended);
+                    }
+                }
+            }
+        }
         if !archived_runs.is_empty() {
             let recipient_attachment_ids = owned
                 .attachment_store

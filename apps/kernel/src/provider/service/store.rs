@@ -726,6 +726,16 @@ impl ProviderProcessServiceStore {
             .mark_workflow_fresh_context(run_id, workflow_node_run_id)
     }
 
+    pub(crate) fn apply_deferred_project_environment(
+        &self,
+        run_id: &str,
+        revision: String,
+        missing_inputs_json: Option<String>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        self.write()
+            .apply_deferred_project_environment(run_id, revision, missing_inputs_json)
+    }
+
     pub(crate) fn reconcile_run_liveness_provider_only(
         &self,
         session_id: &str,

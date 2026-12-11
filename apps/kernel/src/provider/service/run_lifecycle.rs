@@ -700,6 +700,17 @@ impl ProviderProcessService {
         Ok(run.clone())
     }
 
+    pub(super) fn apply_deferred_project_environment(
+        &mut self,
+        run_id: &str,
+        revision: String,
+        missing_inputs_json: Option<String>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let run = self.get_run_mut(run_id)?;
+        run.apply_deferred_project_environment(revision, missing_inputs_json);
+        Ok(run.clone())
+    }
+
     fn adapter_for(
         &self,
         adapter_key: &str,

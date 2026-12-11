@@ -22,11 +22,16 @@ pub(crate) struct ProviderRunProjectionStore {
     runs: Arc<StdMutex<HashMap<String, RuntimeProviderRun>>>,
     leased_provider_run_ids: Arc<StdMutex<HashSet<String>>>,
     catalog_changes: crate::runtime::runtime_tool_catalog::RuntimeToolCatalogChanges,
+    run_changes: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     leased_provider_run_probe: Arc<StdMutex<Option<LeasedProviderRunProbe>>>,
 }
 
 impl ProviderRunProjectionStore {
+    pub(crate) fn run_change_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.run_changes.notified()
+    }
+
     pub(crate) fn catalog_changes(
         &self,
     ) -> &crate::runtime::runtime_tool_catalog::RuntimeToolCatalogChanges {
@@ -152,6 +157,7 @@ impl ProviderRunProjectionStore {
         });
         runs.insert(run_id.clone(), run);
         drop(runs);
+        self.run_changes.notify_waiters();
         if ended {
             self.catalog_changes.close(&run_id);
         } else if changed {

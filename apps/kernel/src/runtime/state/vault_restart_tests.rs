@@ -461,4 +461,5 @@ fn vflag_each_vault_use_waits_on_the_card_as_long_as_its_caller_can() {
         Some(std::time::Duration::ZERO)
     );
     assert_eq!(vault_unlock_wait(VAULT_START_QUEUED_PROMPT), None);
+    assert_eq!(vault_unlock_wait(VAULT_LAUNCH_WORKFLOW_PROVIDER), None);
 }

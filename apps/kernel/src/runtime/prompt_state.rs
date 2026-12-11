@@ -2547,6 +2547,13 @@ impl PromptStateOwner {
             .map(|agent| agent.id().to_string())
             .collect::<Vec<_>>();
         agent_ids.extend(session.prompt_states().keys().cloned());
+        agent_ids.extend(
+            owner
+                .states
+                .keys()
+                .filter(|key| key.session_id == session.id())
+                .map(|key| key.agent_id.clone()),
+        );
         agent_ids.sort();
         agent_ids.dedup();
 

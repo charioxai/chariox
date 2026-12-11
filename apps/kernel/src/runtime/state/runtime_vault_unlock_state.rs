@@ -461,6 +461,182 @@ impl KernelRuntimeState {
         self.checked_claude_credentials(&request, credentials).await
     }
 
+    /// Resolves vaulted provider credentials and any Project Environment deferred while the Vault
+    /// was locked for a detached workflow launch, holding one unlock across both so even a
+    /// single-use unlock covers the whole launch.
+    pub(super) async fn resolve_workflow_provider_launch_environment_with_vault(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        provider_credential_env: &mut crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<crate::provider::RuntimeProviderRun>, DaemonError> {
+        let operation = VAULT_LAUNCH_WORKFLOW_PROVIDER;
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            run.session_id(),
+            run.adapter_key(),
+            run.provider(),
+            run.account_profile(),
+            run.model(),
+        )
+        .with_owner_user_id(run.owner_user_id().to_string());
+        crate::account_profile::copy_provider_account_selection(run, &mut request);
+        request.client_interface = run.client_interface();
+        if let Some(agent_id) = run.agent_instance_id() {
+            request = request.with_agent_id(agent_id.to_string());
+        }
+        if let Some(working_directory) = run.working_directory() {
+            request = request.with_working_directory(working_directory.clone());
+        }
+        let request = self
+            .resolve_provider_launch_account_authority(request)
+            .await?;
+        let needs_vaulted_account = self
+            .owned
+            .provider_launch_request_uses_vaulted_account_credential(&request)?;
+        let needs_account_credentials = needs_vaulted_account || provider_credential_env.is_empty();
+        let deferred_project = self.deferred_project_environment_for_workflow_run(run)?;
+        let deferred_project_needs_vault = deferred_project
+            .as_ref()
+            .is_some_and(|(_, record)| !record.secrets.is_empty());
+
+        let _vault_unlock = if needs_vaulted_account {
+            self.ensure_provider_account_vault_unlocked_for_launch(&request, operation)
+                .await?
+        } else if deferred_project_needs_vault {
+            let agent_id = run.agent_instance_id().unwrap_or("provider");
+            self.ensure_vault_unlocked_for_agent(run.session_id(), agent_id, operation)
+                .await?
+        } else {
+            VaultUnlockGuard::not_required()
+        };
+
+        // MP-08 / MP-10 / MP-11: Vault UI is an await boundary. A retired
+        // starting run must not verify credentials or begin account recovery.
+        if run.state() == crate::provider::ProviderRunState::Starting
+            && self
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .ok()
+                .is_none_or(|current| {
+                    current.state() != crate::provider::ProviderRunState::Starting
+                        || current.started_at_ms() != run.started_at_ms()
+                })
+        {
+            return Err(DaemonError::LocalTransport {
+                operation,
+                message: "provider run retired while awaiting Vault unlock".to_string(),
+            });
+        }
+
+        let config = self.owned.config_projection.snapshot();
+        let account_credentials = if needs_account_credentials {
+            let account_owner_user_id = self.resolved_provider_account_owner_for_run(run).await?;
+            if self.owned.claude_enrollment_is_rejected(&request)? {
+                Some(crate::provider::ProviderCredentialEnvironment::default())
+            } else {
+                Some(crate::provider::resolve_provider_account_credentials(
+                    &config,
+                    &account_owner_user_id,
+                    run.provider(),
+                    run.account_profile(),
+                )?)
+            }
+        } else {
+            None
+        };
+        let resolved_project = if let Some((project_id, record)) = deferred_project {
+            let launch = crate::project_environment::project_launch_environment(
+                &config,
+                &project_id,
+                &record,
+            )?;
+            let revision = crate::project_environment::project_environment_launch_revision(
+                &record,
+                &launch.environment,
+            );
+            let missing_inputs_json = (!launch.missing_secrets.is_empty()).then(|| {
+                serde_json::to_string(&launch.missing_secrets).expect("missing names encode")
+            });
+            Some((launch.environment, revision, missing_inputs_json))
+        } else {
+            None
+        };
+        drop(_vault_unlock);
+
+        if let Some(credentials) = account_credentials {
+            let credentials = self
+                .checked_claude_credentials(&request, credentials)
+                .await?;
+            for (name, value) in credentials.iter() {
+                provider_credential_env.insert(name, zeroize::Zeroizing::new(value.to_string()));
+            }
+        }
+        let mut updated_run = None;
+        if let Some((environment, revision, missing_inputs_json)) = resolved_project {
+            for (name, value) in environment.iter() {
+                if crate::account_profile::provider_auth_env_vars(&request.provider).contains(&name)
+                    || provider_credential_env
+                        .iter()
+                        .any(|(existing, _)| existing == name)
+                {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "Project environment",
+                        message: "Project input conflicts with provider credential binding".into(),
+                    });
+                }
+                provider_credential_env.insert(name, zeroize::Zeroizing::new(value.to_string()));
+            }
+            let updated = self
+                .owned
+                .provider_store
+                .apply_deferred_project_environment(run.id(), revision, missing_inputs_json)?;
+            self.owned.provider_run_projection.update(updated.clone());
+            updated_run = Some(updated);
+        }
+        Ok(updated_run)
+    }
+
+    fn deferred_project_environment_for_workflow_run(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<Option<(String, crate::project_environment::ProjectEnvironmentRecord)>, DaemonError>
+    {
+        if run.project_environment_revision().is_some() {
+            return Ok(None);
+        }
+        let Some(directory) = run.working_directory().map(std::path::PathBuf::as_path) else {
+            return Ok(None);
+        };
+        let session = self.owned.session_store.get_session(run.session_id())?;
+        let session = run
+            .agent_instance_id()
+            .map(|agent| self.owned.agent_moves.execution_session(&session, agent))
+            .transpose()?
+            .unwrap_or(session);
+        let agent = run
+            .agent_instance_id()
+            .and_then(|id| self.owned.agent_store.get_agent(id).ok());
+        let is_agent_worktree = agent
+            .as_ref()
+            .and_then(|agent| agent.worktree_id().map(std::path::PathBuf::from))
+            .is_some_and(|worktree| worktree == directory);
+        if directory != std::path::Path::new(session.worktree_id()) && !is_agent_worktree {
+            return Ok(None);
+        }
+        let Some(project) = self.owned.session_store.environment_project(&session) else {
+            return Ok(None);
+        };
+        let config = self.owned.config_projection.snapshot();
+        let Some(record) = crate::project_environment::ProjectEnvironmentStore::new(
+            &config.private_runtime_state_root(),
+        )
+        .load(project.id())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((project.id().to_string(), record)))
+    }
+
     pub(super) async fn await_vault_interaction(
         &self,
         session_id: &str,
@@ -1143,6 +1319,8 @@ const VAULT_UNLOCK_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_
 pub(super) const VAULT_ADMIT_PROMPT: &str = "admit prompt";
 /// A queued prompt's start waits on the card for as long as the person needs.
 pub(super) const VAULT_START_QUEUED_PROMPT: &str = "start queued prompt";
+/// An unattended workflow provider launch waits on the card for as long as the person needs.
+pub(super) const VAULT_LAUNCH_WORKFLOW_PROVIDER: &str = "launch workflow provider run";
 const VAULT_UNLOCK_CARD_OPEN: &str = "vault_unlock_card_open";
 const VAULT_PASSPHRASE_CHANGE: &str = "credential_vault_change_passphrase";
 
@@ -1246,7 +1424,7 @@ pub(super) fn next_export_claim_holder(launch_id: Option<&str>, agent_id: &str) 
 /// How long a Vault use waits on the Room's unlock card; `None` waits until it ends.
 fn vault_unlock_wait(operation: &str) -> Option<std::time::Duration> {
     match operation {
-        VAULT_START_QUEUED_PROMPT => None,
+        VAULT_START_QUEUED_PROMPT | VAULT_LAUNCH_WORKFLOW_PROVIDER => None,
         VAULT_ADMIT_PROMPT => Some(std::time::Duration::ZERO),
         tool if is_agent_vault_tool(tool) => Some(VAULT_UNLOCK_TOOL_WAIT),
         _ => Some(VAULT_UNLOCK_LAUNCH_WAIT),
