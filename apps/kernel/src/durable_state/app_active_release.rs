@@ -101,23 +101,42 @@ impl From<ActiveReleaseError> for crate::local::AppRequestErrorCode {
 }
 
 impl DurableKernelStateStore {
+    /// Lightweight metadata lookup for the active release's `(binding, trust)` without
+    /// reading or verifying the on-disk archive bytes. Distinguishes transient SQLite
+    /// errors (`Storage`) from missing/untrusted bindings.
+    pub(crate) fn active_app_release_trust_binding(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<(StageTrustBinding, TrustedPublisherSnapshot), ActiveReleaseError> {
+        let mut connection = self
+            .lock_connection("durable_state.active_app_release")
+            .map_err(|_| ActiveReleaseError::Storage)?;
+        let binding = InstallationRegistry::new(&mut connection)
+            .active_trust(owner, installation)
+            .map_err(|err| match err {
+                chariox_app_runtime::installation::VerifiedStageError::Installation(
+                    chariox_app_runtime::installation::InstallationError::Database(_),
+                ) => ActiveReleaseError::Storage,
+                _ => ActiveReleaseError::NotActive,
+            })?;
+        let trust = PublisherTrustRegistry::new(&mut connection)
+            .trusted_publisher(owner, binding.publisher_id(), binding.key_id())
+            .map_err(|err| match err {
+                chariox_app_runtime::publisher_trust::PublisherTrustError::Database(_) => {
+                    ActiveReleaseError::Storage
+                }
+                _ => ActiveReleaseError::Untrusted,
+            })?;
+        Ok((binding, trust))
+    }
+
     pub(crate) fn active_app_release(
         &self,
         owner: &str,
         installation: &str,
     ) -> Result<ActiveRelease, ActiveReleaseError> {
-        let (binding, trust) = {
-            let mut connection = self
-                .lock_connection("durable_state.active_app_release")
-                .map_err(|_| ActiveReleaseError::Storage)?;
-            let binding = InstallationRegistry::new(&mut connection)
-                .active_trust(owner, installation)
-                .map_err(|_| ActiveReleaseError::NotActive)?;
-            let trust = PublisherTrustRegistry::new(&mut connection)
-                .trusted_publisher(owner, binding.publisher_id(), binding.key_id())
-                .map_err(|_| ActiveReleaseError::Untrusted)?;
-            (binding, trust)
-        };
+        let (binding, trust) = self.active_app_release_trust_binding(owner, installation)?;
         ActiveRelease::load(self.path(), binding, trust)
     }
 

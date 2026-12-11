@@ -502,6 +502,28 @@ impl Broker for MockBroker {
                 "state": "active"
             })),
             "routing.list_targets" => Ok(json!({ "targets": [] })),
+            "routing.upsert_filter_rule" => Ok(json!({
+                "ruleId": params["ruleId"].as_str().unwrap_or("rule-1"),
+                "routeId": "r-1",
+                "sourceEvent": params["sourceEvent"].as_str().unwrap_or("pull_request"),
+                "targetEvent": params["targetEvent"].as_str().unwrap_or("pull_request"),
+                "enabled": params["enabled"].as_bool().unwrap_or(true)
+            })),
+            "schedules.upsert_schedule" => Ok(json!({
+                "scheduleId": params["scheduleId"].as_str().unwrap_or("sched-1"),
+                "eventName": params["eventName"].as_str().unwrap_or("tick"),
+                "enabled": params["enabled"].as_bool().unwrap_or(true),
+                "nextFireAtMs": 1_800_000_060_000i64
+            })),
+            "schedules.remove_schedule" => Ok(json!({})),
+            "schedules.list_schedules" => Ok(json!({
+                "schedules": [{
+                    "scheduleId": "sched-1",
+                    "eventName": "tick",
+                    "enabled": true,
+                    "nextFireAtMs": 1_800_000_060_000i64
+                }]
+            })),
             "workspace.changes" => Ok(json!({ "files": ["README.md"] })),
             "workspace.commit" => Ok(json!({ "sha": "abc1234" })),
             "workspace.push" => Ok(json!({ "pushed": true })),
@@ -977,6 +999,206 @@ export default {
     peer.close();
     let _ = peer_task.join().await;
     let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broker_contract_1_1_exposes_schedules_and_filter_rules_while_1_0_rejects_them() {
+    let guest_1_1 = r#"
+import schedules, { upsertSchedule, listSchedules, removeSchedule } from 'chariox:app/schedules@1.1.0';
+import eventRouting, { upsertFilterRule } from 'chariox:app/event-routing@1.1.0';
+
+export default {
+  tools: {
+    exercise_l19: async () => {
+      const created = await upsertSchedule({
+        scheduleId: 'daily-digest',
+        eventName: 'tick',
+        spec: JSON.stringify({ kind: 'interval', interval_ms: 60000 }),
+        enabled: true,
+        attestationRef: null,
+      });
+      const listed = await listSchedules();
+      await removeSchedule('daily-digest');
+      const rule = await upsertFilterRule({
+        ruleId: 'pr-labeled',
+        repository: 'charioxai/chariox',
+        sourceEvent: 'pull_request',
+        sourceEventVersion: 1,
+        targetEvent: 'pull_request',
+        filter: JSON.stringify({ op: 'eq', field: 'action', value: 'labeled' }),
+        enabled: true,
+        attestationRef: null,
+      });
+      return {
+        defaultSchedulesMatch: typeof schedules.upsertSchedule === 'function',
+        defaultRoutingMatch: typeof eventRouting.upsertFilterRule === 'function',
+        createdId: created.scheduleId,
+        createdNextFireType: typeof created.nextFireAtMs,
+        createdNextFire: created.nextFireAtMs.toString(),
+        listedCount: listed.length,
+        ruleId: rule.ruleId,
+        routeId: rule.routeId,
+      };
+    },
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "exercise_l19", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app_1_1 = InstalledNodeApp::new(
+        "com.example.node11sched",
+        BROKER_CONTRACT_1_1,
+        guest_1_1,
+        tools_json,
+        vec![],
+        true,
+    );
+    let prepared = app_1_1.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    if tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .is_err()
+    {
+        peer.close();
+        let _ = peer_task.join().await;
+        let exit = tokio::task::spawn_blocking(move || process.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "worker.ready timed out; exit={:?}, stdout={}, stderr={}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout_tail),
+            String::from_utf8_lossy(&exit.stderr_tail),
+        );
+    }
+
+    let res = invoke_tool(&peer, "exercise_l19", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({
+            "defaultSchedulesMatch": true,
+            "defaultRoutingMatch": true,
+            "createdId": "daily-digest",
+            "createdNextFireType": "bigint",
+            "createdNextFire": "1800000060000",
+            "listedCount": 1,
+            "ruleId": "pr-labeled",
+            "routeId": "r-1"
+        })),
+        "unexpected 1.1.0 schedules/filter result: {res:?}"
+    );
+    let seen = broker.calls_seen.lock().unwrap().clone();
+    for expected in [
+        "schedules.upsert_schedule",
+        "schedules.list_schedules",
+        "schedules.remove_schedule",
+        "routing.upsert_filter_rule",
+    ] {
+        assert!(
+            seen.iter().any(|m| m == expected),
+            "expected broker call {expected}, saw {seen:?}"
+        );
+    }
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+
+    let guest_1_0 = r#"
+const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
+export default {
+  tools: {
+    try_l19_on_1_0: async () => {
+      const out = {};
+      try {
+        await import('chariox:app/schedules@1.1.0');
+        out.importSchedules = 'allowed';
+      } catch (err) {
+        out.importSchedules = err.code ?? String(err);
+      }
+      try {
+        await BROKER.schedules.listSchedules();
+        out.listSchedules = 'allowed';
+      } catch (err) {
+        out.listSchedules = err.code ?? String(err);
+      }
+      try {
+        await BROKER.eventRouting.upsertFilterRule({
+          ruleId: 'r1',
+          repository: 'a/b',
+          sourceEvent: 'push',
+          sourceEventVersion: 1,
+          targetEvent: 'push',
+          filter: '{}',
+          enabled: true,
+          attestationRef: null,
+        });
+        out.upsertFilterRule = 'allowed';
+      } catch (err) {
+        out.upsertFilterRule = err.code ?? String(err);
+      }
+      return out;
+    },
+  },
+};
+"#;
+    let tools_1_0 = json!({
+        "tools": [
+            { "name": "try_l19_on_1_0", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app_1_0 = InstalledNodeApp::new(
+        "com.example.node10sched",
+        BROKER_CONTRACT_1_0,
+        guest_1_0,
+        tools_1_0,
+        vec![],
+        false,
+    );
+    let prepared_1_0 = app_1_0.prepare(256 * 1024 * 1024);
+    let mut process_1_0 = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared_1_0, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel_1_0 = process_1_0.take_sdk_channel().unwrap();
+    let broker_1_0 = MockBroker::new();
+    let (peer_1_0, _events_1_0, peer_task_1_0) =
+        WorkerPeer::start(channel_1_0, broker_1_0.clone(), PeerLimits::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), broker_1_0.wait_ready())
+        .await
+        .expect("1.0.0 worker ready");
+    let res_1_0 = invoke_tool(
+        &peer_1_0,
+        "try_l19_on_1_0",
+        json!({}),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        matches!(res_1_0, Outcome::Success(ref s) if s.result == json!({
+            "importSchedules": "INCOMPATIBLE_CONTRACT",
+            "listSchedules": "INCOMPATIBLE_CONTRACT",
+            "upsertFilterRule": "INCOMPATIBLE_CONTRACT"
+        })),
+        "expected INCOMPATIBLE_CONTRACT on 1.0.0: {res_1_0:?}"
+    );
+    peer_1_0.close();
+    let _ = peer_task_1_0.join().await;
+    let _ = tokio::task::spawn_blocking(move || process_1_0.shutdown_blocking()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

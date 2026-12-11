@@ -223,12 +223,16 @@ impl KernelRuntimeState {
                 .await?;
             }
             LocalDaemonRequest::RemoveAppInboxRoute(request) => {
+                let route_id = request.route_id;
                 self.inbox(AppInboxOperation::RemoveRoute {
                     owner: owner.clone(),
                     installation: installation.clone(),
-                    route_id: request.route_id,
+                    route_id: route_id.clone(),
                 })
                 .await?;
+                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                self.remove_app_filter_rule_for_route(&owner, &installation, &route_id)
+                    .await;
             }
             LocalDaemonRequest::SetAppInboxRoutePaused(request) => {
                 self.inbox(AppInboxOperation::SetRoutePaused {
@@ -286,6 +290,26 @@ impl KernelRuntimeState {
         contract: RouteContract,
         origin: RouteOrigin,
     ) -> Result<(), AppRequestErrorCode> {
+        self.create_app_inbox_route_with_paused(
+            owner,
+            installation,
+            request,
+            contract,
+            origin,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn create_app_inbox_route_with_paused(
+        &self,
+        owner: &str,
+        installation: &str,
+        request: CreateAppInboxRouteRequest,
+        contract: RouteContract,
+        origin: RouteOrigin,
+        paused: bool,
+    ) -> Result<(), AppRequestErrorCode> {
         let (_, catalog) = self.incoming_catalog(owner, installation).await?;
         if catalog.version(&request.event_name).is_none() {
             return Err(AppRequestErrorCode::InvalidRequest);
@@ -312,7 +336,7 @@ impl KernelRuntimeState {
             source_event_type: request.source_event_type,
             source_event_version: request.source_event_version,
             active: true,
-            paused: false,
+            paused,
             app_managed: origin == RouteOrigin::App,
             source: request.connection.map(|connection| InboxSource {
                 generator_id: connection.generator_id,

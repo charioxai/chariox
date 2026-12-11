@@ -115,6 +115,12 @@ impl AuthoritySet {
                 atoms.insert(format!("event-routing:{}:{event}", routing.generator));
             }
         }
+        if let Some(schedules) = &capabilities.schedules {
+            atoms.insert(format!("schedules-limit:{}", schedules.max_schedules));
+            for event in &schedules.incoming {
+                atoms.insert(format!("schedules:{event}"));
+            }
+        }
         if let Some(workspace) = &capabilities.workspace {
             atoms.insert(format!("workspace:{}", workspace.credential));
         }

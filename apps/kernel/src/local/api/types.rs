@@ -758,4 +758,6 @@ pub use workspace::*;
 /// `DeclineAppFolderRequest` -> `AppFolderRequestDeclined`, `RevokeAppFolderGrant` ->
 /// `AppFolderGrantRevoked`), typed `installation_id` on `RuntimeInteraction` (including
 /// `app_file_pick`), and structured `folder_request` metadata on kernel-owned folder-request cards.
+/// Local 1025 (additive): adds signed `capabilities.schedules` manifest declarations, `RequiredFeature::Schedules`,
+/// and the guest WIT `chariox:app/schedules@1.1.0` + `event-routing.upsert-filter-rule` interfaces for packaged Apps.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;

@@ -15,8 +15,9 @@ pub(super) fn generate_manifest(
     options: super::ManifestOptions,
     limits: &Limits,
 ) -> Result<ManifestV2> {
-    let needs_1_1 =
-        options.capabilities.event_routing.is_some() || options.capabilities.workspace.is_some();
+    let needs_1_1 = options.capabilities.event_routing.is_some()
+        || options.capabilities.schedules.is_some()
+        || options.capabilities.workspace.is_some();
     let needs_1_2 = options.capabilities.tcp.is_some();
     let is_node_entry = options.runtime_entry != "runtime/main.js"
         && (options.runtime_entry.ends_with(".mjs") || options.runtime_entry.ends_with(".js"));
@@ -113,6 +114,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::DirectedEvents,
             RequiredFeature::CredentialedHttp,
             RequiredFeature::EventRouting,
+            RequiredFeature::Schedules,
             RequiredFeature::Workspace,
             RequiredFeature::TcpTls,
             RequiredFeature::Voice,
