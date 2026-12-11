@@ -5,10 +5,17 @@ L=(bash /src/lockdown.sh --user mobian --app-url https://app.example.test --scal
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 # Everything lockdown.sh may touch: path, link target, mode and modification time.
-snap() { find /etc /usr/local /usr/share/plymouth/themes /var/lib/chariox -printf '%p|%l|%m|%T@\n' 2>/dev/null | sort; passwd -S root mobian; }
+snap() { find /etc /usr/local /usr/share/plymouth/themes /var/lib/chariox /boot -printf '%p|%l|%m|%T@\n' 2>/dev/null | sort; passwd -S root mobian; }
 
 check "shellcheck" "shellcheck -S warning /src/lockdown.sh /src/provision-phone.sh /src/pack-bundle.sh /src/bundle/lockdown/kiosk-session /src/call-audio/*.sh /src/call-audio/test/call-test.sh /src/test/*.sh"
 check "chromium policy is JSON" "python3 -m json.tool /src/bundle/lockdown/chromium-policy.json >/dev/null"
+check "vt-guard compiles" "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' /src/bundle/lockdown/vt-guard"
+# phoc builds its keymap from org.gnome.desktop.input-sources: with srvrkeys:none Ctrl+Alt+Fn yields no VT switch.
+# The key symbols, not the compat interpret rules (those stay, with no key mapped to them).
+xkbcli compile-keymap --layout us | sed -n '/^xkb_symbols/,$p' > /tmp/keymap-stock.txt
+xkbcli compile-keymap --layout us --options srvrkeys:none | sed -n '/^xkb_symbols/,$p' > /tmp/keymap-lockdown.txt
+check "stock keymap: Ctrl+Alt+F2 switches to VT 2" "grep -q XF86Switch_VT_2 /tmp/keymap-stock.txt"
+check "srvrkeys:none keymap: no F key switches VTs" "! grep -q XF86Switch_VT_ /tmp/keymap-lockdown.txt"
 
 # shellcheck disable=SC2034  # read inside the eval'd checks
 before=$(snap)
@@ -32,6 +39,9 @@ check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.t
 check "Chromium policy managed" "python3 -m json.tool /etc/chromium/policies/managed/chariox.json >/dev/null"
 check "on-screen keyboard on by default (dconf)" "[ -f /etc/dconf/db/local ] && grep -qx 'system-db:local' /etc/dconf/profile/user"
 check "Plymouth theme chariox" "[ \"\$(plymouth-set-default-theme)\" = chariox ]"
+check "VT guard enabled" "[ -L /etc/systemd/system/graphical.target.wants/chariox-vt-guard.service ] && systemd-analyze verify /etc/systemd/system/chariox-vt-guard.service >> /tmp/verify.txt 2>&1"
+check "keymap option locked in dconf" "grep -q \"xkb-options=\\['srvrkeys:none'\\]\" /etc/dconf/db/local.d/50-chariox-keyboard && grep -q input-sources/xkb-options /etc/dconf/db/local.d/locks/50-chariox-keyboard"
+check "GRUB command line quiet" "grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=\"console=ttyAMA0 quiet splash loglevel=3\"' /etc/default/grub && grep -q 'quiet splash loglevel=3' /boot/grub/grub.cfg"
 check "phoc scale for the panel" "grep -q '^\[output:DSI-1\]' /etc/chariox/phoc.ini && grep -q '^scale = 2.5' /etc/chariox/phoc.ini"
 
 # shellcheck disable=SC2034  # read inside the eval'd checks
