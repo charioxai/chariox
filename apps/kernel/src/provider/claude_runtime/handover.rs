@@ -68,7 +68,9 @@ impl LineReader {
         std::thread::spawn(move || {
             let mut chunk = [0_u8; 8192];
             loop {
-                gate.checkpoint();
+                if !gate.checkpoint() {
+                    break;
+                }
                 while let Some(line) = next_line(&unread) {
                     on_line(line);
                 }
@@ -124,6 +126,13 @@ impl LineReader {
 
     pub(super) fn release(&self) {
         self.gate.release();
+    }
+}
+
+impl Drop for LineReader {
+    fn drop(&mut self) {
+        self.gate.stop();
+        let _ = self.wake_reader();
     }
 }
 
@@ -641,6 +650,41 @@ mod line_reader_tests {
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)).as_deref(),
             Ok("hello")
+        );
+    }
+
+    #[test]
+    fn dropping_line_reader_with_pipe_open_releases_pipe_and_wake_descriptors() {
+        let (read_end, write_end) = pipe();
+        let reader = LineReader::start(read_end, Vec::new(), false, wake_pair().unwrap(), |_| {});
+        let ended = Arc::clone(&reader.ended);
+        let wake = Arc::clone(&reader.wake);
+        // Drop the LineReader while the write end stays open (simulating a descendant
+        // that inherited stdout/stderr). The reader thread must stop and close its FDs.
+        drop(reader);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!ended.load(Ordering::SeqCst) || Arc::strong_count(&wake) > 1)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "dropped LineReader kept running while pipe write end stayed open"
+        );
+        assert_eq!(
+            Arc::strong_count(&wake),
+            1,
+            "dropped LineReader retained wake socket descriptors"
+        );
+        // Write to the pipe: must fail with EPIPE now that read_end was closed.
+        let result = unsafe { libc::write(write_end.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPIPE),
+            "dropped LineReader did not close its pipe read descriptor"
         );
     }
 }

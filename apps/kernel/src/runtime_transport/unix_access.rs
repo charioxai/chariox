@@ -601,7 +601,7 @@ pub(super) async fn serve_connection(
         return;
     };
     let socket = tokio::time::timeout(
-        Duration::from_secs(10),
+        super::WEBSOCKET_HANDSHAKE_TIMEOUT,
         accept_hdr_async(
             stream,
             |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
