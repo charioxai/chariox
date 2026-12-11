@@ -104,7 +104,7 @@ function formatShellContext(
     `mode: ${currentAgent ? `${effectiveAgentMode} (agent${currentAgent.execution_mode_override ? "-override" : "-session"})` : sessionMode}`,
     `permissions: ${currentAgent ? `${effectiveAgentPermissions} (agent${currentAgent.permission_level_override ? "-override" : "-session"})` : sessionPermissions}`,
     `workflow: ${context.workflowId ?? "-"}`,
-    `provider: ${context.provider}`,
+    `provider: ${context.provider || "-"}`,
     `model: ${context.model}`,
     `effort: ${context.effort}`,
   ]

@@ -350,7 +350,7 @@ export function createCliSessionLifecycleComposition(deps: CliSessionLifecycleCo
     getSessionId: () => deps.sessionState().id,
     getSessionStateSnapshot: deps.sessionState,
     getFallbackLaunch: () => ({
-      provider: deps.options.provider ?? "opencode",
+      provider: deps.options.provider ?? "",
       model: deps.currentModelId(),
       effort: deps.currentVariantId(),
     }),

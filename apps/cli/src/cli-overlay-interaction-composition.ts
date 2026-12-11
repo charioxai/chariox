@@ -224,7 +224,7 @@ export function createCliOverlayInteractionComposition(deps: CliOverlayInteracti
     setSelectedIndex: (updater) => deps.setSessionBrowserIndex((index: number) => updater(index)),
     startState: deps.startState,
     providerCatalog: deps.providerCatalogState,
-    currentProvider: () => deps.options.provider ?? "opencode",
+    currentProvider: () => deps.options.provider ?? "",
     currentModel: () => deps.options.model,
     closeDialog: closeSessionBrowserDialog,
     renderOverlay: renderHotkeysOverlay,

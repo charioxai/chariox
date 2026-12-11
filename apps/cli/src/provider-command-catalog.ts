@@ -1,6 +1,8 @@
 import {
   backendProviderLabel,
+  setProviderRegistry,
   type BackendProviderId,
+  type ProviderBackend,
 } from "./provider-catalog.js"
 import {
   parseProviderNamespaceCommand as parseSharedProviderNamespaceCommand,
@@ -18,6 +20,9 @@ export type ProviderCommandDescriptor = {
 
 export type ProviderCommandCatalog = {
   provider: BackendProviderId
+  display_name: string
+  backends: ProviderBackend[]
+  hosts_third_party_models: boolean
   source: "shipped" | "discovered" | "merged"
   discovery: "none" | "provider_api" | "custom_files" | "driver"
   catalog_source?: "daemon" | "local_fallback"
@@ -25,49 +30,10 @@ export type ProviderCommandCatalog = {
   commands: ProviderCommandDescriptor[]
 }
 
-export type ProviderCommandCatalogs = Record<BackendProviderId, ProviderCommandCatalog>
+export type ProviderCommandCatalogs = Record<string, ProviderCommandCatalog>
 type ProviderCommandCatalogFallbackOptions = {
   catalogSource?: "local_fallback"
   unavailableReason?: string
-}
-
-const EMPTY_PROVIDER_COMMAND_CATALOGS: ProviderCommandCatalogs = {
-  opencode: {
-    provider: "opencode",
-    source: "shipped",
-    discovery: "none",
-    // Current repository-backed adapter code exposes OpenCode config/agent/provider/session APIs,
-    // but no machine-readable command catalog endpoint yet.
-    commands: [],
-  },
-  codex: {
-    provider: "codex",
-    source: "shipped",
-    discovery: "none",
-    // Current repository-backed Codex adapter code exposes model/auth/turn APIs,
-    // but no machine-readable provider-command list yet.
-    commands: [],
-  },
-  "claude-headless": {
-    provider: "claude-headless",
-    source: "shipped",
-    discovery: "none",
-    // Claude Code CLI commands are not exposed through Chariox forwarding yet.
-    commands: [],
-  },
-  "claude-p": {
-    provider: "claude-p",
-    source: "shipped",
-    discovery: "none",
-    // Claude Code CLI commands are not exposed through Chariox forwarding yet.
-    commands: [],
-  },
-  antigravity: {
-    provider: "antigravity",
-    source: "shipped",
-    discovery: "none",
-    commands: [],
-  },
 }
 
 export {
@@ -75,42 +41,28 @@ export {
   providerSupportsNamespaceCommands,
 }
 
-export function fallbackProviderCommandCatalogs(
-  options: ProviderCommandCatalogFallbackOptions = {},
-): ProviderCommandCatalogs {
-  const metadata = options.catalogSource
-    ? {
-      catalog_source: options.catalogSource,
-      ...(options.unavailableReason ? { unavailable_reason: options.unavailableReason } : {}),
-    }
-    : {}
-  return {
-    opencode: {
-      ...EMPTY_PROVIDER_COMMAND_CATALOGS.opencode,
-      ...metadata,
-      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS.opencode.commands],
-    },
-    codex: {
-      ...EMPTY_PROVIDER_COMMAND_CATALOGS.codex,
-      ...metadata,
-      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS.codex.commands],
-    },
-    "claude-headless": {
-      ...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-headless"],
-      ...metadata,
-      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-headless"].commands],
-    },
-    "claude-p": {
-      ...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-p"],
-      ...metadata,
-      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-p"].commands],
-    },
-    antigravity: {
-      ...EMPTY_PROVIDER_COMMAND_CATALOGS.antigravity,
-      ...metadata,
-      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS.antigravity.commands],
-    },
+// No kernel answered: no providers, and no hand-made list standing in for the kernel's.
+export function unavailableProviderCommandCatalogs(_options: ProviderCommandCatalogFallbackOptions = {}): ProviderCommandCatalogs {
+  return {}
+}
+
+// The kernel's catalogs are its list of providers; the rest of the CLI reads providers from this.
+export function registerProviderCommandCatalogs(catalogs: ProviderCommandCatalogs): ProviderCommandCatalogs {
+  const seenBackends = new Set<string>()
+  const entries = []
+  for (const catalog of Object.values(catalogs)) {
+    const uniqueBackends = catalog.backends.filter((backend) => !seenBackends.has(backend.id))
+    if (catalog.backends.length > 0 && uniqueBackends.length === 0) continue
+    for (const backend of uniqueBackends) seenBackends.add(backend.id)
+    entries.push({
+      id: catalog.provider,
+      display_name: catalog.display_name,
+      backends: uniqueBackends,
+      hosts_third_party_models: catalog.hosts_third_party_models,
+    })
   }
+  setProviderRegistry(entries)
+  return catalogs
 }
 
 export function providerCommandCatalogIsLocalFallback(catalog: ProviderCommandCatalog) {

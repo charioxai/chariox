@@ -57,6 +57,28 @@ test("derivePromptProviderSelection prefers a focused provider run then agent an
   )
 })
 
+test("derivePromptProviderSelection treats empty startState.providerId as unselected", () => {
+  assert.deepEqual(
+    derivePromptProviderSelection({
+      providerRun: null,
+      startState: { providerId: "" },
+    }),
+    {
+      provider: null,
+      model: null,
+      effort: null,
+    },
+  )
+  assert.equal(
+    derivePromptProviderSelection({
+      providerRun: null,
+      startState: { providerId: "" },
+      defaultProvider: "codex",
+    }).provider,
+    "codex",
+  )
+})
+
 test("derivePromptProviderSelection resolves to null fields when nothing is configured", () => {
   assert.deepEqual(
     derivePromptProviderSelection({

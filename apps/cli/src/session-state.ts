@@ -59,7 +59,7 @@ export function buildDetachedSessionState(options: CliOptions): RuntimeSession {
     created_at_ms: Date.now(),
     status: "Parked",
     agent_defaults: {
-      provider: options.provider ?? "opencode",
+      provider: options.provider ?? "",
       model: options.model,
       effort: options.effort,
       account_profile: options.accountProfile,

@@ -1,5 +1,6 @@
 // MP-08 / MP-10 / MP-11: reconcile changed inventories below composer wiring.
 import type { ComposerInventory } from "./cli-types.js"
+import { registerProviderCommandCatalogs } from "./provider-command-catalog.js"
 type Catalogs = Pick<ComposerInventory, "providerCatalog" | "providerCommandCatalogs" | "terminalCommandCatalog" | "catalogRevisions">
 export async function reconcileComposerCatalogs(cached: Catalogs | undefined, reads: {
   revisions(): Promise<NonNullable<Catalogs["catalogRevisions"]> | null | undefined>
@@ -14,5 +15,5 @@ export async function reconcileComposerCatalogs(cached: Catalogs | undefined, re
     unchanged("provider_commands") ? cached!.providerCommandCatalogs : reads.providerCommands(),
     unchanged("terminal_commands") ? cached!.terminalCommandCatalog : reads.terminalCommands(),
   ])
-  return { providerCatalog, providerCommandCatalogs, terminalCommandCatalog, ...(revisions ? { catalogRevisions: revisions } : {}) }
+  return { providerCatalog, providerCommandCatalogs: registerProviderCommandCatalogs(providerCommandCatalogs), terminalCommandCatalog, ...(revisions ? { catalogRevisions: revisions } : {}) }
 }

@@ -33,88 +33,71 @@ export type CatalogModelOption = {
   variants: string[]
 }
 
-export const BACKEND_PROVIDER_IDS = ["opencode", "codex", "claude-headless", "claude-p", "antigravity"] as const
-
-export type BackendProviderId = typeof BACKEND_PROVIDER_IDS[number]
-
-export function isBackendProviderId(value: string): value is BackendProviderId {
-  return (BACKEND_PROVIDER_IDS as readonly string[]).includes(value)
+// The kernel's own list of providers (the `provider_commands` catalog entries). Nothing else in the CLI
+// names a provider: a provider the kernel adds shows up here with no CLI change.
+export type ProviderBackend = { id: string; label: string }
+export type ProviderRegistryEntry = {
+  id: string
+  display_name: string
+  backends: ProviderBackend[]
+  hosts_third_party_models: boolean
 }
 
+let providerRegistry: readonly ProviderRegistryEntry[] = []
+
+export function setProviderRegistry(entries: readonly ProviderRegistryEntry[]) {
+  providerRegistry = entries
+}
+
+export function hasProviderRegistry(): boolean {
+  return providerRegistry.length > 0
+}
+
+export type BackendProviderId = string
+
+export function backendProviderIds(): BackendProviderId[] {
+  return providerRegistry.flatMap((entry) => entry.backends.map((backend) => backend.id))
+}
+
+export function defaultBackendProviderId(): BackendProviderId {
+  return backendProviderIds()[0] ?? ""
+}
+
+export function isBackendProviderId(value: string): value is BackendProviderId {
+  return backendProviderIds().includes(value)
+}
+
+// A provider id the kernel names maps to that provider's default backend; any other value is the kernel's own and passes through.
 export function normalizeBackendProviderId(value: string): BackendProviderId {
-  if (value === "claude") {
-    return "claude-p"
-  }
-  return isBackendProviderId(value) ? value : "opencode"
+  return providerRegistry.find((entry) => entry.id === value)?.backends[0]?.id ?? value
+}
+
+// A provider's own name (Claude for claude, claude-p and claude-headless alike), as the kernel names it.
+export function providerFamilyName(providerId: string) {
+  const entry = providerRegistry.find((candidate) => candidate.id === providerId || candidate.backends.some((backend) => backend.id === providerId))
+  return entry?.display_name ?? providerId
 }
 
 export function backendProviderLabel(providerId: BackendProviderId) {
-  switch (providerId) {
-    case "codex":
-      return "Codex"
-    case "claude-headless":
-      return "Claude headless"
-    case "claude-p":
-      return "Claude -p"
-    case "opencode":
-      return "OpenCode"
-    case "antigravity":
-      return "Antigravity"
+  for (const entry of providerRegistry) {
+    const backend = entry.backends.find((candidate) => candidate.id === providerId)
+    if (backend) return backend.label
   }
+  return providerId
 }
 
-// Placeholder shown while no kernel answers. The kernel owns the Claude model list and default
-// (its catalogue replaces this one on connect), so the fallback names no Claude model.
-export function fallbackProviderCatalog(options: {
+// What the CLI shows before any kernel has answered: no providers, and why. The kernel owns the list.
+export function unavailableProviderCatalog(options: {
   source?: "local_fallback"
   unavailableReason?: string
-} = {}) {
+} = {}): ProviderCatalog {
   return {
-    all: [
-      {
-        id: "codex",
-        name: "Codex",
-        remote_machine_aliases: [],
-        models: {
-          "gpt-5.4": {
-            id: "gpt-5.4",
-            name: "gpt-5.4",
-            status: "active",
-            variants: {
-              low: {},
-              medium: {},
-              high: {},
-              xhigh: {},
-            },
-          },
-        },
-      },
-      {
-        id: "opencode",
-        name: "OpenCode",
-        remote_machine_aliases: [],
-        models: {
-          "gpt-5.4": {
-            id: "gpt-5.4",
-            name: "gpt-5.4",
-            status: "active",
-            variants: {
-              low: {},
-              medium: {},
-              high: {},
-            },
-          },
-        },
-      },
-    ],
-    default: {
-      codex: "gpt-5.4",
-      opencode: "gpt-5.4",
-    },
-    connected: ["codex", "opencode"],
+    all: [],
+    default: {},
+    connected: [],
     ...(options.source ? { source: options.source } : {}),
     ...(options.unavailableReason ? { unavailable_reason: options.unavailableReason } : {}),
-  } satisfies ProviderCatalog
+  }
 }
 
 export function providerCatalogIsLocalFallback(catalog: ProviderCatalog) {
@@ -232,25 +215,28 @@ function providerBelongsToBackend(
   providerId: string,
   backendProviderId?: BackendProviderId,
 ) {
-  if (!backendProviderId) {
+  if (backendProviderId === undefined) {
     return true
   }
-  if (backendProviderId === "codex") {
-    return providerId === "codex"
+  if (!backendProviderId.trim()) {
+    return false
   }
-  if (backendProviderId === "claude-headless") {
-    return providerId === "claude-headless"
+  const owner = providerRegistry.find((entry) => entry.backends.some((backend) => backend.id === backendProviderId))
+  if (!owner) {
+    return providerId === backendProviderId
   }
-  if (backendProviderId === "claude-p") {
-    return providerId === "claude-p" || providerId === "claude"
+  if (providerId === backendProviderId) {
+    return true
   }
-  if (backendProviderId === "antigravity") {
-    return providerId === "antigravity"
+  // The catalog names a provider by its own id; that id belongs to its default backend.
+  if (providerId === owner.id) {
+    return owner.backends[0]?.id === backendProviderId
   }
-  return providerId !== "codex"
-    && providerId !== "claude"
-    && providerId !== "claude-headless"
-    && providerId !== "claude-p"
-    && providerId !== "antigravity"
-    && providerId !== "dev-stub"
+  // Ids no provider claims are other vendors' models, listed by the provider that hosts them.
+  // The kernel's development stand-in adapter is no vendor and is never offered.
+  return owner.hosts_third_party_models && providerId !== "dev-stub" && !claimedByProvider(providerId)
+}
+
+function claimedByProvider(providerId: string) {
+  return providerRegistry.some((entry) => entry.id === providerId || entry.backends.some((backend) => backend.id === providerId))
 }

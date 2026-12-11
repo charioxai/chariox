@@ -7,13 +7,14 @@ import type {
   TranscriptEntry,
 } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
-import type { ProviderCommandCatalogs } from "./provider-command-catalog.js"
+import { registerProviderCommandCatalogs, type ProviderCommandCatalogs } from "./provider-command-catalog.js"
 import type { SessionHistoryPageEntry, TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
 import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-preview"
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
 
 export type DeferredBootstrapControllerDeps = {
   applyWaitingRoomDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
+  reconcileLaunchState?: () => void
   getDeferred: () => BootstrapDeferredState | undefined
   currentAttachmentSessionId: () => string | null
   currentAttachmentId: () => string | null
@@ -101,6 +102,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
 
     void deferred.providerCatalog?.then((catalog) => {
       deps.setProviderCatalog(catalog)
+      deps.reconcileLaunchState?.()
       deps.updateSessionChrome()
     }).catch((error) => {
       warn("failed to hydrate provider catalog after bootstrap", error)
@@ -112,6 +114,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
 
     void deferred.providerCommandCatalogs?.then((catalogs) => {
       deps.setProviderCommandCatalogs(catalogs)
+      deps.reconcileLaunchState?.()
     }).catch((error) => {
       warn("failed to hydrate provider command catalog after bootstrap", error)
     })
@@ -201,7 +204,8 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
     const applyComposer = (data: import("./cli-types.js").ComposerInventory) => {
       if (attachment !== deps.currentAttachmentId() || selectedScope !== deps.getDeferred()?.composerScopeKey?.()) return
       deps.setProviderCatalog(data.providerCatalog)
-      deps.setProviderCommandCatalogs(data.providerCommandCatalogs)
+      // A cached inventory never passed through the kernel answer that registers providers.
+      deps.setProviderCommandCatalogs(registerProviderCommandCatalogs(data.providerCommandCatalogs))
       deps.setTerminalCommandCatalog(data.terminalCommandCatalog)
       deps.updateSessionChrome()
     }

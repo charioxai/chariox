@@ -304,7 +304,6 @@ function validateWorkflowPublicationProviderPolicy(contract: WorkflowPublication
 
 function providerFamily(provider: string): string {
   const value = provider.trim().toLowerCase()
-  if (value === "default") return "opencode"
   if (value === "claude-headless" || value === "claude-p") return "claude"
   return value
 }

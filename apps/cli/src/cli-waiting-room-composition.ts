@@ -27,9 +27,10 @@ import {
   getProviderCatalog,
   getProviderCommandCatalogs,
 } from "./provider-api.js"
+import { getUserConfig } from "./config-api.js"
 import { createProviderPromptProjectionController } from "./provider-prompt-projection-controller.js"
 import { createProviderSelectionController } from "./provider-selection-controller.js"
-import type { ProviderCatalog } from "./provider-catalog.js"
+import { normalizeBackendProviderId, type ProviderCatalog } from "./provider-catalog.js"
 import { approveRemoteMachine, forgetRemoteMachine } from "./remote-machine-api.js"
 import {
   archiveSessionById,
@@ -234,10 +235,10 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
       projects: deps.waitingRoomProjects(),
     }),
     getThemeRegistry: deps.themeRegistryState,
-    getCurrentProvider: () => deps.options.provider ?? "opencode",
+    getCurrentProvider: () => deps.options.provider ?? "",
     getCurrentModel: () => deps.options.model,
     setProviderDefaults: (defaults) => {
-      deps.options.provider = defaults.provider
+      deps.options.provider = defaults.provider || undefined
       deps.options.model = defaults.model
       deps.options.effort = defaults.effort
     },
@@ -254,6 +255,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     },
     applyResponseLayout: () => deps.applyResponseLayout(),
     renderCommandCenter: () => deps.renderCommandCenter(),
+    getSavedProviderPreferences: (provider) => deps.preferencesState().providers?.[provider],
     saveProviderPreferences: (provider, preferences) => {
       void saveProviderPreferences(provider, preferences)
     },
@@ -262,7 +264,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     updateSessionChrome: () => deps.updateSessionChrome(),
     syncCommandCenter: () => deps.syncCommandCenter(),
     refreshProviderCatalogForSelection: (state) => {
-      if (!deps.kernelConnected()) return
+      if (!deps.kernelConnected() || !state.providerId) return
       const revision = ++providerCatalogSelectionRevision
       const executionLocation = state.sliceSelectionId && !["none", "new"].includes(state.sliceSelectionId)
         ? { kind: "slice" as const, slice_ref: state.sliceSelectionId }
@@ -276,7 +278,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
       }, false).then((catalog) => {
         if (revision !== providerCatalogSelectionRevision) return
         deps.setProviderCatalogState(catalog)
-        reconcileWaitingRoomProjection(deps.startState())
+        reconcileProjection(deps.startState())
       }).catch((error) => {
         deps.appLogger?.warn("failed to refresh provider catalog for account selection", {
           error: deps.formatError(error),
@@ -284,8 +286,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
       })
     },
   })
-  const reconcileWaitingRoom = waitingRoomReconcileController.reconcile
-  const reconcileWaitingRoomProjection = waitingRoomReconcileController.reconcileProjection
+  const { reconcile: reconcileWaitingRoom, reconcileProjection } = waitingRoomReconcileController
 
   const getInventoryForClient = (client: LocalIpcClient) => getKernelInventory(client, async () => {
     try { return await machineAllocationCapability(client) }
@@ -336,7 +337,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
       && (workspacePlacementController?.acceptsInventory(inventory.machineId, inventory.kernelId) ?? true),
     applyWorkspaceInventory: (inventory, client) => {
       return waitingRoomWorkspaceController.applyInventory(inventory, client ? request => client.send(request) : undefined)
-        .then(() => reconcileWaitingRoomProjection(deps.startState()))
+        .then(() => reconcileProjection(deps.startState()))
         .catch((error) => deps.flashFooter(deps.formatError(error), "error"))
     },
     setLaunchTarget: (target) => {
@@ -346,7 +347,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     setSlices: deps.setSlicesState,
     setExternalProviderSessions: deps.setExternalProviderSessionsState,
     setExternalProviderSessionsPage: deps.setExternalProviderSessionsPageState,
-    reconcileWaitingRoom: reconcileWaitingRoomProjection,
+    reconcileWaitingRoom: reconcileProjection,
     warn: (message, fields) => deps.appLogger?.warn(message, fields),
     formatError: deps.formatError,
     cachedInventories: cachedWaitingRoomInventories,
@@ -360,7 +361,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     client: deps.cloudClient, isKernelConnected: deps.kernelConnected,
     setMachines: deps.setRemoteMachinesState, setKernels: deps.setRemoteKernelsState,
     setStatus: deps.setWaitingRoomInventoryStatus,
-    reconcile: () => reconcileWaitingRoomProjection(deps.startState()),
+    reconcile: () => reconcileProjection(deps.startState()),
     captureActivity: () => {
       const generation = manualKernelSelectionGeneration
       const revision = deps.waitingRoomLaunchOwnershipRevision()
@@ -388,11 +389,11 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
   const applyRemoteMachinesChanged = waitingRoomInventoryRefreshController.applyRemoteMachinesChanged
   const applyProviderCatalogChanged = (catalog: ProviderCatalog) => {
     deps.setProviderCatalogState(catalog)
-    reconcileWaitingRoomProjection(deps.startState())
+    reconcileProjection(deps.startState())
   }
   const applySlicesChanged = (slices: SliceRecord[]) => {
     deps.setSlicesState(slices)
-    reconcileWaitingRoomProjection(deps.startState())
+    reconcileProjection(deps.startState())
   }
 
   const detachedKernelConnectController = createDetachedKernelConnectController({
@@ -400,6 +401,32 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     flashFooter: (message, tone) => deps.flashFooter(message, tone),
     getProviderCatalog: () => getProviderCatalog(deps.client, deps.appLogger),
     getProviderCommandCatalogs: () => getProviderCommandCatalogs(deps.client, deps.appLogger),
+    getConfiguredProviderLaunchDefaults: async () => {
+      const { config } = await getUserConfig(deps.client)
+      return {
+        ...(config.providers?.default ? { provider: config.providers.default } : {}),
+        ...(config.providers?.model ? { model: config.providers.model } : {}),
+        ...(config.providers?.effort ? { effort: config.providers.effort } : {}),
+      }
+    },
+    applyLaunchDefaults: (defaults) => {
+      const state = deps.startState()
+      const useConfiguredProvider = !state.providerId
+      const resolvedProviderId = useConfiguredProvider && defaults.provider
+        ? normalizeBackendProviderId(defaults.provider)
+        : state.providerId
+      const saved = resolvedProviderId ? deps.preferencesState().providers?.[resolvedProviderId] : undefined
+      const useConfiguredModel = !state.modelId || state.modelId === "default"
+      const useConfiguredEffort = !state.effort.trim()
+      const resolvedModel = saved?.model ?? defaults.model
+      const resolvedEffort = saved?.effort ?? defaults.effort
+      reconcileProjection({
+        ...state,
+        ...(useConfiguredProvider && defaults.provider ? { providerId: resolvedProviderId } : {}),
+        ...(useConfiguredModel && resolvedModel ? { modelId: resolvedModel } : {}),
+        ...(useConfiguredEffort && resolvedEffort ? { effort: resolvedEffort } : {}),
+      })
+    },
     invalidateWaitingRoomInventory: waitingRoomInventoryRefreshController.invalidate,
     setProviderCatalog: deps.setProviderCatalogState,
     setProviderCommandCatalogs: deps.setProviderCommandCatalogState,
@@ -515,7 +542,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     getWorktreeTarget: deps.pendingWorktreeTarget,
     getAvailableSessions: deps.availableSessions,
     getProviderCatalog: deps.providerCatalogState,
-    getCurrentProvider: () => deps.options.provider ?? "opencode",
+    getCurrentProvider: () => deps.options.provider ?? "",
     getCurrentModel: () => deps.options.model,
     getAccountProfile: () => deps.startState().accountProfileId,
     handleCloudCommand: () => deps.handleCloudCommand({ kind: "cloud", raw: "/cloud", args: [] }),
@@ -551,7 +578,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
         hasMore: page.hasMore,
         nextCursor: page.nextCursor,
       })
-      reconcileWaitingRoomProjection(deps.startState())
+      reconcileProjection(deps.startState())
       return page.sessions.length
     },
     browseKernelInventory: async (kernelId, machineId) => {
@@ -659,7 +686,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     getFocusedAgent: deps.focusedAgent,
     getWaitingRoomState: deps.startState,
     getDefaults: () => ({
-      provider: deps.options.provider ?? "opencode",
+      provider: deps.options.provider ?? "",
       accountProfile: deps.options.accountProfile ?? "default",
       model: deps.options.model,
       effort: deps.options.effort,
@@ -693,7 +720,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     themeRegistry: deps.themeRegistryState,
     preferences: deps.preferencesState,
     defaults: () => ({
-      provider: deps.options.provider ?? "opencode",
+      provider: deps.options.provider ?? "",
       accountProfile: deps.options.accountProfile ?? "default",
       model: deps.options.model,
       effort: deps.options.effort,
@@ -752,13 +779,13 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     promptMetaParts: providerPromptProjectionController.promptMetaParts,
     promptUsageMeta: providerPromptProjectionController.promptUsageMeta,
     reconcileWaitingRoom,
-    reconcileWaitingRoomProjection,
+    reconcileWaitingRoomProjection: reconcileProjection,
     refreshWaitingRoomData,
     loadWaitingRoomSessionHistory: waitingRoomInventoryRefreshController.loadSessionHistory,
     refreshWaitingRoomDataNow,
     editWaitingRoomWorkspace: async (path: string) => {
       await waitingRoomWorkspaceController.editWorkspace(path)
-      reconcileWaitingRoomProjection(deps.startState())
+      reconcileProjection(deps.startState())
     },
     startSessionFromWaitingRoomDefaults,
     waitingRoomTargets,

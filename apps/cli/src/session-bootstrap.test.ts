@@ -1,8 +1,9 @@
+import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+
 import { bootstrapWaitingRoom } from "./waiting-room-bootstrap.js"
 import { bootstrapSession } from "./session-bootstrap.js"
 import { hydrateSessionHistoryOutlineAgentEntries } from "@chariox/kernel-client/session-history-transcript"
@@ -28,8 +29,8 @@ test("MP-08 / MP-10: initial-view bootstrap uses bundled history and preserves b
     attachToSession: unexpected, getSessionState: unexpected, catchUpAttachedSession: unexpected,
     getSessionHistoryOutline: unexpected, tryGetProviderRun: async () => null,
     getPromptInputHistory: () => { bulkReads++; return pendingPromptHistory },
-    getProviderCatalog: async () => { bulkReads++; return fallbackProviderCatalog() },
-    getProviderCommandCatalogs: async () => { bulkReads++; return fallbackProviderCommandCatalogs() },
+    getProviderCatalog: async () => { bulkReads++; return testProviderCatalog() },
+    getProviderCommandCatalogs: async () => { bulkReads++; return testProviderCommandCatalogs() },
     getTerminalCommandCatalog: async () => { bulkReads++; return terminalCatalog() },
     resolveVisibleAgentId: () => "a", prepareHistoryOutlineAgent: hydrateSessionHistoryOutlineAgentEntries,
   } as never)
@@ -53,8 +54,8 @@ test("MP-08 / MP-10 / MP-11: explicit attach mounts without startup inventory or
     attachSessionView: async () => { calls.push("view"); return { attachment: { id: "binding", session_id: "s" }, session, history: { agents: [outlineAgent("a", "prompt", "answer")] } } },
     attachToSession: unexpected, getSessionState: unexpected, catchUpAttachedSession: unexpected,
     getSessionHistoryOutline: unexpected, tryGetProviderRun: async () => null,
-    getProviderCatalog: async () => fallbackProviderCatalog(),
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
     resolveVisibleAgentId: () => "a", prepareHistoryOutlineAgent: hydrateSessionHistoryOutlineAgentEntries,
   } as never)
@@ -77,7 +78,7 @@ test("MP-08 / MP-10: the bundled later desk hydrates before any off-desk outline
     attachSessionView: async () => ({ attachment: { id: "binding", session_id: "s" }, session, history: outline }),
     attachToSession: unexpected, getSessionState: unexpected, catchUpAttachedSession: unexpected,
     getSessionHistoryOutline: () => { extraRequests++; return new Promise<never>(() => {}) }, tryGetProviderRun: async () => null,
-    getProviderCatalog: async () => fallbackProviderCatalog(), getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(), getTerminalCommandCatalog: async () => terminalCatalog(),
+    getProviderCatalog: async () => testProviderCatalog(), getProviderCommandCatalogs: async () => testProviderCommandCatalogs(), getTerminalCommandCatalog: async () => terminalCatalog(),
     resolveVisibleAgentId: () => "a7", prepareHistoryOutlineAgent: hydrateSessionHistoryOutlineAgentEntries,
   } as never)
   const history = await Promise.race([boot.deferred?.attachedHistory, new Promise<"blocked">(resolve => setTimeout(() => resolve("blocked"), 20))])
@@ -100,7 +101,7 @@ test("waiting-room bootstrap mounts while kernel reports are pending", async () 
 })
 
 test("bootstrapSession returns waiting-room bootstrap when no session should attach", async () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const bootstrap = await bootstrapSession(
     {} as never,
     {
@@ -115,7 +116,7 @@ test("bootstrapSession returns waiting-room bootstrap when no session should att
     {
       listSessions: async () => [],
       getProviderCatalog: async () => catalog,
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => { throw new Error("should not resolve") },
@@ -133,11 +134,11 @@ test("bootstrapSession returns waiting-room bootstrap when no session should att
   assert.equal(bootstrap.binding, null)
   assert.deepEqual(bootstrap.sessions, [])
   assert.equal(await bootstrap.deferred?.providerCatalog, catalog)
-  assert.deepEqual(await bootstrap.deferred?.providerCommandCatalogs, fallbackProviderCommandCatalogs())
+  assert.deepEqual(await bootstrap.deferred?.providerCommandCatalogs, testProviderCommandCatalogs())
 })
 
 test("bootstrapSession seeds provider/model/effort from the kernel config.toml default when unset", async () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const options: CliOptions = {
     clientId: "cli-1",
     model: "default",
@@ -159,7 +160,7 @@ test("bootstrapSession seeds provider/model/effort from the kernel config.toml d
       }),
       listSessions: async () => [],
       getProviderCatalog: async () => catalog,
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => { throw new Error("should not resolve") },
@@ -181,7 +182,7 @@ test("bootstrapSession seeds provider/model/effort from the kernel config.toml d
 })
 
 test("bootstrapSession attaches, launches, and hydrates history for the visible agent", async () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const launched: Array<{ provider: string; model: string; effort: string }> = []
   const session = {
     id: "session-1",
@@ -231,7 +232,7 @@ test("bootstrapSession attaches, launches, and hydrates history for the visible 
     {
       listSessions: async () => [session],
       getProviderCatalog: async () => catalog,
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => {
@@ -346,8 +347,8 @@ test("bootstrapSession seeds newly created sessions from the requested provider 
     {},
     {
       listSessions: async () => [],
-      getProviderCatalog: async () => fallbackProviderCatalog(),
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCatalog: async () => testProviderCatalog(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async (_client, _workspace, _worktree, _alias, agentDefaults) => {
         assert.ok(agentDefaults)
@@ -398,7 +399,7 @@ test("bootstrapSession seeds newly created sessions from the requested provider 
 })
 
 test("bootstrapSession reattaches and hydrates missed output from history catch-up", async () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const session = {
     id: "session-1",
     project_id: "project-default",
@@ -447,7 +448,7 @@ test("bootstrapSession reattaches and hydrates missed output from history catch-
     {
       listSessions: async () => [session],
       getProviderCatalog: async () => catalog,
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => session,
@@ -558,8 +559,8 @@ test("bootstrapSession skips attach-time launch when focused agent is stale", as
         warn: (_message: string, fields?: Record<string, unknown>) => warnings.push(fields),
       } as never,
       listSessions: async () => [session],
-      getProviderCatalog: async () => fallbackProviderCatalog(),
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCatalog: async () => testProviderCatalog(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => session,
@@ -649,8 +650,8 @@ test("bootstrapSession recovers when the launch target moves remote during attac
         info: (message: string, fields?: Record<string, unknown>) => info.push({ message, fields }),
       } as never,
       listSessions: async () => [localSession],
-      getProviderCatalog: async () => fallbackProviderCatalog(),
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCatalog: async () => testProviderCatalog(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => localSession,
@@ -695,7 +696,7 @@ test("MP-08 / MP-10 PANE-03: a slow attach-time provider launch does not hold th
     attachToSession: unexpected, catchUpAttachedSession: unexpected, getSessionHistoryOutline: unexpected,
     getSessionState: async () => { stateReads++; return { ...session, active_provider_run_id: "run-1" } },
     launchProviderRun: () => launch, tryGetProviderRun: async () => null,
-    getProviderCatalog: async () => fallbackProviderCatalog(), getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(), getTerminalCommandCatalog: async () => terminalCatalog(),
+    getProviderCatalog: async () => testProviderCatalog(), getProviderCommandCatalogs: async () => testProviderCommandCatalogs(), getTerminalCommandCatalog: async () => terminalCatalog(),
     resolveVisibleAgentId: () => "a", prepareHistoryOutlineAgent: hydrateSessionHistoryOutlineAgentEntries,
   } as never)
   const first = await Promise.race([boot, new Promise<"blocked">(resolve => setTimeout(() => resolve("blocked"), 30))])
@@ -752,8 +753,8 @@ test("MP-08/MP-11 delayed defaults survive fallback projection during focus navi
   const options: CliOptions = {clientId: "cli", model: "default", effort: "", accountProfile: "default"}
   const boot = bootstrapWaitingRoom({} as never, options, {}, {
     getConfiguredProviderLaunchDefaults: () => configured,
-    getProviderCatalog: async () => fallbackProviderCatalog(),
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
   } as never)
   // Reconciliation writes projected fallback values without a user-choice revision.
@@ -765,19 +766,19 @@ test("MP-08/MP-11 delayed defaults survive fallback projection during focus navi
 })
 
 test("MP-08/MP-11 configured defaults hydrate while provider metadata is still pending", async () => {
-  let releaseCatalog!: (value: ReturnType<typeof fallbackProviderCatalog>) => void
-  const catalog = new Promise<ReturnType<typeof fallbackProviderCatalog>>(resolve => { releaseCatalog = resolve })
+  let releaseCatalog!: (value: ReturnType<typeof testProviderCatalog>) => void
+  const catalog = new Promise<ReturnType<typeof testProviderCatalog>>(resolve => { releaseCatalog = resolve })
   const boot = bootstrapWaitingRoom({} as never, {clientId: "cli", model: "default", effort: "", accountProfile: "default"}, {}, {
     getConfiguredProviderLaunchDefaults: async () => ({provider: "codex", model: "codex/gpt-6.1-sol", effort: "high"}),
     getProviderCatalog: () => catalog,
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
   } as never)
   let hydrated: unknown = null
   void boot.deferred?.waitingRoomDefaults?.then(value => { hydrated = value })
   await new Promise(resolve => setImmediate(resolve))
   const beforeMetadata = hydrated
-  releaseCatalog(fallbackProviderCatalog())
+  releaseCatalog(testProviderCatalog())
   await boot.deferred?.providerCatalog
   assert.deepEqual(beforeMetadata, {provider: "codex", model: "codex/gpt-6.1-sol", effort: "high"})
 })
@@ -793,8 +794,8 @@ test("MP-08/MP-11 defaults recover after the first live report when relay routin
       if (++reads === 1) throw new LocalIpcError("read configured defaults", "target daemon disconnected from relay", "target_disconnected", true)
       return { provider: "codex", model: "codex/gpt-6.1-sol", effort: "high" }
     },
-    getProviderCatalog: async () => fallbackProviderCatalog(),
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
   } as never)
   let outcome = "pending"
@@ -814,8 +815,8 @@ test("MP-08 / MP-11 direct session creation checks the default account before cr
   }, "/workspace", "/workspace", {}, {
     listProviderAccountProfiles: async () => [{ owner_user_id: "owner-1", provider: "codex", profile_id: "codex-1", label: "codex-1", origin: "default", is_default: true, auth_state: "not_configured", materializations: [], identity_summary: null, usage: { profile_id: "codex-1", provider: "codex", availability: "unavailable", meters: [], source: "test" } }],
     listSessions: async () => [],
-    getProviderCatalog: async () => fallbackProviderCatalog(),
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
     createSession: async () => { created = true; throw new Error("must not create") },
     resolveSession: async () => { throw new Error("must not resolve") },
@@ -846,8 +847,8 @@ test("bootstrapSession renders while the kernel holds the attach-time launch on 
     "/workspace", "/workspace", {}, {
       deferProviderLaunch: true,
       listSessions: async () => [session],
-      getProviderCatalog: async () => fallbackProviderCatalog(),
-      getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+      getProviderCatalog: async () => testProviderCatalog(),
+      getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
       getTerminalCommandCatalog: async () => terminalCatalog(),
       createSession: async () => { throw new Error("should not create") },
       resolveSession: async () => session,
@@ -883,7 +884,7 @@ test("scoped bootstrap renders its attachment before a protected provider launch
     getSessionState: async () => session,
     launchProviderRun: () => { launched = true; return pending },
     catchUpAttachedSession: async () => {}, getSessionHistoryOutline: async () => ({ agents: [] }),
-    getProviderCatalog: async () => fallbackProviderCatalog(), getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(), getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(), resolveVisibleAgentId: () => "agent",
     prepareHistoryOutlineAgent: () => [],
   } as never)
@@ -911,7 +912,7 @@ test("bootstrapSession reports a locked credential vault from the deferred attac
       throw new LocalIpcError("handle kernel response", "local transport `credential_vault_locked` failed: Chariox vault is locked", "local_transport_error", true)
     },
     tryGetProviderRun: async () => null, catchUpAttachedSession: async () => undefined, getSessionHistoryOutline: async () => ({ agents: [] }),
-    getProviderCatalog: async () => fallbackProviderCatalog(), getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(),
+    getProviderCatalog: async () => testProviderCatalog(), getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(), resolveVisibleAgentId: () => null,
     prepareHistoryOutlineAgent: () => [],
   } as never)

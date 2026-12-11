@@ -8,7 +8,8 @@ import type {
   TranscriptEntry,
 } from "./cli-types.js"
 import { createDeferredBootstrapController } from "./deferred-bootstrap-controller.js"
-import type { ProviderCatalog } from "./provider-catalog.js"
+import { backendProviderIds, isBackendProviderId, setProviderRegistry, type ProviderCatalog } from "./provider-catalog.js"
+import { kernelProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import type { ProviderCommandCatalogs } from "./provider-command-catalog.js"
 
 test("MP-08 / MP-10: delayed composer history belongs to its unchanged startup attachment and input", async () => {
@@ -44,6 +45,23 @@ test("MP-08 / MP-10 composer inventory stays lazy and rejects a superseded attac
     assert.equal(h.providerCatalog, replace ? null : catalog)
     assert.deepEqual(h.promptHistoryEntries, [])
   }
+})
+
+// Row 906: a returning launch reads the composer inventory from the client cache, which never passes
+// through the kernel answer that registers providers; the CLI must still know the kernel's providers.
+test("a cached composer inventory registers the kernel's providers for /provider and /model", async () => {
+  setProviderRegistry([])
+  const catalog = { all: [], connected: [], default: {} } as ProviderCatalog
+  const h = bootstrapHarness({ attachmentSessionId: "session-1", attachmentId: "binding-1", deferred: {
+    loadComposer: async () => ({ sessionId: "session-1", providerCatalog: catalog,
+      providerCommandCatalogs: kernelProviderCommandCatalogs(),
+      terminalCommandCatalog: { revision: "one", nodes: [] }, promptHistoryEntries: [] }),
+  } })
+  h.controller.apply()
+  await h.controller.hydrateComposer()
+  assert.deepEqual(backendProviderIds(), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
+  assert.equal(isBackendProviderId("claude-p"), true)
+  setProviderRegistry([])
 })
 
 // MP-08 / MP-10 / MP-11: catalog refresh and prompt navigation own independent data.
@@ -111,6 +129,7 @@ test("deferred bootstrap controller applies provider catalog hydration", async (
 
   assert.equal(harness.providerCatalog, providerCatalog)
   assert.equal(harness.providerCommandCatalogs, providerCommandCatalogs)
+  assert.equal(harness.reconcileLaunchStateCalls, 2)
   assert.equal(harness.chromeUpdates, 1)
 })
 
@@ -339,6 +358,7 @@ function bootstrapHarness(options: {
     entryCounter: options.entryCounter ?? 0,
     providerCatalog: null as ProviderCatalog | null,
     providerCommandCatalogs: null as ProviderCommandCatalogs | null,
+    reconcileLaunchStateCalls: 0,
     chromeUpdates: 0,
     providerRuns: [] as unknown[],
     promptHistoryEntries: [] as string[],
@@ -359,6 +379,7 @@ function bootstrapHarness(options: {
   }
   harness.controller = createDeferredBootstrapController({
     getDeferred: () => harness.deferred,
+    reconcileLaunchState: () => { harness.reconcileLaunchStateCalls += 1 },
     setProviderRun: (run) => { harness.providerRuns.push(run) },
     currentAttachmentSessionId: () => harness.attachmentSessionId,
     currentAttachmentId: () => harness.attachmentId,

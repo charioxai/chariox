@@ -1,9 +1,10 @@
+import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 import { createCommandCenterController } from "./command-center-controller.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+
 import { createCommandCenterCommandExecutor } from "./command-center-command-executor.js"
 
 test("command center command executor dispatches attachment commands with the raw input", async () => {
@@ -160,8 +161,8 @@ test("Enter and submit selection of approval suggestions clear the palette befor
     })
     const palette = createCommandCenterController({
       getCommandTree: () => [],
-      getProviderCatalog: fallbackProviderCatalog,
-      getProviderCommandCatalogs: fallbackProviderCommandCatalogs,
+      getProviderCatalog: testProviderCatalog,
+      getProviderCommandCatalogs: testProviderCommandCatalogs,
       getCurrentProvider: () => "opencode",
       getFocusedProvider: () => null,
       getCurrentModel: () => "model",

@@ -1,16 +1,17 @@
+import { registerKernelProviders, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 import { buildCommandCenterRootItems } from "./command-center-root-items.js"
 import { loadCommandCenterTestCatalog } from "./command-center-test-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
 
 const commandTree = loadCommandCenterTestCatalog()
 
 test("command center root items include static groups, misc commands, and focused provider namespace", () => {
-  const catalogs = fallbackProviderCommandCatalogs()
+  const catalogs = registerKernelProviders()
   catalogs.codex = {
-    ...catalogs.codex,
+    ...catalogs.codex!,
     commands: [{
       id: "resume",
       name: "resume",

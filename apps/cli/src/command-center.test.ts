@@ -5,9 +5,12 @@ import { buildCommandCenterItems as buildCommandCenterItemsFromCatalog } from ".
 import type { CommandCenterContext } from "./command-center-context.js"
 import { loadCommandCenterTestCatalog } from "./command-center-test-catalog.js"
 import { kernelShapedCatalog } from "./kernel-shaped-catalog.fixture.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+
 import { workflowRegistrySuggestionEntriesFromResponse } from "./workflow-registry-command-center-entries.js"
+import { registerKernelProviders, testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 const commandTree = loadCommandCenterTestCatalog()
 
@@ -23,8 +26,8 @@ function buildCommandCenterItems(
 
 test("buildCommandCenterItems shows root slash commands", () => {
   const items = buildCommandCenterItems("/", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -45,8 +48,8 @@ test("buildCommandCenterItems shows root slash commands", () => {
 
 test("buildCommandCenterItems exposes Room browser history and tab controls", () => {
   const items = buildCommandCenterItems("/room", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -59,8 +62,8 @@ test("buildCommandCenterItems exposes Room browser history and tab controls", ()
 
 test("buildCommandCenterItems lists and filters session agent aliases", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -84,8 +87,8 @@ test("buildCommandCenterItems lists and filters session agent aliases", () => {
 
 test("buildCommandCenterItems includes config subcommands", () => {
   const items = buildCommandCenterItems("/config", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -96,8 +99,8 @@ test("buildCommandCenterItems includes config subcommands", () => {
   assert.equal(items.some((item) => item.kind === "command" && item.value === "/config path"), true)
   assert.equal(items.some((item) => item.kind === "group" && item.value === "/config workspace-live-sync "), true)
   const configSyncItems = buildCommandCenterItems("/config workspace-live-sync", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -110,8 +113,8 @@ test("buildCommandCenterItems includes config subcommands", () => {
 
 test("buildCommandCenterItems includes kernel remote runtime diagnostics", () => {
   const items = buildCommandCenterItems("/kernel", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -124,8 +127,8 @@ test("buildCommandCenterItems includes kernel remote runtime diagnostics", () =>
 
 test("buildCommandCenterItems includes session runtime status", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -151,8 +154,8 @@ test("buildCommandCenterItems includes session runtime status", () => {
 
 test("buildCommandCenterItems describes home-proxy extension sync recovery", () => {
   const items = buildCommandCenterItems("/extension", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -163,8 +166,8 @@ test("buildCommandCenterItems describes home-proxy extension sync recovery", () 
   assert.equal(items.find((item) => item.value === "/extension sync-retry ")?.description, "Retry worker projection of a home-authoritative extension manifest")
   assert.equal(items.find((item) => item.value === "/extension import providers ")?.description, "Import MCPs from provider configs into Chariox")
   assert.equal(buildCommandCenterItems("/extension import provider mcp", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -174,8 +177,8 @@ test("buildCommandCenterItems describes home-proxy extension sync recovery", () 
 
 test("buildCommandCenterItems finds runtime recovery commands by user-facing terms", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -237,8 +240,8 @@ test("buildCommandCenterItems finds runtime recovery commands by user-facing ter
 
 test("buildCommandCenterItems explains slice spawn primitives", () => {
   const items = buildCommandCenterItems("/agent", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -250,8 +253,8 @@ test("buildCommandCenterItems explains slice spawn primitives", () => {
 
 test("buildCommandCenterItems surfaces local provider catalog fallback in selection rows", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog({ source: "local_fallback" }),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -264,8 +267,8 @@ test("buildCommandCenterItems surfaces local provider catalog fallback in select
 
 test("buildCommandCenterItems includes workspace live sync subcommands", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -306,8 +309,8 @@ test("buildCommandCenterItems includes workspace live sync subcommands", () => {
 
 test("buildCommandCenterItems suggests registered workflow names and run endpoints", () => {
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -352,8 +355,8 @@ test("buildCommandCenterItems suggests registered workflow names and run endpoin
 test("buildCommandCenterItems does not revive filtered workflow commands from cached registry entries", () => {
   const filteredContext: CommandCenterContext = {
     commandTree: [],
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: null,
     currentModel: "opencode/gpt-5.4",
@@ -394,8 +397,8 @@ test("workflow registry command center entries read endpoint and queue summary m
   })
 
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode" as const,
     focusedProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
@@ -412,8 +415,8 @@ test("workflow registry command center entries read endpoint and queue summary m
 
 test("buildCommandCenterItems includes slice diagnostics and lifecycle commands", () => {
   const items = buildCommandCenterItems("/slice", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -438,8 +441,8 @@ test("buildCommandCenterItems includes slice diagnostics and lifecycle commands"
   assert.equal(items.find((item) => item.value === "/slice save-state ")?.description, "Save reusable slice state and choose what happens to attached agents (4)")
   assert.equal(items.find((item) => item.value === "/slice backup ")?.description, "Create a backup copy of saved slice state (2)")
   const backupItems = buildCommandCenterItems("/slice backup", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -448,8 +451,8 @@ test("buildCommandCenterItems includes slice diagnostics and lifecycle commands"
   assert.equal(backupItems.some((item) => item.value === "/slice backup restore "), true)
   assert.equal(items.find((item) => item.value === "/slice reset-state ")?.description, "Reset saved slice state after agents are detached")
   const authItems = buildCommandCenterItems("/slice auth", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -461,16 +464,16 @@ test("buildCommandCenterItems includes slice diagnostics and lifecycle commands"
   assert.equal(authItems.some((item) => item.value === "/slice auth alias "), false)
 
   assert.equal(buildCommandCenterItems("/slice snapshot", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
     currentVariant: "high",
   }).some((item) => item.value === "/slice save-state "), true)
   assert.equal(buildCommandCenterItems("/slice recover state", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -480,8 +483,8 @@ test("buildCommandCenterItems includes slice diagnostics and lifecycle commands"
 
 test("buildCommandCenterItems filters model options", () => {
   const items = buildCommandCenterItems("/model gpt", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "codex",
     focusedProvider: "codex",
     currentModel: "opencode/gpt-5.4",
@@ -496,7 +499,7 @@ test("buildCommandCenterItems filters model options", () => {
 test("buildCommandCenterItems exposes Claude provider and models", () => {
   const providerItems = buildCommandCenterItems("/provider cla", {
     providerCatalog: kernelShapedCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -507,7 +510,7 @@ test("buildCommandCenterItems exposes Claude provider and models", () => {
 
   const modelItems = buildCommandCenterItems("/model son", {
     providerCatalog: kernelShapedCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "claude-headless",
     focusedProvider: "claude-headless",
     currentModel: "claude-headless/claude-sonnet-5-5",
@@ -517,7 +520,7 @@ test("buildCommandCenterItems exposes Claude provider and models", () => {
 
   const rootItems = buildCommandCenterItems("/", {
     providerCatalog: kernelShapedCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "claude-headless",
     focusedProvider: "claude-headless",
     currentModel: "claude-headless/claude-sonnet-5-5",
@@ -529,8 +532,8 @@ test("buildCommandCenterItems exposes Claude provider and models", () => {
 
 test("buildCommandCenterItems filters variant options", () => {
   const items = buildCommandCenterItems("/variant med", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -543,8 +546,8 @@ test("buildCommandCenterItems filters variant options", () => {
 
 test("buildCommandCenterItems closes exact trailing-space commands", () => {
   const items = buildCommandCenterItems("/agent delete ", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -556,8 +559,8 @@ test("buildCommandCenterItems closes exact trailing-space commands", () => {
 
 test("buildCommandCenterItems shows the delete agent command", () => {
   const items = buildCommandCenterItems("/agent del", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -569,8 +572,8 @@ test("buildCommandCenterItems shows the delete agent command", () => {
 
 test("buildCommandCenterItems keeps the scoped parent visible for grouped commands", () => {
   const items = buildCommandCenterItems("/agent", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -584,8 +587,8 @@ test("buildCommandCenterItems keeps the scoped parent visible for grouped comman
 
 test("buildCommandCenterItems keeps the parent group visible while filtering scoped agent commands", () => {
   const items = buildCommandCenterItems("/agent sp", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -598,8 +601,8 @@ test("buildCommandCenterItems keeps the parent group visible while filtering sco
 
 test("buildCommandCenterItems keeps provider options open after space", () => {
   const items = buildCommandCenterItems("/provider ", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -612,8 +615,8 @@ test("buildCommandCenterItems keeps provider options open after space", () => {
 
 test("buildCommandCenterItems keeps the parent group visible while filtering provider commands", () => {
   const items = buildCommandCenterItems("/provider st", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -626,8 +629,8 @@ test("buildCommandCenterItems keeps the parent group visible while filtering pro
 
 test("buildCommandCenterItems shows multi-agent view options", () => {
   const items = buildCommandCenterItems("/view spl", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -640,8 +643,8 @@ test("buildCommandCenterItems shows multi-agent view options", () => {
 
 test("buildCommandCenterItems includes workflow subcommands", () => {
   const items = buildCommandCenterItems("/workflow", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -660,8 +663,8 @@ test("buildCommandCenterItems includes workflow subcommands", () => {
 
 test("buildCommandCenterItems drills into workflow node subcommands", () => {
   const items = buildCommandCenterItems("/workflow node", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -676,8 +679,8 @@ test("buildCommandCenterItems drills into workflow node subcommands", () => {
 
 test("buildCommandCenterItems exposes workflow add node all shorthand", () => {
   const items = buildCommandCenterItems("/workflow add", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
@@ -689,8 +692,8 @@ test("buildCommandCenterItems exposes workflow add node all shorthand", () => {
 
 test("buildCommandCenterItems exposes the focused provider namespace", () => {
   const items = buildCommandCenterItems("/codex", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "codex",
     currentModel: "opencode/gpt-5.4",
@@ -702,8 +705,8 @@ test("buildCommandCenterItems exposes the focused provider namespace", () => {
 
 test("buildCommandCenterItems lets root slash search surface parent groups from matching subcommands", () => {
   const items = buildCommandCenterItems("/reauth", {
-    providerCatalog: fallbackProviderCatalog(),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+    providerCatalog: testProviderCatalog(),
+    providerCommandCatalogs: testProviderCommandCatalogs(),
     currentProvider: "opencode",
     focusedProvider: "opencode",
     currentModel: "opencode/gpt-5.4",
