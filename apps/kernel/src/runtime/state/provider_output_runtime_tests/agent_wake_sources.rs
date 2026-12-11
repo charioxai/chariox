@@ -23,6 +23,7 @@ mod owner_wait;
 mod recurring_after_turn;
 mod row868_waits;
 mod stale_waits;
+mod timer_ack_through;
 #[cfg(unix)]
 mod unwatched_work;
 mod watch_open;

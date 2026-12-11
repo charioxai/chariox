@@ -501,6 +501,38 @@ impl InboxEvent {
             || (self.kind == "peer_event" && self.payload["success"].as_bool() == Some(false))
             || (self.kind == "child_finished" && self.payload["success"].as_bool() == Some(false))
     }
+    /// Whether this event carries a timer wake (recurring `timer_fired`, one-shot timer completion,
+    /// or payload tagged as a timer).
+    pub(crate) fn is_timer_event(&self) -> bool {
+        self.kind == "timer_fired"
+            || self.payload["kind"].as_str() == Some("timer")
+            || self.payload["public_answer"]["kind"].as_str() == Some("timer")
+    }
+    /// Whether this event names one or more owning tasks, none of which is `reader.task`,
+    /// and was not delivered to `reader.prompt`.
+    pub(crate) fn belongs_to_other_task(&self, reader: &InboxReader) -> bool {
+        if self.prompt_id.as_deref() == Some(reader.prompt.as_str())
+            || self.target_prompt_id.as_deref() == Some(reader.prompt.as_str())
+        {
+            return false;
+        }
+        let mut names_any = false;
+        if let Some(id) = self.payload["task_id"].as_str() {
+            names_any = true;
+            if id == reader.task {
+                return false;
+            }
+        }
+        if let Some(ids) = self.payload["task_ids"].as_array() {
+            for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                names_any = true;
+                if id == reader.task {
+                    return false;
+                }
+            }
+        }
+        names_any
+    }
 }
 /// MP-08 / MP-09 / MP-10 / MP-11 A03: one kernel-owned wake source: the
 /// kernel timer, a watched process, or a source owned by a wake driver. It is
@@ -1290,10 +1322,12 @@ pub(crate) enum Outcome {
     CreatedPeerRecorded {
         inserted: bool,
     },
-    /// The events acknowledged, and those whose delivery was still unsettled.
+    /// The events acknowledged, those whose delivery was still unsettled,
+    /// and timer events belonging to another task that a range ack skips.
     AckedEach {
         acknowledged: Vec<u64>,
         unsettled: Vec<u64>,
+        other_work: Vec<u64>,
     },
     Saved,
 }
