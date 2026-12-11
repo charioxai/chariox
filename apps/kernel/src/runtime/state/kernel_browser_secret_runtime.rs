@@ -122,6 +122,9 @@ impl KernelRuntimeState {
                 .set_card_holders(user, self.active_browser_card_holders(user));
             self.owned
                 .kernel_browser_host
+                .set_handoff_reserved(user, self.handoff_reserved_tabs(user));
+            self.owned
+                .kernel_browser_host
                 .release_idle_agents(user, |agent_id| self.is_agent_turn_active(agent_id));
         }
         let mut params = params;
@@ -162,6 +165,9 @@ impl KernelRuntimeState {
             Value::Null
         };
         let host = self.owned.kernel_browser_host.clone();
+        let agent_open = admission.is_some_and(KernelBrowserAdmission::is_agent)
+            && method == "host.browser"
+            && params["op"] == "open";
         let admission = admission.cloned().map(|admission| {
             if model_mutation {
                 let state = self.clone();
@@ -169,6 +175,10 @@ impl KernelRuntimeState {
                 admission.with_authority(move || {
                     !state.handoff_model_write_blocked(&owner, tab.as_deref())
                 })
+            } else if agent_open {
+                let state = self.clone();
+                let owner = user.to_owned();
+                admission.with_handoff_reserved(move || state.handoff_reserved_tabs(&owner))
             } else {
                 admission
             }
