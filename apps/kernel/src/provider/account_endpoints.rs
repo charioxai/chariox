@@ -14,8 +14,11 @@ pub(super) struct ManagedAccountEndpoint {
     /// Holds the server and every helper it starts, in any session: they end
     /// with it, and with the kernel's stop or its deadline.
     run: crate::runtime::process_resources::Run,
+    #[cfg(target_os = "linux")]
+    witnesses: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
     credential_revision: Option<String>,
     pending_login: std::sync::Weak<()>,
+    last_used: Instant,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
 }
 
@@ -32,14 +35,34 @@ impl ManagedAccountEndpoint {
             Err(error) => return Err(failed(error)),
         };
         let child = crate::process_spawn::spawn_command(command, &run).map_err(failed)?;
+        #[cfg(target_os = "linux")]
+        let witnesses =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child).ok();
         Ok(Self {
             endpoint,
             child,
             run,
+            #[cfg(target_os = "linux")]
+            witnesses,
             credential_revision: None,
             pending_login: Default::default(),
+            last_used: Instant::now(),
             opencode_startup: None,
         })
+    }
+
+    fn tree_rss_bytes(&mut self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(witnesses) = self.witnesses.as_mut() {
+                if let Ok(total) = witnesses.live_tree_rss_bytes() {
+                    if total > 0 {
+                        return total;
+                    }
+                }
+            }
+        }
+        crate::runtime::process_health::resident_set_bytes_for_pid(self.child.id()).unwrap_or(0)
     }
 }
 
@@ -81,16 +104,28 @@ pub(super) struct AccountEndpoints {
 }
 
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const RSS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const RSS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 impl AccountEndpoints {
     pub fn retain_login(&self, key: String) -> Result<std::sync::Arc<()>, DaemonError> {
         self.request(|reply| Command::RetainLogin { key, reply })
     }
     pub fn new(name: &'static str) -> Self {
+        Self::with_limits(name, None, None)
+    }
+
+    pub fn with_limits(
+        name: &'static str,
+        idle_timeout: Option<Duration>,
+        max_rss_bytes: Option<u64>,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(64);
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || supervise(name, receiver))
+            .spawn(move || supervise(name, receiver, idle_timeout, max_rss_bytes))
             .expect("account endpoint supervisor must start");
         Self { sender, name }
     }
@@ -165,16 +200,31 @@ impl AccountEndpoints {
     }
 }
 
-fn supervise(name: &'static str, receiver: Receiver<Command>) {
+fn supervise(
+    name: &'static str,
+    receiver: Receiver<Command>,
+    idle_timeout: Option<Duration>,
+    max_rss_bytes: Option<u64>,
+) {
     let mut endpoints = BTreeMap::<String, ManagedAccountEndpoint>::new();
     let mut aliases = BTreeMap::<String, String>::new();
     let mut unreaped = VecDeque::<ManagedAccountEndpoint>::new();
+    let mut last_rss_check = Instant::now();
     loop {
         // Retry one retained run per iteration, so a transient failure
         // recovers without an unbounded sweep ahead of new commands.
         if let Some(endpoint) = unreaped.pop_front() {
             let _ = stop(name, endpoint, &mut unreaped);
         }
+        retire_idle_or_oversized(
+            name,
+            &mut endpoints,
+            &mut aliases,
+            &mut unreaped,
+            idle_timeout,
+            max_rss_bytes,
+            &mut last_rss_check,
+        );
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::RetainLogin { key, reply }) => {
                 let scope = aliases.get(&key).cloned().unwrap_or(key);
@@ -275,13 +325,14 @@ fn ensure(
 ) -> Result<String, DaemonError> {
     let (key, credential_revision) = identity;
     let _watch = stall_watchdog::watch(name, "ensure");
-    if let Some(endpoint) = endpoints.remove(&key) {
+    if let Some(mut endpoint) = endpoints.remove(&key) {
         // A device challenge belongs to this helper. Let it finish before a
         // file revision retires the helper; its completion is the login proof.
         if (endpoint.credential_revision == credential_revision
             || endpoint.pending_login.strong_count() > 0)
             && healthy(&endpoint.endpoint)
         {
+            endpoint.last_used = Instant::now();
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);
             return Ok(address);
@@ -298,6 +349,7 @@ fn ensure(
     let deadline = Instant::now() + timeout;
     let failure = loop {
         if healthy(&endpoint.endpoint) {
+            endpoint.last_used = Instant::now();
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);
             return Ok(address);
@@ -361,6 +413,66 @@ fn stop(
                 operation: "stop_account_endpoint",
                 message: format!("{name}: {error}"),
             })
+        }
+    }
+}
+
+fn retire_idle_or_oversized(
+    name: &'static str,
+    endpoints: &mut BTreeMap<String, ManagedAccountEndpoint>,
+    aliases: &mut BTreeMap<String, String>,
+    unreaped: &mut VecDeque<ManagedAccountEndpoint>,
+    idle_timeout: Option<Duration>,
+    max_rss_bytes: Option<u64>,
+    last_rss_check: &mut Instant,
+) {
+    if let Some(limit) = idle_timeout {
+        let idle_keys: Vec<String> = endpoints
+            .iter()
+            .filter(|(_, endpoint)| {
+                endpoint.pending_login.strong_count() == 0 && endpoint.last_used.elapsed() >= limit
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in idle_keys {
+            aliases.retain(|_, scope| scope != &key);
+            if let Some(endpoint) = endpoints.remove(&key) {
+                crate::logging::info_with_fields(
+                    name,
+                    "retired idle account endpoint",
+                    serde_json::json!({ "idle_timeout_ms": limit.as_millis() as u64 }),
+                );
+                let _ = stop(name, endpoint, unreaped);
+            }
+        }
+    }
+    if let Some(limit_bytes) = max_rss_bytes {
+        if last_rss_check.elapsed() >= RSS_POLL_INTERVAL {
+            *last_rss_check = Instant::now();
+            let oversized: Vec<(String, u64)> = endpoints
+                .iter_mut()
+                .filter_map(|(key, endpoint)| {
+                    if endpoint.pending_login.strong_count() > 0 {
+                        return None;
+                    }
+                    let rss = endpoint.tree_rss_bytes();
+                    (rss > limit_bytes).then(|| (key.clone(), rss))
+                })
+                .collect();
+            for (key, rss_bytes) in oversized {
+                aliases.retain(|_, scope| scope != &key);
+                if let Some(endpoint) = endpoints.remove(&key) {
+                    crate::logging::warn_with_fields(
+                        name,
+                        "retired account endpoint exceeding memory ceiling",
+                        serde_json::json!({
+                            "rss_bytes": rss_bytes,
+                            "limit_bytes": limit_bytes,
+                        }),
+                    );
+                    let _ = stop(name, endpoint, unreaped);
+                }
+            }
         }
     }
 }
@@ -815,5 +927,156 @@ mod tests {
             "a start queued before the stop ran after it: {refused:?}"
         );
         deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+    }
+
+    #[test]
+    fn idle_timeout_retires_unused_endpoint_and_its_descendant() {
+        let root = crate::test_support::TestWorktree::new("idle-timeout-fixture");
+        let (endpoint, helper_pid) = server_with_a_helper_in_another_session(&root, None);
+        let helper = started(&helper_pid);
+        let owner = AccountEndpoints::with_limits(
+            "idle-timeout-fixture",
+            Some(Duration::from_millis(200)),
+            None,
+        );
+        owner
+            .ensure(
+                "idle".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(endpoint),
+            )
+            .unwrap();
+        assert!(
+            ends_soon(helper),
+            "idle endpoint and its descendant must be retired after idle_timeout"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_respects_pending_login_lease() {
+        let root = crate::test_support::TestWorktree::new("idle-lease-fixture");
+        let (endpoint, helper_pid) = server_with_a_helper_in_another_session(&root, None);
+        let helper = started(&helper_pid);
+        let owner = AccountEndpoints::with_limits(
+            "idle-lease-fixture",
+            Some(Duration::from_millis(150)),
+            None,
+        );
+        owner
+            .ensure(
+                "leased".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(endpoint),
+            )
+            .unwrap();
+        let lease = owner.retain_login("leased".into()).unwrap();
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(
+            running(helper),
+            "endpoint with active login lease must not retire while leased"
+        );
+        drop(lease);
+        assert!(
+            ends_soon(helper),
+            "endpoint must retire once its pending login lease is released"
+        );
+    }
+
+    #[test]
+    fn rss_limit_retires_endpoint_exceeding_memory_ceiling() {
+        let mut command = crate::process_spawn::command("python3");
+        command
+            .args([
+                "-c",
+                "buf = bytearray(24 * 1024 * 1024)\nfor i in range(0, len(buf), 4096): buf[i] = 1\nprint('ready', flush=True)\nimport time; time.sleep(30)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        in_own_session(&mut command);
+        let mut endpoint = spawned(command);
+        let mut line = String::new();
+        std::io::BufReader::new(endpoint.child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let mut cleanup =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&endpoint.child)
+                .unwrap();
+        let owner = AccountEndpoints::with_limits("rss-limit-fixture", None, Some(8 * 1024 * 1024));
+        owner
+            .ensure(
+                "heavy".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(endpoint),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "endpoint exceeding max_rss_bytes must be retired by supervisor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rss_limit_retires_endpoint_when_descendant_exceeds_memory_ceiling() {
+        // Direct child is a lightweight `/bin/sh` (~2 MiB) well below the 8 MiB ceiling;
+        // its Python descendant allocates 24 MiB, proving Linux descendant-tree RSS summing.
+        let mut command = crate::process_spawn::command("/bin/sh");
+        command
+            .args([
+                "-c",
+                "python3 -c \"buf = bytearray(24 * 1024 * 1024)\nfor i in range(0, len(buf), 4096): buf[i] = 1\nprint('ready', flush=True)\nimport time; time.sleep(30)\" & wait",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        in_own_session(&mut command);
+        let mut endpoint = spawned(command);
+        let mut line = String::new();
+        std::io::BufReader::new(endpoint.child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let leader_rss =
+            crate::runtime::process_health::resident_set_bytes_for_pid(endpoint.child.id())
+                .unwrap_or(0);
+        assert!(
+            leader_rss < 8 * 1024 * 1024,
+            "direct shell leader ({leader_rss} bytes) must stay below 8 MiB so retirement requires descendant RSS"
+        );
+        let mut cleanup =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&endpoint.child)
+                .unwrap();
+        let owner = AccountEndpoints::with_limits(
+            "rss-descendant-limit-fixture",
+            None,
+            Some(8 * 1024 * 1024),
+        );
+        owner
+            .ensure(
+                "heavy-descendant".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(endpoint),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "endpoint whose descendant exceeds max_rss_bytes must be retired by supervisor"
+        );
     }
 }
