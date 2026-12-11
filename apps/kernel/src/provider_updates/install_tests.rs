@@ -41,19 +41,29 @@ fn the_codex_npm_launcher_and_its_nested_platform_binary_are_the_official_packag
         &platform.join("vendor/x86_64-unknown-linux-musl/bin/codex"),
         "",
     );
-    let expected = Install {
-        component: ComponentId::Codex,
-        root: canonical(&official),
-        ownership: Ownership::Npm {
-            package: "@openai/codex",
-        },
-        installed_version: Some("0.170.0".into()),
-    };
     let on_path = link(&launcher, &temp.path().join("bin/codex"));
-    assert_eq!(install_of(ComponentId::Codex, &on_path), expected);
-    assert_eq!(install_of(ComponentId::Codex, &native), expected);
+    let from_launcher = install_of(ComponentId::Codex, &on_path);
     assert_eq!(
-        expected.update_path("0.177.1"),
+        from_launcher,
+        Install {
+            component: ComponentId::Codex,
+            root: canonical(&official),
+            executable: canonical(&launcher),
+            ownership: Ownership::Npm {
+                package: "@openai/codex",
+            },
+            installed_version: Some("0.170.0".into()),
+        }
+    );
+    let from_native = install_of(ComponentId::Codex, &native);
+    assert_eq!(from_native.root, canonical(&official));
+    assert_eq!(from_native.ownership, from_launcher.ownership);
+    assert_eq!(
+        from_native.installed_version,
+        from_launcher.installed_version
+    );
+    assert_eq!(
+        from_launcher.update_path("0.177.1"),
         UpdatePath::Kernel(Installer::Npm {
             prefix: canonical(temp.path()),
             package: "@openai/codex"
@@ -152,6 +162,7 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
         Install {
             component: ComponentId::Opencode,
             root: canonical(&temp.path().join("homebrew/Cellar/opencode")),
+            executable: canonical(&binary),
             ownership: Ownership::HomebrewFormula {
                 name: "opencode".into()
             },
@@ -160,7 +171,11 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
     );
     assert_eq!(
         install.update_path("1.19.6"),
-        UpdatePath::Person(Some("brew upgrade opencode".into()))
+        UpdatePath::Kernel(Installer::OpencodeOfficial {
+            executable: canonical(&binary),
+            method: "brew",
+            bin_dir: Some(canonical(&temp.path().join("homebrew")).join("bin")),
+        })
     );
 
     let cask = file(

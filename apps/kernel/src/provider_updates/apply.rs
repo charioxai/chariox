@@ -63,10 +63,15 @@ pub(super) fn run(
             command.env(name, value);
         }
     }
-    if let Installer::Npm { prefix, .. } = installer {
+    let extra_bin_dir = match installer {
         // npm is a node script: the node of the prefix that holds the install runs it.
+        Installer::Npm { prefix, .. } => Some(prefix.join("bin")),
+        Installer::OpencodeOfficial { bin_dir, .. } => bin_dir.clone(),
+        Installer::ClaudeNative { .. } => None,
+    };
+    if let Some(bin_dir) = extra_bin_dir {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let directories = std::iter::once(prefix.join("bin")).chain(std::env::split_paths(&path));
+        let directories = std::iter::once(bin_dir).chain(std::env::split_paths(&path));
         if let Ok(path) = std::env::join_paths(directories) {
             command.env("PATH", path);
         }
@@ -140,6 +145,14 @@ fn command(installer: &Installer, version: &str) -> std::process::Command {
             // the channel configured in Claude's settings, which may be another release.
             let mut command = crate::process_spawn::command(executable);
             command.args(["install", version]);
+            command
+        }
+        Installer::OpencodeOfficial {
+            executable, method, ..
+        } => {
+            // OpenCode's official updater installs the exact version through the owning manager.
+            let mut command = crate::process_spawn::command(executable);
+            command.args(["upgrade", version, "--method", method]);
             command
         }
     }

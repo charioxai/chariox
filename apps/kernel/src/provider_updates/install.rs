@@ -21,6 +21,8 @@ pub(super) struct Install {
     pub(super) component: ComponentId,
     /// Canonical and the same across versions, so one install keeps one identity through updates.
     pub(super) root: PathBuf,
+    /// Canonical executable launched for this install.
+    pub(super) executable: PathBuf,
     pub(super) ownership: Ownership,
     pub(super) installed_version: Option<String>,
 }
@@ -74,11 +76,18 @@ pub(super) enum Installer {
     },
     /// Claude's native installer, run from the version this kernel launches.
     ClaudeNative { executable: PathBuf },
+    /// OpenCode's official CLI updater (`opencode upgrade <version> --method <method>`).
+    OpencodeOfficial {
+        executable: PathBuf,
+        method: &'static str,
+        bin_dir: Option<PathBuf>,
+    },
 }
 
 impl Install {
-    /// Homebrew owns its installs, so the person updates them with Homebrew. npm runs as this
-    /// kernel's user and so updates only a global prefix that user owns.
+    /// npm runs as this kernel's user and updates a global prefix that user owns. OpenCode runs
+    /// its own official updater (`opencode upgrade <version> --method brew`) for Homebrew installs
+    /// owned by the kernel user.
     pub(super) fn update_path(&self, version: &str) -> UpdatePath {
         match &self.ownership {
             Ownership::Npm { package } => match npm_global_prefix(&self.root, package) {
@@ -89,9 +98,31 @@ impl Install {
                 None => UpdatePath::Person(None),
             },
             Ownership::HomebrewFormula { name } => {
+                if self.component == ComponentId::Opencode {
+                    if let Some((cellar, prefix)) = homebrew_prefix(&self.root) {
+                        if owned_by_kernel_user(&cellar) {
+                            return UpdatePath::Kernel(Installer::OpencodeOfficial {
+                                executable: self.executable.clone(),
+                                method: "brew",
+                                bin_dir: Some(prefix.join("bin")),
+                            });
+                        }
+                    }
+                }
                 UpdatePath::Person(Some(format!("brew upgrade {name}")))
             }
             Ownership::HomebrewCask { name } => {
+                if self.component == ComponentId::Opencode {
+                    if let Some((caskroom, prefix)) = homebrew_prefix(&self.root) {
+                        if owned_by_kernel_user(&caskroom) {
+                            return UpdatePath::Kernel(Installer::OpencodeOfficial {
+                                executable: self.executable.clone(),
+                                method: "brew",
+                                bin_dir: Some(prefix.join("bin")),
+                            });
+                        }
+                    }
+                }
                 UpdatePath::Person(Some(format!("brew upgrade --cask {name}")))
             }
             Ownership::ClaudeNative => match &self.installed_version {
@@ -103,6 +134,13 @@ impl Install {
             Ownership::Unknown => UpdatePath::Person(None),
         }
     }
+}
+
+/// `<prefix>/Cellar/<name>` or `<prefix>/Caskroom/<name>` -> `(Cellar|Caskroom, <prefix>)`.
+fn homebrew_prefix(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let container = root.parent()?;
+    let prefix = container.parent()?;
+    Some((container.to_path_buf(), prefix.to_path_buf()))
 }
 
 /// `<prefix>/lib/node_modules/<package>`: where `npm install --global` puts a package.
@@ -168,7 +206,8 @@ fn this_kernel() -> Install {
     let executable = std::env::current_exe().unwrap_or_default();
     Install {
         component: ComponentId::Chariox,
-        root: executable,
+        root: executable.clone(),
+        executable,
         ownership: Ownership::Unknown,
         installed_version: Some(crate::release_version().to_string()),
     }
@@ -182,7 +221,8 @@ pub(super) fn install_of(component: ComponentId, executable: &Path) -> Install {
         .or_else(|| claude_native_install(component, &executable))
         .unwrap_or(Install {
             component,
-            root: executable,
+            root: executable.clone(),
+            executable,
             ownership: Ownership::Unknown,
             installed_version: None,
         })
@@ -233,6 +273,7 @@ fn homebrew_install(component: ComponentId, executable: &Path) -> Option<Install
     Some(Install {
         component,
         root,
+        executable: executable.to_path_buf(),
         ownership,
         installed_version: Some(version.to_string()),
     })
@@ -248,6 +289,7 @@ fn npm_install(component: ComponentId, executable: &Path) -> Option<Install> {
     Some(Install {
         component,
         root,
+        executable: executable.to_path_buf(),
         ownership: Ownership::Npm {
             package: package.official,
         },
@@ -305,6 +347,7 @@ fn claude_native_install(component: ComponentId, executable: &Path) -> Option<In
     numeric.then(|| Install {
         component,
         root: versions.to_path_buf(),
+        executable: executable.to_path_buf(),
         ownership: Ownership::ClaudeNative,
         installed_version: Some(version.to_string()),
     })

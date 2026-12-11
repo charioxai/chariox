@@ -183,11 +183,8 @@ fn a_check_offers_each_newer_release_the_way_its_install_method_allows() {
     let opencode = row(&checked.entries, ComponentId::Opencode);
     assert_eq!(opencode.install_method, InstallMethod::Homebrew);
     assert_eq!(opencode.available_version.as_deref(), Some("1.19.6"));
-    assert_eq!(opencode.status, ComponentUpdateStatus::Manual);
-    assert_eq!(
-        opencode.manual_instruction.as_deref(),
-        Some("brew upgrade opencode")
-    );
+    assert_eq!(opencode.status, ComponentUpdateStatus::Available);
+    assert_eq!(opencode.manual_instruction, None);
     let antigravity = row(&checked.entries, ComponentId::Antigravity);
     assert_eq!(antigravity.install_method, InstallMethod::Unknown);
     assert_eq!(antigravity.installed_version, None);

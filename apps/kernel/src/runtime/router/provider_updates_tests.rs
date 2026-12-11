@@ -400,6 +400,51 @@ ln -sfn "$versions/$2" "$HOME/.local/bin/claude"
 }
 
 #[test]
+fn opencode_homebrew_runs_official_opencode_upgrade_updater() {
+    crate::test_support::isolated_env_test!();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    install_codex(&home);
+    let cellar = home.join("homebrew/Cellar/opencode");
+    let old_bin = cellar.join("1.19.0/bin/opencode");
+    // OpenCode's official updater (`opencode upgrade <version> --method brew`) upgrades the
+    // Cellar version and repoints the launcher symlink.
+    script(
+        &old_bin,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/opencode-args"
+[ "$1" = upgrade ] || exit 2
+[ "$3" = --method ] || exit 2
+[ "$4" = brew ] || exit 2
+next_bin="$HOME/homebrew/Cellar/opencode/$2/bin/opencode"
+mkdir -p "$(dirname "$next_bin")"
+cp "$0" "$next_bin"
+ln -sfn "$next_bin" "$HOME/homebrew/bin/opencode"
+"#,
+    );
+    std::fs::create_dir_all(home.join("homebrew/bin")).unwrap();
+    std::os::unix::fs::symlink(&old_bin, home.join("homebrew/bin/opencode")).unwrap();
+    std::env::set_var("CHARIOX_OPENCODE_BIN", home.join("homebrew/bin/opencode"));
+
+    let harness = LocalRouterTestHarness::new();
+    let mut owner = harness.component_update_feed(true);
+    let opencode = component(&list(&harness), "opencode").clone();
+    assert_eq!(opencode["install_method"], "homebrew");
+    another_kernel_checked(&home, opencode["install_id"].as_str().unwrap(), "1.19.6");
+    let available = component(&list(&harness), "opencode").clone();
+    assert_eq!(available["status"], "available");
+    assert_eq!(available["manual_instruction"], serde_json::Value::Null);
+
+    apply(&harness, &opencode["install_id"], "1.19.6");
+    let updated = settled(&harness, &mut owner, &opencode["install_id"]);
+    assert_eq!(updated["status"], "current");
+    assert_eq!(updated["installed_version"], "1.19.6");
+    assert_eq!(
+        std::fs::read_to_string(home.join("opencode-args")).unwrap(),
+        "upgrade\n1.19.6\n--method\nbrew\n"
+    );
+}
+
+#[test]
 fn sibling_kernel_changes_reach_owner_feed_without_a_new_list() {
     crate::test_support::isolated_env_test!();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
