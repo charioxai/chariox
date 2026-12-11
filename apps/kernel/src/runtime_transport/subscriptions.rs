@@ -42,13 +42,6 @@ pub(super) async fn run_subscription_loop(
     close_requested: Arc<AtomicBool>,
     subscription: KernelSubscription,
 ) {
-    // Local subscriptions follow Cloud link/unlink through the current projection.
-    let mut passkey_prompts = PasskeyPromptFeed::new_local(subscription.connection_class, &router);
-    // The local token is the owner's own terminal.
-    let mut component_updates = ComponentUpdateFeed::new(
-        &router,
-        subscription.connection_class == crate::local::KernelConnectionClass::Terminal,
-    );
     if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
         run_room_list_subscription_loop(
             subscription.heartbeat_interval,
@@ -57,12 +50,13 @@ pub(super) async fn run_subscription_loop(
             outgoing_tx,
             close_tx,
             close_requested,
-            passkey_prompts,
-            component_updates,
+            subscription.connection_class,
         )
         .await;
         return;
     }
+    let (mut passkey_prompts, mut component_updates) =
+        local_owner_feeds(subscription.connection_class, &router);
     let mut previous_catalog_revision = None;
     let mut previous_snapshot: Option<SessionSnapshotProjection> = None;
     // MP-08 / MP-10 / MP-11: reconnect rebuilds this disposable journal cursor.
@@ -484,6 +478,21 @@ pub(super) async fn run_subscription_loop(
         )
         .await;
     }
+}
+
+/// What a local subscription gets as its connection's user. Local subscriptions follow Cloud
+/// link/unlink through the current projection, and the local token is the owner's own terminal.
+fn local_owner_feeds(
+    connection_class: crate::local::KernelConnectionClass,
+    router: &CommandRouter,
+) -> (PasskeyPromptFeed, ComponentUpdateFeed) {
+    (
+        PasskeyPromptFeed::new_local(connection_class, router),
+        ComponentUpdateFeed::new(
+            router,
+            connection_class == crate::local::KernelConnectionClass::Terminal,
+        ),
+    )
 }
 
 pub(super) fn subscription_heartbeat_interval() -> Duration {
@@ -958,9 +967,9 @@ async fn run_room_list_subscription_loop(
     outgoing_tx: KernelOutgoingSender,
     close_tx: mpsc::UnboundedSender<ConnectionCloseCommand>,
     close_requested: Arc<AtomicBool>,
-    mut passkey_prompts: PasskeyPromptFeed,
-    mut component_updates: ComponentUpdateFeed,
+    connection_class: crate::local::KernelConnectionClass,
 ) {
+    let (mut passkey_prompts, mut component_updates) = local_owner_feeds(connection_class, &router);
     let mut previous_catalog_revision = None;
     let mut room_list_event_projection = RoomListEventProjection::default();
     let mut previous_relay_status: Option<RelayStatus> = None;
