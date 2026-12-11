@@ -684,7 +684,12 @@ fn arm(
     mut wake: AgentWake,
 ) -> Result<Outcome, DaemonError> {
     let mut t = load(tx, task)?;
-    current_source(&t, prompt, &wake.kind)?;
+    if wake.kind == "interaction" {
+        current_source(&t, prompt, &wake.kind)?;
+    } else {
+        // Arming other work returns a task blocked on its own question to work.
+        super::working_questions::working_turn(tx, &mut t, prompt)?;
+    }
     let timer = wake.kind == "timer";
     if wake.task_id != t.task_id
         || wake.room_id != t.room_id

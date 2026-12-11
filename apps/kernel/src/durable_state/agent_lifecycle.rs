@@ -91,6 +91,8 @@ mod wakeable;
 mod wakes;
 mod watch_adoption;
 mod workflow_tasks;
+mod working_questions;
+pub(crate) use working_questions::WorkingQuestion;
 #[cfg(test)]
 mod yield_settled_tests;
 use super::{DurableKernelStateStore, DurableWriterRequest};
@@ -158,6 +160,8 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_moved_delegates(delegate_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_question_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
     CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,UNIQUE(room_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,agent_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(room_id,agent_id,source_id,occurrence_id));
@@ -446,6 +450,20 @@ impl DurableKernelStateStore {
             "SELECT EXISTS(SELECT 1 FROM agent_interrupted_blocks WHERE task_id=?1 AND blocked_revision=?2)",
             params![task, sql_integer(revision)?], |row| row.get(0)
         ).map_err(sql)
+    }
+
+    /// The question a task of `agent` asked its owner while it keeps working, with the turn that
+    /// asked it, until the runtime has opened it.
+    pub(crate) fn agent_working_question(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<(String, WorkingQuestion)>, DaemonError> {
+        working_questions::of_agent(
+            &*self.lock_connection("agent.lifecycle.working_question")?,
+            room,
+            agent,
+        )
     }
 
     pub(crate) fn task_card_is_dismissed(
@@ -2036,6 +2054,12 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
 }
 fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     current_prompt(task, prompt)?;
+    if task.state == ExecutionState::Blocked
+        && task.owner_action == Some(TaskOwnerAction::Question)
+        && task.pending_prompt_id.is_none()
+    {
+        return Err(error("this task is blocked on its question to the owner, so this turn cannot wait on or change other work. End the turn: the owner's answer continues the task"));
+    }
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
         return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
     }

@@ -2039,6 +2039,7 @@ mod agent_wait_rows;
 mod agent_wake_cancellation;
 mod agent_wake_scheduler;
 mod agent_workflow_tasks;
+mod agent_working_question;
 mod agent_workspace_loss;
 mod card_action_state;
 #[cfg(test)]

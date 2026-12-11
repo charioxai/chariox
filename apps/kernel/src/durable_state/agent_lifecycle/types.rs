@@ -759,6 +759,19 @@ pub(crate) enum Operation {
         reason: String,
         reply: Option<QuestionReply>,
     },
+    /// An agent's question through `chariox.events.blocked`. It blocks the task as
+    /// `BlockForQuestion` does unless other work of the task still runs: then the task keeps
+    /// working and the question waits for the runtime to open it (`working_questions`).
+    AskOwner {
+        task: String,
+        prompt: String,
+        reason: String,
+        reply: Option<QuestionReply>,
+    },
+    /// The runtime opened a working task's question, or the task's turn is over.
+    WorkingQuestionSettled {
+        task: String,
+    },
     /// The kernel blocks a task whose attempt was interrupted (a refused or failed
     /// dispatch, a lost run): a later turn of the agent may supersede it. An owner block
     /// (`Block`) is never superseded.

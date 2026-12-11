@@ -74,13 +74,20 @@ fn end_registration(
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
-    let question = matches!(&op, Operation::BlockForQuestion { .. });
+    let question = matches!(
+        &op,
+        Operation::BlockForQuestion { .. } | Operation::AskOwner { .. }
+    );
     let question_reply = match &op {
-        Operation::BlockForQuestion { reply, .. } => reply.clone(),
+        Operation::BlockForQuestion { reply, .. } | Operation::AskOwner { reply, .. } => {
+            reply.clone()
+        }
         _ => None,
     };
     let interrupted = matches!(&op, Operation::BlockInterrupted { .. });
+    let may_keep_working = matches!(&op, Operation::AskOwner { .. });
     match op {
+        Operation::WorkingQuestionSettled { task } => super::working_questions::settled(tx, &task),
         Operation::DismissTaskCard {
             room,
             task,
@@ -377,7 +384,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 Some(task) => task,
                 None => new_admitted_task(tx, room, agent, prompt.clone(), run, now)?,
             };
-            current(&task, &prompt)?;
+            super::working_questions::working_turn(tx, &mut task, &prompt)?;
             if task.owner_user_id.is_empty() {
                 task.owner_user_id = owner;
             }
@@ -478,8 +485,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             prompt,
             mut registration,
         } => {
-            let t = load(tx, &task)?;
-            current(&t, &prompt)?;
+            let mut t = load(tx, &task)?;
+            super::working_questions::working_turn(tx, &mut t, &prompt)?;
             if registration.task_id != task || !registration.live {
                 return Err(error("source is not live"));
             }
@@ -628,6 +635,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             reason,
             ..
         }
+        | Operation::AskOwner {
+            task,
+            prompt,
+            reason,
+            ..
+        }
         | Operation::BlockInterrupted {
             task,
             prompt,
@@ -646,6 +659,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Err(error("blocked requires an owner action"));
             }
             let reason = crate::secret_redaction::redact_secrets(&reason).into_owned();
+            let question_reply =
+                question_reply.filter(|reply| reply.label.is_some() || reply.placeholder.is_some());
+            if may_keep_working && super::working_questions::stays_open(&t) {
+                super::working_questions::keep(tx, &t.task_id, &reason, &question_reply)?;
+                return Ok(Outcome::Task(t));
+            }
             let owner_action = if question {
                 Some(TaskOwnerAction::Question)
             } else if t.state == ExecutionState::Blocked {
@@ -653,14 +672,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             } else {
                 None
             };
-            let question_reply =
-                question_reply.filter(|reply| reply.label.is_some() || reply.placeholder.is_some());
             if t.state == ExecutionState::Blocked
                 && t.reason == reason
                 && t.owner_action == owner_action
                 // A question asked again with another label or hint is a change the card must show.
                 && (!question || t.question_reply == question_reply)
                 && super::supervision::is_interrupted_block(tx, &t)? == interrupted
+                && super::working_questions::is_asked_block(tx, &t)? == may_keep_working
             {
                 return Ok(Outcome::Task(t));
             }
@@ -691,6 +709,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, interrupted)?;
+            super::working_questions::record_block(tx, &t, may_keep_working)?;
             Ok(Outcome::Task(t))
         }
         Operation::EndFailedTurn {
@@ -1074,23 +1093,23 @@ pub(super) fn recover_source(
     Ok(())
 }
 
-/// Questions are the only source allowed to outlive a normal turn without an
-/// explicit yield. This never covers unrelated obligations or an active goal.
+/// Questions are the only source a normal turn may end on without an explicit yield, alone or
+/// beside work that outlives its turn. This never covers other obligations or an active goal.
 fn retain_question_wait(
     tx: &Transaction<'_>,
     t: &mut AgentTaskExecution,
     now: u64,
 ) -> Result<bool, DaemonError> {
-    let open = t
-        .obligations
-        .iter()
-        .any(|o| matches!(o.status.as_str(), "open" | "settling" | "failed"));
+    // Work that outlives its turn stays supervised by itself and wakes the agent when it ends.
+    let unsettled = |o: &&AgentObligation| {
+        matches!(o.status.as_str(), "open" | "settling" | "failed") && !o.outlives_turn()
+    };
     if t.wait.is_none()
         && t.goal.is_none()
-        && open
+        && t.obligations.iter().any(|o| unsettled(&o))
         && t.obligations
             .iter()
-            .filter(|o| matches!(o.status.as_str(), "open" | "settling" | "failed"))
+            .filter(unsettled)
             .all(|o| o.kind == "interaction")
     {
         let regs = registrations(tx, &t.task_id)?;

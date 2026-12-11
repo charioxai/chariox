@@ -64,12 +64,26 @@ Use the default `wait:true` only when work cannot continue without the answer.
 That mode keeps the existing blocking result. `events.blocked` is for an owner
 action that actually prevents further work.
 
+A question asked with `events.blocked` stops its task only while nothing else of
+the task runs. Beside a running delegate, job, watched process or terminal watch
+the task keeps working: the question opens as the `wait:false` card, the call
+answers `blocked:false`, and `owner_question` in the result names the card
+(`interaction_id`, `registration_id`). A turn that asked with nothing else
+running is blocked; when it then starts, follows or messages other work, its
+task works again, the blocked card gives way to the same `wait:false` card, and
+the call that went on carries `owner_question`. A turn may end on such a
+question beside running work: the task waits for the answer, and the running
+work wakes the agent when it ends. So an orchestrator keeps steering, collecting
+and starting other work while one owner question is open, and the answer reaches
+it as an inbox event of that one question. A block for a person who holds the
+agent's browser (`human_takeover`) always stops the whole task.
+
 | Tool | When to use it | Result |
 | --- | --- | --- |
 | `request_popup` with `wait:false` | Keep working while awaiting input | Interaction and wake registration IDs; attributed answer in inbox |
 | `request_popup` with `wait:true` or omitted | Work needs the answer before continuing | Blocking answer or timeout |
 | `events.yield` | Await admitted sources after useful work | End the provider turn; kernel wakes it for a source or deadline |
-| `events.blocked` | Work requires an owner action | Existing owner decision and supervised task |
+| `events.blocked` | Work requires an owner action | Owner question; the task is blocked unless other work of it runs |
 
 ## Parts
 
