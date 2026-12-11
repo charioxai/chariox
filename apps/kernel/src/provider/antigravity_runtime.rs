@@ -6,9 +6,11 @@ mod state;
 mod steer_hooks;
 mod watchdog;
 
+#[cfg(test)]
+pub(crate) use lifecycle::initialize_antigravity_runtime;
 pub(crate) use lifecycle::{
-    abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
-    initialize_antigravity_utility_runtime, run_antigravity_utility_prompt,
+    abort_antigravity_turn, drain_antigravity_events,
+    initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
     submit_antigravity_prompt,
 };
 pub(crate) use state::{
@@ -1245,11 +1247,13 @@ for line in sys.stdin:
         submit_antigravity_prompt(&live_run, &mut live_binding.state, &steer)
             .expect("live steer should enqueue");
 
-        // 3. Even if a caller runs initialize_antigravity_utility_runtime on a clone WITHOUT
+        // 3. Even if a caller starts a metadata utility on a clone WITHOUT
         //    calling set_metadata_only_discovery first, the utility child must neither load
         //    --add-dir/env nor clear/delete the live run's hook directory on drop.
         let raw_utility = live_run.clone();
-        let mut util_binding = super::initialize_antigravity_utility_runtime(&raw_utility)
+        let mut util_binding = live_binding
+            .state
+            .start_metadata_utility(&raw_utility)
             .expect("utility init should succeed");
         assert!(
             util_binding.state.steer_channel.is_none(),
@@ -2186,6 +2190,267 @@ for line in sys.stdin:
         drop(binding);
         let _ = fs::remove_file(&script);
         assert!(!hook_root.exists());
+    }
+
+    #[test]
+    fn a_closed_spawn_gate_refuses_the_antigravity_restart() {
+        let script = write_mock_acp_script("gate-restart");
+        let run = mock_run(&script, "gemini-4-neon", None);
+        let gate = crate::provider::ProviderSpawnGate::default();
+        let mut binding = super::initialize_antigravity_runtime_with_credentials(
+            &run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &gate,
+        )
+        .expect("init");
+        let _ = binding.state.child.kill();
+        let _ = binding.state.child.wait();
+
+        // Shutdown closes the store's gate before it ends the runs.
+        gate.close();
+        let env = PromptEnvelope::new("hi", "", Vec::new(), Default::default());
+        let error = submit_antigravity_prompt(&run, &mut binding.state, &env)
+            .expect_err("a stopping kernel must not restart agy");
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
+        );
+        assert!(
+            binding.state.child.try_wait().unwrap().is_some(),
+            "no replacement agy child may start after the gate closed"
+        );
+        drop(binding);
+        let _ = fs::remove_file(script);
+    }
+
+    #[test]
+    fn a_closed_spawn_gate_refuses_the_antigravity_utility_child() {
+        let script = write_mock_acp_script("gate-utility");
+        let run = mock_run(&script, "gemini-4-neon", None);
+        let gate = crate::provider::ProviderSpawnGate::default();
+        let live = super::initialize_antigravity_runtime_with_credentials(
+            &run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &gate,
+        )
+        .expect("live init");
+        gate.close();
+        let mut utility_run = run.clone();
+        utility_run.set_metadata_only_discovery(std::env::temp_dir());
+        let error = match live.state.start_metadata_utility(&utility_run) {
+            Ok(_) => panic!("a stopping kernel must not start a utility agy child"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
+        );
+        drop(live);
+        let _ = fs::remove_file(script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_metadata_utility_child_gets_no_project_environment_values() {
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("agy-utility-credentials");
+        let report = temp.path().join("report.jsonl");
+        let script = temp.path().join("mock-agy.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open({report:?}, "a") as f:
+    f.write(json.dumps({{"secret": os.environ.get("R_PROJECT_SECRET")}}) + "\n")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg.get("id"), "result": {{"protocolVersion": 1}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+                report = report.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = mock_run(&script, "gemini-4-neon", None);
+        // The run's credential environment carries Project Environment and Vault values.
+        let mut credentials = crate::provider::ProviderCredentialEnvironment::default();
+        credentials.insert(
+            "R_PROJECT_SECRET",
+            zeroize::Zeroizing::new("project-value".to_string()),
+        );
+        let live = super::initialize_antigravity_runtime_with_credentials(
+            &run,
+            &credentials,
+            &crate::provider::ProviderSpawnGate::default(),
+        )
+        .expect("live init");
+        let mut utility_run = run.clone();
+        utility_run.set_metadata_only_discovery(temp.path().to_path_buf());
+        let utility = live
+            .state
+            .start_metadata_utility(&utility_run)
+            .expect("utility init");
+        drop(utility);
+        drop(live);
+
+        let starts: Vec<serde_json::Value> = fs::read_to_string(&report)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(
+            starts[0]["secret"], "project-value",
+            "the live child keeps its values"
+        );
+        assert!(
+            starts[1]["secret"].is_null(),
+            "the metadata-only utility child must get no Project Environment value: {starts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_spawns_inside_process_domain_scrubs_ambient_secrets_and_reaps_subtree_on_drop() {
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("agy-r982-containment");
+        let report_path = temp.path().join("report.json");
+        let script = temp.path().join("mock-agy.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+sleeper = subprocess.Popen(["sleep", "60"])
+with open({report:?}, "w") as f:
+    json.dump({{
+        "pid": os.getpid(),
+        "grandchild_pid": sleeper.pid,
+        "openai": os.environ.get("OPENAI_API_KEY"),
+        "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
+        "gemini": os.environ.get("GEMINI_API_KEY"),
+        "run_id": os.environ.get("CHARIOX_PROVIDER_RUN_ID"),
+    }}, f)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": msg.get("id"),
+            "result": {{"protocolVersion": 1}}
+        }}) + "\n")
+        sys.stdout.flush()
+"#,
+                report = report_path.display().to_string()
+            ),
+        )
+        .expect("write mock script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        let prev_anthropic = std::env::var_os("ANTHROPIC_API_KEY");
+        let prev_gemini = std::env::var_os("GEMINI_API_KEY");
+        std::env::set_var("OPENAI_API_KEY", "sk-ambient-openai");
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ambient-anthropic");
+        std::env::set_var("GEMINI_API_KEY", "sk-ambient-gemini");
+
+        let mut request = LaunchProviderRequest::new(
+            "session-r982",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_agent_id("agent-r982")
+        .with_working_directory(temp.path().to_path_buf());
+        request.provider_env_remove = Vec::new();
+        let run = RuntimeProviderRun::new(
+            "provider-run-r982",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script.display().to_string()),
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: Some(temp.path().to_path_buf()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        );
+
+        let binding = initialize_antigravity_runtime(&run);
+
+        match prev_openai {
+            Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        match prev_anthropic {
+            Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
+            None => std::env::remove_var("ANTHROPIC_API_KEY"),
+        }
+        match prev_gemini {
+            Some(v) => std::env::set_var("GEMINI_API_KEY", v),
+            None => std::env::remove_var("GEMINI_API_KEY"),
+        }
+
+        let binding = binding.expect("antigravity runtime should initialize inside ProcessDomain");
+        assert!(
+            binding.state.has_process_domain(),
+            "Antigravity runtime must hold a kernel-managed ProcessDomain"
+        );
+        let child_pid = binding.state.child_pid();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).expect("read report"))
+                .expect("parse report");
+        assert_eq!(report["pid"].as_u64(), Some(u64::from(child_pid)));
+        assert_eq!(report["openai"], serde_json::Value::Null);
+        assert_eq!(report["anthropic"], serde_json::Value::Null);
+        assert_eq!(report["gemini"], serde_json::Value::Null);
+        assert_eq!(report["run_id"], "provider-run-r982");
+
+        let grandchild_pid = report["grandchild_pid"].as_u64().expect("grandchild pid") as i32;
+        assert_eq!(
+            unsafe { libc::kill(grandchild_pid, 0) },
+            0,
+            "grandchild must be alive before stop"
+        );
+
+        drop(binding);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let child_gone = unsafe { libc::kill(child_pid as i32, 0) } != 0;
+            let grand_gone = unsafe { libc::kill(grandchild_pid, 0) } != 0;
+            if child_gone && grand_gone {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(child_pid as i32, 0) },
+            0,
+            "Antigravity child PID must be reaped on drop"
+        );
+        assert_ne!(
+            unsafe { libc::kill(grandchild_pid, 0) },
+            0,
+            "Antigravity grandchild PID must be terminated on drop"
+        );
     }
 
     #[test]

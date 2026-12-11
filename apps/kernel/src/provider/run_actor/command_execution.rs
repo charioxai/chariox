@@ -11,8 +11,8 @@ use crate::provider::{
 
 use super::super::{
     antigravity_runtime::{
-        abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_utility_runtime,
-        run_antigravity_utility_prompt, submit_antigravity_prompt,
+        abort_antigravity_turn, drain_antigravity_events, run_antigravity_utility_prompt,
+        submit_antigravity_prompt,
     },
     claude_runtime::{
         abort_claude_turn, drain_claude_events, end_claude_runtime, submit_claude_prompt,
@@ -256,13 +256,17 @@ pub(super) fn execute_utility_command(
         });
     }
     if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         if policy.is_metadata_only() {
-            let mut utility = initialize_antigravity_utility_runtime(&run)?.state;
-            let result = run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
-            drop(utility);
+            // MP-08: a fresh utility child through the run's spawn gate, without the
+            // run's Project Environment or Vault values.
+            let result = state.start_metadata_utility(&run).and_then(|binding| {
+                let mut utility = binding.state;
+                run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout)
+            });
+            runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
             return result;
         }
-        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
         runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
         return result;

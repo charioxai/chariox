@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
-use crate::provider::{AgentEndpointMode, ProviderLaunchResult};
+use crate::provider::ProviderLaunchResult;
 use crate::session::PromptAttachment;
 
 pub(crate) const ANTIGRAVITY_STEER_HOOK_DIR_ENV: &str = "CHARIOX_ANTIGRAVITY_STEER_HOOK_DIR";
@@ -246,7 +246,7 @@ impl Drop for AntigravitySteerChannel {
 pub(crate) fn attach_antigravity_steer_hooks(
     launch: &mut ProviderLaunchResult,
 ) -> Result<Option<AntigravitySteerHookRoot>, DaemonError> {
-    if launch.endpoint_mode != AgentEndpointMode::Managed || launch.pty_program.is_none() {
+    if launch.pty_program.is_none() {
         return Ok(None);
     }
     let root = create_antigravity_steer_hook_root()?;

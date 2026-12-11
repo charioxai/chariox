@@ -10,8 +10,9 @@ use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::antigravity::antigravity_acp_mcp_servers;
 use crate::provider::{
-    ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
-    ProviderResumeState, RuntimeProviderRun, TurnOutcome, TurnOutcomeKind,
+    ProviderCredentialEnvironment, ProviderNativeInteractionBridge, ProviderPromptChunk,
+    ProviderPromptSignalBatch, ProviderResumeState, ProviderSpawnGate, RuntimeProviderRun,
+    TurnOutcome, TurnOutcomeKind,
 };
 use crate::terminal::TerminalOutputKind;
 
@@ -39,20 +40,50 @@ const ANTIGRAVITY_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const ANTIGRAVITY_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
 
+#[cfg(test)]
 pub(crate) fn initialize_antigravity_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
-    initialize_antigravity_runtime_inner(run, !run.metadata_only_discovery())
+    let credentials = ProviderCredentialEnvironment::default();
+    let spawn_gate = ProviderSpawnGate::default();
+    initialize_antigravity_runtime_with_credentials(run, &credentials, &spawn_gate)
 }
 
-pub(crate) fn initialize_antigravity_utility_runtime(
+pub(crate) fn initialize_antigravity_runtime_with_credentials(
     run: &RuntimeProviderRun,
+    credentials: &ProviderCredentialEnvironment,
+    spawn_gate: &ProviderSpawnGate,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
-    initialize_antigravity_runtime_inner(run, false)
+    initialize_antigravity_runtime_inner(
+        run,
+        credentials,
+        spawn_gate,
+        !run.metadata_only_discovery(),
+    )
+}
+
+impl AntigravityRuntimeState {
+    /// A fresh utility child for a metadata-only prompt, started through this run's
+    /// spawn gate. MP-08 MetadataOnlyDiscovery: it gets none of the run's Project
+    /// Environment or Vault values; agy signs in through its profile, which
+    /// `set_metadata_only_discovery` keeps.
+    pub(crate) fn start_metadata_utility(
+        &self,
+        run: &RuntimeProviderRun,
+    ) -> Result<AntigravityRuntimeBinding, DaemonError> {
+        initialize_antigravity_runtime_inner(
+            run,
+            &ProviderCredentialEnvironment::default(),
+            &self.spawn_gate,
+            false,
+        )
+    }
 }
 
 fn initialize_antigravity_runtime_inner(
     run: &RuntimeProviderRun,
+    credentials: &ProviderCredentialEnvironment,
+    spawn_gate: &ProviderSpawnGate,
     attach_steer_channel: bool,
 ) -> Result<AntigravityRuntimeBinding, DaemonError> {
     let program = run
@@ -75,28 +106,41 @@ fn initialize_antigravity_runtime_inner(
     let env_remove = run.pty_env_remove().to_vec();
     let working_directory = run.working_directory().cloned();
     let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
+    let resource_unit = run.agent_instance_id().unwrap_or(run.id()).to_string();
+    let bind_resource_key = attach_steer_channel;
 
-    let (child, stdin, receiver) = spawn_antigravity_child(
-        run.id(),
-        &program,
-        &args,
-        &env,
-        &env_remove,
-        working_directory.as_ref(),
-        &output_notifier,
-        "initialize_antigravity_runtime",
-    )?;
+    let (child, stdin, receiver, domain_run, resources) = spawn_gate.start(|| {
+        spawn_antigravity_child(
+            run.id(),
+            &resource_unit,
+            bind_resource_key,
+            &program,
+            &args,
+            &env,
+            credentials,
+            &env_remove,
+            working_directory.as_ref(),
+            &output_notifier,
+            "initialize_antigravity_runtime",
+        )
+    })?;
 
     let requested_model = normalize_antigravity_model(run.model());
     let requested_variant = normalize_antigravity_variant(run.variant());
 
     let mut state = AntigravityRuntimeState {
+        resource_unit,
+        bind_resource_key,
         program,
         args,
         env,
+        provider_credential_env: credentials.clone(),
+        spawn_gate: spawn_gate.clone(),
         env_remove,
         working_directory,
         child,
+        domain_run: Some(domain_run),
+        resources: Some(resources),
         stdin,
         receiver,
         output_notifier,
@@ -267,7 +311,7 @@ pub(crate) fn abort_antigravity_turn(
     if let Err(error) = cancel_result {
         // Retire the child immediately when `session/cancel` cannot be delivered so
         // stale chunks from the abandoned turn can never bleed into a follow-up turn.
-        retire_antigravity_child(state);
+        retire_antigravity_child(run, state);
         return Err(error);
     }
 
@@ -287,7 +331,7 @@ pub(crate) fn abort_antigravity_turn(
             return Ok(());
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            retire_antigravity_child(state);
+            retire_antigravity_child(run, state);
             return Ok(());
         };
         match state.receiver.recv_timeout(remaining) {
@@ -301,13 +345,13 @@ pub(crate) fn abort_antigravity_turn(
                 }
             }
             Ok(AntigravityRuntimeMessage::StdoutClosed) => {
-                retire_antigravity_child(state);
+                retire_antigravity_child(run, state);
                 return Ok(());
             }
             Ok(AntigravityRuntimeMessage::StdoutParseError(_))
             | Ok(AntigravityRuntimeMessage::Stderr(_)) => {}
             Err(_) => {
-                retire_antigravity_child(state);
+                retire_antigravity_child(run, state);
                 return Ok(());
             }
         }
@@ -429,10 +473,10 @@ pub(crate) fn drain_antigravity_events(
             let reason =
                 "Antigravity ACP closed its output stream before completing the active turn"
                     .to_string();
-            settle_stalled_antigravity_turn(state, &mut batch, reason, unclaimed.len());
+            settle_stalled_antigravity_turn(run, state, &mut batch, reason, unclaimed.len());
         } else {
             preserve_antigravity_resume_state(state, &mut batch);
-            retire_antigravity_child(state);
+            retire_antigravity_child(run, state);
             state.result_number = state.result_number.saturating_add(1);
             batch.prompt_completed = true;
         }
@@ -444,7 +488,7 @@ pub(crate) fn drain_antigravity_events(
                 // Bounded fallback: retire the unresponsive child before admitting a follow-up turn
                 // so delayed chunks from the cancelled turn cannot corrupt the next turn.
                 preserve_antigravity_resume_state(state, &mut batch);
-                retire_antigravity_child(state);
+                retire_antigravity_child(run, state);
                 state.result_number = state.result_number.saturating_add(1);
                 batch.prompt_completed = true;
             }
@@ -999,7 +1043,7 @@ pub(super) fn apply_antigravity_turn_stall_policy(
                 let reason = format!(
                     "Antigravity stopped responding before acknowledging the turn and its bounded restart failed: {error}"
                 );
-                settle_stalled_antigravity_turn(state, batch, reason, unclaimed.len());
+                settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
             }
         }
         AntigravityTurnStallAction::Restart | AntigravityTurnStallAction::Fail => {
@@ -1012,7 +1056,7 @@ pub(super) fn apply_antigravity_turn_stall_policy(
                 "Antigravity stopped emitting runtime events for {} s without completing the active turn; the turn was settled so queued messages can continue",
                 stall_timeout.as_secs().max(1)
             );
-            settle_stalled_antigravity_turn(state, batch, reason, unclaimed.len());
+            settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
         }
     }
 }
@@ -1072,13 +1116,14 @@ fn retry_stalled_antigravity_turn(
 }
 
 fn settle_stalled_antigravity_turn(
+    run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
     batch: &mut ProviderPromptSignalBatch,
     reason: String,
     unclaimed_steers: usize,
 ) {
     preserve_antigravity_resume_state(state, batch);
-    retire_antigravity_child(state);
+    retire_antigravity_child(run, state);
     state.result_number = state.result_number.saturating_add(1);
     batch.terminal_failure = Some(reason.clone());
     batch.turn_outcome = Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
@@ -1117,11 +1162,27 @@ fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
     matches!(state.child.try_wait(), Ok(Some(_)))
 }
 
-fn retire_antigravity_child(state: &mut AntigravityRuntimeState) {
+fn release_antigravity_resources_for_restart(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+) {
+    if let (Some(mut resources), Some(agent_id)) = (state.resources.take(), run.agent_instance_id())
+    {
+        resources.release(
+            run.session_id(),
+            crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),
+            None,
+        );
+    }
+}
+
+fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRuntimeState) {
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
     }
-    stop_child(&mut state.child);
+    release_antigravity_resources_for_restart(run, state);
+    let domain_run = state.domain_run.take();
+    stop_child(&mut state.child, domain_run.as_ref(), false);
     clear_active_antigravity_turn(state);
     state.stdout_closed = true;
     state.exit_reported = true;
@@ -1201,18 +1262,28 @@ fn restart_antigravity_child(
     state.session_system_prompt_hash = None;
     state.delivered_hidden_base = None;
     state.pending_hidden_base = None;
-    stop_child(&mut state.child);
-    let (child, stdin, receiver) = spawn_antigravity_child(
-        run.id(),
-        &state.program,
-        &state.args,
-        &state.env,
-        &state.env_remove,
-        state.working_directory.as_ref(),
-        &state.output_notifier,
-        "restart_antigravity_child",
-    )?;
+    release_antigravity_resources_for_restart(run, state);
+    let previous_domain_run = state.domain_run.take();
+    stop_child(&mut state.child, previous_domain_run.as_ref(), false);
+    let spawn_gate = state.spawn_gate.clone();
+    let (child, stdin, receiver, domain_run, resources) = spawn_gate.start(|| {
+        spawn_antigravity_child(
+            run.id(),
+            &state.resource_unit,
+            state.bind_resource_key,
+            &state.program,
+            &state.args,
+            &state.env,
+            &state.provider_credential_env,
+            &state.env_remove,
+            state.working_directory.as_ref(),
+            &state.output_notifier,
+            "restart_antigravity_child",
+        )
+    })?;
     state.child = child;
+    state.domain_run = Some(domain_run);
+    state.resources = Some(resources);
     state.stdin = stdin;
     state.receiver = receiver;
     state.buffered_messages.clear();

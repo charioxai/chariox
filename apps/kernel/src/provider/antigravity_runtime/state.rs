@@ -6,7 +6,10 @@ use std::sync::mpsc::Receiver;
 use serde_json::Value;
 
 use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySignal};
-use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+use crate::provider::{
+    AgentExecutionMode, AgentPermissionLevel, ProviderCredentialEnvironment, ProviderSpawnGate,
+};
+use crate::runtime::process_resources::{ProcessDomain, Run};
 use crate::session::NativeInteractionOrigin;
 
 use super::process::{stop_child, AntigravityRuntimeMessage};
@@ -43,12 +46,18 @@ pub(super) struct AntigravityToolCallMeta {
 }
 
 pub struct AntigravityRuntimeState {
+    pub(super) resource_unit: String,
+    pub(super) bind_resource_key: bool,
     pub(super) program: String,
     pub(super) args: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
+    pub(super) provider_credential_env: ProviderCredentialEnvironment,
+    pub(super) spawn_gate: ProviderSpawnGate,
     pub(super) env_remove: Vec<String>,
     pub(super) working_directory: Option<PathBuf>,
     pub(super) child: Child,
+    pub(super) domain_run: Option<Run>,
+    pub(super) resources: Option<ProcessDomain>,
     pub(super) stdin: ChildStdin,
     pub(super) receiver: Receiver<AntigravityRuntimeMessage>,
     pub(super) output_notifier: ProviderEventNotifier,
@@ -111,10 +120,22 @@ impl AntigravityRuntimeState {
         self.next_request_id += 1;
         id
     }
+
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_process_domain(&self) -> bool {
+        self.resources.is_some()
+    }
 }
 
 impl Drop for AntigravityRuntimeState {
     fn drop(&mut self) {
-        stop_child(&mut self.child);
+        let domain_run = self.domain_run.take();
+        stop_child(&mut self.child, domain_run.as_ref(), true);
+        self.resources.take();
     }
 }

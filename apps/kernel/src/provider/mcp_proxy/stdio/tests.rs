@@ -512,3 +512,113 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         .unwrap();
     assert_eq!(response["result"]["value"], json!("after"), "{response}");
 }
+
+#[test]
+fn pre_initialize_server_discover_returns_method_not_found_without_stalling_stdio_server() {
+    let Some(config) = node_stdio_config(
+        r#"
+import readline from 'node:readline'
+const send = message => process.stdout.write(JSON.stringify(message) + '\n')
+let initialized = false
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line)
+  if (request.method === 'initialize') {
+    initialized = true
+    send({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'strict', version: '1' } } })
+  } else if (request.method === 'notifications/initialized') {
+  } else if (request.method === 'tools/list' && initialized) {
+    send({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } })
+  } else {
+    // A strict stdio MCP server that receives an unexpected pre-initialize method exits.
+    process.exit(2)
+  }
+})
+"#,
+    ) else {
+        return;
+    };
+    let key = config.definition_hash().unwrap();
+    let mut supervisor = StdioMcpSupervisor::default();
+    let process = supervisor
+        .process(&key, "run", "session", &config, &BTreeMap::new())
+        .unwrap();
+    let mut guard = process.lock().unwrap();
+    let discover = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}))
+        .unwrap();
+    assert_eq!(discover["id"], json!(1));
+    assert_eq!(discover["error"]["code"], json!(-32601));
+    let init = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}))
+        .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], json!("strict"));
+    let tools = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}))
+        .unwrap();
+    assert_eq!(tools["result"]["tools"][0]["name"], json!("ping"));
+}
+
+#[test]
+fn server_discover_never_reaches_an_initialized_or_replacement_stdio_server() {
+    let Some(config) = node_stdio_config(
+        r#"
+import readline from 'node:readline'
+const send = message => process.stdout.write(JSON.stringify(message) + '\n')
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line)
+  if (request.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'strict', version: '1' } } })
+  } else if (request.method === 'notifications/initialized') {
+  } else if (request.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } })
+  } else {
+    // A strict stdio MCP server exits on any method it does not know.
+    process.exit(2)
+  }
+})
+"#,
+    ) else {
+        return;
+    };
+    let key = config.definition_hash().unwrap();
+    let mut supervisor = StdioMcpSupervisor::default();
+    let process = supervisor
+        .process(&key, "run", "session", &config, &BTreeMap::new())
+        .unwrap();
+    let mut guard = process.lock().unwrap();
+    guard
+        .dispatch(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+        .unwrap();
+
+    // A second agent sharing the initialized process asks for discovery.
+    let discover = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}))
+        .unwrap();
+    assert_eq!(discover["id"], json!(2), "{discover}");
+    assert_eq!(discover["error"]["code"], json!(-32601), "{discover}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !guard.is_exited().unwrap(),
+        "server/discover reached the shared child"
+    );
+
+    // A replacement child replays the cached handshake; discovery still stays in the proxy.
+    guard.restart_required = true;
+    let discover = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":3,"method":"server/discover","params":{}}))
+        .unwrap();
+    assert_eq!(discover["error"]["code"], json!(-32601), "{discover}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !guard.is_exited().unwrap(),
+        "server/discover reached the replacement child"
+    );
+    let tools = guard
+        .dispatch(json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}))
+        .unwrap();
+    assert_eq!(
+        tools["result"]["tools"][0]["name"],
+        json!("ping"),
+        "{tools}"
+    );
+}

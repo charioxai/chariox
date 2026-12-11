@@ -8,7 +8,8 @@ use crate::provider::{
 
 use super::super::{
     antigravity_runtime::{
-        initialize_antigravity_runtime, AntigravityRunSelection, AntigravityRuntimeBinding,
+        initialize_antigravity_runtime_with_credentials, AntigravityRunSelection,
+        AntigravityRuntimeBinding,
     },
     claude_runtime::{
         initialize_claude_runtime_with_credentials, ClaudeRunSelection, ClaudeRuntimeBinding,
@@ -119,7 +120,7 @@ impl ProviderProcessService {
                 .map(Some);
         }
         if run.adapter_key() == "antigravity" {
-            return initialize_antigravity_runtime(run)
+            return initialize_antigravity_runtime_with_credentials(run, credentials, spawn_gate)
                 .map(ProviderRuntimeBinding::Antigravity)
                 .map(Some);
         }

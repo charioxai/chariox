@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::DaemonError;
 use crate::provider::output_ready::ProviderEventNotifier;
+use crate::provider::ProviderCredentialEnvironment;
 use crate::runtime::bounded_process::BoundedChildExt as _;
+use crate::runtime::process_resources::{EndPoll, PreparedDomain, ProcessDomain, Run};
 
 pub(super) enum AntigravityRuntimeMessage {
     Stdout(Value),
@@ -21,22 +24,48 @@ pub(super) enum AntigravityRuntimeMessage {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_antigravity_child(
     provider_run_id: &str,
+    resource_unit: &str,
+    bind_resource_key: bool,
     program: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
+    provider_credential_env: &ProviderCredentialEnvironment,
     env_remove: &[String],
     working_directory: Option<&PathBuf>,
     output_notifier: &ProviderEventNotifier,
     operation: &'static str,
-) -> Result<(Child, ChildStdin, Receiver<AntigravityRuntimeMessage>), DaemonError> {
-    let mut command = Command::new(program);
+) -> Result<
+    (
+        Child,
+        ChildStdin,
+        Receiver<AntigravityRuntimeMessage>,
+        Run,
+        ProcessDomain,
+    ),
+    DaemonError,
+> {
+    let prepared =
+        PreparedDomain::new(resource_unit).map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
+        })?;
+    let domain_run = prepared
+        .run()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
+        })?;
+    #[cfg(unix)]
+    let inner_program = program;
+    let (program, args) = prepared.command(program.to_string(), args.to_vec());
+    let mut command = crate::process_spawn::command(program);
     command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (name, _) in std::env::vars() {
-        if crate::secret::secret_like_env_name(&name) && !env.contains_key(&name) {
+        if crate::secret::secret_like_env_name(&name) {
             command.env_remove(name);
         }
     }
@@ -46,37 +75,86 @@ pub(super) fn spawn_antigravity_child(
     for (name, value) in env {
         command.env(name, value);
     }
+    for (name, value) in provider_credential_env.iter() {
+        command.env(name, value);
+    }
+    crate::provider::process_owner::stamp(&mut command);
+    command.env("CHARIOX_PROVIDER_RUN_ID", provider_run_id);
     if let Some(working_directory) = working_directory {
         command.current_dir(working_directory);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| DaemonError::LocalTransport {
+    #[cfg(unix)]
+    {
+        let path = match command.get_envs().find(|(name, _)| *name == "PATH") {
+            Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+            None => std::env::var_os("PATH"),
+        };
+        crate::runtime::process_resources::validate_executable(
+            inner_program,
+            command.get_current_dir(),
+            path.as_deref(),
+        )
+        .map_err(|_| DaemonError::LocalTransport {
+            operation,
+            message: format!(
+                "failed to start Antigravity ACP for `{provider_run_id}`: Antigravity executable is missing or not executable; reinstall Antigravity CLI and retry"
+            ),
+        })?;
+    }
+
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = crate::process_spawn::spawn_command(command, &domain_run).map_err(|error| {
+        DaemonError::LocalTransport {
             operation,
             message: format!("failed to start Antigravity ACP for `{provider_run_id}`: {error}"),
-        })?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
+        }
+    })?;
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let resources = match prepared.start(child.id()) {
+        Ok(resources) => resources,
+        Err(error) => {
+            stop_child(&mut child, Some(&domain_run), true);
+            return Err(DaemonError::LocalTransport {
+                operation,
+                message: error.to_string(),
+            });
+        }
+    };
+    if bind_resource_key {
+        resources.bind_key(provider_run_id);
+    }
+    let Some(stdin) = stdin else {
+        stop_child(&mut child, Some(&domain_run), true);
+        return Err(DaemonError::LocalTransport {
             operation,
             message: "Antigravity ACP did not expose stdin".to_string(),
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
+        });
+    };
+    let Some(stdout) = stdout else {
+        stop_child(&mut child, Some(&domain_run), true);
+        return Err(DaemonError::LocalTransport {
             operation,
             message: "Antigravity ACP did not expose stdout".to_string(),
-        })?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
+        });
+    };
+    let Some(stderr) = stderr else {
+        stop_child(&mut child, Some(&domain_run), true);
+        return Err(DaemonError::LocalTransport {
             operation,
             message: "Antigravity ACP did not expose stderr".to_string(),
-        })?;
+        });
+    };
     let (tx, receiver) = mpsc::channel();
     {
         let tx = tx.clone();
@@ -140,10 +218,27 @@ pub(super) fn spawn_antigravity_child(
         });
     }
 
-    Ok((child, stdin, receiver))
+    Ok((child, stdin, receiver, domain_run, resources))
 }
 
-pub(super) fn stop_child(child: &mut Child) {
+pub(super) fn stop_child(child: &mut Child, domain_run: Option<&Run>, whole_run: bool) {
+    if let Some(domain_run) = domain_run {
+        if whole_run {
+            let _ = domain_run.end();
+        } else {
+            let leader = child.id();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if domain_run.end_tree_of(leader) == EndPoll::Ended {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
     match child.try_wait() {
         Ok(Some(_)) => {}
         Ok(None) => {
