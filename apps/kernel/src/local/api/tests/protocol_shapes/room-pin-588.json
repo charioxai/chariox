@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1029,
+  "local_protocol": 1038,
   "peer_protocol": 461,
   "pin": {
     "SetRoomPinned": {

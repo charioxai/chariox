@@ -751,8 +751,8 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-/// Local 1029 (row 906): ProviderCommandCatalog carries display_name, backends, and hosts_third_party_models.
-/// Local 1026 (Landing 19): adds user-initiated external file handoff (`OpenAppExternalFiles` ->
+/// Local 1038 (row 906): ProviderCommandCatalog carries display_name, backends, and hosts_third_party_models.
+/// Local 1038 (Landing 19): adds user-initiated external file handoff (`OpenAppExternalFiles` ->
 /// `AppExternalFilesOpened`), owner-authenticated permanent folder grant lifecycle
 /// (`ListAppFolderGrants` -> `AppFolderGrantsListed`, `GrantAppFolder` -> `AppFolderGranted`,
 /// `DeclineAppFolderRequest` -> `AppFolderRequestDeclined`, `RevokeAppFolderGrant` ->
@@ -760,13 +760,15 @@ pub use workspace::*;
 /// `app_file_pick`), and structured `folder_request` metadata on kernel-owned folder-request cards.
 /// Local 1025 (additive): adds signed `capabilities.schedules` manifest declarations, `RequiredFeature::Schedules`,
 /// and the guest WIT `chariox:app/schedules@1.1.0` + `event-routing.upsert-filter-rule` interfaces for packaged Apps.
-/// Local 1028 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
+/// Local 1038 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
 /// (`provider_run_id`, `provider`, `model`, `account_profile`); a node no provider run served has none.
-/// Local 1033 (App trust tiers, relay peer unchanged): `ClientAppViewDescriptor.tier`, decided by the kernel from
+/// Local 1038 (App trust tiers, relay peer unchanged): `ClientAppViewDescriptor.tier`, decided by the kernel from
 /// the package signer: `trusted` (a Chariox publisher key; carries the approved `allowed_origins`) or `untrusted`.
-/// Local 1026 (rows 1023/1024): adds `InboxCardChange::Dismiss {}` for kernel-side notice dismissal across all clients.
-/// Local 1036 (row 981): acquiring without asking has one limit, the daily budget. `NoAskLimitsReading` drops
+/// Local 1038 (rows 1023/1024): adds `InboxCardChange::Dismiss {}` for kernel-side notice dismissal across all clients.
+/// Local 1038 (row 981): acquiring without asking has one limit, the daily budget. `NoAskLimitsReading` drops
 /// `classes`, `machines_at_once` and `effective_machines_at_once`; `set_limits` drops `classes`; `options` takes the
 /// filters `query`, `region`, `min_vcpu`, `min_ram_gb` and `max_rate_per_minute_micros`; the user config keys
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;
+/// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
+/// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1038;
