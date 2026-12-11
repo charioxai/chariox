@@ -175,6 +175,7 @@ mod vault_use;
 
 mod agent_release_notes;
 mod async_questions;
+mod component_updates;
 mod provider_login;
 mod secret_card;
 mod session_activity;

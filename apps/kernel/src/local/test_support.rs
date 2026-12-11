@@ -187,6 +187,14 @@ impl LocalRouterTestHarness {
         self.router.warmed_default_catalog()
     }
 
+    /// The provider update rows a subscription follows: the owner's, or anyone else's.
+    pub(crate) fn component_update_feed(
+        &self,
+        owner: bool,
+    ) -> crate::transport::component_update_feed::ComponentUpdateFeed {
+        crate::transport::component_update_feed::ComponentUpdateFeed::new(&self.router, owner)
+    }
+
     pub(crate) fn client_catalog_change_sequence(&self) -> u64 {
         self.router.client_catalog_change_sequence()
     }

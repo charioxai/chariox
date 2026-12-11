@@ -449,6 +449,26 @@ fn owner_vault_is_not_a_kernel_access_operation() {
     )));
 }
 
+#[cfg(test)]
+#[test]
+fn provider_updates_are_the_owners_alone() {
+    let requests: [LocalDaemonRequest; 2] = [
+        serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
+            .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "SkipComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+    ];
+    for request in requests {
+        assert!(restricted_request(&request), "a grant sends {request:?}");
+        assert!(
+            crate::runtime::state::sudo_request_forbidden(&request),
+            "an agent sends {request:?} through chariox_kernel_request"
+        );
+    }
+}
+
 /// These operations must run on the kernel that holds their authority.
 fn authorize_local_only_request(request: &LocalDaemonRequest) -> Result<(), DaemonError> {
     match request {
