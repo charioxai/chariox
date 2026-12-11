@@ -3,6 +3,7 @@
 //! through one queue per surface and are pushed on that subscription only. A call ends once: answered, given up
 //! (deadline, the agent's Stop) or gone with its surface; a call that ended is never sent again.
 
+mod changes;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use chariox_app_package::v2::{check_registration, UiActionDeclaration, UiActionMismatch};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::local::{
     AnswerUiActionRequest, RegisterUiSurfaceRequest, UiActionAgent, UiSurfaceKind,
@@ -22,6 +23,7 @@ use crate::local::{
 };
 use crate::transport::kernel_protocol::KernelEvent;
 
+pub(crate) use changes::MAX_WAIT_MS as CHANGES_MAX_WAIT_MS;
 pub(crate) use target::{UiAudience, UiTarget};
 
 pub(crate) const UI_SURFACE_SUBSCRIPTION_SCOPE: &str = "ui_surface";
@@ -113,6 +115,9 @@ struct Surface {
     revision: u64,
     focused_at_ms: u64,
     queue: Arc<tokio::sync::Mutex<()>>,
+    changes: changes::ChangeLog,
+    /// Wakes `chariox.ui_changes` waits on each change; dropped with the surface, which ends them.
+    changed: watch::Sender<()>,
 }
 
 struct PendingCall {
@@ -326,6 +331,8 @@ impl UiSurfaces {
             revision: 0,
             focused_at_ms,
             queue: Arc::default(),
+            changes: changes::ChangeLog::default(),
+            changed: watch::Sender::new(()),
         });
         registry.end_surface(previous);
         Ok(id)
@@ -346,6 +353,12 @@ impl UiSurfaces {
             return Err(not_yours());
         }
         if request.revision > surface.revision {
+            if surface
+                .changes
+                .record(request.revision, &surface.state, &request.state)
+            {
+                surface.changed.send_replace(());
+            }
             surface.revision = request.revision;
             surface.state = request.state;
             surface.focused_at_ms = focused_at_ms;

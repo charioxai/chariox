@@ -44,7 +44,7 @@ const WATCH_INBOX_CAPACITY: usize = 8;
 const PERSON_INBOX_SETTLE: Duration = Duration::from_millis(100);
 
 /// Command types that change a feed resource; reads among them change nothing.
-const CHANGING_COMMANDS: [&str; 8] = [
+const CHANGING_COMMANDS: [&str; 14] = [
     "credential",
     "vault.",
     "provider_account.",
@@ -53,6 +53,13 @@ const CHANGING_COMMANDS: [&str; 8] = [
     "app.install",
     "app.update",
     "app.uninstall",
+    // A Room archived, restored or deleted, alone or with its Project.
+    "session.end",
+    "session.restore",
+    "session.delete",
+    "project.archive",
+    "project.restore",
+    "project.delete",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
 
@@ -130,6 +137,7 @@ enum FeedResource {
     VaultEntries,
     ProviderAccounts,
     ProviderAccountCopies,
+    ArchivedRooms,
     AppInstallations {
         session_id: Option<String>,
     },
@@ -168,6 +176,7 @@ impl FeedResource {
             "provider_accounts" => allow_only(&[]).map(|()| Self::ProviderAccounts),
             "owner_view" => allow_only(&[]).map(|()| Self::OwnerView),
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
+            "archived_rooms" => allow_only(&[]).map(|()| Self::ArchivedRooms),
 
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
@@ -406,6 +415,7 @@ impl Feed {
                     .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!([])))
             }
+            FeedResource::ArchivedRooms => self.read_archived_rooms(),
             FeedResource::AppInstallations { session_id } => {
                 self.read_app_installations(session_id.clone()).await
             }
@@ -454,6 +464,17 @@ impl Feed {
         }
     }
 
+    /// No request lists archived Rooms: the list holds only Rooms the caller owns, so the
+    /// caller's identity is its whole authorisation.
+    fn read_archived_rooms(&self) -> Result<Value, DaemonError> {
+        let caller = self.caller.as_ref().ok_or_else(unwatched)?;
+        let rooms = self
+            .router
+            .runtime_state()
+            .list_archived_sessions(&crate::runtime::command::caller_user_id(caller))?;
+        Ok(serde_json::json!({ "rooms": rooms }))
+    }
+
     /// Every page, so the snapshot is the whole list.
     async fn read_app_installations(
         &mut self,
@@ -492,13 +513,7 @@ impl Feed {
     }
 
     async fn read_request(&mut self, request: LocalDaemonRequest) -> Result<Value, DaemonError> {
-        let caller = self
-            .caller
-            .clone()
-            .ok_or_else(|| DaemonError::MachineRequest {
-                code: "kernel_resources_unwatched".into(),
-                message: "send WatchKernelResources before reading".into(),
-            })?;
+        let caller = self.caller.clone().ok_or_else(unwatched)?;
         self.reads += 1;
         let command = KernelCommand::from_local_request_with_caller(
             format!(
@@ -530,6 +545,13 @@ impl Feed {
                 .unwrap_or(Value::Null),
             other => other,
         })
+    }
+}
+
+fn unwatched() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "kernel_resources_unwatched".into(),
+        message: "send WatchKernelResources before reading".into(),
     }
 }
 

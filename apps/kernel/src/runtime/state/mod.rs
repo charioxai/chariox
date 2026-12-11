@@ -707,6 +707,7 @@ mod metaagent_event_owned_state;
 mod metaagent_task_runtime_state;
 pub(crate) use metaagent_task_runtime_state::parse_meta_slash_command;
 mod active_prompt_steering;
+mod archived_rooms;
 mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;

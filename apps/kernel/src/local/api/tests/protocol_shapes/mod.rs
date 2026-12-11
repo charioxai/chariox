@@ -1,3 +1,4 @@
+mod archived_rooms;
 use super::*;
 use crate::local::{
     GetTerminalCommandCatalogRequest, TerminalCommandCatalog,
