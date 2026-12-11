@@ -8278,10 +8278,19 @@ after the link dropped), so it tells no other kernel `offline`; the lists after 
 compared with the last one before the loss. The first list after the kernel's live list was given up
 (its link dropped, or it just started) tells returns and restarts only: a relay that restarted lists each
 kernel as it registers again, so a kernel that list lacks is told `offline` by the next list, `since_ms`
-being the last list that held it. `degraded` and `recovered` are told by the kernel's
-wedge watchdog when it enters and leaves the state in which one operation holds the kernel and nothing
-would start it again (`since_ms` of `degraded` is when that operation began); to the other kernels such
-a kernel is only `offline` once it leaves the relay's list. The changes about other kernels come from
+being the last list that held it. `degraded` is written exactly when the kernel's
+wedge watchdog (one look every two seconds) finds a wedge and nothing would start the kernel again: a
+wedge is the app lock held by one holder, or one operation of the stall registry open past its own
+limit, for longer than the lifetime (`exp - iat`) of the relay token the kernel holds, so a kernel
+without a relay token is never degraded. Nothing would start it again when it runs under no systemd
+unit with `Restart=on-failure`/`always` and no supervisor declared itself; a supervised kernel instead
+reloads or exits, and the others see it `restarted` or `offline`. `since_ms` of `degraded` is when the
+hold began. `recovered` is written at the first look after the hold ended, or when the kernel started
+again. A failing token renewal, a Cloud or a network failure is not a wedge and writes nothing here.
+The watchdog only hands the change to the presence follower, a task on the kernel's async runtime that
+writes it: if that runtime itself cannot run, `degraded` lands when it runs again, possibly together
+with `recovered`. To the other kernels a degraded kernel is only `offline` once it leaves the relay's
+list. The changes about other kernels come from
 refreshes of the machine list, at that list's own cadence: the kernel keeps the list fresh exactly while
 the source has a follower. What the source last told (each kernel listed and whether it was told
 offline, its own link lost, itself degraded) is kept durably and written in the same transaction as the
