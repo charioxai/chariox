@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
+import { TRUSTED_HOST_CSP } from '../../../packages/app-view-host/document.mjs';
+import { packView } from '../../../packages/app-view-host/pack.mjs';
+import { buildHostHtml, hostPolicyOf } from '../../../packages/app-view-host/test/host-document.mjs';
+
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+const pkgRoot = join(repoRoot, 'packages/app-view-host');
+const chromePath = [
+  process.env.CHARIOX_TEST_CHROME,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/opt/google/chrome/chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean).find(existsSync);
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return server.address().port;
+}
+
+const stop = (server) => new Promise((resolve) => {
+  server.closeAllConnections?.();
+  server.close(resolve);
+});
+
+async function connectCdp(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  let nextId = 1;
+  const pending = new Map();
+  const listeners = new Set();
+  ws.addEventListener('message', (event) => {
+    const msg = JSON.parse(String(event.data));
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else resolve(msg.result);
+    } else {
+      for (const fn of listeners) fn(msg);
+    }
+  });
+  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    const frame = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    ws.send(JSON.stringify(frame));
+  });
+  return {
+    send,
+    onEvent: (fn) => listeners.add(fn),
+    close: () => { try { ws.close(); } catch {} },
+  };
+}
+
+async function waitForDevToolsEndpoint(chrome, stderrBuf) {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const match = stderrBuf.text.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (match) return match[1];
+    if (chrome.exitCode !== null) {
+      throw new Error(`Chrome exited early (${chrome.exitCode}): ${stderrBuf.text}`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for Chrome DevTools endpoint: ${stderrBuf.text}`);
+}
+
+test('row 1051: packed Mail view renders in the trusted App host with 0 console/CSP errors in real Chromium', { skip: !chromePath }, async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'm-'));
+  const chromeTmp = join(workDir, 't');
+  await mkdir(chromeTmp, { recursive: true });
+  let chrome = null;
+  let browserCdp = null;
+  t.after(async () => {
+    if (browserCdp) {
+      await browserCdp.send('Browser.close').catch(() => {});
+      browserCdp.close();
+    }
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolve) => chrome.once('exit', resolve)),
+        new Promise((resolve) => setTimeout(() => {
+          if (chrome.exitCode === null) chrome.kill('SIGKILL');
+          resolve();
+        }, 3000)),
+      ]);
+    }
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+
+  const stageDir = join(workDir, 'stage');
+  execFileSync(
+    process.execPath,
+    [join(repoRoot, 'scripts/pack-builtin-mail.mjs'), '--bundle-only', '--stage-out', stageDir],
+    { stdio: 'pipe' },
+  );
+  const encoded = await readFile(join(stageDir, 'ui/index.html'), 'utf8');
+  assert.ok(encoded.startsWith(SOURCE_PREFIX) && encoded.endsWith(SOURCE_SUFFIX));
+  const source = JSON.parse(
+    Buffer.from(encoded.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64').toString('utf8'),
+  );
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const packed = await packView(
+    {
+      schema: 'chariox.app.v2',
+      appContractVersion: 2,
+      publisher: { id: 'com.chariox', keyId: 'builtin-1' },
+      ui: { entry: 'ui/index.html' },
+    },
+    source,
+    keyPair,
+  );
+  const hostHtml = await buildHostHtml(TRUSTED_HOST_CSP);
+  const [clientSrc, bridgeSrc] = await Promise.all(
+    ['client.mjs', 'call-bridge.mjs'].map((file) => readFile(join(pkgRoot, file), 'utf8')),
+  );
+
+  const now = Date.now();
+  const sampleAccounts = [{
+    id: 'acc-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    color: '#2563eb',
+    status: 'connected',
+    folders: [{ name: 'INBOX', role: 'inbox', unreadCount: 1, totalCount: 1 }],
+  }];
+  const sampleMsg = {
+    id: 'm-1',
+    accountId: 'acc-1',
+    threadId: 't-1',
+    folder: 'INBOX',
+    subject: 'Welcome to Chariox Mail',
+    snippet: 'Styled HTML email in trusted App host',
+    from: { name: 'Bob', address: 'bob@example.com' },
+    to: [{ name: 'Alice', address: 'alice@example.com' }],
+    dateMs: now,
+    unread: true,
+    starred: true,
+    hasAttachments: true,
+    attachments: [{ id: 'att-1', filename: 'report.pdf', mimeType: 'application/pdf', size: 12345 }],
+    labels: ['Work'],
+    textBody: 'Plain text fallback body',
+    sanitizedHtmlExcerpt: '<style>.banner{font-weight:700;color:#123456;}</style><p class="banner" style="color: rgb(25, 118, 210); letter-spacing: 1px">Hello <b>Alice</b>! Visit <a href="https://example.com">example</a>.</p>',
+    blockedRemoteImages: 0,
+  };
+
+  const harness = `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+<style>html,body,#mount{margin:0;width:100vw;height:100vh}</style>
+<body><div id="mount"></div><script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const packed = ${JSON.stringify(packed)};
+const accounts = ${JSON.stringify(sampleAccounts)};
+const msg = ${JSON.stringify(sampleMsg)};
+const view = mountAppView(document.getElementById('mount'), {
+  hostUrl: '/assets/app-view-host/host.html',
+  bundle: packed.bundle,
+  trust: packed.trust,
+  allowedOrigins: [],
+  call: async (method) => {
+    if (method === 'view_state') {
+      return { accounts, folders: [{ name: 'INBOX', role: 'inbox', unreadCount: 1, totalCount: 1, accountId: 'acc-1' }], messages: [msg], outboxPending: [], drafts: [], labels: ['Work'] };
+    }
+    if (method === 'mail_preferences') return { prefs: { theme: 'light', density: 'comfortable', previewLines: 2 }, remoteImageAllowlist: [], identities: [], accountAppearance: {} };
+    if (method === 'mail_search') return { messages: [msg], total: 1 };
+    if (method === 'mail_read') return { threadId: msg.threadId, messages: [msg] };
+    if (method === 'mail_activity_log') return { entries: [] };
+    if (method === 'mail_rules_list') return { rules: [] };
+    if (method === 'mail_send_permission_status') return { accounts: [] };
+    return { ok: true };
+  },
+});
+window.__viewReady = view.ready.then(() => 'mounted');
+</script></body>`;
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    res.setHeader('Cache-Control', 'no-store');
+    const body = {
+      '/': harness,
+      '/assets/app-view-host/host.html': hostHtml,
+      '/assets/app-view-host/client.mjs': clientSrc,
+      '/assets/app-view-host/call-bridge.mjs': bridgeSrc,
+    }[pathname];
+    if (body === undefined) { res.writeHead(404); res.end(); return; }
+    res.setHeader('Content-Type', pathname.endsWith('.mjs') ? 'text/javascript' : 'text/html');
+    if (pathname.endsWith('host.html')) {
+      res.setHeader('Content-Security-Policy', hostPolicyOf(hostHtml) + "; frame-ancestors 'self'");
+    }
+    res.end(body);
+  });
+  const port = await listen(server);
+  t.after(() => stop(server));
+
+  const profileDir = join(workDir, 'p');
+  const stderrBuf = { text: '' };
+  const chromeEnv = chromeTmp.length <= 60 ? { ...process.env, TMPDIR: chromeTmp } : { ...process.env };
+  chrome = spawn(
+    chromePath,
+    [
+      '--headless=new',
+      `--user-data-dir=${profileDir}`,
+      '--remote-debugging-port=0',
+      '--disable-gpu',
+      '--window-size=1280,800',
+      ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+      'about:blank',
+    ],
+    {
+      env: chromeEnv,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    },
+  );
+  chrome.stderr.on('data', (chunk) => { stderrBuf.text += chunk.toString('utf8'); });
+
+  const browserWsUrl = await waitForDevToolsEndpoint(chrome, stderrBuf);
+  browserCdp = await connectCdp(browserWsUrl);
+
+  const { targetInfos } = await browserCdp.send('Target.getTargets');
+  const pageTarget = targetInfos.find((info) => info.type === 'page');
+  assert.ok(pageTarget, 'expected Chrome page target');
+  const { sessionId: pageSession } = await browserCdp.send('Target.attachToTarget', {
+    targetId: pageTarget.targetId,
+    flatten: true,
+  });
+
+  const consoleErrors = [];
+  const logErrors = [];
+  const exceptions = [];
+  const appExecutionContexts = [];
+
+  browserCdp.onEvent((msg) => {
+    if (msg.method === 'Target.attachedToTarget') {
+      const childSession = msg.params.sessionId;
+      void browserCdp.send('Runtime.enable', {}, childSession).catch(() => {});
+      void browserCdp.send('Log.enable', {}, childSession).catch(() => {});
+      void browserCdp.send('Runtime.runIfWaitingForDebugger', {}, childSession).catch(() => {});
+    } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+      consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
+    } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
+      logErrors.push(`${msg.params.entry.source}: ${msg.params.entry.text}`);
+    } else if (msg.method === 'Runtime.exceptionThrown') {
+      exceptions.push(msg.params.exceptionDetails?.text || 'exceptionThrown');
+    } else if (msg.method === 'Runtime.executionContextCreated') {
+      appExecutionContexts.push({ sessionId: msg.sessionId, contextId: msg.params.context.id });
+    }
+  });
+
+  await browserCdp.send('Page.enable', {}, pageSession);
+  await browserCdp.send('Runtime.enable', {}, pageSession);
+  await browserCdp.send('Log.enable', {}, pageSession);
+  await browserCdp.send('Target.setAutoAttach', {
+    autoAttach: true,
+    waitForDebuggerOnStart: false,
+    flatten: true,
+  }, pageSession);
+
+  await browserCdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/` }, pageSession);
+
+  const readyRes = await browserCdp.send('Runtime.evaluate', {
+    expression: 'new Promise((resolve, reject) => { const check = () => window.__viewReady ? window.__viewReady.then(resolve, reject) : setTimeout(check, 30); check(); })',
+    awaitPromise: true,
+    returnByValue: true,
+  }, pageSession);
+  assert.equal(readyRes.result.value, 'mounted');
+  await new Promise((r) => setTimeout(r, 400));
+
+  // Locate the Mail App execution context (inside the sandboxed srcdoc iframe) and exercise UI flows.
+  let appCtx = null;
+  for (const ctx of [...appExecutionContexts].reverse()) {
+    try {
+      const probe = await browserCdp.send('Runtime.evaluate', {
+        contextId: ctx.contextId,
+        expression: 'Boolean(document.getElementById("mail-root") && document.querySelector(".msg-row"))',
+        returnByValue: true,
+      }, ctx.sessionId);
+      if (probe.result.value === true) {
+        appCtx = ctx;
+        break;
+      }
+    } catch {}
+  }
+  assert.ok(appCtx, 'expected to locate rendered Mail App iframe execution context');
+
+  const checkResult = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const click = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) throw new Error('Missing element: ' + sel);
+        el.click();
+      };
+      click('.msg-row');
+      await wait(450);
+      const readerSubject = document.getElementById('reader-subject')?.textContent || '';
+      const iframe = document.querySelector('iframe.reader-html-frame');
+      const iframeSrcdoc = iframe?.getAttribute('srcdoc') || '';
+
+      click('#btn-compose');
+      await wait(120);
+      const plainBodyWidth = getComputedStyle(document.getElementById('cmp-plain-body')).width;
+      click('#btn-compose-close');
+      await wait(80);
+
+      click('#btn-outbox');
+      await wait(120);
+      click('#btn-outbox-close');
+      await wait(80);
+
+      click('#btn-settings');
+      await wait(120);
+      const activeSettingsDisplay = getComputedStyle(document.getElementById('settings-panel-display')).display;
+      click('[data-settings-tab="setup"]');
+      await wait(80);
+      const setupDisplay = getComputedStyle(document.getElementById('settings-panel-setup')).display;
+      for (const tab of ['accounts', 'display', 'privacy']) {
+        click('[data-settings-tab="' + tab + '"]');
+        await wait(80);
+      }
+      click('#btn-settings-close');
+      await wait(80);
+
+      click('#btn-triage-drawer');
+      await wait(150);
+
+      const folderMenuWidth = getComputedStyle(document.getElementById('folder-menu')).width;
+      const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
+      return {
+        readerSubject,
+        hasIframe: Boolean(iframe),
+        iframeHasDataStylesheet: iframeSrcdoc.includes('data:text/css;base64,'),
+        iframeHasInlineStyleTag: /<style\\b/i.test(iframeSrcdoc),
+        iframeHasInlineStyleAttr: /\\sstyle\\s*=/i.test(iframeSrcdoc),
+        activeSettingsDisplay,
+        setupDisplay,
+        folderMenuWidth,
+        outboxSubDisplay,
+        plainBodyWidth,
+      };
+    })()`,
+  }, appCtx.sessionId);
+
+  const ui = checkResult.result.value;
+  assert.equal(ui.readerSubject, 'Welcome to Chariox Mail');
+  assert.equal(ui.hasIframe, true, 'HTML email reader iframe must mount');
+  assert.equal(ui.iframeHasDataStylesheet, true, 'HTML email iframe must load CSS via data: stylesheet');
+  assert.equal(ui.iframeHasInlineStyleTag, false, 'HTML email iframe must not contain <style>');
+  assert.equal(ui.iframeHasInlineStyleAttr, false, 'HTML email iframe must not contain style=');
+  assert.equal(ui.activeSettingsDisplay, 'flex');
+  assert.equal(ui.setupDisplay, 'flex');
+  assert.equal(ui.folderMenuWidth, '190px');
+  assert.equal(ui.outboxSubDisplay, 'block');
+  assert.notEqual(ui.plainBodyWidth, '0px');
+
+  assert.deepEqual(consoleErrors, [], `expected 0 console errors, got: ${JSON.stringify(consoleErrors)}`);
+  assert.deepEqual(logErrors, [], `expected 0 CSP/log errors, got: ${JSON.stringify(logErrors)}`);
+  assert.deepEqual(exceptions, [], `expected 0 uncaught exceptions, got: ${JSON.stringify(exceptions)}`);
+});

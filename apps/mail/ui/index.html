@@ -72,7 +72,7 @@
             <button id="btn-outbox" type="button" class="rail-item">
               <span class="rail-item-label">
                 Outbox
-                <small class="outbox-sub" style="display:block;font-size:10px;color:var(--subtle)"></small>
+                <small class="outbox-sub"></small>
               </span>
               <span id="outbox-summary-pill" class="rail-pill">0</span>
             </button>
@@ -94,7 +94,7 @@
           <div class="search-row">
             <button id="btn-open-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Open folders">☰</button>
             <div class="search-box">
-              <span aria-hidden="true" style="color:var(--subtle)">⌕</span>
+              <span class="search-icon" aria-hidden="true">⌕</span>
               <input id="search-input" type="search" placeholder="Search mail (from: is:unread has:attachment)…" aria-label="Search mail" />
             </div>
             <button id="btn-search-adv" type="button" class="btn-ghost" aria-expanded="false" title="Structured search filters">Filters</button>
@@ -107,7 +107,7 @@
             <label><span>After date</span><input id="filter-after" type="date" /></label>
             <label><span>Before date</span><input id="filter-before" type="date" /></label>
             <div class="search-advanced-row">
-              <label style="flex-direction:row;align-items:center;gap:6px;cursor:pointer;">
+              <label class="search-remote-toggle">
                 <input id="toggle-search-server" type="checkbox" />
                 <span>Search IMAP server (remote)</span>
               </label>
@@ -140,9 +140,9 @@
                 <option value="relaxed">Relaxed</option>
               </select>
               <button id="btn-toggle-threaded" type="button" class="btn-ghost active" aria-pressed="true" title="Toggle threaded view">Threads</button>
-              <div style="position:relative">
+              <div class="folder-menu-anchor">
                 <button id="btn-folder-menu" type="button" class="btn-icon" aria-label="Folder actions" title="Folder actions">⋯</button>
-                <div id="folder-menu" class="modal-card narrow hidden" style="position:absolute;right:0;top:100%;width:190px;z-index:var(--z-dropdown);padding:6px;gap:2px;">
+                <div id="folder-menu" class="modal-card narrow folder-menu hidden">
                   <button type="button" class="rail-item" data-folder-action="mark_all_read">Mark all read</button>
                   <button type="button" class="rail-item" data-folder-action="send_queued">Send queued (Outbox)</button>
                   <button type="button" class="rail-item" data-folder-action="empty_spam">Empty Spam</button>
@@ -182,7 +182,7 @@
       <main class="mail-reader-pane" aria-label="Message reader">
         <div id="reader-empty" class="reader-empty">
           <strong>Select a conversation to read</strong>
-          <span style="font-size:var(--text-xs)">
+          <span class="reader-empty-hints">
             Shortcuts: <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>c</kbd> compose · <kbd>r</kbd> reply · <kbd>a</kbd> reply all · <kbd>e</kbd> archive · <kbd>#</kbd> delete · <kbd>/</kbd> search · <kbd>u</kbd> undo
           </span>
         </div>
@@ -221,7 +221,7 @@
               <h1 id="reader-subject" class="reader-thread-subject"></h1>
             </header>
             <div id="reader-banners"></div>
-            <div id="reader-thread-list" style="display:flex;flex-direction:column;gap:12px;"></div>
+            <div id="reader-thread-list" class="stack-col-md"></div>
           </div>
         </div>
       </main>
@@ -240,7 +240,7 @@
       <div class="modal-header">
         <h2 id="compose-title">New Message</h2>
         <div class="reader-toolbar-group">
-          <span id="compose-autosave" style="font-size:var(--text-xs);color:var(--muted)"></span>
+          <span id="compose-autosave" class="compose-autosave"></span>
           <button id="btn-compose-mode" type="button" class="btn-ghost">Switch to Rich HTML</button>
           <button id="btn-compose-close" type="button" class="btn-icon" aria-label="Close composer">×</button>
         </div>
@@ -286,20 +286,20 @@
             <button type="button" class="btn-ghost" data-cmd="createLink">Link</button>
           </div>
           <div id="cmp-html-editor" class="compose-editor hidden" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Rich message body"></div>
-          <textarea id="cmp-plain-body" rows="10" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--page-soft);resize:vertical;" placeholder="Write your message…"></textarea>
+          <textarea id="cmp-plain-body" class="compose-plain-body" rows="10" placeholder="Write your message…"></textarea>
         </div>
 
         <div id="cmp-dropzone" class="compose-dropzone">
           <span>Drop files here to stage attachments (&le; 256 KiB chunks)</span>
-          <label class="btn-ghost" style="cursor:pointer">
+          <label class="btn-ghost compose-attach-btn">
             Attach files
             <input id="cmp-file-input" type="file" multiple class="sr-only" />
           </label>
         </div>
-        <div id="cmp-attachments" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        <div id="cmp-attachments" class="compose-attachments"></div>
 
         <div class="field-row">
-          <label class="toggle-row" style="border:0;padding:2px 0;">
+          <label class="toggle-row toggle-row-plain">
             <span>Request read receipt</span>
             <input id="cmp-read-receipt" type="checkbox" />
           </label>
@@ -347,10 +347,10 @@
         <button type="button" class="settings-tab" role="tab" data-settings-tab="privacy">Privacy &amp; Data</button>
       </div>
       <div class="modal-body">
-        <div id="settings-panel-setup" style="display:flex;flex-direction:column;gap:12px;"></div>
-        <div id="settings-panel-accounts" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
-        <div id="settings-panel-display" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
-        <div id="settings-panel-privacy" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
+        <div id="settings-panel-setup" class="stack-col-md"></div>
+        <div id="settings-panel-accounts" class="stack-col-md hidden"></div>
+        <div id="settings-panel-display" class="stack-col-md hidden"></div>
+        <div id="settings-panel-privacy" class="stack-col-md hidden"></div>
       </div>
     </div>
   </div>
