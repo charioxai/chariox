@@ -847,7 +847,11 @@ mod tests {
         let store = DurableKernelStateStore::open(path).unwrap();
         let state = store.person_inbox_state("owner", now + 4).unwrap();
         assert_eq!(
-            state.notices.iter().map(|n| n.card_id.as_str()).collect::<Vec<_>>(),
+            state
+                .notices
+                .iter()
+                .map(|n| n.card_id.as_str())
+                .collect::<Vec<_>>(),
             ["n2"],
             "dismissed notice stays out of inbox state across restart"
         );

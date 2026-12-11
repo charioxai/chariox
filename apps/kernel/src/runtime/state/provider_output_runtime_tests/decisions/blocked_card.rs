@@ -484,13 +484,23 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         .resolve_runtime_interaction(&t.room, &second_id, "stop", None, Some("local"), false)
         .unwrap();
     for _ in 0..100 {
-        if store.agent_task(&second_task.task_id).unwrap().unwrap().state == ExecutionState::Cancelled {
+        if store
+            .agent_task(&second_task.task_id)
+            .unwrap()
+            .unwrap()
+            .state
+            == ExecutionState::Cancelled
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(
-        store.agent_task(&second_task.task_id).unwrap().unwrap().state,
+        store
+            .agent_task(&second_task.task_id)
+            .unwrap()
+            .unwrap()
+            .state,
         ExecutionState::Cancelled
     );
     assert!(t
@@ -1461,7 +1471,11 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
         .unwrap();
 
     assert!(
-        !t.runtime.owned.pending_interactions.write().contains_key(&id),
+        !t.runtime
+            .owned
+            .pending_interactions
+            .write()
+            .contains_key(&id),
         "dismissed card is removed from pending interactions"
     );
     let acked = t
@@ -1528,7 +1542,11 @@ async fn a_dismissed_card_stays_closed_after_a_restart() {
         .unwrap();
 
     assert!(
-        !t.runtime.owned.pending_interactions.write().contains_key(&id),
+        !t.runtime
+            .owned
+            .pending_interactions
+            .write()
+            .contains_key(&id),
         "restart must not reopen a dismissed card"
     );
     assert_eq!(

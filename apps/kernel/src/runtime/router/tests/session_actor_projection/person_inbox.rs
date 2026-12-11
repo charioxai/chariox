@@ -790,8 +790,7 @@ async fn ended_agent_retires_open_blocked_question_from_person_inbox() {
 async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_clear() {
     use crate::account_profile::ProviderAccountAuthState;
     use crate::local::{
-        ControlPlaneMachineRow, InboxCardChange, PersonInboxNoticeAction,
-        SetInboxCardStateRequest,
+        ControlPlaneMachineRow, InboxCardChange, PersonInboxNoticeAction, SetInboxCardStateRequest,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 

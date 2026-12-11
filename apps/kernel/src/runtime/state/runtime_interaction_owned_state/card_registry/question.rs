@@ -68,8 +68,9 @@ mod tests {
 
     #[test]
     fn question_dismiss_description_comes_from_registered_card_copy() {
-        let expected = crate::session::runtime_card_copy("Question", "dismiss_description")
-            .expect("Question dismiss_description must be registered in docs/runtime-card-types.json");
+        let expected = crate::session::runtime_card_copy("Question", "dismiss_description").expect(
+            "Question dismiss_description must be registered in docs/runtime-card-types.json",
+        );
         let card = InteractionRequest::question(
             "work-blocked-test",
             "Need direction",
