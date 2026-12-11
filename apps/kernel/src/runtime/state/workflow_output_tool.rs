@@ -193,14 +193,27 @@ impl KernelRuntimeOwnedState {
             && !defer_prompt_settlement
         {
             let max_turns = self.workflow_max_turns(&context.session_id);
+            // The provider run executing this node's turn is the one calling the output tool:
+            // the node run names it in the same write that completes it, whether or not the
+            // provider turn's own settlement follows.
+            let ran_on = source_agent_id
+                .as_deref()
+                .and_then(|agent_id| {
+                    self.provider_store
+                        .get_run_for_agent(&context.session_id, agent_id)
+                })
+                .map(|run| crate::session::WorkflowNodeRunProvider::from(&run));
             let activity_mutation = self.begin_managed_activity_mutation();
-            let update = self.session_store.write().complete_workflow_node_run(
-                &context.session_id,
-                &workflow_run_id,
-                &context.workflow_node_run_id,
-                None,
-                max_turns,
-            )?;
+            let update = self
+                .session_store
+                .write()
+                .complete_workflow_node_run_from_output(
+                    &context.session_id,
+                    &workflow_run_id,
+                    &context.workflow_node_run_id,
+                    max_turns,
+                    ran_on,
+                )?;
             self.persist_workflow_runtime_session_with_activity_mutation(
                 &context.session_id,
                 "workflow_runtime_output_completed",

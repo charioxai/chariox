@@ -28,7 +28,9 @@ pub use workflow_validation::validate_workflow_agents;
 use completion::build_workflow_completion_snapshot;
 pub(crate) use completion::build_workflow_completion_snapshot_from_history;
 use control_mailbox::{clear_workflow_control_mailbox, workflow_node_control_contents};
-use failures::{provider_run_terminal_diagnostic, record_and_route_workflow_failure};
+use failures::{
+    provider_run_terminal_diagnostic, record_and_route_workflow_failure, workflow_node_ran_on,
+};
 use prompt_dispatch::{dispatch_workflow_prompt, submit_claimed_workflow_prompt};
 
 pub fn schedule_workflow_run_entry_node(
@@ -505,6 +507,7 @@ fn fail_workflow_node_after_schedule_error(
         session_id,
         workflow_run_id,
         workflow_node_run_id,
+        None,
     );
     if app.release_workflow_node_workspace_claim(session_id, workflow_run_id, workflow_node_run_id)
     {

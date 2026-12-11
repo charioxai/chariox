@@ -176,6 +176,7 @@ fn summarize_meta_workflow_node_run(
         "node_id": node_run.node_id(),
         "agent_id": node_run.agent_id(),
         "status": node_run.status(),
+        "ran_on": node_run.ran_on(),
         "summary": node_run.summary(),
         "created_at_ms": node_run.created_at_ms(),
         "started_at_ms": node_run.started_at_ms(),

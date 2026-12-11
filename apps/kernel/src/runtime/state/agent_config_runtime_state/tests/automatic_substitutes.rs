@@ -1490,3 +1490,69 @@ async fn a_finished_substitute_whose_process_is_retiring_is_replaced_on_a_fresh_
         })
         .await;
 }
+
+// Row 723 C2: the primary's turn fails, a substitute reruns and ends it: the
+// node run names the substitute's run, never the agent's stored profile.
+#[tokio::test]
+async fn a_workflow_turn_a_substitute_ends_names_the_substitute_run() {
+    let turn = failing_turn_with(
+        &[("dev-stub", SUBSTITUTE_A, None)],
+        true,
+        "dev-stub",
+        crate::config::DaemonConfig::for_tests(),
+    )
+    .await;
+    let workflow_run_id = turn
+        .active_prompt()
+        .and_then(|prompt| prompt.workflow_run_id().map(str::to_string))
+        .expect("the turn belongs to a workflow run");
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    let substitute_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&substitute)
+        .unwrap();
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &substitute, true, false, true)
+        .await
+        .expect("the substitute completes the turn");
+
+    let host_daemon_id = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap()
+        .host_daemon_id()
+        .to_string();
+    let durable = turn
+        .runtime
+        .owned
+        .durable_state_store
+        .resolve_workflow_run(&host_daemon_id, &turn.session_id, &workflow_run_id)
+        .expect("the durable run should load")
+        .expect("the durable run should exist");
+    assert_eq!(
+        durable.node_runs()[0].ran_on(),
+        Some(&crate::session::WorkflowNodeRunProvider {
+            provider_run_id: substitute,
+            provider: "dev-stub".to_string(),
+            model: SUBSTITUTE_A.to_string(),
+            account_profile: substitute_run.account_profile().to_string(),
+        })
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(
+        agent.model(),
+        Some(PRIMARY_MODEL),
+        "the stored profile never changes"
+    );
+}

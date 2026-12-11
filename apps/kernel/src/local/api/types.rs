@@ -760,4 +760,6 @@ pub use workspace::*;
 /// `app_file_pick`), and structured `folder_request` metadata on kernel-owned folder-request cards.
 /// Local 1025 (additive): adds signed `capabilities.schedules` manifest declarations, `RequiredFeature::Schedules`,
 /// and the guest WIT `chariox:app/schedules@1.1.0` + `event-routing.upsert-filter-rule` interfaces for packaged Apps.
+/// Local 1028 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
+/// (`provider_run_id`, `provider`, `model`, `account_profile`); a node no provider run served has none.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;

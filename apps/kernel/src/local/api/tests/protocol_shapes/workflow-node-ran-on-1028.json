@@ -1,0 +1,32 @@
+{
+  "local": 1028,
+  "peer": 461,
+  "node_run": {
+    "id": "node-run-1",
+    "node_id": "node-1",
+    "agent_id": "agent-1",
+    "iteration_index": 1,
+    "status": "Completed",
+    "summary": "done",
+    "ran_on": {
+      "provider_run_id": "provider-run-1",
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "account_profile": "copy-4dc5"
+    },
+    "created_at_ms": 1,
+    "started_at_ms": 2,
+    "completed_at_ms": 3
+  },
+  "node_run_no_provider_run": {
+    "id": "node-run-2",
+    "node_id": "node-1",
+    "agent_id": "agent-1",
+    "iteration_index": 1,
+    "status": "Failed",
+    "summary": null,
+    "created_at_ms": 1,
+    "started_at_ms": null,
+    "completed_at_ms": null
+  }
+}
