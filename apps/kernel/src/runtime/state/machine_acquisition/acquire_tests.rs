@@ -427,7 +427,7 @@ async fn grant_revoked_while_vault_preflight_waits_refuses_before_posting_and_wi
         service.acquires.lock().unwrap().is_empty(),
         "billable Cloud acquire must never be posted after grant revocation during Vault wait"
     );
-    // The without-asking slot (max=1) must have been withdrawn so a fresh authorized request can use it.
+    // The without-asking reservation must have been withdrawn so a fresh authorized request can use it.
     assert!(
         state
             .owned

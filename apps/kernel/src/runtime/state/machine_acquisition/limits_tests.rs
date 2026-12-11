@@ -618,18 +618,21 @@ async fn an_unnamed_or_insufficient_raise_changes_nothing() {
     for grant in [
         None,
         Some("raise account limits to 3 machines"),
+        // The same amount as the account raise below, in the no-ask scope: only scope isolation refuses it.
         Some("raise no-ask limits to 15 EUR a day"),
     ] {
         if let Some(text) = grant {
             named_window(&state, &room, text).await;
         }
-        owner_step(
-            &change(&state, &token, serde_json::json!({"machines_at_once":4}))
-                .await
-                .unwrap_err(),
-        );
+        for raise in [
+            serde_json::json!({"machines_at_once":4}),
+            serde_json::json!({"spend_per_day_micros":15_000_000}),
+        ] {
+            owner_step(&change(&state, &token, raise).await.unwrap_err());
+        }
         assert!(service.sets.lock().unwrap().is_empty());
         assert_eq!(service.account.lock().unwrap().machines, 2);
+        assert_eq!(service.account.lock().unwrap().spend, 10_000_000);
         no_card(&state, &room);
     }
 }
@@ -1439,8 +1442,10 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
         }
     }
     let service = service(8, 10_000_000).await;
+    // From 2 EUR, the agent's 5 EUR is a raise: it commits only through the owner's named window.
     let (state, token, room, _worktree) =
-        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None)).await;
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2_000_000)))
+            .await;
     named_window(&state, &room, "raise no-ask limits to 5 EUR a day").await;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let complete = done.clone();
