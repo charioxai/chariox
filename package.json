@@ -22,7 +22,7 @@
     "validation:suite": "node apps/cli/scripts/drill-validation-suite.mjs",
     "validation:focused-runtime-gate": "pnpm --filter @chariox/cli run validation:focused-runtime-gate",
     "validation:distributed-runtime-gate": "pnpm --filter @chariox/cli run validation:distributed-runtime-gate",
-    "protocol:conformance": "cargo test --manifest-path apps/kernel/Cargo.toml client_protocol_conformance -- --nocapture",
+    "protocol:conformance": "node scripts/run-protocol-conformance.mjs",
     "smoke:daemon": "cargo run --manifest-path apps/kernel/Cargo.toml --bin chariox-kernel-harness",
     "start:shell": "pnpm --filter @chariox/shell run start",
     "test:review-regressions": "node --test --test-concurrency=1 apps/cli/scripts/lib/drill-turn-admission.test.mjs apps/cli/scripts/lib/native-permission-workspace.test.mjs",
