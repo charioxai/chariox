@@ -878,6 +878,40 @@ fn find_agy_schema_defect(value: &Value, path: &str) -> Option<String> {
         .and_then(|items| find_agy_schema_defect(items, &format!("{path}[]")))
 }
 
+// Antigravity starts lean (o#2067): load every remaining tool on demand so a check sees the whole
+// catalog Antigravity can reach, as an agent that loads them would.
+async fn full_agy_catalog(router: &Arc<CommandRouter>) -> Vec<Value> {
+    let available: Vec<Value> = rpc(
+        router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({"name": "chariox_tools_find", "arguments": {}}),
+    )
+    .await["result"]["structuredContent"]["available"]
+        .as_array()
+        .expect("chariox_tools_find should list the tools Antigravity can still load")
+        .clone();
+    assert!(!available.is_empty());
+    // chariox_tools_find loads at most 8 tools per call.
+    for batch in available.chunks(8) {
+        let loaded = super::tool_loading::call_text(
+            router,
+            AGY_TOKEN,
+            "chariox_tools_find",
+            serde_json::json!({"names": batch}),
+        )
+        .await;
+        assert!(
+            loaded.contains("notifications/tools/list_changed"),
+            "loading tools should change the listing, got: {loaded}"
+        );
+    }
+    rpc(router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]["tools"]
+        .as_array()
+        .expect("antigravity tools should be an array")
+        .clone()
+}
+
 #[tokio::test]
 async fn antigravity_slice_kernel_catalog_keeps_upload_parameters_within_agy_budget() {
     let dir = crate::test_support::TestTempDir::new("agy-mcp-slice-schemas");
@@ -890,11 +924,7 @@ async fn antigravity_slice_kernel_catalog_keeps_upload_parameters_within_agy_bud
         AGY_TOKEN,
         dir.path(),
     );
-    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
-        ["result"]["tools"]
-        .as_array()
-        .expect("antigravity tools should be an array")
-        .clone();
+    let agy_tools = full_agy_catalog(&agy_router).await;
     let names: BTreeSet<&str> = agy_tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -959,11 +989,7 @@ async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
         router_for_provider("antigravity", "gemini-4-neon", AGY_TOKEN, dir.path());
     let (codex_router, _, _) = router_for_provider("codex", "gpt-6.2-sol", CODEX_TOKEN, dir.path());
 
-    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
-        ["result"]["tools"]
-        .as_array()
-        .expect("antigravity tools should be an array")
-        .clone();
+    let agy_tools = full_agy_catalog(&agy_router).await;
     let codex_tools = rpc(
         &codex_router,
         CODEX_TOKEN,
@@ -975,7 +1001,8 @@ async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
         .expect("codex tools should be an array")
         .clone();
 
-    assert_eq!(agy_tools.len(), codex_tools.len());
+    // Codex lists the whole catalog; Antigravity's loaded catalog adds its `chariox_tools_find`.
+    assert_eq!(agy_tools.len(), codex_tools.len() + 1);
 
     let mut total_agy_wire_bytes = 0usize;
     for tool in &agy_tools {
