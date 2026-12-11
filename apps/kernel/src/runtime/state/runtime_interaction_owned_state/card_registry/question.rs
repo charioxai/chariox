@@ -29,10 +29,21 @@ impl InteractionRequest {
         (dismiss, cancel): (&str, &str),
         reply: RuntimeInteractionCustomChoice,
     ) -> Self {
+        let dismiss_choice = RuntimeInteractionChoice::new(dismiss, "Dismiss", dismiss, None);
+        let dismiss_choice =
+            match crate::session::runtime_card_copy("Question", "dismiss_description") {
+                Some(description) => dismiss_choice.with_description(description),
+                None => {
+                    tracing::error!(
+                        card_type = "Question",
+                        key = "dismiss_description",
+                        "card action description missing from registered copy"
+                    );
+                    dismiss_choice
+                }
+            };
         let choices = vec![
-            RuntimeInteractionChoice::new(dismiss, "Dismiss", dismiss, None).with_description(
-                "Close this card everywhere. The agent keeps waiting until you message or resume it.",
-            ),
+            dismiss_choice,
             RuntimeInteractionChoice::new(
                 cancel,
                 crate::session::question_cancel_label(agent_name),
@@ -48,5 +59,30 @@ impl InteractionRequest {
                 .without_timeout()
                 .with_question_reply(reply);
         Self(InteractionSurface::named("Question"), interaction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_dismiss_description_comes_from_registered_card_copy() {
+        let expected = crate::session::runtime_card_copy("Question", "dismiss_description")
+            .expect("Question dismiss_description must be registered in docs/runtime-card-types.json");
+        let card = InteractionRequest::question(
+            "work-blocked-test",
+            "Need direction",
+            Some("worker"),
+            ("cancel", "stop"),
+            InteractionRequest::question_reply(None, None),
+        );
+        let dismiss = card
+            .1
+            .choices()
+            .iter()
+            .find(|choice| choice.id() == "cancel")
+            .expect("dismiss choice");
+        assert_eq!(dismiss.description(), Some(expected));
     }
 }

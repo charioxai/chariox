@@ -1,7 +1,10 @@
 [
   {
     "type": "Question",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "dismiss_description": "Close this card everywhere. The agent keeps waiting until you message or resume it."
+    }
   },
   {
     "type": "provider_native_permission",

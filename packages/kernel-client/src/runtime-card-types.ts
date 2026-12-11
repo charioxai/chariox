@@ -57,6 +57,7 @@ export function runtimeCardClass(type: string): string | undefined {
 }
 
 export const runtimeCardCopy = Object.freeze({
+  "Question": Object.freeze({"dismiss_description":"Close this card everywhere. The agent keeps waiting until you message or resume it."}),
   "app_view_confirmation": Object.freeze({"inspect_full_input":"Inspect full input"}),
   "popup_browser_region": Object.freeze({"show_page":"Show page"}),
   "notify_person_notice_origin_agent": Object.freeze({"machine_copy_failed_title":"Copying to {name} failed","machine_copy_failed_body":"{name} is stopped. Open Machines to retry the copy, start fresh or delete it.","machine_hard_stop_title":"{name} was stopped at its time limit","machine_hard_stop_body":"Chariox stopped {name} at the limit set when it was acquired. Open Machines to start it again.","machine_failed_title":"{name} failed","machine_failed_body":"{name} is not usable. Open Machines to see why, try again or delete it."})
