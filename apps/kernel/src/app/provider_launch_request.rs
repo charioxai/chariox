@@ -1152,10 +1152,13 @@ mod tests {
                     "gpt-6.1-sol",
                 )
                 .with_agent_id(agent.id())
-                .with_turn_substitute(Some(crate::provider::TurnSubstitute {
-                    prompt_id: "prompt-1".to_string(),
-                    tried: Vec::new(),
-                })),
+                .with_turn_substitute(Some((
+                    crate::provider::TurnSubstitute {
+                        prompt_id: "prompt-1".to_string(),
+                        tried: Vec::new(),
+                    },
+                    crate::provider::ProviderResumeState::default(),
+                ))),
                 "launch turn substitute",
             )
             .expect_err("unauthenticated substitute account must be refused");

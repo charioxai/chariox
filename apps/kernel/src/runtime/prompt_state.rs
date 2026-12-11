@@ -1525,6 +1525,31 @@ impl PromptStateOwner {
         Ok(active.clone())
     }
 
+    /// Records the substitutes the turn of `prompt_id` has run on, while
+    /// `provider_run_id` still delivers it.
+    pub(crate) fn set_active_prompt_delivery_substitutes(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        provider_run_id: &str,
+        substitutes: Vec<crate::agent::AgentSubstituteProfile>,
+    ) -> Option<PromptQueueItem> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = owner
+            .ensure_agent_state(session, agent_id)
+            .active_prompt
+            .as_mut()
+            .filter(|active| {
+                active.id() == prompt_id
+                    && active.durable_delivery_provider_run_id() == Some(provider_run_id)
+            })?;
+        active.set_durable_delivery_substitutes(substitutes);
+        Some(active.clone())
+    }
+
     pub(crate) fn replace_active_prompt_if_matches(
         &self,
         session: &RuntimeSession,

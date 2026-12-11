@@ -1584,7 +1584,9 @@ impl KernelRuntimeState {
             return self
                 .launch_provider_without_app(
                     |app| {
-                        let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+                        let run = app.with_delivered_turn_substitute(agent_id, prompt, |app| {
+                            app.start_prompt_provider_run_for_agent(session_id, agent_id)
+                        })?;
                         Ok((run, ()))
                     },
                     |_, provider_run_id, ()| Ok(provider_run_id),
@@ -1600,14 +1602,15 @@ impl KernelRuntimeState {
                 })?;
         self.launch_provider_without_app(
             |app| {
-                let run =
+                let run = app.with_delivered_turn_substitute(agent_id, prompt, |app| {
                     crate::app::workflow_runtime::start_workflow_provider_run_for_node_from_runtime(
                         app,
                         session_id,
                         agent_id,
                         workflow_run_id,
                         node_run_id,
-                    )?;
+                    )
+                })?;
                 Ok((run, ()))
             },
             |_, provider_run_id, ()| Ok(provider_run_id),
@@ -1776,7 +1779,15 @@ impl KernelRuntimeState {
         delivery_phase: crate::session::DurablePromptDeliveryPhase,
     ) -> Result<UncertainLocalRecoveryOutcome, DaemonError> {
         let mut prompt = prompt.clone();
-        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
+        // A turn delivered on a substitute goes on in that substitute's own
+        // provider session; the agent's saved sessions belong to its configured
+        // profile and never hold that turn.
+        let substitute = prompt.durable_delivery_substitutes().last().cloned();
+        let adapter_key = crate::provider::adapter_key_for_provider(
+            substitute
+                .as_ref()
+                .map_or(agent.provider(), |substitute| substitute.provider.as_str()),
+        );
         // A hot reload handed the running turn over: the same prompt continues it.
         #[cfg(unix)]
         let handed_over = crate::hot_reload::provider_handed_over(session_id, agent.id());
@@ -1849,6 +1860,7 @@ impl KernelRuntimeState {
         let agent_provider_session_id = agent
             .provider_resume_state()
             .provider_session_id(adapter_key)
+            .filter(|_| substitute.is_none())
             .map(str::to_string);
         let provider_session_id = preferred_restart_recovery_provider_session_id(
             matched
@@ -1903,7 +1915,9 @@ impl KernelRuntimeState {
             agent.id(),
             &prompt,
         )?;
-        self.persist_recovered_provider_session(agent, adapter_key, &provider_session_id)?;
+        if substitute.is_none() {
+            self.persist_recovered_provider_session(agent, adapter_key, &provider_session_id)?;
+        }
         self.dispatch_prompt_continuation(
             session_id,
             agent.id(),

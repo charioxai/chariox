@@ -5,7 +5,7 @@
 use crate::agent::{AgentInstance, AgentSubstituteProfile};
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
-use crate::provider::TurnSubstitute;
+use crate::provider::{ProviderResumeState, TurnSubstitute};
 use crate::session::PromptQueueItem;
 
 #[cfg(test)]
@@ -18,6 +18,9 @@ pub(crate) struct TurnSubstituteLaunch {
     agent_id: String,
     turn: TurnSubstitute,
     profile: AgentSubstituteProfile,
+    /// The substitute's own provider session this launch resumes; empty for a
+    /// new session.
+    resume_state: ProviderResumeState,
 }
 
 impl DaemonApp {
@@ -46,6 +49,7 @@ impl DaemonApp {
                 tried,
             },
             profile,
+            resume_state: ProviderResumeState::default(),
         });
         let launched = if prompt.workflow_run_id().is_some() {
             crate::app::workflow_runtime::ensure_workflow_provider_run_for_prompt_from_runtime(
@@ -229,16 +233,54 @@ impl DaemonApp {
                 tried: vec![profile.clone()],
             },
             profile,
+            resume_state: ProviderResumeState::default(),
         });
         Ok(true)
     }
 
+    /// Runs `launch` for the active `prompt` on the substitute its delivery ran
+    /// on before a restart, resuming that substitute's own provider session.
+    /// The agent's configured profile never takes a substitute's turn over: its
+    /// saved sessions do not hold that turn. A turn delivered on the configured
+    /// profile launches as usual.
+    pub(crate) fn with_delivered_turn_substitute<T>(
+        &mut self,
+        agent_id: &str,
+        prompt: &PromptQueueItem,
+        launch: impl FnOnce(&mut Self) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let tried = prompt.durable_delivery_substitutes().to_vec();
+        let Some(profile) = tried.last().cloned() else {
+            return launch(self);
+        };
+        // A provider without a resumable session identity starts a new one.
+        let mut resume_state = ProviderResumeState::default();
+        if let Some(session_id) = prompt.durable_delivery_provider_session_id() {
+            resume_state.set_provider_session_id(
+                crate::provider::adapter_key_for_provider(&profile.provider),
+                session_id.to_string(),
+            );
+        }
+        self.turn_substitute_launch = Some(TurnSubstituteLaunch {
+            agent_id: agent_id.to_string(),
+            turn: TurnSubstitute {
+                prompt_id: TurnSubstitute::turn_of(prompt),
+                tried,
+            },
+            profile,
+            resume_state,
+        });
+        let result = launch(self);
+        self.turn_substitute_launch = None;
+        result
+    }
+
     /// The profile a provider launch for `agent` uses, with the turn it reruns
-    /// when that launch is a substitute's.
+    /// and the provider session it resumes when that launch is a substitute's.
     pub(crate) fn agent_launch_profile(
         &self,
         agent: AgentInstance,
-    ) -> (AgentInstance, Option<TurnSubstitute>) {
+    ) -> (AgentInstance, Option<(TurnSubstitute, ProviderResumeState)>) {
         match self
             .turn_substitute_launch
             .as_ref()
@@ -246,7 +288,7 @@ impl DaemonApp {
         {
             Some(launch) => (
                 agent.with_substitute_profile(&launch.profile),
-                Some(launch.turn.clone()),
+                Some((launch.turn.clone(), launch.resume_state.clone())),
             ),
             None => (agent, None),
         }
