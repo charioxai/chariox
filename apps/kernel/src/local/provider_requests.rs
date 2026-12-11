@@ -200,6 +200,20 @@ fn remote_native_provider_run_response(
 
     let remote_extension_manifest = app.remote_extension_manifest_for_agent(&agent)?;
     let relay_config = app.relay_config_for_remote_execution(&remote_execution);
+    let same_provider_family = crate::provider::canonical_provider_family(&request.provider)
+        .unwrap_or(&request.provider)
+        == crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider());
+    let variant = request
+        .variant
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            same_provider_family
+                .then(|| agent.effort().map(str::to_string))
+                .flatten()
+        });
     let response = app.block_on_relay_future(send_peer_request_via_temporary_connection(
         &relay_config,
         ClientTarget {
@@ -213,7 +227,7 @@ fn remote_native_provider_run_response(
             provider: request.provider.clone(),
             account_profile: request.account_profile.clone(),
             model: request.model.clone(),
-            variant: request.variant.clone(),
+            variant,
             structured_endpoint: request.structured_endpoint.clone(),
             provider_session_id: request.provider_session_id.clone(),
             required_mcps,
@@ -312,9 +326,31 @@ pub(crate) fn launch_provider_request_from_local(
             let effective_config = session.as_ref().map(|session| {
                 crate::session::effective_agent_execution_config(session, Some(&agent))
             });
-            let launch_request = launch_request
+            let same_provider_family =
+                crate::provider::canonical_provider_family(&launch_request.provider)
+                    .unwrap_or(&launch_request.provider)
+                    == crate::provider::canonical_provider_family(agent.provider())
+                        .unwrap_or(agent.provider());
+            let mut launch_request = launch_request
                 .with_agent_id(agent_id)
                 .with_owner_user_id(agent.owner_user_id().to_string());
+            if launch_request
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+                && same_provider_family
+            {
+                launch_request = launch_request.with_variant(agent.effort().map(str::to_string));
+            }
+            if launch_request.service_tier.is_none()
+                && same_provider_family
+                && (agent.model().is_none() || agent.model() == Some(launch_request.model.as_str()))
+            {
+                launch_request =
+                    launch_request.with_service_tier(agent.service_tier().map(str::to_string));
+            }
             if let Some(effective_config) = effective_config {
                 launch_request
                     .with_execution_mode(effective_config.mode)

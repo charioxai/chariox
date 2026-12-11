@@ -12,6 +12,8 @@ pub(crate) enum SettingsOrigin {
     Agent(String),
     /// An outside agent acting for the person through an owner grant.
     ExternalAgent,
+    /// Automatic start-up backfill for stored agents missing an explicit model or variant.
+    StartupDefault,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +269,7 @@ impl KernelRuntimeOwnedState {
             SettingsOrigin::Person => serde_json::json!({"kind": "person"}),
             SettingsOrigin::Agent(id) => serde_json::json!({"kind": "agent", "agent_id": id}),
             SettingsOrigin::ExternalAgent => serde_json::json!({"kind": "external_agent"}),
+            SettingsOrigin::StartupDefault => serde_json::json!({"kind": "startup_default"}),
         };
         let payload = serde_json::json!({
             "agent_id": agent_id,
@@ -299,6 +302,7 @@ impl KernelRuntimeOwnedState {
         match origin {
             SettingsOrigin::Person => "you".to_string(),
             SettingsOrigin::ExternalAgent => "an outside agent, for you".to_string(),
+            SettingsOrigin::StartupDefault => "kernel startup".to_string(),
             SettingsOrigin::Agent(id) => self
                 .agent_store
                 .get_agent(id)
@@ -477,6 +481,14 @@ impl SettingsContext {
             at_turn_end: false,
         }
     }
+
+    pub(crate) fn startup_default() -> Self {
+        Self {
+            origin: SettingsOrigin::StartupDefault,
+            reason: None,
+            at_turn_end: false,
+        }
+    }
 }
 
 impl KernelRuntimeState {
@@ -491,6 +503,11 @@ impl KernelRuntimeState {
         active_turn: bool,
     ) -> Result<SettingsApplies, DaemonError> {
         let owned = &self.owned;
+        // Start-up backfill gives a legacy stored agent an explicit default silently: nobody asked
+        // for a change, so it must neither record a fake person change nor post "changed by you".
+        if matches!(context.origin, SettingsOrigin::StartupDefault) {
+            return Ok(SettingsApplies::Now);
+        }
         let changes = before.changes_to(&owned.agent_settings_view(agent)?);
         if changes.is_empty() {
             return Ok(SettingsApplies::Now);

@@ -22,6 +22,20 @@ impl KernelRuntimeState {
     /// account catalog cannot be read stays as it is and is logged; the next start retries.
     pub(crate) async fn resolve_stored_agent_models(&self) {
         for agent in self.agents_missing_model_choice() {
+            let is_busy = self
+                .owned
+                .session_store
+                .get_session(agent.session_id())
+                .ok()
+                .is_some_and(|session| {
+                    self.owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, agent.id())
+                        .is_some()
+                });
+            if is_busy {
+                continue;
+            }
             let resolved = self
                 .resolve_new_agent_selection(
                     agent.owner_user_id(),
@@ -43,7 +57,7 @@ impl KernelRuntimeState {
                     continue;
                 }
                 Ok(_) => self
-                    .update_agent_profile(
+                    .update_agent_profile_as(
                         agent.session_id(),
                         agent.id(),
                         agent.owner_user_id(),
@@ -51,6 +65,8 @@ impl KernelRuntimeState {
                         None,
                         None,
                         None,
+                        None,
+                        SettingsContext::startup_default(),
                     )
                     .await
                     .map(drop),

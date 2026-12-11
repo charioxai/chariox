@@ -2064,24 +2064,16 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
-        let mut resume_state = agent.provider_resume_state().clone();
-        if !resume_state.set_provider_session_id(adapter_key, provider_session_id.to_string()) {
-            return Err(DaemonError::LocalTransport {
-                operation: "persist provider restart session",
-                message: format!("provider `{adapter_key}` has no resumable session identity"),
-            });
-        }
-        self.owned.agent_store.set_agent_runtime_profile_durably(
-            &self.owned.durable_state_store,
-            agent.id(),
-            agent.provider(),
-            agent.model().map(str::to_string),
-            agent.effort().map(str::to_string),
-            Some(agent.provider_account_profile().to_string()),
-            resume_state,
-            None,
-            Some("provider_restart_transcript_reconciled"),
-        )?;
+        self.owned
+            .agent_store
+            .set_agent_provider_session_id_durably(
+                &self.owned.durable_state_store,
+                agent.id(),
+                adapter_key,
+                provider_session_id,
+                (agent.provider(), agent.provider_account_profile()),
+                Some("provider_restart_transcript_reconciled"),
+            )?;
         Ok(())
     }
 }

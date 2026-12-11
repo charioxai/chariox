@@ -53,6 +53,9 @@ mod substitute_launch_identity;
 #[path = "tests/room_browser_manifest_sync.rs"]
 mod room_browser_manifest_sync;
 
+#[path = "tests/effort_restart_persistence.rs"]
+mod effort_restart_persistence;
+
 #[test]
 fn remote_extension_manifest_pending_revoke_uses_explicit_intent_not_hash_change() {
     let previous = crate::extension::RemoteExtensionManifestSyncStatus::synced(

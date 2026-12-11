@@ -356,12 +356,8 @@ impl KernelRuntimeOwnedState {
                     return Ok(false);
                 };
                 let source_account = self.agent_profile_source_account(&agent);
-                if let Some(run) = self
-                    .provider_store
-                    .get_run_for_agent(session.id(), agent_id)
-                {
-                    self.provider_store.mark_run_settings_stale(run.id())?;
-                }
+                self.provider_store
+                    .mark_agent_runs_settings_stale(session.id(), agent_id);
 
                 let mut agents = self.agent_store.write();
                 let mut current = agents.get_agent(agent_id)?;

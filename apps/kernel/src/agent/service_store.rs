@@ -297,6 +297,15 @@ impl AgentServiceStore {
             .set_agent_runtime_profile(agent_id, provider, model, effort, resume_state)
     }
 
+    pub(crate) fn set_agent_provider_resume_state(
+        &self,
+        agent_id: &str,
+        resume_state: ProviderResumeState,
+    ) -> Result<AgentInstance, DaemonError> {
+        self.write()
+            .set_agent_provider_resume_state(agent_id, resume_state)
+    }
+
     pub fn set_agent_runtime_profile_with_account_profile(
         &self,
         agent_id: &str,
@@ -354,6 +363,80 @@ impl AgentServiceStore {
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             payload,
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
+    /// Syncs an agent's durable runtime profile from a provider run that just finished launching.
+    /// Preserves explicit effort when a same-family run carries no variant, and never reverts a
+    /// newer profile update that already marked this run stale while it was starting.
+    pub(crate) fn sync_agent_profile_from_launched_run_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        provider_store: Option<&crate::provider::ProviderProcessServiceStore>,
+        agent_id: &str,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<AgentInstance, DaemonError> {
+        let account_selection =
+            crate::account_profile::provider_account_selection_for_run(run).to_string();
+        let (mut agents, previous, updated) = {
+            // Re-check live `settings_stale` under `provider_store` before acquiring
+            // `agent_store` (matching `provider_store` -> `agent_store` lock order), then
+            // release `provider_store` before appending to SQLite.
+            let providers = provider_store.map(crate::provider::ProviderProcessServiceStore::read);
+            let run_settings_stale = run.settings_stale()
+                || providers
+                    .as_ref()
+                    .and_then(|service| service.get_run(run.id()).ok())
+                    .is_some_and(|live| live.settings_stale());
+            let mut agents = self.write();
+            let previous = agents.get_agent(agent_id)?;
+            let updated = if run_settings_stale {
+                if (previous.provider(), previous.provider_account_profile())
+                    != (run.provider(), account_selection.as_str())
+                    || run.resume_state().is_empty()
+                {
+                    return Ok(previous);
+                }
+                agents.set_agent_provider_resume_state(agent_id, run.resume_state().clone())?
+            } else {
+                let same_provider_family =
+                    crate::provider::canonical_provider_family(run.provider())
+                        .unwrap_or(run.provider())
+                        == crate::provider::canonical_provider_family(previous.provider())
+                            .unwrap_or(previous.provider());
+                let model = if run.model().trim().is_empty() {
+                    previous.model().map(str::to_string)
+                } else {
+                    Some(run.model().to_string())
+                };
+                let effort = run.variant().map(str::to_string).or_else(|| {
+                    same_provider_family
+                        .then(|| previous.effort().map(str::to_string))
+                        .flatten()
+                });
+                agents.set_agent_runtime_profile_with_account_profile(
+                    agent_id,
+                    run.provider(),
+                    model,
+                    effort,
+                    Some(account_selection),
+                    run.resume_state().clone(),
+                )?
+            };
+            drop(providers);
+            (agents, previous, updated)
+        };
+        if updated == previous {
+            return Ok(updated);
+        }
+        if let Err(error) = durable_state_store.append_event(
+            "agent.runtime_profile_updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({ "agent": &updated, "provider_run_id": run.id() }),
         ) {
             agents.restore_agent(previous);
             return Err(error);
@@ -425,6 +508,48 @@ impl AgentServiceStore {
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": provider_run_id }),
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
+    /// Atomically updates only a single provider session identity inside `provider_resume_state`
+    /// under `agent_store.write()` while verifying `(provider, account_profile)` still matches.
+    pub(crate) fn set_agent_provider_session_id_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        adapter_key: &str,
+        provider_session_id: &str,
+        expected_selection: (&str, &str),
+        reason: Option<&str>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agents = self.write();
+        let previous = agents.get_agent(agent_id)?;
+        if (previous.provider(), previous.provider_account_profile()) != expected_selection {
+            return Ok(previous);
+        }
+        let mut resume_state = previous.provider_resume_state().clone();
+        if !resume_state.set_provider_session_id(adapter_key, provider_session_id.to_string()) {
+            return Err(DaemonError::LocalTransport {
+                operation: "persist provider restart session",
+                message: format!("provider `{adapter_key}` has no resumable session identity"),
+            });
+        }
+        let updated = agents.set_agent_provider_resume_state(agent_id, resume_state)?;
+        if updated == previous {
+            return Ok(updated);
+        }
+        let mut payload = serde_json::json!({ "agent": &updated });
+        if let Some(reason) = reason {
+            payload["reason"] = serde_json::Value::String(reason.to_string());
+        }
+        if let Err(error) = durable_state_store.append_event(
+            "agent.runtime_profile_updated",
+            Some(updated.id().to_string()),
+            payload,
         ) {
             agents.restore_agent(previous);
             return Err(error);
