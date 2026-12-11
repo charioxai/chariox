@@ -1164,6 +1164,7 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
+        resource_watch: None,
         outside_wait_requests: [("wait".to_string(), state.track_outside_wait())].into(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
@@ -1266,6 +1267,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
+        resource_watch: None,
         outside_wait_requests: [
             ("wait-1".to_string(), state.track_outside_wait()),
             ("wait-2".into(), state.track_outside_wait()),
@@ -1395,6 +1397,7 @@ async fn shutdown_waits_for_admitted_outside_wait_write_then_drains_promptly() {
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
+        resource_watch: None,
         outside_wait_requests: [("wait-shutdown".to_string(), state.track_outside_wait())].into(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(

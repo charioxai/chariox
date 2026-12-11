@@ -354,6 +354,75 @@ fn kernel_access_client_child() {
                 } else if line == "credential-subscribe" {
                     outbound_credentials::check_subscription(&root).await;
                     println!("ACCESS {{\"credential_subscription\":true}}");
+                } else if line == "next-event" {
+                    let event = timeout(Duration::from_secs(10), async {
+                        loop {
+                            match socket.next().await {
+                                Some(Ok(Message::Text(text))) => {
+                                    let frame: Value = serde_json::from_str(&text).unwrap();
+                                    if frame["type"] == "event"
+                                        && frame["event"]["event"] == "kernel_resource_changed"
+                                    {
+                                        break frame;
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = socket.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                    break serde_json::json!({"closed": true});
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    println!("ACCESS {event}");
+                } else if line.starts_with("watch-resources ") {
+                    let value: Value =
+                        serde_json::from_str(line.strip_prefix("watch-resources ").unwrap())
+                            .unwrap();
+                    let expected = value["expected_events"].as_u64().unwrap_or(0) as usize;
+                    let frame_value = &value["frame"];
+                    let req_id = frame_value["request_id"].as_str().unwrap();
+                    socket
+                        .send(Message::Text(frame_value.to_string().into()))
+                        .await
+                        .unwrap();
+                    let mut reply = None;
+                    let mut events = Vec::new();
+                    timeout(Duration::from_secs(15), async {
+                        while reply.is_none() || events.len() < expected {
+                            match socket.next().await {
+                                Some(Ok(Message::Text(text))) => {
+                                    let incoming: Value = serde_json::from_str(&text).unwrap();
+                                    if incoming["type"] == "response"
+                                        && incoming["request_id"] == req_id
+                                    {
+                                        reply = Some(incoming);
+                                    } else if incoming["type"] == "event"
+                                        && incoming["event"]["event"] == "kernel_resource_changed"
+                                    {
+                                        events.push(incoming);
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = socket.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(_)) => {}
+                                other => panic!(
+                                    "socket closed while awaiting watch response/events: {other:?}"
+                                ),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    println!(
+                        "ACCESS {}",
+                        serde_json::json!({"response": reply.unwrap(), "events": events})
+                    );
                 } else if line == "next" {
                     loop {
                         let next = timeout(Duration::from_secs(5), socket.next())
@@ -2412,4 +2481,143 @@ async fn outside_unix_invalid_target_has_an_actionable_error() {
         .as_str()
         .unwrap()
         .contains("ListSessions"));
+}
+
+// Row 1046: a program under a granted holder can subscribe to kernel_resources and send
+// WatchKernelResources under the same grant as requests, while per-resource policy,
+// stranger refusal, and grant revocation stay fail-closed.
+#[tokio::test]
+async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket() {
+    let mut kernel = Kernel::start().await;
+    // Uncovered stranger is still refused kernel_access_not_covered.
+    let mut stranger = Client::start(&kernel.root);
+    stranger.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-stranger",
+            "session_id": "__kernel_resources__",
+            "attachment_id": "stranger-watch",
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let refused = stranger.result();
+    assert_eq!(
+        refused["error"]["code"], "kernel_access_not_covered",
+        "{refused}"
+    );
+
+    let mut holder = Client::start(&kernel.root);
+    let grant_id = grant(&mut kernel, &mut holder).await;
+
+    // WatchKernelResources before subscribing is refused with kernel_resources_subscription_required.
+    let unwatched = holder.request(serde_json::json!({
+        "WatchKernelResources": {
+            "subscription_request_id": "sub-1",
+            "watches": [{"resource": "vault_status", "params": {}, "known_revision": null}]
+        }
+    }));
+    assert_eq!(
+        unwatched["error"]["code"], "kernel_resources_subscription_required",
+        "{unwatched}"
+    );
+
+    // Subscribing to kernel_resources under the active grant succeeds.
+    holder.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-1",
+            "session_id": "__kernel_resources__",
+            "attachment_id": "holder-watch",
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let subscribed = holder.result();
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    assert_eq!(subscribed["response"]["ok"], true, "{subscribed}");
+
+    // Watching allowed + restricted resources returns snapshots for allowed ones and
+    // refuses human-only / user-domain resources per the grant's request policy.
+    let watch_cmd = serde_json::json!({
+        "expected_events": 2,
+        "frame": {
+            "type": "request",
+            "request_id": "watch-1",
+            "command_id": "watch-1",
+            "request": {
+                "WatchKernelResources": {
+                    "subscription_request_id": "sub-1",
+                    "watches": [
+                        {"resource": "vault_status", "params": {}, "known_revision": null},
+                        {"resource": "person_inbox", "params": {}, "known_revision": null},
+                        {"resource": "vault_entries", "params": {}, "known_revision": null},
+                        {"resource": "owner_view", "params": {}, "known_revision": null}
+                    ]
+                }
+            }
+        }
+    });
+    holder.command(&format!("watch-resources {watch_cmd}"));
+    let watched = holder.result();
+    let reply = &watched["response"];
+    assert!(reply["error"].is_null(), "{reply}");
+    let refused = reply["response"]["KernelResourcesWatched"]["refused"]
+        .as_array()
+        .expect("refused array");
+    assert_eq!(refused.len(), 2, "{reply}");
+    assert!(
+        refused
+            .iter()
+            .any(|item| item["resource"] == "vault_entries"
+                && item["code"] == "kernel_access_human_only"),
+        "{reply}"
+    );
+    assert!(
+        refused
+            .iter()
+            .any(|item| item["resource"] == "owner_view"
+                && item["code"] == "user_domain_not_granted"),
+        "{reply}"
+    );
+    let events = watched["events"].as_array().expect("snapshot events");
+    assert_eq!(events.len(), 2, "{watched}");
+    for expected_resource in ["vault_status", "person_inbox"] {
+        assert!(
+            events.iter().any(|ev| {
+                ev["event"]["resource"] == expected_resource
+                    && ev["event"]["body"]["snapshot"]["data"].is_object()
+            }),
+            "missing snapshot for {expected_resource}: {watched}"
+        );
+    }
+
+    // Triggering a live Vault unlock pushes a live kernel_resource_changed snapshot over Unix.
+    let unlocked = kernel
+        .request(serde_json::json!({
+            "UnlockCredentialVault": {
+                "passphrase": PASSKEY,
+                "duration": {"kind": "minutes", "minutes": 5},
+                "surface": "terminal"
+            }
+        }))
+        .await;
+    assert!(unlocked["error"].is_null(), "{unlocked}");
+    holder.command("next-event");
+    let pushed = holder.result();
+    assert_eq!(pushed["event"]["resource"], "vault_status", "{pushed}");
+    assert_eq!(
+        pushed["event"]["body"]["snapshot"]["data"]["status"]["unlocked"], true,
+        "{pushed}"
+    );
+
+    // Revoking the grant ends the subscription immediately.
+    let revoked = kernel
+        .request(serde_json::json!({"RevokeKernelAccessGrant": {"grant_id": grant_id}}))
+        .await;
+    assert!(revoked["error"].is_null(), "{revoked}");
+    holder.command("next");
+    assert_eq!(holder.result()["closed"], true);
 }
