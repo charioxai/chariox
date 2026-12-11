@@ -67,7 +67,7 @@ pub(super) fn run(
         // npm is a node script: the node of the prefix that holds the install runs it.
         Installer::Npm { prefix, .. } => Some(prefix.join("bin")),
         Installer::OpencodeOfficial { bin_dir, .. } => bin_dir.clone(),
-        Installer::ClaudeNative { .. } => None,
+        Installer::ClaudeNative { .. } | Installer::CharioxSetup(_) => None,
     };
     if let Some(bin_dir) = extra_bin_dir {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -155,6 +155,7 @@ fn command(installer: &Installer, version: &str) -> std::process::Command {
             command.args(["upgrade", version, "--method", method]);
             command
         }
+        Installer::CharioxSetup(_) => unreachable!("Chariox Setup updates run in chariox.rs"),
     }
 }
 

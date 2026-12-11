@@ -42,6 +42,8 @@ pub(super) enum Ownership {
     },
     /// Anthropic's native installer: one file per version under `claude/versions`.
     ClaudeNative,
+    /// Chariox's own Setup-installed layout (`~/.local/share/chariox/machines/<installId>/`).
+    CharioxSetup(super::chariox::CharioxSetup),
     /// Nothing proves who installed it, so no release is ever offered for it.
     Unknown,
 }
@@ -51,7 +53,7 @@ impl Ownership {
         match self {
             Self::Npm { .. } => InstallMethod::Npm,
             Self::HomebrewFormula { .. } | Self::HomebrewCask { .. } => InstallMethod::Homebrew,
-            Self::ClaudeNative => InstallMethod::Standalone,
+            Self::ClaudeNative | Self::CharioxSetup(_) => InstallMethod::Standalone,
             Self::Unknown => InstallMethod::Unknown,
         }
     }
@@ -82,6 +84,8 @@ pub(super) enum Installer {
         method: &'static str,
         bin_dir: Option<PathBuf>,
     },
+    /// Chariox's Setup-installed self-updater (signed release bundle + hot reload).
+    CharioxSetup(super::chariox::CharioxSetup),
 }
 
 impl Install {
@@ -131,6 +135,9 @@ impl Install {
                 }),
                 None => UpdatePath::Person(None),
             },
+            Ownership::CharioxSetup(setup) => {
+                UpdatePath::Kernel(Installer::CharioxSetup(setup.clone()))
+            }
             Ownership::Unknown => UpdatePath::Person(None),
         }
     }
@@ -200,14 +207,29 @@ pub(super) fn launched_install(component: ComponentId) -> Option<Install> {
     Some(install_of(component, &executable))
 }
 
-/// This kernel itself, at its own version. Nothing on the machine proves how it was installed
-/// and no source of Chariox releases exists, so it is never offered one.
+/// This kernel itself: recognizes Setup-installed layouts (`~/.local/share/chariox/machines/<id>`)
+/// with their pinned release public key; other binaries stay `Ownership::Unknown`.
 fn this_kernel() -> Install {
     let executable = std::env::current_exe().unwrap_or_default();
+    chariox_install_from(&executable)
+}
+
+pub(super) fn chariox_install_from(executable: &Path) -> Install {
+    if let Some((setup, version)) = super::chariox::detect_setup_install(executable) {
+        let canonical =
+            std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+        return Install {
+            component: ComponentId::Chariox,
+            root: setup.root.clone(),
+            executable: canonical,
+            ownership: Ownership::CharioxSetup(setup),
+            installed_version: version,
+        };
+    }
     Install {
         component: ComponentId::Chariox,
-        root: executable.clone(),
-        executable,
+        root: executable.to_path_buf(),
+        executable: executable.to_path_buf(),
         ownership: Ownership::Unknown,
         installed_version: Some(crate::release_version().to_string()),
     }

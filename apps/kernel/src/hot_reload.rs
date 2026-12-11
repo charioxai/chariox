@@ -1467,6 +1467,7 @@ impl PreparedForTests {
             path: PathBuf::new(),
             offered_ptys: BTreeMap::new(),
             local_job_guards: Vec::new(),
+            program: None,
         });
         Self
     }
@@ -1476,7 +1477,7 @@ impl PreparedForTests {
         let terminals = terminals
             .hand_over()
             .expect("the terminals are handed over");
-        *lock(&PREPARED) = Some(Prepared::new(terminals, PathBuf::new()));
+        *lock(&PREPARED) = Some(Prepared::new(terminals, PathBuf::new(), None));
         Self
     }
 
@@ -1820,10 +1821,15 @@ struct Prepared {
     path: PathBuf,
     offered_ptys: BTreeMap<String, crate::pty::PtyHandover>,
     local_job_guards: Vec<crate::room_exec::JobExecGuard>,
+    program: Option<PathBuf>,
 }
 
 impl Prepared {
-    fn new(terminals: Vec<(TerminalHandover, OwnedFd)>, path: PathBuf) -> Self {
+    fn new(
+        terminals: Vec<(TerminalHandover, OwnedFd)>,
+        path: PathBuf,
+        program: Option<PathBuf>,
+    ) -> Self {
         let (terminals, masters) = terminals.into_iter().unzip();
         Self {
             handover: Handover::with_terminals(terminals),
@@ -1833,6 +1839,7 @@ impl Prepared {
             path,
             offered_ptys: BTreeMap::new(),
             local_job_guards: Vec::new(),
+            program,
         }
     }
 }
@@ -1881,6 +1888,8 @@ struct RestartRequest {
     hold: Option<Hold>,
     /// Who asked, for the kernel log: a reload always names its requester.
     requester: String,
+    /// Optional explicit executable path (e.g. Setup's `current/bin/chariox-kernel`).
+    program: Option<PathBuf>,
 }
 static RESTART_REQUESTS: OnceLock<tokio::sync::mpsc::UnboundedSender<RestartRequest>> =
     OnceLock::new();
@@ -2296,7 +2305,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
             || "SIGUSR2".to_string(),
             |request| request.requester.clone(),
         );
-        let (answer, requested_deadline, hold) = match answer {
+        let (answer, requested_deadline, hold, program) = match answer {
             Some(request) => {
                 if Instant::now() >= request.deadline || request.answer.is_closed() {
                     crate::logging::warn_with_fields(
@@ -2314,9 +2323,14 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                     let _ = request.answer.send(Err(ReloadRefusal::HoldEnded));
                     continue;
                 }
-                (Some(request.answer), Some(request.deadline), request.hold)
+                (
+                    Some(request.answer),
+                    Some(request.deadline),
+                    request.hold,
+                    request.program,
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         match prepare(
             &terminals,
@@ -2324,12 +2338,13 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
             requested_deadline,
             hold,
             &requester,
+            program.as_deref(),
         )
         .await
         {
             Ok(terminals) => {
                 *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Prepared::new(terminals, handover_path));
+                    Some(Prepared::new(terminals, handover_path, program));
                 if let Some(answer) = answer {
                     let _ = answer.send(Ok(()));
                     tokio::time::sleep(RESTART_REPLY_GRACE).await;
@@ -2354,10 +2369,23 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
 /// A person's or agent's request to restart this kernel (row 551): the same preparation as a SIGUSR2, answered. `Ok` means the
 /// hot reload is prepared and the kernel is stopping; `Err` is why it was refused and the kernel keeps running.
 pub async fn request_restart(requester: String) -> Result<(), String> {
+    request_restart_program(requester, None).await
+}
+
+/// Like `request_restart`, verifying and exec'ing an explicit installed program path (e.g.
+/// Setup's `<root>/current/bin/chariox-kernel` after a Chariox self-update).
+pub async fn request_restart_into(requester: String, program: PathBuf) -> Result<(), String> {
+    request_restart_program(requester, Some(program)).await
+}
+
+async fn request_restart_program(
+    requester: String,
+    program: Option<PathBuf>,
+) -> Result<(), String> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let reply = enqueue_restart(requests, None, requester)?;
+    let reply = enqueue_restart(requests, None, requester, program)?;
     match tokio::time::timeout(request_wait(), reply).await {
         Ok(Ok(result)) => result.map_err(|refusal| refusal.to_string()),
         Ok(Err(_)) => Err("the kernel is already stopping".into()),
@@ -2375,7 +2403,7 @@ pub(crate) fn request_restart_from_thread(
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let mut reply = enqueue_restart(requests, hold, requester)?;
+    let mut reply = enqueue_restart(requests, hold, requester, None)?;
     let deadline = Instant::now() + request_wait();
     loop {
         match reply.try_recv() {
@@ -2402,6 +2430,7 @@ fn enqueue_restart(
     requests: &tokio::sync::mpsc::UnboundedSender<RestartRequest>,
     hold: Option<Hold>,
     requester: String,
+    program: Option<PathBuf>,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), ReloadRefusal>>, String> {
     let (answer, reply) = tokio::sync::oneshot::channel();
     requests
@@ -2410,6 +2439,7 @@ fn enqueue_restart(
             deadline: Instant::now() + requested_reload_patience(),
             hold,
             requester,
+            program,
         })
         .map_err(|_| "hot reload is unavailable on this kernel".to_string())?;
     Ok(reply)
@@ -2432,6 +2462,7 @@ async fn prepare(
     requested_deadline: Option<Instant>,
     hold: Option<Hold>,
     requester: &str,
+    program_override: Option<&std::path::Path>,
 ) -> Result<Vec<(TerminalHandover, OwnedFd)>, ReloadRefusal> {
     crate::logging::info_with_fields(
         "hot_reload",
@@ -2455,7 +2486,7 @@ async fn prepare(
         (Some(file), Some(requested)) => Some(file.min(requested)),
         (file, requested) => file.or(requested),
     };
-    let verified = verify(start).await;
+    let verified = verify(program_override.unwrap_or(&start.program)).await;
     if hold_ended(hold) {
         return Err(ReloadRefusal::HoldEnded);
     }
@@ -2607,11 +2638,12 @@ fn replace_program() -> Option<String> {
         .into_iter()
         .chain(crate::slice::hand_over_managed_docker_broker())
         .collect();
+    let program = prepared.program.as_deref().unwrap_or(&start.program);
     crate::logging::info_with_fields(
         "hot_reload",
         "replacing the kernel program in place",
         serde_json::json!({
-            "program": start.program.display().to_string(),
+            "program": program.display().to_string(),
             "terminals": prepared.handover.terminals.len(),
             "provider_runs": prepared.handover.providers.len(),
         }),
@@ -2659,7 +2691,7 @@ fn replace_program() -> Option<String> {
         )
         .collect();
     end_children_except(&kept);
-    let mut command = Command::new(&start.program);
+    let mut command = Command::new(program);
     command
         .args(&start.args)
         .env_clear()
@@ -2729,10 +2761,10 @@ fn end_children_except(kept: &[u32]) {
 
 /// The new program must run here and take this handover format. Its release
 /// signature and protocol were checked by the upgrade before it was installed.
-async fn verify(start: &Start) -> Result<(), String> {
+async fn verify(program: &std::path::Path) -> Result<(), String> {
     let output = tokio::time::timeout(
         VERIFY_TIMEOUT,
-        crate::process_spawn::async_command(&start.program)
+        crate::process_spawn::async_command(program)
             .arg("--handover-format")
             .env_clear()
             .kill_on_drop(true)
@@ -3277,8 +3309,8 @@ mod tests {
     async fn a_requests_deadline_is_fixed_when_it_is_enqueued_not_when_it_is_dequeued() {
         let (requests, mut queue) = tokio::sync::mpsc::unbounded_channel::<RestartRequest>();
         let before = Instant::now();
-        let _first = enqueue_restart(&requests, None, "test".into()).unwrap();
-        let _second = enqueue_restart(&requests, None, "test".into()).unwrap();
+        let _first = enqueue_restart(&requests, None, "test".into(), None).unwrap();
+        let _second = enqueue_restart(&requests, None, "test".into(), None).unwrap();
         // Another reload holds the queue; the second request is dequeued much later.
         tokio::time::sleep(Duration::from_millis(60)).await;
         let first = queue.recv().await.unwrap();
@@ -3597,7 +3629,7 @@ mod tests {
                 std::ffi::CString::new(path.with_extension("partial").as_os_str().as_bytes())
                     .unwrap();
             assert_eq!(unsafe { libc::mkfifo(partial.as_ptr(), 0o600) }, 0);
-            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path));
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path, None));
             crate::shutdown::begin_hot_reload();
             let writing = std::thread::spawn(replace_program);
             std::thread::sleep(Duration::from_millis(300));
@@ -3641,7 +3673,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             start_a_program_that_reports_it_replaced_the_kernel();
             let path = std::env::temp_dir().join("handover.json");
-            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone(), None));
             // `replace_program` already holds the swap, as during its handover write.
             let prepared = lock(&PREPARED).take();
             reload_becomes_stop("SIGTERM");
@@ -3686,7 +3718,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             start_a_program_that_reports_it_replaced_the_kernel();
             let path = std::env::temp_dir().join("handover.json");
-            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone(), None));
             let (held, holding) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel();
             let spawn = std::thread::spawn(move || {
@@ -3813,6 +3845,7 @@ mod tests {
                         None,
                         Some(hold),
                         "test",
+                        None,
                     ),
                 ))
                 .expect("prepare finished within timeout");
@@ -3898,6 +3931,7 @@ mod tests {
                         None,
                         Some(hold),
                         "test",
+                        None,
                     ),
                 ))
                 .expect("prepare finished within timeout");
