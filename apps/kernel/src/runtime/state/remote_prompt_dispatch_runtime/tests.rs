@@ -1028,6 +1028,30 @@ async fn build_receipt_reconciliation_fixture(
         .agent_store
         .get_agent(&agent_id)
         .expect("home agent should remain available");
+    // Row 713: the lease's placement made the worker its tracked copy of the Codex account,
+    // so a turn that starts without a live worker run sends only its prompt.
+    let owner = runtime.provider_account_authority_owner_user_id(agent_instance.owner_user_id());
+    let profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(&owner, "codex", agent_instance.provider_account_profile())
+        .expect("the leased agent's Codex account should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_materialization_status(
+            &owner,
+            "codex",
+            &profile.profile_id,
+            crate::account_profile::ProviderAccountMaterializationStatus {
+                target_kind: crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
+                target_ref: worker_id.clone(),
+                state: crate::account_profile::ProviderAccountMaterializationState::Materialized,
+                observed_at_ms: crate::session::unix_epoch_ms(),
+                last_error: None,
+            },
+        )
+        .expect("the worker's tracked account copy should record");
     let dispatch = runtime
         .remote_prompt_recovery_dispatch(&agent_instance)
         .expect("recovery dispatch should reconstruct")
