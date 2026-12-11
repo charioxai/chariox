@@ -40,6 +40,7 @@ pub fn resolve_opencode_executable() -> Result<PathBuf, DaemonError> {
 /// A command waiting for room still counts against the bash tool's own
 /// timeout (2 minutes by default): give it the time a queued build needs.
 const BASH_TIMEOUT: (&str, &str) = ("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS", "1800000");
+const OPENCODE_DISABLE_AUTOUPDATE: (&str, &str) = ("OPENCODE_DISABLE_AUTOUPDATE", "true");
 
 fn resolve_opencode_executable_unlocked() -> Result<PathBuf, DaemonError> {
     if let Some(path) = env::var_os(OPENCODE_ENV_OVERRIDE).map(PathBuf::from) {
@@ -158,6 +159,11 @@ fn managed_launch(
     };
     let mut pty_env = pty_env;
     pty_env.insert(BASH_TIMEOUT.0.into(), BASH_TIMEOUT.1.into());
+    // Row 989: the person decides when OpenCode updates; it never updates itself under the kernel.
+    pty_env.insert(
+        OPENCODE_DISABLE_AUTOUPDATE.0.into(),
+        OPENCODE_DISABLE_AUTOUPDATE.1.into(),
+    );
     ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: "opencode:serve".to_string(),

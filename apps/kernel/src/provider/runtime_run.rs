@@ -714,6 +714,7 @@ impl RuntimeProviderRun {
                     | "GEMINI_HOME"
                     | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
                     | "AGY_CLI_DISABLE_AUTO_UPDATE"
+                    | "DISABLE_AUTOUPDATER"
                     | "TERM"
                     | "COLORTERM"
             )
