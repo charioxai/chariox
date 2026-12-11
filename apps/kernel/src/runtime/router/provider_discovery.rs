@@ -15,7 +15,7 @@ use super::CommandRouter;
 const MIN_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `watch::Ref` is not `Send`, so the wait keeps only the fact that shutdown began.
-async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+pub(super) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await.map(|_| ());
 }
 

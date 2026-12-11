@@ -850,6 +850,9 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ReadMetaagentEvent(_)
         | LocalDaemonRequest::AckMetaagentEvents(_)
         | LocalDaemonRequest::GetAgentReleaseNotes { .. }
+        | LocalDaemonRequest::ListComponentUpdates(_)
+        | LocalDaemonRequest::SkipComponentUpdate(_)
+        | LocalDaemonRequest::ApplyComponentUpdate(_)
         | LocalDaemonRequest::GetTerminalCommandCatalog(_)
         | LocalDaemonRequest::GetDaemonHealth(_)
         | LocalDaemonRequest::GetKernelResourceTelemetry(_)

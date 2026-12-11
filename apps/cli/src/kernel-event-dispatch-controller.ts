@@ -187,6 +187,9 @@ export function createKernelEventDispatchController(
         void invalidateClientInventories()
         deps.recordDaemonActivity("kernel_client_catalog_changed")
         return
+      case "component_updates_changed":
+        // The TUI has no provider update panel; the web client follows these rows.
+        return
       case "provider_catalog_changed":
         void invalidateClientInventories()
         deps.recordDaemonActivity("kernel_provider_catalog_changed")

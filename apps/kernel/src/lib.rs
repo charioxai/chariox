@@ -59,6 +59,7 @@ pub mod provider;
 pub mod provider_account_copy;
 mod provider_discovery;
 pub(crate) mod provider_output_policy;
+mod provider_updates;
 pub mod provider_vault_login;
 pub mod pty;
 mod publication_provider_accounts;
@@ -95,6 +96,11 @@ pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;
 pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
+
+/// This kernel's version: the release a release build was stamped with, else the crate's.
+pub fn release_version() -> &'static str {
+    option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 #[cfg(test)]
 mod lib_tests;

@@ -420,5 +420,6 @@ pub(super) fn compose_command_router(
         kernel_gateway,
         request_metrics: Default::default(),
         daemon_health_cache: Default::default(),
+        provider_updates: Arc::new(crate::provider_updates::ProviderUpdates::new()),
     }
 }

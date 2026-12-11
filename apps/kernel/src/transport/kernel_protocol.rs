@@ -264,6 +264,11 @@ pub(crate) enum KernelEvent {
     ClientCatalogChanged {
         revision: u64,
     },
+    /// Local 1037 / relay peer 463 (row 989): the owner's provider CLI install rows changed
+    /// (a release check or a skip). Only the kernel owner's subscriptions carry it.
+    ComponentUpdatesChanged {
+        entries: Vec<crate::local::ComponentUpdateEntry>,
+    },
     ProviderCatalogChanged {
         generated_at_ms: u64,
         catalog: OpenCodeProviderCatalog,
@@ -543,6 +548,11 @@ pub(crate) fn kernel_event_trace_payload(event_id: u64, event: &KernelEvent) -> 
         KernelEvent::ClientCatalogChanged { revision } => {
             serde_json::json!({ "event_id": event_id, "event": "client_catalog_changed", "revision": revision })
         }
+        KernelEvent::ComponentUpdatesChanged { entries } => serde_json::json!({
+            "event_id": event_id,
+            "event": "component_updates_changed",
+            "entry_count": entries.len(),
+        }),
         KernelEvent::SkillsChanged { session_id, .. } => serde_json::json!({
             "event_id": event_id, "event": "skills_changed", "session_id": session_id,
         }),
@@ -1039,6 +1049,7 @@ pub(crate) fn kernel_event_name(event: &KernelEvent) -> &'static str {
         KernelEvent::UiActionCancelled { .. } => "ui_action_cancelled",
         KernelEvent::RoomListRowsChanged { .. } => "room_list_rows_changed",
         KernelEvent::ClientCatalogChanged { .. } => "client_catalog_changed",
+        KernelEvent::ComponentUpdatesChanged { .. } => "component_updates_changed",
         KernelEvent::ProviderCatalogChanged { .. } => "provider_catalog_changed",
         KernelEvent::SkillsChanged { .. } => "skills_changed",
         KernelEvent::SlicesChanged { .. } => "slices_changed",
@@ -1083,6 +1094,7 @@ pub(crate) fn event_session_id(event: &KernelEvent) -> Option<&str> {
         KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => None,
         KernelEvent::RoomListRowsChanged { .. } => None,
         KernelEvent::ClientCatalogChanged { .. } => None,
+        KernelEvent::ComponentUpdatesChanged { .. } => None,
         KernelEvent::ProviderCatalogChanged { .. } => None,
         KernelEvent::SkillsChanged { session_id, .. } => Some(session_id.as_str()),
         KernelEvent::SlicesChanged { .. } => None,
@@ -1156,6 +1168,7 @@ pub(crate) fn event_is_relevant_to_attachment(event: &KernelEvent, attachment_id
         | KernelEvent::KernelResourceChanged { .. }
         | KernelEvent::RoomListRowsChanged { .. }
         | KernelEvent::ClientCatalogChanged { .. }
+        | KernelEvent::ComponentUpdatesChanged { .. }
         | KernelEvent::ProviderCatalogChanged { .. }
         | KernelEvent::SkillsChanged { .. }
         | KernelEvent::SlicesChanged { .. }

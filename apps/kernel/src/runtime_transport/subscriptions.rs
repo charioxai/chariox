@@ -23,6 +23,7 @@ use crate::transport::kernel_protocol::{
 };
 
 use crate::transport::agent_turn_feed::AgentTurnFeed;
+use crate::transport::component_update_feed::ComponentUpdateFeed;
 use crate::transport::home_audit_feed::HomeAuditFeed;
 use crate::transport::passkey_prompt_feed::PasskeyPromptFeed;
 
@@ -41,8 +42,6 @@ pub(super) async fn run_subscription_loop(
     close_requested: Arc<AtomicBool>,
     subscription: KernelSubscription,
 ) {
-    // Local subscriptions follow Cloud link/unlink through the current projection.
-    let mut passkey_prompts = PasskeyPromptFeed::new_local(subscription.connection_class, &router);
     if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
         run_room_list_subscription_loop(
             subscription.heartbeat_interval,
@@ -51,11 +50,13 @@ pub(super) async fn run_subscription_loop(
             outgoing_tx,
             close_tx,
             close_requested,
-            passkey_prompts,
+            subscription.connection_class,
         )
         .await;
         return;
     }
+    let (mut passkey_prompts, mut component_updates) =
+        local_owner_feeds(subscription.connection_class, &router);
     let mut previous_catalog_revision = None;
     let mut previous_snapshot: Option<SessionSnapshotProjection> = None;
     // MP-08 / MP-10 / MP-11: reconnect rebuilds this disposable journal cursor.
@@ -70,7 +71,13 @@ pub(super) async fn run_subscription_loop(
         subscription_event_stream_id(&subscription.session_id, &subscription.attachment_id);
 
     loop {
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if !emit_kernel_event(
                 &runtime,
                 &outgoing_tx,
@@ -83,7 +90,7 @@ pub(super) async fn run_subscription_loop(
             )
             .await
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -464,12 +471,28 @@ pub(super) async fn run_subscription_loop(
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => {}
                     _ = router.wait_for_room_list_change_after(skill_change_sequence) => {}
                     _ = passkey_prompts.changed(&router) => {}
+                    _ = component_updates.changed() => {}
                     _ = home_audit.changed() => {}
                 }
             },
         )
         .await;
     }
+}
+
+/// What a local subscription gets as its connection's user. Local subscriptions follow Cloud
+/// link/unlink through the current projection, and the local token is the owner's own terminal.
+fn local_owner_feeds(
+    connection_class: crate::local::KernelConnectionClass,
+    router: &CommandRouter,
+) -> (PasskeyPromptFeed, ComponentUpdateFeed) {
+    (
+        PasskeyPromptFeed::new_local(connection_class, router),
+        ComponentUpdateFeed::new(
+            router,
+            connection_class == crate::local::KernelConnectionClass::Terminal,
+        ),
+    )
 }
 
 pub(super) fn subscription_heartbeat_interval() -> Duration {
@@ -944,8 +967,9 @@ async fn run_room_list_subscription_loop(
     outgoing_tx: KernelOutgoingSender,
     close_tx: mpsc::UnboundedSender<ConnectionCloseCommand>,
     close_requested: Arc<AtomicBool>,
-    mut passkey_prompts: PasskeyPromptFeed,
+    connection_class: crate::local::KernelConnectionClass,
 ) {
+    let (mut passkey_prompts, mut component_updates) = local_owner_feeds(connection_class, &router);
     let mut previous_catalog_revision = None;
     let mut room_list_event_projection = RoomListEventProjection::default();
     let mut previous_relay_status: Option<RelayStatus> = None;
@@ -961,7 +985,13 @@ async fn run_room_list_subscription_loop(
     let mut next_heartbeat_at = Instant::now();
     let mut next_relay_status_at = Instant::now();
     loop {
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if !emit_kernel_event(
                 &runtime,
                 &outgoing_tx,
@@ -974,7 +1004,7 @@ async fn run_room_list_subscription_loop(
             )
             .await
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -1183,6 +1213,7 @@ async fn run_room_list_subscription_loop(
                     // Popups are sent at once, without the inventory coalescing.
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => false,
                     _ = passkey_prompts.changed(&router) => false,
+                    _ = component_updates.changed() => false,
                 }
             },
         )

@@ -560,6 +560,15 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::ListComponentUpdates(request) => {
+                boxed_handler(|| async move { self.list_component_updates(request).await })
+            }
+            LocalDaemonRequest::SkipComponentUpdate(request) => {
+                boxed_handler(|| async move { self.skip_component_update(request).await })
+            }
+            LocalDaemonRequest::ApplyComponentUpdate(request) => {
+                boxed_handler(|| async move { self.apply_component_update(request).await })
+            }
             LocalDaemonRequest::ListNotificationSubscriptions(_) => boxed_handler(|| async move {
                 self.runtime_state
                     .list_notification_subscriptions(&command_caller_user_id(&command))

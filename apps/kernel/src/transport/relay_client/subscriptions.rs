@@ -9,6 +9,7 @@ use super::*;
 use crate::runtime::projection::SessionSnapshotProjection;
 use crate::runtime_transport::interval_due;
 use crate::transport::agent_turn_feed::AgentTurnFeed;
+use crate::transport::component_update_feed::ComponentUpdateFeed;
 use crate::transport::home_audit_feed::HomeAuditFeed;
 use crate::transport::kernel_protocol::{requested_heartbeat_interval, RoomListEventProjection};
 use crate::transport::passkey_prompt_feed::PasskeyPromptFeed;
@@ -618,6 +619,11 @@ pub(super) async fn run_relay_subscription_loop(
     }
     let mut passkey_prompts =
         PasskeyPromptFeed::new(subscriber.connection_class, &subscriber.user_id);
+    let mut component_updates = ComponentUpdateFeed::new(
+        &router,
+        subscriber.connection_class == crate::local::KernelConnectionClass::Terminal
+            && router.relay_caller_acts_for_owner(&subscriber.caller),
+    );
     let mut previous_catalog_revision = None;
     let mut previous_snapshot: Option<SessionSnapshotProjection> = None;
     // Reconnect rebuilds this disposable journal cursor.
@@ -638,7 +644,13 @@ pub(super) async fn run_relay_subscription_loop(
         {
             break;
         }
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if emit_relay_event(
                 &router,
                 &outgoing_tx,
@@ -651,7 +663,7 @@ pub(super) async fn run_relay_subscription_loop(
             .await
             .is_err()
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -1047,6 +1059,7 @@ pub(super) async fn run_relay_subscription_loop(
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => {}
                     _ = router.wait_for_room_list_change_after(skill_change_sequence) => {}
                     _ = passkey_prompts.changed(&router) => {}
+                    _ = component_updates.changed() => {}
                     _ = home_audit.changed() => {}
                 }
             },
@@ -1150,6 +1163,11 @@ async fn run_relay_room_list_subscription_loop(
 ) {
     let mut passkey_prompts =
         PasskeyPromptFeed::new(subscriber.connection_class, &subscriber.user_id);
+    let mut component_updates = ComponentUpdateFeed::new(
+        &router,
+        subscriber.connection_class == crate::local::KernelConnectionClass::Terminal
+            && router.relay_caller_acts_for_owner(&subscriber.caller),
+    );
     let mut previous_catalog_revision = None;
     let mut room_list_event_projection = RoomListEventProjection::default();
     let mut previous_relay_status = if resumed {
@@ -1175,7 +1193,13 @@ async fn run_relay_room_list_subscription_loop(
         {
             break;
         }
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if emit_relay_event(
                 &router,
                 &outgoing_tx,
@@ -1188,7 +1212,7 @@ async fn run_relay_room_list_subscription_loop(
             .await
             .is_err()
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -1383,6 +1407,7 @@ async fn run_relay_room_list_subscription_loop(
                     // Popups are sent at once, without the inventory coalescing.
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => false,
                     _ = passkey_prompts.changed(&router) => false,
+                    _ = component_updates.changed() => false,
                 }
             },
         )

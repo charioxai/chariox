@@ -1,0 +1,429 @@
+//! Provider CLI updates (row 989): each kernel finds the installs it launches its provider CLIs
+//! from, checks their official release channels at start, every six hours and when a client
+//! asks, and reports one row per install and one for itself. The person decides: only their
+//! explicit update runs an install's own installer.
+
+mod apply;
+mod install;
+mod machine_records;
+mod release;
+
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::{watch, Notify};
+
+use crate::error::DaemonError;
+use crate::local::{ComponentId, ComponentUpdateEntry, ComponentUpdateStatus};
+use install::{Install, Installer, UpdatePath};
+use machine_records::{Applying, InstallRecord, MachineRecords, Records};
+pub(crate) use release::Registries;
+
+/// The rows this kernel last reported, followed by its owner's feeds, and the wake-up of its
+/// release check.
+pub(crate) struct ProviderUpdates {
+    rows: watch::Sender<Vec<ComponentUpdateEntry>>,
+    check_requested: Notify,
+}
+
+impl ProviderUpdates {
+    pub(crate) fn new() -> Self {
+        Self {
+            rows: watch::channel(Vec::new()).0,
+            check_requested: Notify::new(),
+        }
+    }
+
+    /// The rows from now on: each later change is seen once.
+    pub(crate) fn follow(&self) -> watch::Receiver<Vec<ComponentUpdateEntry>> {
+        self.rows.subscribe()
+    }
+
+    /// Requests made while one waits are the same request, so any number of open panels
+    /// cost one check.
+    pub(crate) fn request_check(&self) {
+        self.check_requested.notify_one();
+    }
+
+    pub(crate) async fn check_requested(&self) {
+        self.check_requested.notified().await;
+    }
+
+    /// Keeps the rows a change event carries and wakes feeds whenever this kernel's published
+    /// rows differ from what it last published.
+    pub(crate) fn publish(&self, outcome: Outcome) -> Vec<ComponentUpdateEntry> {
+        let Outcome { entries, .. } = outcome;
+        self.rows.send_if_modified(|rows| {
+            if *rows == entries {
+                return false;
+            }
+            rows.clone_from(&entries);
+            true
+        });
+        entries
+    }
+}
+
+/// The rows after an operation, and whether it changed what the kernels of this machine share.
+#[derive(Debug)]
+pub(crate) struct Outcome {
+    pub(crate) entries: Vec<ComponentUpdateEntry>,
+    pub(crate) changed: bool,
+}
+
+/// This kernel on its machine: the installs it launches from and the records it shares about them.
+#[derive(Clone)]
+pub(crate) struct ServingKernel {
+    home: PathBuf,
+    records: MachineRecords,
+    machine_id: String,
+    kernel_id: String,
+}
+
+struct Served {
+    id: String,
+    install: Install,
+}
+
+/// An update this kernel started and runs to its end.
+pub(crate) struct Update {
+    install_id: String,
+    component: ComponentId,
+    installer: Installer,
+    applying: Applying,
+}
+
+/// An update older than this ended without its kernel recording it: the kernel stopped while
+/// its installer ran, which the time limit has ended since.
+const APPLY_EXPIRY_MS: u64 = apply::TIME_LIMIT.as_millis() as u64 + 60_000;
+
+impl ServingKernel {
+    pub(crate) fn new(home: &Path, machine_id: &str, kernel_id: &str) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            records: MachineRecords::new(home),
+            machine_id: machine_id.to_string(),
+            kernel_id: kernel_id.to_string(),
+        }
+    }
+
+    pub(crate) fn records_dir(&self) -> PathBuf {
+        self.home.join(machine_records::RECORDS_DIR)
+    }
+
+    pub(crate) fn records_file_name() -> &'static str {
+        machine_records::RECORDS_FILE_NAME
+    }
+
+    pub(crate) fn list(&self) -> Result<Outcome, DaemonError> {
+        let installs = self.installs();
+        let (records, changed) = self
+            .records
+            .update(|records| self.serve(records, &installs))?;
+        Ok(self.outcome(&installs, &records, changed))
+    }
+
+    /// Skips the release the person saw. A newer one shows again; a stale `expected` changes nothing.
+    pub(crate) fn skip(&self, install_id: &str, expected: &str) -> Result<Outcome, DaemonError> {
+        let installs = self.installs();
+        let served = served(&installs, install_id)?;
+        let (records, changed) = self.records.update(|records| {
+            self.serve(records, &installs);
+            if let Some(record) = records.get_mut(install_id) {
+                if offered_release(&served.install, record).as_deref() == Some(expected) {
+                    record.skipped_version = Some(expected.to_string());
+                }
+            }
+        })?;
+        Ok(self.outcome(&installs, &records, changed))
+    }
+
+    /// Starts installing the release the person saw with the installer that owns the install.
+    /// Answers the current state unchanged, starting nothing, while an update of the install runs
+    /// on any kernel of this machine, when `expected` is no longer the offered release, or when
+    /// only the person can install it.
+    pub(crate) fn apply(
+        &self,
+        install_id: &str,
+        expected: &str,
+    ) -> Result<(Outcome, Option<Update>), DaemonError> {
+        let installs = self.installs();
+        let served = served(&installs, install_id)?;
+        let mut update = None;
+        let (records, changed) = self.records.update(|records| {
+            self.serve(records, &installs);
+            let Some(record) = records.get_mut(install_id) else {
+                return;
+            };
+            if record.applying.is_some()
+                || offered_release(&served.install, record).as_deref() != Some(expected)
+            {
+                return;
+            }
+            let UpdatePath::Kernel(installer) = served.install.update_path(expected) else {
+                return;
+            };
+            let applying = Applying {
+                version: expected.to_string(),
+                kernel_id: self.kernel_id.clone(),
+                started_at_ms: crate::session::unix_epoch_ms(),
+            };
+            record.applying = Some(applying.clone());
+            record.failure = None;
+            update = Some(Update {
+                install_id: install_id.to_string(),
+                component: served.install.component,
+                installer,
+                applying,
+            });
+        })?;
+        Ok((self.outcome(&installs, &records, changed), update))
+    }
+
+    /// Runs an update's installer to its end, then reads from the install's files whether it
+    /// holds the release now. Processes already running keep the files they started from.
+    pub(crate) fn finish(&self, update: Update) -> Result<Outcome, DaemonError> {
+        let Update {
+            install_id,
+            component,
+            installer,
+            applying,
+        } = update;
+        let run = apply::run(component, &installer, &applying.version, &self.home);
+        let installs = self.installs();
+        let installed = installs
+            .iter()
+            .find(|served| served.id == install_id)
+            .and_then(|served| served.install.installed_version.as_deref());
+        let failure = apply::failure(component, &applying.version, run, installed);
+        let (records, changed) = self.records.update(|records| {
+            self.serve(records, &installs);
+            if let Some(record) = records.get_mut(&install_id) {
+                if record.applying.as_ref() == Some(&applying) {
+                    record.applying = None;
+                    record.failure = failure;
+                }
+            }
+        })?;
+        Ok(self.outcome(&installs, &records, changed))
+    }
+
+    /// Reads the newest release of each install no kernel of this machine checked within
+    /// `min_age_ms`. A failed read keeps the last answer and its time.
+    pub(crate) fn check(
+        &self,
+        registries: &Registries,
+        min_age_ms: u64,
+    ) -> Result<Outcome, DaemonError> {
+        let installs = self.installs();
+        let known = self.records.read();
+        let now_ms = crate::session::unix_epoch_ms();
+        let mut found = Vec::new();
+        for served in &installs {
+            if crate::shutdown::cancelled() {
+                break;
+            }
+            let checked_at = known
+                .get(&served.id)
+                .and_then(|record| record.last_checked_at_ms);
+            if !release::tracked(&served.install.ownership)
+                || checked_at.is_some_and(|at| now_ms.saturating_sub(at) < min_age_ms)
+            {
+                continue;
+            }
+            match release::latest_release(registries, &served.install.ownership) {
+                Ok(version) => found.push((served.id.clone(), version)),
+                Err(error) => crate::logging::warn_with_fields(
+                    "daemon.provider_updates",
+                    "provider release check failed; keeping the last answer",
+                    serde_json::json!({
+                        "component_id": served.install.component,
+                        "install_method": served.install.ownership.method(),
+                        "error": error,
+                    }),
+                ),
+            }
+        }
+        let (records, changed) = self.records.update(|records| {
+            self.serve(records, &installs);
+            for (install_id, version) in found {
+                if let Some(record) = records.get_mut(&install_id) {
+                    record.latest_version = Some(version);
+                    record.last_checked_at_ms = Some(now_ms);
+                }
+            }
+        })?;
+        Ok(self.outcome(&installs, &records, changed))
+    }
+
+    fn installs(&self) -> Vec<Served> {
+        // A managed kernel launches the provider versions its release pins
+        // (`deploy/runtime-release/provider-versions.env`); nobody updates them here.
+        let managed = crate::provider::managed_provider_isolation_required();
+        install::COMPONENTS
+            .into_iter()
+            .filter(|component| *component == ComponentId::Chariox || !managed)
+            .filter_map(install::launched_install)
+            .map(|install| Served {
+                id: self.install_id(&install),
+                install,
+            })
+            .collect()
+    }
+
+    /// Stable for one install on one machine, and no path: the root stays on the machine. Each
+    /// kernel is its own row, since kernels sharing an executable may run different versions of it.
+    fn install_id(&self, install: &Install) -> String {
+        let identity = match install.component {
+            ComponentId::Chariox => format!("chariox-kernel:{}", self.kernel_id).into_bytes(),
+            _ => install.root.as_os_str().as_encoded_bytes().to_vec(),
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"chariox-provider-install/v1\n");
+        digest.update(self.machine_id.as_bytes());
+        digest.update(b"\n");
+        digest.update(&identity);
+        let hex = digest
+            .finalize()
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("install-{hex}")
+    }
+
+    /// Joins this kernel to the installs it launches from. It launches one install per
+    /// provider, so it leaves any install it no longer launches from. An update whose kernel
+    /// stopped before recording its end is settled from the install's files.
+    fn serve(&self, records: &mut Records, installs: &[Served]) {
+        let now_ms = crate::session::unix_epoch_ms();
+        for served in installs {
+            let record = records
+                .entry(served.id.clone())
+                .or_insert_with(|| InstallRecord::new(served.install.component));
+            if record.installed_version != served.install.installed_version {
+                record.failure = None;
+            }
+            record
+                .installed_version
+                .clone_from(&served.install.installed_version);
+            record.serving_kernel_ids.insert(self.kernel_id.clone());
+        }
+        for record in records.values_mut() {
+            let Some(applying) = record.applying.take_if(|applying| {
+                now_ms.saturating_sub(applying.started_at_ms) > APPLY_EXPIRY_MS
+            }) else {
+                continue;
+            };
+            record.failure = apply::failure(
+                record.component_id,
+                &applying.version,
+                apply::Run::Ended,
+                record.installed_version.as_deref(),
+            );
+        }
+        for (install_id, record) in records.iter_mut() {
+            if !installs.iter().any(|served| &served.id == install_id) {
+                record.serving_kernel_ids.remove(&self.kernel_id);
+            }
+        }
+        records.retain(|_, record| !record.serving_kernel_ids.is_empty());
+    }
+
+    fn outcome(&self, installs: &[Served], records: &Records, changed: bool) -> Outcome {
+        let entries = installs
+            .iter()
+            .filter_map(|served| {
+                let record = records.get(&served.id)?;
+                Some(self.entry(served, record))
+            })
+            .collect();
+        Outcome { entries, changed }
+    }
+
+    fn entry(&self, served: &Served, record: &InstallRecord) -> ComponentUpdateEntry {
+        let (status, available_version, manual_instruction, failure) =
+            match (&record.applying, offered_release(&served.install, record)) {
+                (Some(applying), _) => (
+                    ComponentUpdateStatus::Applying,
+                    Some(applying.version.clone()),
+                    None,
+                    None,
+                ),
+                (None, None) => (ComponentUpdateStatus::Current, None, None, None),
+                (None, Some(offered)) => {
+                    match (served.install.update_path(&offered), &record.failure) {
+                        (UpdatePath::Person(instruction), _) => (
+                            ComponentUpdateStatus::Manual,
+                            Some(offered),
+                            instruction,
+                            None,
+                        ),
+                        (UpdatePath::Kernel(_), Some(failure)) => (
+                            ComponentUpdateStatus::Failed,
+                            Some(offered),
+                            None,
+                            Some(failure.clone()),
+                        ),
+                        (UpdatePath::Kernel(_), None) => {
+                            (ComponentUpdateStatus::Available, Some(offered), None, None)
+                        }
+                    }
+                }
+            };
+        ComponentUpdateEntry {
+            install_id: served.id.clone(),
+            machine_id: self.machine_id.clone(),
+            component_id: served.install.component,
+            serving_kernel_ids: record.serving_kernel_ids.iter().cloned().collect(),
+            installed_version: served.install.installed_version.clone(),
+            available_version,
+            install_method: served.install.ownership.method(),
+            status,
+            manual_instruction,
+            failure,
+            last_checked_at_ms: record.last_checked_at_ms,
+            revision: record.revision,
+        }
+    }
+}
+
+fn served<'a>(installs: &'a [Served], install_id: &str) -> Result<&'a Served, DaemonError> {
+    installs
+        .iter()
+        .find(|served| served.id == install_id)
+        .ok_or_else(|| DaemonError::MachineRequest {
+            code: "component_install_not_served".into(),
+            message: format!(
+                "this kernel launches nothing from install `{install_id}`; list component updates again and use a listed install"
+            ),
+        })
+}
+
+/// The release offered to the person: newer than the installed one and not skipped. An install
+/// nobody can prove the owner of is never offered one.
+fn offered_release(install: &Install, record: &InstallRecord) -> Option<String> {
+    let latest = record.latest_version.as_deref()?;
+    let installed = install.installed_version.as_deref()?;
+    (release::tracked(&install.ownership)
+        && newer(latest, installed)
+        && record.skipped_version.as_deref() != Some(latest))
+    .then(|| latest.to_string())
+}
+
+/// Dotted numeric releases only: a pre-release or an unreadable version is never newer.
+fn newer(candidate: &str, installed: &str) -> bool {
+    let numeric = |version: &str| {
+        version
+            .split('.')
+            .map(|part| part.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    match (numeric(candidate), numeric(installed)) {
+        (Some(candidate), Some(installed)) => candidate > installed,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
