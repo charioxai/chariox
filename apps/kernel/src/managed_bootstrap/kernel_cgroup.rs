@@ -1,7 +1,7 @@
 //! Row 209: place managed `chariox-kernel` launches in a sibling cgroup under
 //! the delegated unit instead of sharing `supervisor/` with bootstrap.
 //!
-//! Managed rental units run `chariox-managed-bootstrap` with `Delegate=yes` and
+//! Managed host units run `chariox-managed-bootstrap` with `Delegate=yes` and
 //! `DelegateSubgroup=supervisor`. Because bootstrap stays alive inside
 //! `<unit>/supervisor`, Linux cgroup v2's no-internal-processes rule blocks any
 //! child kernel launched directly inside `supervisor/` from enabling controllers
