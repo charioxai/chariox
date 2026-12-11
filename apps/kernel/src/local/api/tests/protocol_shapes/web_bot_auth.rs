@@ -20,7 +20,7 @@ fn web_bot_auth_project_opt_in_protocol_shape_and_hash() {
     );
     assert_eq!(
         hash,
-        "587130efa69bf6ef5ae9dfeb30ee04559887ae3e5e729b1a2150258bfae9c3f5"
+        "b65b96bc624078f69e6fee5f925b56841c2624e189a6b233c7ba47726899a221"
     );
     let specs = crate::transport::runtime_tools::credential_runtime_tool_specs();
     let plain = specs

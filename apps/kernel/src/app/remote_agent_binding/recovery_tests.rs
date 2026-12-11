@@ -136,6 +136,7 @@ impl Fixture {
                 local_session_count: 0,
                 public_key: worker_config.relay_public_key.clone(),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             };
             let worker = Arc::new(Mutex::new(DaemonApp::bootstrap(worker_config).unwrap()));
             let state = worker.lock().await.relay_client_state();

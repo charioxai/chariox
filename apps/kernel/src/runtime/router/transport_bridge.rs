@@ -309,6 +309,14 @@ impl CommandRouter {
         self.remote_relay_inventory_projection.inventory()
     }
 
+    /// Where the kernel reports a presence change about itself without waiting for the runtime.
+    pub(crate) fn kernel_presence_feed(
+        &self,
+    ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
+        self.remote_relay_inventory_projection
+            .kernel_presence_feed()
+    }
+
     /// A local client follows the machine list for as long as it holds the watch.
     pub(crate) fn watch_remote_machines(&self) -> crate::runtime::projection::RemoteInventoryWatch {
         self.remote_relay_inventory_projection.watch()
@@ -348,6 +356,11 @@ impl CommandRouter {
             &self.config_projection.snapshot().host_machine_id,
             &self.remote_relay_inventory_projection,
         )
+    }
+
+    /// Row 682: this kernel's relay link is up; the list passes from now on ask over it.
+    pub(crate) fn remote_relay_inventory_link_up(&self) {
+        self.remote_relay_inventory_projection.relay_link_up();
     }
 
     pub(crate) async fn refresh_remote_relay_inventory_projection(
@@ -473,6 +486,7 @@ mod tests {
             local_session_count: 0,
             public_key: "unauthenticated-key".to_string(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         };
 
         assert!(!worker_presence_is_authenticated(&relay_state, &worker));

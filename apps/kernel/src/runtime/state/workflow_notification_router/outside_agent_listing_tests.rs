@@ -83,6 +83,8 @@ async fn a_grant_lists_the_sources_it_can_follow_and_follows_every_one_listed() 
                 NotificationSourceKind::OwnerAction,
                 "Agent needs your action"
             ),
+            // Row 682: the owner's grant is offered the kernel's own presence source.
+            (NotificationSourceKind::KernelPresence, "Kernel presence"),
             (NotificationSourceKind::WorkflowRun, "disabled run finished"),
             // The run source does not count as a second notifying exit: the exit keeps its name.
             (NotificationSourceKind::WorkflowExit, "reviewer"),
@@ -103,9 +105,9 @@ async fn a_grant_lists_the_sources_it_can_follow_and_follows_every_one_listed() 
     .unwrap() else {
         panic!("expected a subscription")
     };
-    assert_eq!(subscription.sources.len(), 4);
+    assert_eq!(subscription.sources.len(), 5);
     // A second listing changes nothing.
-    assert_eq!(listed(&router, &grant).await.len(), 4);
+    assert_eq!(listed(&router, &grant).await.len(), 5);
     drop((router, kernel));
     cleanup(f);
 }

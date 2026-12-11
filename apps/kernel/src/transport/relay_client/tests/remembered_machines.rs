@@ -302,6 +302,7 @@ async fn seed_healthy_primary_inventory(app: &Arc<Mutex<DaemonApp>>) {
             local_session_count: 0,
             public_key: "live-public-key".to_string(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }],
     );
 }

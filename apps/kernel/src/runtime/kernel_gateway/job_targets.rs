@@ -82,6 +82,7 @@ mod tests {
             local_session_count: 0,
             public_key: "enrolled-worker-key".into(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         };
         crate::local::ControlPlaneMachineTarget {
             kernel_id: presence.kernel_id.clone(),

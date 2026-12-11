@@ -513,6 +513,7 @@ fn machine_kernel(kernel_id: &str) -> (chariox_relay::protocol::RelayKernelPrese
         leased_agent_count: 0,
         local_session_count: 0,
         local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+        kernel_started_at_ms: None,
     };
     (presence, private_key)
 }

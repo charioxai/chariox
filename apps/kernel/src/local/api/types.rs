@@ -751,4 +751,7 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1035 (row 682): `NotificationSourceKind::KernelPresence`, the kernel's own source of presence changes of
+/// its owner's kernels (`offline`, `online`, `restarted`, `relay_link_lost`, `relay_link_restored`, `degraded`,
+/// `recovered`), in `ListNotificationSources`, a followed source and a `notification` event.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1035;

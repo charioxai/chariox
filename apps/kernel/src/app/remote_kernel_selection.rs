@@ -298,6 +298,7 @@ mod tests {
             leased_agent_count: 0,
             local_session_count: 0,
             local_protocol: None,
+            kernel_started_at_ms: None,
         }
     }
 }

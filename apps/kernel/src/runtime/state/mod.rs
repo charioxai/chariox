@@ -553,6 +553,9 @@ struct KernelRuntimeOwnedState {
     slice_private_relay_connectors: crate::transport::relay_client::SlicePrivateRelayConnectors,
     notification_inventory_projection: crate::runtime::projection::RemoteRelayInventoryProjectionStore,
     notification_source_probes: workflow_notification_source_probe::NotificationSourceProbes,
+    /// Row 682: held while the kernel's presence source has a follower (`sync_kernel_presence_watch`).
+    kernel_presence_watch:
+        Arc<std::sync::Mutex<Option<crate::runtime::projection::RemoteInventoryWatch>>>,
     remote_prompt_projection_drains:
         remote_prompt_claim_runtime::RemotePromptProjectionDrainClaimStore,
     remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
@@ -663,6 +666,7 @@ mod attachment_owned_state;
 mod browser_controller_action_cancellation_runtime_state;
 mod browser_controller_action_execution_runtime_state;
 mod browser_controller_compatibility_runtime_state;
+mod kernel_presence_notifications;
 mod notification_pane_status;
 mod notification_subscriptions;
 mod owner_action_notifications;
@@ -1557,6 +1561,7 @@ impl KernelRuntimeState {
                 relay_state,
                 notification_inventory_projection,
                 notification_source_probes: Default::default(),
+                kernel_presence_watch: Default::default(),
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),

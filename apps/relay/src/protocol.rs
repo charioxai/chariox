@@ -177,6 +177,10 @@ pub struct RelayKernelPresence {
     /// Copied from the kernel's own registration; clients compare it with what they need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_protocol: Option<u32>,
+    /// When the kernel's process started, copied from its registration; none when it did not
+    /// say. The same kernel listed under another start is a new process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

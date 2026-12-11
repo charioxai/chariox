@@ -2810,6 +2810,7 @@ mod tests {
             local_session_count: 0,
             public_key: "worker-public-key".to_string(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         };
         app.remote_relay_inventory_projection_store()
             .update(Default::default(), vec![worker.clone()]);

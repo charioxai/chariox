@@ -830,6 +830,7 @@ mod machine_binding_tests {
             local_session_count: 0,
             public_key: "public-key".into(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         };
         let expected = crate::local::ControlPlaneMachineTarget {
             kernel_id: kernel.kernel_id.clone(),

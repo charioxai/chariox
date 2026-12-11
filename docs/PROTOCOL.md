@@ -8253,6 +8253,70 @@ entering a non-ok state wakes the creating agent once with a `watcher_health` in
 `chariox.watcher.create|dry_run|activate|status|remove`. Focused check:
 `cargo test -p chariox-kernel --lib watcher`.
 
+### The kernel's presence as a notification source — local 1035
+
+Row 682: `NotificationSourceKind` gains `kernel_presence`, in `ListNotificationSources` answers, in a
+followed source of `GetEventSubscription` and as the `source_kind` of a `notification` event. Each kernel
+has one such source for its owner ("Kernel presence": `name`, `session_id` and `workflow_id` are
+`kernel_presence`, `exit_node_id` is `event`, `exit_ordinal` is 0), registered at the owner's first
+listing and available while the kernel runs. It is the kernel's own view: it is not in the list another
+kernel is given, and a caller who is not this kernel's owner is neither offered it nor may follow it.
+It is followed with the same `SubscribeEvents{sources}` / `chariox.notification_subscribe`, receipt and
+acknowledgement as the other kinds; Cloud takes no part. An occurrence's `output.message` is JSON:
+`{title, event, kernel_id, kernel_name?, at_ms, since_ms}`. `event` is `offline | online | restarted`
+(about another kernel of the owner) or `relay_link_lost | relay_link_restored | degraded | recovered`
+(about the kernel that reports it); `at_ms` is when this kernel saw the change, `since_ms` since when the
+state holds as far as it can tell. The occurrence id is `<kernel_id>:<event>:<since_ms>`, so a state seen
+again is delivered once. An outside event's `summary` is the `title`. Snapshot:
+`protocol_shapes/outside-events.json`. Focused check:
+`cargo test -p chariox-kernel --lib -- kernel_presence outside_events_snapshot`.
+
+`relay_link_lost` and `relay_link_restored` follow the relay client's own connection state: one record
+per loss and one when the link is back; a kernel that has not connected since it started is not told to
+have lost its link. A kernel that stops or reloads closes its link without telling a loss. While its link is down a kernel tells no other kernel `offline`: once its live list
+was given up (its link dropped, or it just started), the lists it reads, over a socket of its own while
+the link is down and the first one over the link once it is back, tell returns and restarts only, since a
+relay that restarted lists each kernel as it registers again. A kernel those lists lack is told `offline`
+by the next list over the link, `since_ms` being the last list that held it. `degraded` is written exactly when the kernel's
+wedge watchdog (one look every two seconds) finds a wedge and nothing would start the kernel again: a
+wedge is the app lock held by one holder, or one operation of the stall registry open past its own
+limit, for longer than the lifetime (`exp - iat`) of the relay token the kernel holds, so a kernel
+without a relay token is never degraded. Nothing would start it again when it runs under no systemd
+unit with `Restart=on-failure`/`always` and no supervisor declared itself; a supervised kernel instead
+reloads or exits, and the others see it `restarted` or `offline`. `since_ms` of `degraded` is when the
+hold began. `recovered` is written at the first look after the hold ended, or when the kernel started
+again. A failing token renewal, a Cloud or a network failure is not a wedge and writes nothing here.
+The watchdog only hands the change to the presence follower, a task on the kernel's async runtime that
+writes it: if that runtime itself cannot run, `degraded` lands when it runs again, possibly together
+with `recovered`. To the other kernels a degraded kernel is only `offline` once it leaves the relay's
+list. The changes about other kernels come from
+refreshes of the machine list, at that list's own cadence: the kernel keeps the list fresh exactly while
+the source has a follower. What the source last told (each kernel listed and whether it was told
+offline, its own link lost, itself degraded) is kept durably and written in the same transaction as the
+records it leads to, so a change is never lost to a failed write or a stop between seeing and recording
+it, and the first list after this kernel starts again is compared with what was told before: a kernel told
+`offline` that is listed again is told `online`, a lost link that is back is told `relay_link_restored`, and
+a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
+silently. What is told is kept for the account the kernel is enrolled with: enrolled with another one,
+it starts again from nothing, so the first account's kernels are never told to the second. A source
+nobody follows gets no record; a list that still comes (a client watching the machine list, or a
+standing notice below) is compared all the same, so a follow that begins later starts from the present. What it tells and has not
+ended also stands in the owner's Person Inbox as a notice of the kernel (card type
+`notify_person_notice_origin_agent`, origin kernel, id `kernel-presence:<occurrence id>`): another kernel
+`offline`, this kernel's relay link lost, this kernel `degraded`. It is raised when the change is recorded
+while somebody follows the source. A raised notice is kept current until it clears, also after the last
+follower left: while one stands, the kernel keeps its machine list fresh as it does for a follower. It goes
+when its end is recorded (`online` or `restarted`, `relay_link_restored`, `recovered`) or past the notice
+retention. With no follower and no standing notice the kernel keeps no machine list fresh for presence
+and raises no notice. Their words are the card type's
+registered copy (`kernel_offline_*`, `kernel_relay_link_lost_*`, `kernel_degraded_*`).
+
+The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
+Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,
+copied from its registration and absent when the kernel did not say. A kernel that is still listed under
+another start is told as one `restarted` (`since_ms` is the new start), never as `offline` and `online`.
+Focused check: `cargo test -p chariox-relay --lib a_listed_kernel_carries_the_start_of_its_process`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`
