@@ -9,7 +9,7 @@ its phone shell, and gives the phone's kernel the cellular call audio (`call-aud
 | `lockdown.sh` | `--lockdown product\|dev`: the phone boots from the Chariox boot screen straight into full-screen Chariox (see Lockdown). Idempotent: a second run changes nothing. |
 | `pack-bundle.sh` | Assembles `chariox-phone-arm64.tar.xz` from the arm64 builds, the display codecs, the call-audio modules and the files of one commit. |
 | `bundle/` | Files the image carries: `app/` (app grid entry and `chariox-app.service`), `lockdown/` (the full-screen unit and session, phoc config, Chromium policies, logind and sshd drop-ins, on-screen keyboard default, Plymouth theme `chariox`), `polkit/` (`50-chariox-device.rules`: Wi-Fi, mobile data, SIM PIN and voice calls for the kernel's owner). |
-| `test/lockdown-container-test.sh` | `lockdown.sh` against a scratch Debian trixie root in a container: dry run changes nothing, first run applies, second run changes nothing, both profiles, shellcheck. |
+| `test/lockdown-container-test.sh` | `lockdown.sh` against scratch Debian trixie roots in containers: dry run changes nothing, first run applies, second run changes nothing, both profiles; off brings a dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn switching; GRUB's command line; shellcheck. |
 | `call-audio/` | Kernel patches (GPL-2.0), the module build, install/remove and the live call test. See its README. |
 
 ## Build an image
@@ -34,7 +34,7 @@ sound and its calls work, without an agent on them.
 
 ## Lockdown
 
-`provision-phone.sh --lockdown product|dev` (`lockdown.sh`) turns the phone into a Chariox device. It needs the
+`provision-phone.sh --lockdown product|dev|off` (`lockdown.sh`) turns the phone into a Chariox device. It needs the
 Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-calls).
 
 - Full screen: `chariox-kiosk.service` starts phoc (the phone's compositor) on tty1 in a PAM session of the kernel's
@@ -43,15 +43,23 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   in-shell app are disabled.
 - Chromium managed policies (`/etc/chromium/policies/managed/chariox.json`): no `chrome://`, `file://`,
   `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, sign-in, extensions or printing.
-- No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`.
+- No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
+  terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
+  Ctrl+Alt+Fn is no switch key; a switch nothing can refuse (`chvt` as root: the kernel creates the VT, logind always
+  lets the session go) is answered by `chariox-vt-guard`, which waits for the kernel's switch event (VT_WAITEVENT)
+  and switches straight back to tty1.
 - Login: the passwords of root and the owner are locked. product: sshd masked and stopped. dev: sshd with keys only
   (refused when no authorized key exists).
 - Boot screen: Plymouth theme `chariox` in the initramfs, and `quiet splash loglevel=3` in the kernel command line.
   On the OnePlus 6 the command line is part of the Android boot image: the active slot's image is kept once under
-  `/var/lib/chariox/boot-backup/` (fastboot flash it to undo), its command line edited, and Mobian's
-  `zz-qcom-bootimg` writes the rebuilt initramfs into it.
-- The way back is physical: fastboot (reflash). `provision-phone.sh` without `--lockdown` refuses on a locked-down
-  phone.
+  `/var/lib/chariox/boot-backup/`, its command line edited, and Mobian's `zz-qcom-bootimg` writes the rebuilt
+  initramfs into it. On a GRUB machine (the test VM) it goes into `GRUB_CMDLINE_LINUX_DEFAULT`, then `update-grub`.
+- The way back: `--lockdown off`, for a dev lockdown only. Before its first change lockdown records what it will
+  change (`/var/lib/chariox/lockdown-before`: files as they were, password and unit states); off removes what it
+  added, puts back what was there (the boot image from its backup, `/etc/default/grub`, the phone shell, gettys,
+  the in-shell app, passwords that were not locked before) and leaves SSH, the installed packages and the boot backup
+  as they are. A product phone goes back by fastboot. `provision-phone.sh` without `--lockdown` refuses on a
+  locked-down phone.
 
 ## Limits
 
