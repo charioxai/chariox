@@ -12,6 +12,7 @@ export const CALL_USAGE = [
   "  read CALL_ID                    one call, open or ended, with what was said",
   "  history [--limit N] [--before MS]     calls, newest first (default 20)",
   "  place NUMBER                    dial a number for you",
+  "  agent SESSION_ID AGENT_ID       the agent that answers when you choose Agent answers (agent none: no agent)",
 ].join("\n")
 
 const NEEDS_CALL = new Set(["answer", "decline", "hangup", "route", "read", "takeover", "instruct"])
@@ -31,7 +32,7 @@ export function parseCallArguments(argv: readonly string[]): CallArguments {
     if (value === undefined || flags.has(arg)) throw new CommandFailure("usage", CALL_USAGE)
     flags.set(arg, value)
   }
-  const most = positionals[0] === "instruct" ? 3 : 2
+  const most = positionals[0] === "instruct" || positionals[0] === "agent" ? 3 : 2
   if (positionals.length < 1 || positionals.length > most) throw new CommandFailure("usage", CALL_USAGE)
   return { action: positionals[0]!, target: positionals[1], text: positionals[2], flags }
 }
@@ -71,7 +72,21 @@ export function callCommandOf({ action, target, text, flags }: CallArguments): R
   }
 }
 
+type CallStatusResult = { event: "status"; status: { policy: Record<string, unknown> } }
+
+/** `call agent SESSION_ID AGENT_ID` (or `agent none`): the call policy as it is, with the phone's agent changed. */
+async function setPhoneAgent({ target, text }: CallArguments, send: SendRequest): Promise<unknown> {
+  if (!target || (target !== "none" && !text)) throw new CommandFailure("usage", "call agent needs SESSION_ID AGENT_ID, or none")
+  const current = await send({ Call: { command: { op: "status" } } }) as { Call: { result: CallStatusResult } }
+  const policy = { ...current.Call.result.status.policy }
+  if (target === "none") delete policy.default_agent
+  else policy.default_agent = { session_id: target, agent_id: text }
+  const reply = await send({ Call: { command: { op: "set_policy", policy } } }) as { Call: { result: unknown } }
+  return reply.Call.result
+}
+
 export async function runCall(parsed: CallArguments, send: SendRequest): Promise<unknown> {
+  if (parsed.action === "agent") return setPhoneAgent(parsed, send)
   const reply = await send({ Call: { command: callCommandOf(parsed) } }) as { Call: { result: unknown } }
   return reply.Call.result
 }
