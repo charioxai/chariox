@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::agent_call::{
     AgentConversation, ConversationEnd, Heard, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
 };
-use super::voice_fixture::{write_wav, ScriptedVoiceKit};
+use super::voice_fixture::{write_wav, ScriptedVoiceKit, SENTENCE_BYTES};
 use super::*;
 use crate::dictation::streaming::{DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES};
 use crate::local::{
@@ -478,4 +478,239 @@ async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
         ModemCallState::Terminated,
         "the caller does not wait in silence"
     );
+}
+
+impl Phone {
+    async fn until_ended(&self, modem_call: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.modem.get_call("0", modem_call).unwrap().state != ModemCallState::Terminated {
+            assert!(Instant::now() < deadline, "the kernel never hung up");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// After the voice stopped: the call ended by the kernel, the call audio given back, the agent told.
+    async fn assert_voice_stopped(
+        &self,
+        call_id: &str,
+        modem_call: &str,
+        conversation: &AgentConversation,
+    ) {
+        self.until_ended(modem_call).await;
+        assert!(
+            !self.bridge.is_bridged(modem_call),
+            "microphone cut and routes given back"
+        );
+        let ended = self.service.take_unpublished();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].call_id, call_id);
+        assert_eq!(
+            ended[0].state,
+            CallState::Ended {
+                reason: CallEndReason::VoiceStopped
+            }
+        );
+        assert!(self.service.open_call(call_id).is_none());
+        assert_eq!(
+            conversation.speak("Hello?", true).await.0,
+            Heard::Ended(ConversationEnd::CallEnded),
+            "nothing is queued into a dead voice"
+        );
+        assert!(!conversation.is_agent_speaking());
+    }
+}
+
+#[tokio::test]
+async fn queued_speech_waits_and_the_disclosure_plays_in_full_first() {
+    let phone = Phone::new("calls-agent-queue").await;
+    let PlaceOutcome::Placed(placed) = phone
+        .service
+        .place_for_agent(
+            "0170 1234567",
+            binding("Ask for the opening hours.", None),
+            person(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("dialled");
+    };
+    let conversation = phone.service.conversation(&placed.call_id).unwrap();
+    // The agent speaks while the call is still dialling, twice without waiting.
+    conversation
+        .speak("What are your opening hours?", false)
+        .await;
+    conversation.speak("And on Saturday?", false).await;
+    let dialled = phone.modem.list_calls("0").await.unwrap().remove(0);
+
+    phone.modem.remote_answer("0", &dialled.id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    phone.until_spoken("And on Saturday?").await;
+    phone.until_quiet(&conversation).await;
+
+    assert_eq!(
+        phone.voice.spoken(),
+        vec![
+            DISCLOSURE_OUTGOING,
+            "What are your opening hours?",
+            "And on Saturday?"
+        ]
+    );
+    assert_eq!(phone.voice.sink.stop_count(), 0, "nothing was cut off");
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        3 * SENTENCE_BYTES,
+        "every sentence, the disclosure first, played in full"
+    );
+}
+
+#[tokio::test]
+async fn the_end_of_the_calls_audio_ends_the_agents_call() {
+    let phone = Phone::new("calls-agent-eof").await;
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("", true).await })
+    };
+
+    phone.voice.close();
+
+    assert_eq!(
+        waiting.await.unwrap().0,
+        Heard::Ended(ConversationEnd::CallEnded)
+    );
+    phone
+        .assert_voice_stopped(&call_id, &modem_call, &conversation)
+        .await;
+}
+
+#[tokio::test]
+async fn a_broken_voice_ends_the_agents_call() {
+    let phone = Phone::new("calls-agent-tts-error").await;
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (heard, _) = conversation.speak("Can I take a message?", true).await;
+
+    assert_eq!(heard, Heard::Ended(ConversationEnd::CallEnded));
+    phone
+        .assert_voice_stopped(&call_id, &modem_call, &conversation)
+        .await;
+}
+
+#[tokio::test]
+async fn the_calls_time_limit_ends_the_agents_call() {
+    let phone = Phone::new("calls-agent-time-limit").await;
+    phone
+        .service
+        .update_policy(CallPolicy {
+            max_call_duration_secs: MIN_CALL_DURATION_SECS,
+            ..CallPolicy::default()
+        })
+        .unwrap();
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+
+    // 30 s of call audio at 20 ms a frame.
+    phone
+        .voice
+        .silence(MIN_CALL_DURATION_SECS as usize * 50 + 10);
+
+    phone
+        .assert_voice_stopped(&call_id, &modem_call, &conversation)
+        .await;
+}
+
+#[tokio::test]
+async fn a_take_over_whose_microphone_does_not_come_back_fails_and_can_be_retried() {
+    struct MicOnSecondTry {
+        inner: Arc<LoopbackCallBridge>,
+        tries: std::sync::atomic::AtomicUsize,
+    }
+    impl CallAudioBridge for MicOnSecondTry {
+        fn start_bridge(
+            &self,
+            call_id: &str,
+            audio_use: CallAudioUse,
+        ) -> Result<BridgeHandle, DaemonError> {
+            self.inner.start_bridge(call_id, audio_use)
+        }
+        fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError> {
+            self.inner.stop_bridge(call_id)
+        }
+        fn set_audio_route(
+            &self,
+            call_id: &str,
+            muted: bool,
+            speaker: bool,
+        ) -> Result<(), DaemonError> {
+            self.inner.set_audio_route(call_id, muted, speaker)
+        }
+        fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
+            if self.tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(refuse(
+                    "calls_mixer_failed",
+                    "amixer: cannot set CDC_IF TX7 MUX",
+                    true,
+                ));
+            }
+            self.inner.hand_to_person(call_id)
+        }
+    }
+    let dir = TestTempDir::new("calls-agent-take-over-retry");
+    let loopback = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_test_bridge(
+        dir.path().join("calls"),
+        loopback.clone(),
+        Arc::new(MicOnSecondTry {
+            inner: loopback.clone(),
+            tries: Default::default(),
+        }),
+    );
+    let (modem, _) = service.test_parts();
+    service.watch_modem().await;
+    let incoming = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    let ringing = service.reconcile(600).await.unwrap().remove(0);
+    service
+        .answer_by_agent(&ringing.call_id, binding("Take a message.", None), person())
+        .await
+        .unwrap();
+
+    let error = service
+        .take_over(&ringing.call_id, person())
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("microphone did not come back"),
+        "{error}"
+    );
+    assert!(
+        !error.to_string().contains("amixer"),
+        "detail stays in the log"
+    );
+    let open = service.open_call(&ringing.call_id).unwrap();
+    assert!(
+        matches!(open.handler, CallHandler::Agent { .. }),
+        "not a successful take-over"
+    );
+    assert_eq!(
+        loopback.audio_use(&incoming.id),
+        Some(CallAudioUse::KernelVoice)
+    );
+
+    let taken = service.take_over(&ringing.call_id, person()).await.unwrap();
+
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(loopback.audio_use(&incoming.id), Some(CallAudioUse::Person));
 }

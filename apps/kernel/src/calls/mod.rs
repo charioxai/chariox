@@ -140,6 +140,10 @@ pub struct CallService {
     changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
     /// The voice an agent talks through on a call.
     voice_kit: Arc<dyn agent_call::CallVoiceKit>,
+    /// This service, for work that outlives a request (an agent's voice that stops by itself).
+    me: std::sync::Weak<CallService>,
+    /// Calls the kernel ended by itself (an agent's voice stopped), for the next publish to store and show.
+    unpublished: Mutex<Vec<crate::local::CallSnapshot>>,
     /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
     agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
     /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
@@ -165,7 +169,7 @@ impl CallService {
         );
         service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
         service.follows_modem_manager = true;
-        Arc::new(service)
+        service.into_arc()
     }
 
     pub fn follows_modem_manager(&self) -> bool {
@@ -182,7 +186,23 @@ impl CallService {
         service.test_parts = Some((backend, bridge));
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
-        Arc::new(service)
+        service.into_arc()
+    }
+
+    /// A test kernel's calls on a bridge the test controls (`loopback` is the bridge it wraps).
+    #[cfg(test)]
+    pub fn with_test_bridge(
+        dir: PathBuf,
+        loopback: Arc<LoopbackCallBridge>,
+        bridge: Arc<dyn CallAudioBridge>,
+    ) -> Arc<Self> {
+        let backend = Arc::new(MockModemBackend::new());
+        let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
+        let mut service = Self::build(dir, backend.clone(), bridge);
+        service.test_parts = Some((backend, loopback));
+        service.voice_kit = voice.clone();
+        service.test_voice = Some(voice);
+        service.into_arc()
     }
 
     /// The scripted caller and recorded agent voice of a test kernel's calls.
@@ -205,7 +225,24 @@ impl CallService {
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
     ) -> Arc<Self> {
-        Arc::new(Self::build(dir, backend, bridge))
+        Self::build(dir, backend, bridge).into_arc()
+    }
+
+    fn into_arc(self) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            ..self
+        })
+    }
+
+    /// Calls the kernel ended by itself since the last publish.
+    pub fn take_unpublished(&self) -> Vec<crate::local::CallSnapshot> {
+        std::mem::take(
+            &mut *self
+                .unpublished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn build(
@@ -240,6 +277,8 @@ impl CallService {
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
             agent_calls: Mutex::new(BTreeMap::new()),
+            me: std::sync::Weak::new(),
+            unpublished: Mutex::new(Vec::new()),
             follows_modem_manager: false,
             reconciling: tokio::sync::Mutex::new(()),
             #[cfg(test)]

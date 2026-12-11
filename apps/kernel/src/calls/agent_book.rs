@@ -135,7 +135,65 @@ impl CallService {
             parts.voice_dir.clone(),
         );
         config.max_call_duration_secs = self.policy().max_call_duration_secs;
-        start_voice(Arc::clone(conversation), parts, config, greeting)
+        let (me, call_id, runtime) = (
+            self.me.clone(),
+            tracked.snapshot.call_id.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let on_exit = Box::new(move || {
+            runtime.spawn(async move {
+                if let Some(service) = me.upgrade() {
+                    service.voice_ended(&call_id).await;
+                }
+            });
+        });
+        start_voice(Arc::clone(conversation), parts, config, greeting, on_exit)
+    }
+
+    /// The call's voice loop stopped. Unless a hang-up or take-over ended the agent's part first, the agent can no
+    /// longer talk: its waiting `speak` returns `ended`, and the kernel hangs up (the call audio path is given back).
+    pub(super) async fn voice_ended(&self, call_id: &str) {
+        let Some(conversation) = self.conversation(call_id) else {
+            return;
+        };
+        if conversation.ended().is_some() {
+            return;
+        }
+        conversation.end(ConversationEnd::CallEnded);
+        crate::logging::warn_with_fields(
+            "calls.voice",
+            "the agent's voice stopped; the kernel hangs up the call",
+            serde_json::json!({ "call_id": call_id }),
+        );
+        let Ok(tracked) = self.begin_action(call_id, |call| match call.state {
+            CallState::Active => Ok(()),
+            _ => Err(refuse("call_not_active", "The call is not active.", false)),
+        }) else {
+            return;
+        };
+        let agent_id = conversation.agent_id.clone();
+        match self
+            .end_tracked(
+                call_id,
+                tracked,
+                CallEndReason::VoiceStopped,
+                CallActor::Agent { agent_id },
+            )
+            .await
+        {
+            Ok(ended) => {
+                self.unpublished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(ended);
+                self.changes.record_change();
+            }
+            Err(error) => crate::logging::warn_with_fields(
+                "calls.voice",
+                "the call of a stopped agent voice did not hang up",
+                serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+            ),
+        }
     }
 
     /// The person hands a ringing call to an agent: the kernel answers, says the disclosure, and the agent talks.
@@ -411,11 +469,20 @@ impl CallService {
             .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
             .and_then(|handed| handed);
         if let Err(error) = handed {
+            // The agent is silent but the caller cannot hear the person yet: no success, and a retry stays open.
             crate::logging::warn_with_fields(
                 "calls.audio",
                 "the phone's microphone did not come back after take over",
                 serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
             );
+            conversation
+                .note("The phone's microphone did not come back; take the call over again.");
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "call_take_over_failed",
+                "The phone's microphone did not come back; take the call over again.",
+                true,
+            ));
         }
         conversation.note("The person took over the call.");
         let mut snapshot = tracked.snapshot;

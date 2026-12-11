@@ -426,6 +426,9 @@ impl KernelRuntimeState {
     /// Stores each changed call, rings for a new ringing one, closes the card of one that stopped ringing, and
     /// moves the `calls` resource.
     pub(crate) async fn publish_calls(&self, changed: Vec<CallSnapshot>) {
+        // Calls the kernel ended by itself (an agent's voice that stopped) are stored and shown with the next publish.
+        let mut changed = changed;
+        changed.extend(self.owned.calls.take_unpublished());
         if changed.is_empty() {
             return;
         }

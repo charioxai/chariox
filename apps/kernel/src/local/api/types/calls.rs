@@ -161,6 +161,8 @@ pub enum CallEndReason {
     DeclinedByPolicy,
     /// The network or the modem ended it.
     Dropped,
+    /// The agent's voice stopped (an audio or speech error, or the call's time limit): the kernel hung up.
+    VoiceStopped,
 }
 
 /// Who is on the call for the person's side.

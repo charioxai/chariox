@@ -345,6 +345,7 @@ pub fn start_voice(
     parts: CallVoiceParts,
     mut config: CallAgentConfig,
     greeting: String,
+    on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
     std::thread::Builder::new()
@@ -361,7 +362,7 @@ pub fn start_voice(
                         "the call's voice could not start",
                         serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
                     );
-                    conversation.end(ConversationEnd::CallEnded);
+                    on_exit();
                     return;
                 }
             };
@@ -392,6 +393,9 @@ pub fn start_voice(
             }
             conversation.lock().agent_speaking = false;
             conversation.changed.notify_waiters();
+            // The loop ends by itself on an audio or speech error, the end of the call's audio, or the call's time
+            // limit; the call service then ends the call (a hang-up or take-over already ended the conversation).
+            on_exit();
         })
         .map_err(|error| {
             super::refuse(

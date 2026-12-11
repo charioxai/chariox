@@ -1029,8 +1029,11 @@ pub async fn run_call_voice_duplex(
         }
         summary.frames_processed += 1;
         let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
-        if let Some(speech) = conversation.next_speech() {
-            session.start_reply_playback(&speech).await?;
+        // What is playing plays to its end (the disclosure first of all); a caller who talks over it stops it.
+        if !session.is_agent_speaking() {
+            if let Some(speech) = conversation.next_speech() {
+                session.start_reply_playback(&speech).await?;
+            }
         }
 
         if let OutboundFrameResult::FrameWritten { bytes_written, .. } =

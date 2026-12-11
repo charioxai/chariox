@@ -394,6 +394,8 @@ impl KernelRuntimeState {
         HangUpArgs { farewell, summary }: HangUpArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        // A call the kernel ended (its voice stopped) is in the history before its summary is added.
+        self.publish_calls(Vec::new()).await;
         let ended = match self
             .owned
             .calls

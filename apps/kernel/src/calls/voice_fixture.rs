@@ -20,6 +20,8 @@ use super::bridge::BridgeHandle;
 
 /// Agent words become 0.4 s of tone per sentence at 16 kHz.
 const TTS_SAMPLES: usize = 6_400;
+/// The bytes of one spoken sentence on the call (16 kHz mono s16le).
+pub const SENTENCE_BYTES: usize = TTS_SAMPLES * 2;
 
 pub struct ScriptedVoiceKit {
     caller: Mutex<Option<Sender<Vec<u8>>>>,
@@ -71,6 +73,15 @@ impl ScriptedVoiceKit {
     /// What the agent's voice said, in order (the TTS input).
     pub fn spoken(&self) -> Vec<String> {
         self.tts.calls.lock().unwrap().clone()
+    }
+
+    /// `frames` of caller silence, as fast as the loop reads them.
+    pub fn silence(&self, frames: usize) {
+        let caller = self.caller.lock().unwrap();
+        let caller = caller.as_ref().expect("the call's voice is open");
+        for _ in 0..frames {
+            let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
+        }
     }
 
     /// Ends the caller's audio stream (the call's capture stops).
@@ -127,6 +138,8 @@ impl CallTranscriber for ScriptedTranscriber {
 #[derive(Default)]
 pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
+    /// Synthesis fails from now on (a broken voice).
+    pub broken: std::sync::atomic::AtomicBool,
 }
 
 impl TtsEngine for RecordingTts {
@@ -136,6 +149,13 @@ impl TtsEngine for RecordingTts {
         _voice: &VoiceSpec,
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(super::refuse(
+                "calls_tts_failed",
+                "the voice is broken",
+                true,
+            ));
+        }
         self.calls.lock().unwrap().push(text.to_string());
         let mut pcm = Vec::with_capacity(TTS_SAMPLES * 2);
         for i in 0..TTS_SAMPLES {
