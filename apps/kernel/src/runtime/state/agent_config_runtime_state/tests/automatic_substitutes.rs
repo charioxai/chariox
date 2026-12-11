@@ -1556,3 +1556,158 @@ async fn a_workflow_turn_a_substitute_ends_names_the_substitute_run() {
         "the stored profile never changes"
     );
 }
+
+#[tokio::test]
+async fn substitute_handoff_waits_for_a_retiring_provider_process() {
+    let turn = failing_turn(&[]).await;
+    for effort in ["low", "high"] {
+        turn.runtime
+            .owned
+            .agent_store
+            .add_agent_substitute(
+                &turn.agent_id,
+                crate::agent::AgentSubstituteProfile::new(
+                    "dev-stub",
+                    "distributed-scale-shared-pty",
+                    Some(effort.to_string()),
+                ),
+            )
+            .expect("configured substitute");
+    }
+
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let first = turn.assert_rerun_on(0, "distributed-scale-shared-pty");
+    let first_for_hold = first.clone();
+    let hold = turn
+        .runtime
+        .with_app_side_effect(move |app| app.pty_mut().hold_retirement_for_test(&first_for_hold))
+        .await
+        .expect("retirement hold should attach to live substitute");
+    let releaser = tokio::spawn(async move {
+        hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        hold.release();
+    });
+
+    turn.fail_run(&first, "OpenCode error: upstream request failed")
+        .await;
+    releaser.await.unwrap();
+
+    let second = turn.assert_rerun_on(1, "distributed-scale-shared-pty");
+    assert_ne!(second, first);
+    let first_for_check = first.clone();
+    let still_present = turn
+        .runtime
+        .with_app_side_effect(move |app| {
+            Ok::<_, crate::error::DaemonError>(app.pty().has_process(&first_for_check))
+        })
+        .await
+        .unwrap();
+    assert!(
+        !still_present,
+        "the retired substitute process must be gone once handoff completes"
+    );
+}
+
+#[tokio::test]
+async fn finished_substitute_run_relaunch_succeeds_while_old_process_is_retiring() {
+    let turn = failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    turn.runtime
+        .owned
+        .complete_local_prompt_without_advance(&turn.session_id, &turn.agent_id, Some(&substitute))
+        .unwrap();
+    let sub_for_hold = substitute.clone();
+    let hold = turn
+        .runtime
+        .with_app_side_effect(move |app| app.pty_mut().hold_retirement_for_test(&sub_for_hold))
+        .await
+        .expect("retirement hold should attach to finished substitute");
+
+    let next_run = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("relaunch onto fresh target must succeed while old process retires");
+
+    assert_ne!(next_run, substitute);
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&next_run)
+            .unwrap()
+            .model(),
+        PRIMARY_MODEL
+    );
+    hold.release();
+    turn.runtime
+        .with_app_side_effect(|app| {
+            crate::test_support::finish_provider_retirements(app);
+            Ok::<_, crate::error::DaemonError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_follow_up_after_substitute_waits_for_retiring_substitute_process() {
+    let turn = failing_turn(&[("dev-stub", "distributed-scale-shared-pty", None)]).await;
+    turn.record_history(None, "review this change");
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute = turn.assert_rerun_on(0, "distributed-scale-shared-pty");
+    // Put the primary on the same shared PTY target so the queued follow-up
+    // must wait for the substitute's retirement to finish.
+    turn.runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &turn.agent_id,
+            "dev-stub",
+            Some("distributed-scale-shared-pty".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    turn.record_history(
+        Some(&substitute),
+        "Proposed fix: rename parse_all to parse.",
+    );
+    turn.queue_follow_up().await;
+    let sub_for_hold = substitute.clone();
+    let hold = turn
+        .runtime
+        .with_app_side_effect(move |app| app.pty_mut().hold_retirement_for_test(&sub_for_hold))
+        .await
+        .expect("retirement hold should attach to substitute");
+    let releaser = tokio::spawn(async move {
+        hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        hold.release();
+    });
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &substitute, true, false, true)
+        .await
+        .expect("the substitute completes the turn");
+    releaser.await.unwrap();
+
+    let follow_up = turn.active_prompt().expect("the queued follow-up starts");
+    assert_eq!(follow_up.prompt(), "implement that solution");
+    let primary_run = follow_up
+        .durable_delivery_provider_run_id()
+        .expect("the follow-up is dispatched")
+        .to_string();
+    assert_ne!(primary_run, substitute);
+    let primary_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&primary_run)
+        .unwrap();
+    assert!(primary_run.turn_substitute().is_none());
+}

@@ -23,7 +23,10 @@ impl Fixture {
             .create_session(worktree.session_request())
             .unwrap();
         let agent = KernelSessionService::new(&mut app)
-            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("default"))
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_model("distributed-scale-shared-pty"),
+            )
             .unwrap();
         let predecessor = app
             .providers()
@@ -33,7 +36,7 @@ impl Fixture {
                     "dev-stub",
                     "dev-stub",
                     "default",
-                    "default",
+                    "distributed-scale-shared-pty",
                 )
                 .with_agent_id(agent.id()),
             )

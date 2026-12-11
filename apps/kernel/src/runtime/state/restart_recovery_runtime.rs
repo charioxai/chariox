@@ -1621,22 +1621,31 @@ impl KernelRuntimeState {
     /// what `start` noted for it.
     pub(super) async fn launch_provider_without_app<S>(
         &self,
-        start: impl FnOnce(&mut DaemonApp) -> Result<(crate::app::PromptProviderRun, S), DaemonError>,
-        bind: impl FnOnce(&mut DaemonApp, String, S) -> Result<String, DaemonError>,
+        mut start: impl FnMut(&mut DaemonApp) -> Result<(crate::app::PromptProviderRun, S), DaemonError>,
+        mut bind: impl FnMut(&mut DaemonApp, String, S) -> Result<String, DaemonError>,
     ) -> Result<String, DaemonError> {
-        let started = match self
-            .with_app_side_effect(move |app| match start(app)? {
-                (crate::app::PromptProviderRun::Ready(provider_run_id), noted) => {
-                    bind(app, provider_run_id, noted).map(std::ops::ControlFlow::Break)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (started, noted) = loop {
+            match self
+                .with_app_side_effect(|app| match start(app)? {
+                    (crate::app::PromptProviderRun::Ready(provider_run_id), noted) => {
+                        bind(app, provider_run_id, noted).map(std::ops::ControlFlow::Break)
+                    }
+                    started => Ok(std::ops::ControlFlow::Continue(started)),
+                })
+                .await
+            {
+                Ok(std::ops::ControlFlow::Break(provider_run_id)) => return Ok(provider_run_id),
+                Ok(std::ops::ControlFlow::Continue(started)) => break started,
+                Err(error)
+                    if crate::pty::cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-                started => Ok(std::ops::ControlFlow::Continue((started, bind))),
-            })
-            .await?
-        {
-            std::ops::ControlFlow::Break(provider_run_id) => return Ok(provider_run_id),
-            std::ops::ControlFlow::Continue(started) => started,
+                Err(error) => return Err(error),
+            }
         };
-        let ((started, noted), bind) = started;
         let _initialization_permit = self
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
