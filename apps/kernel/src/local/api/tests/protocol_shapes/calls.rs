@@ -27,7 +27,7 @@ fn calls_1026_snapshot() {
 fn call_requests_refuse_unknown_fields() {
     for request in [
         serde_json::json!({"Call": {"command": {"op": "hangup", "call_id": "c", "extra": 1}}}),
-        serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "person", "x": 1}}}}),
+        serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "agent", "session_id": "s", "instruction": "i", "x": 1}}}}),
         serde_json::json!({"Call": {"command": {"op": "set_audio_route", "call_id": "c", "muted": true}}}),
     ] {
         assert!(
