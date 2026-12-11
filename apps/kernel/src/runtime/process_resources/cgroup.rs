@@ -278,10 +278,33 @@ impl Domain {
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("chariox-"))
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
+        // Row 209: managed kernels launch in sibling `<unit>/kernel-<bootstrap_pid>-<seq>`
+        // cgroups so each launch starts outside `supervisor/`. Accept an earlier life's run
+        // either under the exact same `start` cgroup or under a sibling `kernel-<digits>-<digits>`
+        // sharing the same `<unit>` parent.
+        let is_managed_launch = |path: &Path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("kernel-"))
+                .and_then(|rest| rest.split_once('-'))
+                .is_some_and(|(pid, seq)| {
+                    !pid.is_empty()
+                        && !seq.is_empty()
+                        && pid.bytes().all(|byte| byte.is_ascii_digit())
+                        && seq.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        };
+        let same_launch_scope = root.parent() == Some(start)
+            || (is_managed_launch(start)
+                && root.parent().is_some_and(|previous_launch| {
+                    is_managed_launch(previous_launch)
+                        && previous_launch.parent().is_some()
+                        && previous_launch.parent() == start.parent()
+                }));
         if !(previous
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-            && root.parent() == Some(start)
+            && same_launch_scope
             && a_kernel
             && runs.file_name() == Some("runs".as_ref())
             && named(unit, "unit-")
@@ -1045,5 +1068,40 @@ mod tests {
             "/sys/fs/cgroup/system.slice/chariox-{pid}/runs/unit-a/../unit-b/process-b"
         ));
         assert_eq!(own_handed_over_unit(&traversal), None);
+    }
+
+    #[test]
+    fn adopts_earlier_life_across_managed_sibling_launch_cgroups() {
+        let base = std::env::temp_dir().join(format!(
+            "chariox-cgroup-sibling-adopt-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let unit = base.join("unit-managed");
+        let current_runs = unit.join("kernel-100-1/chariox-201/runs");
+        let prior_process = unit.join("kernel-100-0/chariox-200/runs/unit-a/process-b");
+        let other_unit_process =
+            base.join("unit-other/kernel-100-0/chariox-200/runs/unit-a/process-b");
+        let non_launch_sibling = unit.join("supervisor/chariox-200/runs/unit-a/process-b");
+        std::fs::create_dir_all(&current_runs).unwrap();
+        for path in [&prior_process, &other_unit_process, &non_launch_sibling] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("cgroup.procs"), "").unwrap();
+            std::fs::write(path.join("cgroup.kill"), "").unwrap();
+        }
+        let budget = Budget::create_at(current_runs);
+        let adopted = Domain::adopt_earlier_life(&budget, &prior_process)
+            .expect("earlier managed launch sibling under the same unit must be adopted");
+        assert_eq!(adopted.path(), prior_process);
+        assert!(
+            Domain::adopt_earlier_life(&budget, &other_unit_process).is_none(),
+            "launch sibling from another unit must be rejected"
+        );
+        assert!(
+            Domain::adopt_earlier_life(&budget, &non_launch_sibling).is_none(),
+            "non-launch sibling directory must be rejected"
+        );
+        std::mem::forget(adopted);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

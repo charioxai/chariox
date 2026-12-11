@@ -1,6 +1,7 @@
 mod cloud;
 mod context_plan;
 pub mod grant_redemption;
+mod kernel_cgroup;
 mod provider_path;
 mod release;
 mod runtime_identity;

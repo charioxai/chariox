@@ -18,6 +18,7 @@ use rand::distributions::{Alphanumeric, DistString};
 use crate::error::DaemonError;
 
 use super::cloud::BootstrapCloudClient;
+use super::kernel_cgroup::KernelCgroup;
 use super::release::VerifiedRelease;
 use super::state::{BootstrapConfig, BootstrapReceipt};
 use super::{
@@ -190,15 +191,19 @@ pub(super) fn run_kernel_once(
 ) -> Result<KernelRun, DaemonError> {
     use std::sync::atomic::Ordering;
     let started_at = Instant::now();
-    let mut child = spawn_kernel(config, release, topology)?;
+    let (mut child, mut _kernel_cgroup) = spawn_kernel_with_cgroup(config, release, topology)?;
     if confirmation.is_some() {
         await_relay_ready_confirmation(config, &mut child, confirmation, cloud)?;
         terminate_child(&mut child)?;
-        child = spawn_kernel(config, release, topology)?;
+        drop(_kernel_cgroup);
+        let next = spawn_kernel_with_cgroup(config, release, topology)?;
+        child = next.0;
+        _kernel_cgroup = next.1;
     }
     KERNEL_PID.store(child.id() as i32, Ordering::SeqCst);
     let status = crate::runtime::bounded_process::supervise(&mut child);
     KERNEL_PID.store(0, Ordering::SeqCst);
+    drop(_kernel_cgroup);
     let status =
         status.map_err(|error| supervisor_error(&format!("wait for managed kernel: {error}")))?;
     Ok(KernelRun {
@@ -207,6 +212,16 @@ pub(super) fn run_kernel_once(
     })
 }
 
+fn spawn_kernel_with_cgroup(
+    config: &BootstrapConfig,
+    release: &VerifiedRelease,
+    topology: ManagedProviderTopology,
+) -> Result<(Child, Option<KernelCgroup>), DaemonError> {
+    spawn_kernel_with_handoff_and_cgroup(config, release, topology)
+        .map(|(child, _, cgroup)| (child, cgroup))
+}
+
+#[cfg(test)]
 fn spawn_kernel(
     config: &BootstrapConfig,
     release: &VerifiedRelease,
@@ -215,11 +230,25 @@ fn spawn_kernel(
     spawn_kernel_with_handoff(config, release, topology).map(|(child, _)| child)
 }
 
+#[cfg(test)]
 fn spawn_kernel_with_handoff(
     config: &BootstrapConfig,
     release: &VerifiedRelease,
     topology: ManagedProviderTopology,
 ) -> Result<(Child, Option<i32>), DaemonError> {
+    spawn_kernel_with_handoff_and_cgroup(config, release, topology).map(|(child, fd, cgroup)| {
+        if let Some(cgroup) = cgroup {
+            cgroup.detach_for_child();
+        }
+        (child, fd)
+    })
+}
+
+fn spawn_kernel_with_handoff_and_cgroup(
+    config: &BootstrapConfig,
+    release: &VerifiedRelease,
+    topology: ManagedProviderTopology,
+) -> Result<(Child, Option<i32>, Option<KernelCgroup>), DaemonError> {
     let receipt = BootstrapReceipt::read(&config.receipt_path)?.ok_or_else(|| {
         supervisor_error("managed bootstrap receipt is missing before kernel launch")
     })?;
@@ -325,7 +354,7 @@ fn spawn_kernel_with_handoff(
         command.env_remove(crate::provider::MANAGED_SLICE_PUBLICATION_ROOT_ENV);
     }
     let spawn_result = spawn_with_broker_lease(&mut command, topology);
-    let (mut child, handed_off_fd) = match spawn_result {
+    let (mut child, handed_off_fd, kernel_cgroup) = match spawn_result {
         Ok(child) => child,
         Err(error) => {
             let _ = std::fs::remove_file(&local_auth_path);
@@ -333,7 +362,7 @@ fn spawn_kernel_with_handoff(
         }
     };
     wait_for_local_auth_consumption(&mut child, &local_auth_path)?;
-    Ok((child, handed_off_fd))
+    Ok((child, handed_off_fd, kernel_cgroup))
 }
 
 fn configured_managed_slice_boundary(
@@ -504,7 +533,7 @@ fn wait_for_local_auth_consumption(
 pub(super) fn spawn_with_broker_lease(
     command: &mut Command,
     topology: ManagedProviderTopology,
-) -> std::io::Result<(Child, Option<i32>)> {
+) -> std::io::Result<(Child, Option<i32>, Option<KernelCgroup>)> {
     if topology == ManagedProviderTopology::Path1 {
         // Path-1 removes provider-sandbox selectors and every inherited slice
         // transport value. The kernel's slice broker is a separate capability:
@@ -518,6 +547,11 @@ pub(super) fn spawn_with_broker_lease(
         if let Some(slice_root) = path1_managed_slice_root_from_broker_socket() {
             command.env("CHARIOX_SLICE_ROOT", slice_root);
         }
+    }
+
+    let mut kernel_cgroup = KernelCgroup::prepare_for_spawn();
+    if let Some(cgroup) = kernel_cgroup.as_ref() {
+        cgroup.attach(command);
     }
 
     #[cfg(unix)]
@@ -552,6 +586,9 @@ pub(super) fn spawn_with_broker_lease(
                 }
             });
             let spawned = command.spawn();
+            if let Some(cgroup) = kernel_cgroup.as_mut() {
+                cgroup.release_procs();
+            }
             unsafe {
                 libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
             }
@@ -559,14 +596,18 @@ pub(super) fn spawn_with_broker_lease(
             if spawned.is_err() {
                 let _ = proxy.join();
             }
-            return spawned.map(|child| (child, Some(fd)));
+            return spawned.map(|child| (child, Some(fd), kernel_cgroup));
         }
     }
     command
         .env_remove(BROKER_SOCKET_ENV)
         .env_remove(BROKER_FD_ENV)
         .env(BROKER_REQUIRED_ENV, "1");
-    command.spawn().map(|child| (child, None))
+    let spawned = command.spawn();
+    if let Some(cgroup) = kernel_cgroup.as_mut() {
+        cgroup.release_procs();
+    }
+    spawned.map(|child| (child, None, kernel_cgroup))
 }
 
 #[cfg(all(test, unix))]
@@ -2151,5 +2192,268 @@ while :; do sleep 0.05; done
             None => std::env::remove_var(MANAGED_PROVIDER_TOPOLOGY_ENV),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_bootstrap_places_kernel_outside_supervisor_cgroup_with_swap_disabled() {
+        const TEST_NAME: &str = "managed_bootstrap::supervisor::reload_tests::managed_bootstrap_places_kernel_outside_supervisor_cgroup_with_swap_disabled";
+        const ROLE_ENV: &str = "CHARIOX_TEST_ROW209_ROLE";
+        const UNIT_ENV: &str = "CHARIOX_TEST_ROW209_UNIT";
+
+        fn remove_cgroup_tree(path: &std::path::Path) {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if child.is_dir() {
+                        remove_cgroup_tree(&child);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(path);
+        }
+
+        fn own_cgroup_path() -> String {
+            std::fs::read_to_string("/proc/self/cgroup")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("0::").map(|rest| rest.trim().to_string()))
+                .expect("cgroup v2 entry in /proc/self/cgroup")
+        }
+
+        match std::env::var(ROLE_ENV).ok().as_deref() {
+            Some("kernel") => {
+                crate::runtime::containment::establish().unwrap();
+                let runs = crate::runtime::containment::runs().unwrap();
+                let run = crate::runtime::process_resources::Run::new("row209-probe").unwrap();
+                let subtree = std::fs::read_to_string(runs.join("cgroup.subtree_control"))
+                    .unwrap_or_default();
+                let swap_max = std::fs::read_to_string(runs.join("memory.swap.max"))
+                    .map(|value| value.trim().to_string())
+                    .unwrap_or_else(|_| "<missing>".to_string());
+                let cpu_weight = std::fs::read_to_string(runs.join("cpu.weight"))
+                    .map(|value| value.trim().to_string())
+                    .unwrap_or_else(|_| "<missing>".to_string());
+                let self_cg = own_cgroup_path();
+                drop(run);
+                println!();
+                println!("SELF_CGROUP={self_cg}");
+                println!("RUNS_PATH={}", runs.display());
+                println!("SUBTREE_CONTROL={}", subtree.trim());
+                println!("SWAP_MAX={swap_max}");
+                println!("CPU_WEIGHT={cpu_weight}");
+                return;
+            }
+            Some("bootstrap") => {
+                let unit = std::path::PathBuf::from(std::env::var(UNIT_ENV).unwrap());
+                let before_cg = own_cgroup_path();
+                assert!(
+                    before_cg.ends_with("/supervisor"),
+                    "bootstrap test role must start in supervisor/, got {before_cg}"
+                );
+                clear_test_broker_lease();
+                println!();
+                for launch in 0..2 {
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args(["--exact", TEST_NAME, "--nocapture"])
+                        .env(ROLE_ENV, "kernel")
+                        .env(UNIT_ENV, &unit)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    let (child, _, _cgroup) =
+                        spawn_with_broker_lease(&mut command, ManagedProviderTopology::Path1)
+                            .expect("bootstrap must spawn kernel role");
+                    let output = child.wait_with_output().unwrap();
+                    drop(_cgroup);
+                    assert!(
+                        output.status.success(),
+                        "kernel launch {launch} failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    for line in stdout.lines() {
+                        if line.starts_with("SELF_CGROUP=")
+                            || line.starts_with("RUNS_PATH=")
+                            || line.starts_with("SUBTREE_CONTROL=")
+                            || line.starts_with("SWAP_MAX=")
+                            || line.starts_with("CPU_WEIGHT=")
+                        {
+                            println!("LAUNCH{launch}:{line}");
+                        }
+                    }
+                }
+                let after_cg = own_cgroup_path();
+                assert_eq!(
+                    after_cg, before_cg,
+                    "bootstrap must remain in its supervisor cgroup"
+                );
+                let leftover_kernel_dirs: Vec<_> = std::fs::read_dir(&unit)
+                    .unwrap()
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with("kernel-"))
+                    })
+                    .map(|entry| entry.path())
+                    .collect();
+                assert!(
+                    leftover_kernel_dirs.is_empty(),
+                    "exited kernel launch cgroups must be cleaned up, found: {leftover_kernel_dirs:?}"
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        fn delegated_memory_parent(root: &std::path::Path) -> Option<std::path::PathBuf> {
+            let has_memory = |dir: &std::path::Path| {
+                std::fs::read_to_string(dir.join("cgroup.subtree_control")).is_ok_and(|s| {
+                    s.split_whitespace()
+                        .any(|controller| controller == "memory")
+                })
+            };
+            let can_create_in = |dir: &std::path::Path| {
+                let probe = dir.join(format!("row209-probe-{:016x}", rand::random::<u64>()));
+                match std::fs::create_dir(&probe) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_dir(&probe);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            };
+            if has_memory(root) && can_create_in(root) {
+                return Some(root.to_path_buf());
+            }
+            // Only climb to the unit root when `root.parent()` is a delegated subgroup
+            // (`kernel` under `scripts/ci/delegated.sh` or `supervisor`), never into a
+            // non-delegated parent slice such as `/sys/fs/cgroup/system.slice`.
+            let subgroup = root.parent()?;
+            let subgroup_name = subgroup.file_name().and_then(|name| name.to_str())?;
+            if !matches!(subgroup_name, "kernel" | "supervisor") {
+                return None;
+            }
+            let unit = subgroup.parent()?;
+            let controllers = std::fs::read_to_string(unit.join("cgroup.controllers")).ok()?;
+            if !controllers
+                .split_whitespace()
+                .any(|controller| controller == "memory")
+            {
+                return None;
+            }
+            for name in ["cpu", "memory", "pids"] {
+                if controllers
+                    .split_whitespace()
+                    .any(|controller| controller == name)
+                {
+                    let _ = std::fs::write(unit.join("cgroup.subtree_control"), format!("+{name}"));
+                }
+            }
+            (has_memory(unit) && can_create_in(unit)).then(|| unit.to_path_buf())
+        }
+
+        crate::runtime::containment::establish().unwrap();
+        let root = crate::runtime::containment::root().unwrap();
+        let Some(parent) = delegated_memory_parent(root) else {
+            eprintln!(
+                "SKIP row 209 test: {} lacks memory controller delegation",
+                root.display()
+            );
+            return;
+        };
+
+        let unit = parent.join(format!("row209-{:016x}", rand::random::<u64>()));
+        let supervisor = unit.join("supervisor");
+        std::fs::create_dir(&unit).unwrap();
+        std::fs::create_dir(&supervisor).unwrap();
+
+        let output = {
+            use std::os::unix::process::CommandExt as _;
+            let procs = std::fs::OpenOptions::new()
+                .write(true)
+                .open(supervisor.join("cgroup.procs"))
+                .unwrap();
+            let fd = procs.as_raw_fd();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(ROLE_ENV, "bootstrap")
+                .env(UNIT_ENV, &unit)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // SAFETY: one async-signal-safe write to a descriptor held open across spawn.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            }
+            command.output().unwrap()
+        };
+
+        // Wait briefly for any exiting kernel cgroup directory to drain, then clean up.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unit.exists() && Instant::now() < deadline {
+            remove_cgroup_tree(&unit);
+            if unit.exists() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "bootstrap child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+
+        let unit_rel = unit
+            .strip_prefix("/sys/fs/cgroup")
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        for launch in 0..2 {
+            let prefix = format!("LAUNCH{launch}:");
+            let field = |name: &str| {
+                stdout
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(&prefix)
+                            .and_then(|rest| rest.strip_prefix(&format!("{name}=")))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing {prefix}{name} in output:\n{stdout}\nstderr:\n{stderr}")
+                    })
+            };
+            let self_cg = field("SELF_CGROUP");
+            let subtree = field("SUBTREE_CONTROL");
+            let swap_max = field("SWAP_MAX");
+            let cpu_weight = field("CPU_WEIGHT");
+            assert!(
+                self_cg.starts_with(&format!("/{unit_rel}/kernel-"))
+                    && !self_cg.contains("/supervisor/"),
+                "launch {launch}: kernel must run in sibling cgroup under /{unit_rel}/kernel-*, not under supervisor/; got {self_cg}"
+            );
+            assert!(
+                subtree.split_whitespace().any(|c| c == "memory"),
+                "launch {launch}: runs cgroup must delegate memory (not fall back to per-process mode); got subtree_control={subtree:?}"
+            );
+            assert_eq!(
+                swap_max, "0",
+                "launch {launch}: runs cgroup must set memory.swap.max=0"
+            );
+            assert_eq!(
+                cpu_weight, "10",
+                "launch {launch}: runs cgroup must apply workload cpu.weight=10"
+            );
+        }
     }
 }
