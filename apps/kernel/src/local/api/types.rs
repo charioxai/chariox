@@ -22,6 +22,7 @@ mod apps;
 mod browser_import;
 mod capability;
 mod cloud_relay;
+mod component_updates;
 mod config_capabilities;
 mod control_plane;
 mod created_resource;
@@ -89,6 +90,7 @@ pub use apps::*;
 pub use browser_import::*;
 pub use capability::*;
 pub use cloud_relay::*;
+pub use component_updates::*;
 pub use config_capabilities::*;
 pub use control_plane::*;
 pub use created_resource::*;
@@ -751,4 +753,7 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1037 (row 989): `ListComponentUpdates { check_now }` and `SkipComponentUpdate { install_id,
+/// expected_available_version }` answer `ComponentUpdates { entries }`, one row per provider CLI install
+/// this kernel launches; the owner's subscriptions carry `component_updates_changed { entries }`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1037;

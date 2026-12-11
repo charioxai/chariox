@@ -1,4 +1,5 @@
 pub(crate) mod agent_turn_feed;
+pub(crate) mod component_update_feed;
 pub(crate) mod event_delivery_client;
 pub(crate) mod flow_control;
 pub(crate) mod framed_plaintext;

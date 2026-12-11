@@ -17,6 +17,10 @@ pub use api::{
     WorkflowNotificationSource, WorkflowNotificationSourceSummary,
     WorkflowNotificationSubscription, WorkflowNotificationTargetKind, NOTIFICATION_RETENTION_MS,
 };
+pub use api::{
+    ComponentId, ComponentUpdateEntry, ComponentUpdateStatus, InstallMethod,
+    ListComponentUpdatesRequest, SkipComponentUpdateRequest,
+};
 pub use api::{CreatedResource, CreatedResourceState, ResourceRevokeMethod};
 pub use api::{
     GetPaneFeedRequest, PaneCard, PaneCardChoice, PaneCardReply, PaneFeed, PaneIdentity,

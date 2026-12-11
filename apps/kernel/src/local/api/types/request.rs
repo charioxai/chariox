@@ -3,6 +3,9 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LocalDaemonRequest {
     GetAgentReleaseNotes {},
+    /// Local 1037 (row 989): the provider CLI installs this kernel launches and their newest releases.
+    ListComponentUpdates(ListComponentUpdatesRequest),
+    SkipComponentUpdate(SkipComponentUpdateRequest),
     /// Row 551: restart this kernel as a hot reload (`docs/ARCHITECTURE.md` 3.3.2): runs, terminals and the Vault carry on.
     RestartKernel(RestartKernelRequest),
     SubscribeEvents(SubscribeEventsRequest),

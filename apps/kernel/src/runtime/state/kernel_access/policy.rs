@@ -434,6 +434,9 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
+                // Row 989: which provider CLI the machine runs is the owner's to decide.
+                | LocalDaemonRequest::ListComponentUpdates(_)
+                | LocalDaemonRequest::SkipComponentUpdate(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))

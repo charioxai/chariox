@@ -127,6 +127,15 @@ export function createProviderAccountProfileRequest(provider: string, label: str
   return { CreateProviderAccountProfile: { provider, label } }
 }
 
+/** Local 1037: `check_now` asks for a coalesced release check; its result arrives as `component_updates_changed`. */
+export function listComponentUpdatesRequest(checkNow: boolean) {
+  return { ListComponentUpdates: { check_now: checkNow } }
+}
+
+export function skipComponentUpdateRequest(installId: string, expectedAvailableVersion: string) {
+  return { SkipComponentUpdate: { install_id: installId, expected_available_version: expectedAvailableVersion } }
+}
+
 export function linkProviderAccountProfileRequest(provider: string, label: string, path: string) {
   return { LinkProviderAccountProfile: { provider, label, path } }
 }

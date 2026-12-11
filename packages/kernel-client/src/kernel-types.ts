@@ -1,13 +1,14 @@
 import type { SessionProcessState } from "./kernel-events.js"
 import type { TurnOutcome } from "./kernel-types-runtime.js"
 
-export const LOCAL_DAEMON_PROTOCOL_VERSION = 1025
+export const LOCAL_DAEMON_PROTOCOL_VERSION = 1037
 
 export type * from "./kernel-types-apps.js"
 
 export type * from "./kernel-types-extensions.js"
 export type * from "./kernel-types-session.js"
 export type * from "./kernel-types-health.js"
+export type * from "./kernel-types-component-updates.js"
 export type * from "./kernel-types-resource-telemetry.js"
 export type * from "./kernel-types-runtime.js"
 export type * from "./kernel-types-cloud.js"

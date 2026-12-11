@@ -59,6 +59,7 @@ pub mod provider;
 pub mod provider_account_copy;
 mod provider_discovery;
 pub(crate) mod provider_output_policy;
+mod provider_updates;
 pub mod provider_vault_login;
 pub mod pty;
 mod publication_provider_accounts;

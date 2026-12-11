@@ -14,6 +14,7 @@ export type KernelEvent =
   | { event: "session_jobs_changed"; session_id: string; jobs: JobView[] }
   | { event: "session_processes_changed"; session_id: string; processes: SessionProcess[] }
   | { event: "client_catalog_changed"; revision: number }
+  | { event: "component_updates_changed"; entries: import("./kernel-types-component-updates.js").ComponentUpdateEntry[] }
   | { event: "kernel_browser_frame"; subscription_id: string; frame: Record<string, unknown> }
   | { event: "skills_changed"; session_id: string; change: import("./kernel-types-skills-v2.js").SkillCatalogEvent }
   | {

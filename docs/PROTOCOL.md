@@ -9309,3 +9309,37 @@ The kernel sweeps its files at start and every 6 hours: a file no live entry has
 deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
 saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
 and error codes.
+
+### Provider CLI updates — local 1037 / relay peer 463
+
+A kernel reports the provider CLI installs it launches from, one row per install on its machine, and the newest
+official release of each. Nothing installs here: the person (or a later explicit update request) decides.
+
+- `ListComponentUpdates { check_now }` answers `ComponentUpdates { entries }` at once. `check_now: true` also asks for a
+  release check; requests coalesce (one check at a time, and an install checked by any kernel of the machine within the
+  last minute is not checked again) and the check's result arrives as `component_updates_changed`. The kernel also
+  checks at start and every six hours plus up to 30 minutes of jitter, skipping an install checked within the hour.
+- `SkipComponentUpdate { install_id, expected_available_version }` answers `ComponentUpdates { entries }`. It hides that
+  release of that install for every kernel serving it; a newer release shows again. An `expected_available_version` that
+  is no longer the offered one answers the current rows unchanged; an `install_id` this kernel does not launch from
+  fails with `component_install_not_served`.
+- An entry is `{ install_id, machine_id, component_id, serving_kernel_ids, installed_version, available_version,
+  install_method, status, manual_instruction, last_checked_at_ms, revision }`. `component_id` is `claude`, `codex`,
+  `opencode` or `antigravity`; `install_method` is `npm`, `homebrew`, `standalone` or `unknown`; `status` is `current`,
+  `available` (npm and standalone installs) or `manual` (Homebrew, with `manual_instruction` such as
+  `brew upgrade opencode` or `brew upgrade --cask codex`). A skipped release, an unknown install and an install whose
+  release is not newer are `current` with `available_version: null`. `install_id` is an opaque digest of the machine and
+  the install root, never a path. `last_checked_at_ms` is the last successful release check; a failed check keeps it and
+  the last answer and shows nothing. `revision` rises with every change of the install's shared record: a client that
+  hears from several kernels of one machine keeps, per `machine_id` and `install_id`, the row with the highest revision.
+- `component_updates_changed { entries }` carries this kernel's rows after a check, skip or list changed the records
+  the kernels of the machine share. Only subscriptions of the kernel owner get it (local terminals and relay clients
+  acting for the owner, in Room and Room list scope); a client lists once and then follows the event.
+
+Both requests are the owner's: a Room collaborator's relay client, an access grant, a reach grant and an agent's
+`chariox_kernel_request` (`/sudo`) are refused. Installs are found from files only: Homebrew `Cellar/<formula>/<version>`
+or `Caskroom/<cask>/<version>` paths, the official npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
+`opencode-ai`) that holds the launched executable or its platform package, and Claude's native
+`claude/versions/<version>`; anything else is `unknown`. Releases come from the npm `latest` dist-tag (also for Claude's
+native installer, whose default channel it is) and the Homebrew formula and cask API. Managed kernels report no rows:
+their release pins the provider versions.
