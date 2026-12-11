@@ -241,7 +241,9 @@ impl KernelRuntimeOwnedState {
         .with_agent_id(agent.id().to_string())
         .with_owner_user_id(agent.owner_user_id().to_string())
         .with_variant(agent.effort().map(str::to_string))
-        .with_turn_substitute(turn_substitute);
+        .with_turn_substitute(
+            turn_substitute.map(|turn| (turn, crate::provider::ProviderResumeState::default())),
+        );
         if fresh_context || profile_changed {
             request.resume_state = Some(crate::provider::ProviderResumeState::default());
         }
