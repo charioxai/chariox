@@ -114,13 +114,16 @@ export function localAgentClientOptions(commandId: string | undefined) {
 
 /** An owner uses the ordinary local endpoint. An external agent can name its grant socket. */
 export async function withAgentKernel<T>(
-  options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined },
+  options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined; timeoutSeconds?: number | undefined },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
-  if (options.socket || options.kernel) return withKernel({ ...options, timeoutSeconds: 30 }, use)
+  const { timeoutSeconds } = options
+  if (options.socket || options.kernel) return withKernel({ ...options, timeoutSeconds: timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS }, use)
   // The owner's command id travels with the request, so a retry replays the first result.
   const client = new LocalIpcClient(defaultKernelEndpoint(), localAgentClientOptions(options.commandId))
-  try { return await use(body => client.send(body)) } finally { await client.close() }
+  // On the owner's own endpoint only a command that names a limit has one; the others keep the client's.
+  const send: SendRequest = timeoutSeconds === undefined ? body => client.send(body) : body => sendWithin(client.send(body), timeoutSeconds)
+  try { return await use(send) } finally { await client.close() }
 }
 
 export function sendRequest(

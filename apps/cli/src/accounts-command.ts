@@ -1,0 +1,416 @@
+import { randomUUID } from "node:crypto"
+import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
+import type { SendRequest } from "./kernel-files.js"
+import { reportFailure, withAgentKernel } from "./kernels-command.js"
+
+const LIST_TIMEOUT_SECONDS = 60
+// Kernel gateway deadline for CopyProviderAccountFromKernel is 450s (300s consent + 140s peer copy).
+export const COPY_TIMEOUT_SECONDS = 450
+const USAGE = ["accounts list", "accounts offers", "accounts copy"].map(usageOf).join(" | ")
+
+type Flags = Map<string, string | true>
+
+export interface ProviderAccountCopyOffer {
+  readonly source_kernel_id: string
+  readonly source_machine_id: string
+  readonly source_label: string
+  readonly source_key_thumbprint: string
+  readonly target_kernel_id: string
+  readonly provider: string
+  readonly account_profile: string
+  readonly label: string
+}
+
+export interface ProviderAccountCopyReceipt {
+  readonly operation_id: string
+  readonly provider: string
+  readonly source_profile_id: string
+  readonly target_kernel_id: string
+  readonly account_profile: string
+}
+
+export interface ProviderAccountCopyWait {
+  readonly operation_id: string
+  readonly source_kernel_id: string
+  readonly target_kernel_id: string
+  readonly target_label: string
+  readonly expires_at_ms: number
+}
+
+export interface AccountsCopyOptions {
+  readonly generateOperationId?: () => string
+  readonly resolveSourceSelfOffer?: (
+    from: string,
+    provider: string,
+    accountProfile: string,
+  ) => Promise<ProviderAccountCopyOffer | null>
+}
+
+interface GatewayKernelEntry {
+  readonly name?: string
+  readonly kernel_id?: string
+  readonly label?: string
+  readonly machine_alias?: string | null
+}
+
+function timeoutOf(flags: Flags, fallback: number): number {
+  const value = flags.get("--timeout")
+  if (value === undefined) return fallback
+  const seconds = Number(value)
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new CommandFailure("usage", "--timeout needs a positive number of seconds")
+  }
+  return seconds
+}
+
+function nonEmpty(value: string | undefined, label: string): string {
+  const trimmed = value?.trim() ?? ""
+  if (!trimmed) throw new CommandFailure("usage", `${label} must not be empty`)
+  return trimmed
+}
+
+function readAllOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
+  const listed = (response as { ProviderAccountCopyOffers?: { offers?: unknown } } | null)?.ProviderAccountCopyOffers?.offers
+  if (!Array.isArray(listed)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected account offers response")
+  }
+  return (listed as ProviderAccountCopyOffer[]).filter(offer => Boolean(offer && typeof offer === "object"))
+}
+
+function readOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
+  return readAllOffers(response).filter(offer => offer.source_kernel_id !== offer.target_kernel_id)
+}
+
+function formatOfferSummary(offer: ProviderAccountCopyOffer): string {
+  return `${offer.provider}/${offer.account_profile} from ${offer.source_label} (${offer.source_kernel_id})`
+}
+
+function matchOffersFrom(offers: readonly ProviderAccountCopyOffer[], from: string): readonly ProviderAccountCopyOffer[] {
+  const normalizedFrom = from.toLowerCase()
+  const byId = offers.filter(offer => offer.source_kernel_id === from)
+  const fromMatches = byId.length > 0
+    ? byId
+    : offers.filter(offer => offer.source_label.toLowerCase() === normalizedFrom)
+  const matchingSourceIds = [...new Set(fromMatches.map(offer => offer.source_kernel_id))]
+  if (matchingSourceIds.length > 1) {
+    throw new CommandFailure(
+      "usage",
+      `multiple kernels match --from "${from}": ${matchingSourceIds.join(", ")}. Pass the exact source kernel ID.`,
+    )
+  }
+  return fromMatches
+}
+
+export function resolveCopyOffer(
+  offers: readonly ProviderAccountCopyOffer[],
+  provider: string,
+  accountProfile: string,
+  from: string,
+): ProviderAccountCopyOffer {
+  const normalizedProvider = provider.toLowerCase()
+  const fromMatches = matchOffersFrom(offers, from)
+  const matched = fromMatches.filter(
+    offer => offer.provider.toLowerCase() === normalizedProvider && offer.account_profile === accountProfile,
+  )
+  if (matched.length === 1) return matched[0]!
+  if (matched.length > 1) {
+    throw new CommandFailure(
+      "usage",
+      `multiple matching offers for ${provider}/${accountProfile} from ${from}; pass the exact source kernel ID`,
+    )
+  }
+
+  if (offers.length === 0) {
+    throw new CommandFailure(
+      "not_found",
+      `no copyable provider accounts are currently offered from "${from}" to the target kernel; connect both kernels under your account and try again`,
+    )
+  }
+  const available = offers.slice(0, 8).map(formatOfferSummary).join(", ")
+  throw new CommandFailure(
+    "not_found",
+    `account ${provider}/${accountProfile} is not offered from "${from}" (available: ${available})`,
+  )
+}
+
+function validateCopyReceipt(
+  offer: ProviderAccountCopyOffer,
+  operationId: string,
+  receipt: unknown,
+): ProviderAccountCopyReceipt {
+  const candidate = receipt as Partial<ProviderAccountCopyReceipt> | null
+  if (
+    !candidate
+    || typeof candidate !== "object"
+    || Array.isArray(candidate)
+    || candidate.operation_id !== operationId
+    || candidate.provider !== offer.provider
+    || candidate.target_kernel_id !== offer.target_kernel_id
+    || candidate.source_profile_id !== offer.account_profile
+    || typeof candidate.account_profile !== "string"
+    || candidate.account_profile.length === 0
+  ) {
+    throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
+  }
+  return candidate as ProviderAccountCopyReceipt
+}
+
+function validateCopyWait(
+  offer: ProviderAccountCopyOffer,
+  operationId: string,
+  wait: unknown,
+): ProviderAccountCopyWait {
+  const candidate = wait as Partial<ProviderAccountCopyWait> | null
+  if (
+    !candidate
+    || typeof candidate !== "object"
+    || Array.isArray(candidate)
+    || candidate.operation_id !== operationId
+    || candidate.source_kernel_id !== offer.source_kernel_id
+    || candidate.target_kernel_id !== offer.target_kernel_id
+    || typeof candidate.target_label !== "string"
+    || typeof candidate.expires_at_ms !== "number"
+    || !Number.isFinite(candidate.expires_at_ms)
+  ) {
+    throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
+  }
+  return candidate as ProviderAccountCopyWait
+}
+
+function readDaemonId(response: unknown): string | null {
+  const id = (response as { RelayStatus?: { status?: { daemon_id?: unknown } } } | null)?.RelayStatus?.status?.daemon_id
+  return typeof id === "string" && id.trim().length > 0 ? id : null
+}
+
+function findMatchingSelfOffer(
+  response: unknown,
+  provider: string,
+  accountProfile: string,
+): ProviderAccountCopyOffer | null {
+  const normalizedProvider = provider.toLowerCase()
+  const selfOffers = readAllOffers(response).filter(offer => offer.source_kernel_id === offer.target_kernel_id)
+  return selfOffers.find(
+    offer => offer.provider.toLowerCase() === normalizedProvider && offer.account_profile === accountProfile,
+  ) ?? null
+}
+
+function matchGatewayKernelId(kernels: readonly GatewayKernelEntry[], from: string): string | null {
+  const exact = kernels.filter(kernel => kernel.kernel_id === from)
+  if (exact.length === 1 && exact[0]?.kernel_id) return exact[0].kernel_id
+  const normalized = from.toLowerCase()
+  const matched = kernels.filter(kernel =>
+    kernel.name?.toLowerCase() === normalized
+    || kernel.label?.toLowerCase() === normalized
+    || kernel.machine_alias?.toLowerCase() === normalized,
+  )
+  const ids = [...new Set(matched.map(kernel => kernel.kernel_id).filter((id): id is string => Boolean(id)))]
+  if (ids.length > 1) {
+    throw new CommandFailure(
+      "usage",
+      `multiple kernels match --from "${from}": ${ids.join(", ")}. Pass the exact source kernel ID.`,
+    )
+  }
+  return ids[0] ?? null
+}
+
+function makeSourceSelfOfferResolver(socket: string | undefined, timeoutSeconds: number) {
+  return async (from: string, provider: string, accountProfile: string): Promise<ProviderAccountCopyOffer | null> => {
+    const normalizedFrom = from.toLowerCase()
+    let lookup: { kind: "offer"; offer: ProviderAccountCopyOffer | null } | { kind: "remote"; kernel: string }
+    try {
+      lookup = await withAgentKernel({ socket, timeoutSeconds: Math.min(timeoutSeconds, LIST_TIMEOUT_SECONDS) }, async localSend => {
+        const status = (await localSend({ RelayStatus: null }) as {
+          RelayStatus?: { status?: { daemon_id?: string; machine_alias?: string | null } }
+        } | null)?.RelayStatus?.status
+        if (status?.daemon_id === from || status?.machine_alias?.toLowerCase() === normalizedFrom) {
+          return { kind: "offer" as const, offer: findMatchingSelfOffer(await localSend({ ListProviderAccountCopyOffers: {} }), provider, accountProfile) }
+        }
+        const listed = (await localSend({ ListGatewayKernels: {} }) as {
+          GatewayKernelsListed?: { kernels?: GatewayKernelEntry[] }
+        } | null)?.GatewayKernelsListed?.kernels ?? []
+        return { kind: "remote" as const, kernel: matchGatewayKernelId(listed, from) ?? from }
+      })
+    } catch (error) {
+      if (error instanceof CommandFailure && error.code === "usage") throw error
+      return null
+    }
+    if (lookup.kind === "offer") return lookup.offer
+    try {
+      return await withAgentKernel(
+        { socket, kernel: lookup.kernel, timeoutSeconds: Math.min(timeoutSeconds, LIST_TIMEOUT_SECONDS) },
+        async sourceSend => findMatchingSelfOffer(await sourceSend({ ListProviderAccountCopyOffers: {} }), provider, accountProfile),
+      )
+    } catch {
+      return null
+    }
+  }
+}
+
+export async function runAccountsListRequest(
+  { flags }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+) {
+  const provider = flags.get("--provider")
+  const response = await send({
+    ListProviderAccountProfiles: { provider: typeof provider === "string" ? nonEmpty(provider, "--provider") : null },
+  }) as { ProviderAccountProfilesListed?: { profiles?: unknown } } | null
+  const profiles = response?.ProviderAccountProfilesListed?.profiles
+  if (!Array.isArray(profiles)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected account list response")
+  }
+  return { profiles }
+}
+
+export async function runAccountsOffersRequest(send: SendRequest) {
+  const response = await send({ ListProviderAccountCopyOffers: {} })
+  return { offers: readOffers(response) }
+}
+
+export async function runAccountsCopyRequest(
+  { flags, positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+  options: AccountsCopyOptions = {},
+) {
+  const provider = nonEmpty(positionals[0], "PROVIDER")
+  const normalizedProvider = provider.toLowerCase()
+  const accountProfile = nonEmpty(positionals[1], "ACCOUNT_PROFILE")
+  const from = nonEmpty(flags.get("--from") as string | undefined, "--from")
+  const replace = flags.has("--replace")
+  const hasOperationId = flags.has("--operation-id")
+  const generateOperationId = options.generateOperationId ?? randomUUID
+  const operationId = hasOperationId
+    ? nonEmpty(flags.get("--operation-id") as string | undefined, "--operation-id")
+    : generateOperationId()
+
+  const offers = readOffers(await send({ ListProviderAccountCopyOffers: {} }))
+  let offer: ProviderAccountCopyOffer
+  try {
+    offer = resolveCopyOffer(offers, provider, accountProfile, from)
+  } catch (error) {
+    // ListProviderAccountCopyOffers omits copies already installed on the target kernel.
+    // For --replace or --operation-id replays, resolve source kernel metadata from remaining
+    // offers or the source kernel's own self-offers so CopyProviderAccountFromKernel can run.
+    if (!(error instanceof CommandFailure) || error.code !== "not_found" || (!replace && !hasOperationId)) {
+      throw error
+    }
+    const fromMatches = matchOffersFrom(offers, from)
+    if (fromMatches.length > 0) {
+      const sample = fromMatches[0]!
+      offer = {
+        ...sample,
+        provider: normalizedProvider,
+        account_profile: accountProfile,
+        label: accountProfile,
+      }
+    } else if (options.resolveSourceSelfOffer) {
+      const targetKernelId = readDaemonId(await send({ RelayStatus: null }))
+      const selfOffer = await options.resolveSourceSelfOffer(from, normalizedProvider, accountProfile)
+      if (!targetKernelId || !selfOffer || selfOffer.source_kernel_id === targetKernelId) {
+        throw error
+      }
+      offer = { ...selfOffer, target_kernel_id: targetKernelId }
+    } else {
+      throw error
+    }
+  }
+
+  const response = await send({
+    CopyProviderAccountFromKernel: {
+      provider: offer.provider,
+      account_profile: offer.account_profile,
+      source_kernel_id: offer.source_kernel_id,
+      source_key_thumbprint: offer.source_key_thumbprint,
+      operation_id: operationId,
+      replace,
+    },
+  }) as { ProviderAccountCopied?: { receipt?: unknown }; ProviderAccountCopyWaiting?: { wait?: unknown } } | null
+
+  if (response && typeof response === "object" && "ProviderAccountCopyWaiting" in response) {
+    const wait = validateCopyWait(offer, operationId, response.ProviderAccountCopyWaiting?.wait)
+    return {
+      status: "waiting_for_unlock" as const,
+      wait,
+      source_kernel_id: offer.source_kernel_id,
+      source_label: offer.source_label,
+      target_kernel_id: offer.target_kernel_id,
+      provider: offer.provider,
+      account_profile: offer.account_profile,
+      operation_id: operationId,
+      message: `Waiting for the owner to unlock the Vault on ${wait.target_label} before the copy expires.`,
+      next_step: `Unlock the Vault on ${wait.target_label}, then run chariox accounts list to verify the copied account.`,
+    }
+  }
+
+  if (response && typeof response === "object" && "ProviderAccountCopied" in response) {
+    const receipt = validateCopyReceipt(offer, operationId, response.ProviderAccountCopied?.receipt)
+    return {
+      status: "copied" as const,
+      receipt,
+      source_kernel_id: offer.source_kernel_id,
+      source_label: offer.source_label,
+      target_kernel_id: offer.target_kernel_id,
+      provider: offer.provider,
+      account_profile: receipt.account_profile,
+      source_profile_id: offer.account_profile,
+      operation_id: operationId,
+    }
+  }
+
+  throw new CommandFailure("kernel_error", "kernel returned an unexpected account copy response")
+}
+
+export async function runAccountsCommand(argv: readonly string[]): Promise<boolean> {
+  if (argv[0] !== "accounts") return false
+  const sub = argv[1]
+  const rest = argv.slice(2)
+  if (!sub || wantsHelp([sub])) {
+    console.log(USAGE)
+    return true
+  }
+  if (!["list", "offers", "copy"].includes(sub)) {
+    reportFailure(new CommandFailure("usage", USAGE))
+    return true
+  }
+  const command = `accounts ${sub}`
+  if (wantsHelp(rest)) {
+    console.log(usageOf(command))
+    return true
+  }
+  let targetKernel: string | undefined
+  try {
+    const parsed = parseArguments(command, rest)
+    const { flags } = parsed
+    const socket = flags.get("--socket") as string | undefined
+    if (sub === "list") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      if (flags.has("--provider")) nonEmpty(flags.get("--provider") as string | undefined, "--provider")
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsListRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "offers") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsOffersRequest(send))
+      console.log(JSON.stringify(result, null, 2))
+    } else {
+      // Validate all copy inputs before opening a socket.
+      nonEmpty(parsed.positionals[0], "PROVIDER")
+      nonEmpty(parsed.positionals[1], "ACCOUNT_PROFILE")
+      nonEmpty(flags.get("--from") as string | undefined, "--from")
+      if (flags.has("--operation-id")) nonEmpty(flags.get("--operation-id") as string | undefined, "--operation-id")
+      targetKernel = flags.get("--to") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, COPY_TIMEOUT_SECONDS)
+      const result = await withAgentKernel(
+        { socket, kernel: targetKernel, timeoutSeconds },
+        send => runAccountsCopyRequest(parsed, send, {
+          resolveSourceSelfOffer: makeSourceSelfOfferResolver(socket, timeoutSeconds),
+        }),
+      )
+      console.log(JSON.stringify(result, null, 2))
+      if (result.status === "waiting_for_unlock") process.exitCode = 6
+    }
+  } catch (error) {
+    reportFailure(error, targetKernel ?? null)
+  }
+  return true
+}
