@@ -242,7 +242,6 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::SealCredentialVaultKey(_)
             | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
-            | LocalDaemonRequest::ListCredentials(_)
             // Sudo must not serialize literal MCP env/header credentials either.
             | LocalDaemonRequest::GetMcpServer(_)
             | LocalDaemonRequest::ListMcpServers(_)
@@ -360,7 +359,12 @@ mod registry_tests {
     #[test]
     fn sudo_refuses_raw_registry_credentials_and_provider_imports() {
         for request in [
-            LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+            LocalDaemonRequest::GetCredential(crate::local::GetCredentialRequest {
+                id: "literal-secret".into(),
+            }),
+            LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+                id: "secret-entry".into(),
+            }),
             LocalDaemonRequest::GetMcpServer(crate::local::GetMcpServerRequest {
                 workspace_id: None,
                 name: "literal-secret".into(),
@@ -376,6 +380,9 @@ mod registry_tests {
         ] {
             assert!(sudo_request_forbidden(&request));
         }
+        assert!(!sudo_request_forbidden(
+            &LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest)
+        ));
     }
 
     // The passphrase is the owner's to type; an agent never sends it.

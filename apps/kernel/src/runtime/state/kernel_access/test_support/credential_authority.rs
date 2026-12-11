@@ -80,14 +80,22 @@ async fn kernel_access_refuses_raw_registry_credentials_and_provider_imports() {
     };
     credentials.upsert(credential.clone()).unwrap();
     assert_eq!(credentials.get(&credential.id).unwrap(), Some(credential));
-    for request in [
-        LocalDaemonRequest::GetCredential(crate::local::GetCredentialRequest {
-            id: "literal-credential-header".into(),
-        }),
-        LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
-    ] {
-        assert!(state.authorize_external_request(&grant, &request).is_err());
-    }
+    assert!(state
+        .authorize_external_request(
+            &grant,
+            &LocalDaemonRequest::GetCredential(crate::local::GetCredentialRequest {
+                id: "literal-credential-header".into(),
+            }),
+        )
+        .is_err());
+    state
+        .authorize_external_request(
+            &grant,
+            &LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+        )
+        .expect(
+            "row 623: owner agents can list credential metadata; external_response redacts values",
+        );
     for request in [
         LocalDaemonRequest::ListMcpServers(crate::local::ListMcpServersRequest {
             workspace_id: None,

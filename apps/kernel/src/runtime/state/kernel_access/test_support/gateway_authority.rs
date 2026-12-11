@@ -67,7 +67,12 @@ fn refused_shapes() -> Vec<LocalDaemonRequest> {
             no_wait: false,
             term: None,
         }),
-        LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+        LocalDaemonRequest::GetCredential(crate::local::GetCredentialRequest {
+            id: "cred-1".into(),
+        }),
+        LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+            id: "cred-1".into(),
+        }),
     ]
 }
 
@@ -78,6 +83,12 @@ async fn the_origin_checks_grant_and_shape_and_leaves_the_remote_interaction_to_
     state
         .authorize_gateway_request(&grant, &answer(false))
         .expect("routine remote answer is admitted at the origin");
+    state
+        .authorize_gateway_request(
+            &grant,
+            &LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+        )
+        .expect("row 623: listing Vault entry metadata is admitted at the origin");
     for request in refused_shapes() {
         let error = state
             .authorize_gateway_request(&grant, &request)
@@ -104,6 +115,12 @@ async fn the_target_refuses_the_human_only_set_without_knowing_the_origin_grant(
     state
         .authorize_on_behalf_of_request(&on_behalf_of, &answer(false))
         .expect("routine answer is admitted at the target");
+    state
+        .authorize_on_behalf_of_request(
+            &on_behalf_of,
+            &LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+        )
+        .expect("row 623: listing Vault entry metadata is admitted at the target");
     for request in refused_shapes() {
         let error = state
             .authorize_on_behalf_of_request(&on_behalf_of, &request)
