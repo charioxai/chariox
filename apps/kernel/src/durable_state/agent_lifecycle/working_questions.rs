@@ -59,18 +59,56 @@ pub(super) fn working_turn(
         || t.goal.is_some()
         || t.pending_prompt_id.is_some()
         || t.wait.is_some()
+        || !is_asked_block(tx, t)?
         || supervision::is_interrupted_block(tx, t)?
     {
         return current(t, prompt);
     }
     current_prompt(t, prompt)?;
     keep(tx, &t.task_id, &t.reason, &t.question_reply)?;
+    record_block(tx, t, false)?;
     t.state = ExecutionState::Working;
     t.owner_action = None;
     t.question_reply = None;
     t.reason.clear();
     t.revision += 1;
     save(tx, t)
+}
+
+/// Records whether the block of `t` is a question the agent asked (`AskOwner`): the only block its
+/// turn may leave by going on with other work. A person holding the agent's browser
+/// (`BlockForQuestion`), an owner block and an interrupted attempt keep the task blocked.
+pub(super) fn record_block(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+    asked: bool,
+) -> Result<(), DaemonError> {
+    if asked && t.state == ExecutionState::Blocked {
+        tx.execute(
+            "INSERT INTO agent_question_blocks(task_id,blocked_revision) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET blocked_revision=excluded.blocked_revision",
+            params![t.task_id, sql_integer(t.blocked_revision)?],
+        )
+    } else {
+        tx.execute(
+            "DELETE FROM agent_question_blocks WHERE task_id=?1",
+            params![t.task_id],
+        )
+    }
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Whether `t`'s current block is a question the agent asked.
+pub(super) fn is_asked_block(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<bool, DaemonError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_question_blocks WHERE task_id=?1 AND blocked_revision=?2)",
+        params![t.task_id, sql_integer(t.blocked_revision)?],
+        |r| r.get(0),
+    )
+    .map_err(sql)
 }
 
 /// The runtime opened the question of `task`, or its turn is over and nothing can ask it.

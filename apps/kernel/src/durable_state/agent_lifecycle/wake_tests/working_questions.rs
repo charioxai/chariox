@@ -108,6 +108,56 @@ fn a_block_that_is_no_question_still_stops_other_work() {
 }
 
 #[test]
+fn a_person_holding_the_browser_keeps_the_task_blocked_when_its_turn_goes_on() {
+    let f = Fixture::new();
+    let template = f.create("template", "process", None, None);
+    f.apply(Operation::ProcessExited {
+        id: "template".into(),
+        exit_code: Some(0),
+        tail: String::new(),
+        now: 20,
+    });
+    let reason = "human_takeover: waiting for the person to return control";
+    f.apply(Operation::BlockForQuestion {
+        task: "p".into(),
+        prompt: "p".into(),
+        reason: reason.into(),
+        reply: None,
+    });
+    for kind in ["timer", "process"] {
+        assert!(
+            arm(&f, &template, kind).is_err(),
+            "a {kind} must not end the takeover wait"
+        );
+        let task = f.task();
+        assert_eq!(task.state, ExecutionState::Blocked);
+        assert_eq!(task.owner_action, Some(TaskOwnerAction::Question));
+        assert_eq!(task.reason, reason);
+    }
+    assert_eq!(kept(&f), None);
+
+    // A question the turn asked before the person took over gives way to nothing either.
+    let g = Fixture::new();
+    let template = g.create("template", "process", None, None);
+    g.apply(Operation::ProcessExited {
+        id: "template".into(),
+        exit_code: Some(0),
+        tail: String::new(),
+        now: 20,
+    });
+    assert_eq!(ask(&g).state, ExecutionState::Blocked);
+    g.apply(Operation::BlockForQuestion {
+        task: "p".into(),
+        prompt: "p".into(),
+        reason: reason.into(),
+        reply: None,
+    });
+    assert!(arm(&g, &template, "timer").is_err());
+    assert_eq!(g.task().state, ExecutionState::Blocked);
+    assert_eq!(g.task().reason, reason);
+}
+
+#[test]
 fn a_turn_may_end_on_a_question_beside_running_work() {
     let f = Fixture::new();
     let build = f.create("build", "process", None, None);
