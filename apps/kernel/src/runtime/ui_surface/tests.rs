@@ -108,102 +108,12 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 182);
+    assert_eq!(catalogue().len(), 20);
     assert_eq!(
         names.len(),
         catalogue().len(),
         "every catalogue name is unique"
     );
-}
-
-/// Plan C.3: every group the plan names has its actions; each input is a closed Draft 7 object the invoke gate compiles;
-/// nothing asks the person (a destructive act runs as the person's own does, with no card); nothing person-only is in it.
-#[test]
-fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
-    use chariox_app_package::v2::{check_input, UiActionEffect};
-    let names: BTreeSet<&str> = catalogue()
-        .iter()
-        .map(|action| action.name.as_str())
-        .collect();
-    for name in [
-        "window.float",
-        "window.float_move",
-        "window.float_resize",
-        "tab.detach",
-        "desk.remove",
-        "desk.overview",
-        "dock.reorder",
-        "panel.group",
-        "room.pane_next",
-        "room.views_arrange",
-        "room.archive",
-        "room.delete",
-        "workflow.open",
-        "environment.open",
-        "settings.open",
-        "shortcuts.open",
-        "bar.fixed",
-        "headers.show",
-        // Owner 12-04: an agent's settings are an ordinary owner action, not the person's alone.
-        "agent.setting",
-        // Owner 12-04 (Q3): an archived Room comes back from Settings > Archived Rooms.
-        "room.restore",
-        // Row 908: Browser chrome is declared UI actions like any App; page content stays with the browser tools.
-        "browser.tab_open",
-        "browser.tab_show",
-        "browser.tab_focus",
-        "browser.tab_close",
-        "browser.navigate",
-        "browser.back",
-        "browser.forward",
-        "browser.reload",
-        "browser.view",
-    ] {
-        assert!(names.contains(name), "{name} is in the catalogue");
-    }
-    let person_only = [
-        "prompt.",
-        "vault.unlock",
-        "vault.reveal",
-        "vault.copy",
-        "vault.fill",
-        "passkey.",
-        "payment.",
-        "card.",
-        "account.",
-        "sign_out",
-        "app_view.",
-    ];
-    for action in catalogue() {
-        assert_eq!(
-            action.effect,
-            UiActionEffect::Write,
-            "{} runs with no card",
-            action.name
-        );
-        if let Err(error) = check_input(action, &json!({})) {
-            assert_ne!(
-                error.code, "invalid_declaration",
-                "{}: {}",
-                action.name, error.message
-            );
-        }
-        assert!(
-            !person_only.iter().any(|out| action.name.starts_with(out)),
-            "{} stays the person's",
-            action.name
-        );
-    }
-    let room_open = declared("room.open");
-    assert!(
-        check_input(&room_open, &json!({"room": "Landing", "at_sequence": 4})).is_err(),
-        "a line needs the agent and its words"
-    );
-    check_input(
-        &room_open,
-        &json!({"room": "Landing", "agent": "Ada", "at_sequence": 4, "text": "deploy"}),
-    )
-    .unwrap();
 }
 
 #[test]

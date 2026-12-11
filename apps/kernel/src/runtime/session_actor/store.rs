@@ -6,12 +6,12 @@ use crate::local::{
     EndSessionRequest, FocusAgentRequest, ListProjectsRequest, LocalDaemonRequest,
     LocalDaemonResponse, ReadRoomEnvironmentClipboardRequest, ReleaseRoomEnvironmentInputRequest,
     RenameProjectRequest, RequestRoomEnvironmentInputTakeoverRequest, RespondToInteractionRequest,
-    RestoreProjectRequest, RestoreSessionRequest, RetryRoomEnvironmentRequest,
-    RetryRoomSetupRequest, SetRoomBrowserBarRequest, StartRoomEnvironmentRequest,
-    StopRoomEnvironmentRequest, SubmitRoomEnvironmentActionRequest,
-    SubmitRoomEnvironmentBrowserActionRequest, SuggestSessionAliasRequest,
-    UpdateProjectWorkspacesRequest, UpdateRoomEnvironmentPointerRequest,
-    UpdateRoomEnvironmentViewportRequest, UpdateSessionConfigRequest,
+    RestoreProjectRequest, RetryRoomEnvironmentRequest, RetryRoomSetupRequest,
+    SetRoomBrowserBarRequest, StartRoomEnvironmentRequest, StopRoomEnvironmentRequest,
+    SubmitRoomEnvironmentActionRequest, SubmitRoomEnvironmentBrowserActionRequest,
+    SuggestSessionAliasRequest, UpdateProjectWorkspacesRequest,
+    UpdateRoomEnvironmentPointerRequest, UpdateRoomEnvironmentViewportRequest,
+    UpdateSessionConfigRequest,
 };
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::CreateSessionRequest;
@@ -816,22 +816,6 @@ impl SessionRuntimeStore {
             .restore_project(&request.project_id, &caller_user_id)
             .await
             .map(|(project, sessions)| LocalDaemonResponse::ProjectRestored { project, sessions });
-        (result, None)
-    }
-
-    pub(super) async fn restore_session(
-        &self,
-        request: RestoreSessionRequest,
-        caller_user_id: String,
-    ) -> (
-        Result<LocalDaemonResponse, DaemonError>,
-        Option<SessionProjectionAction>,
-    ) {
-        let result = self
-            .state
-            .restore_session(&request.session_id, &caller_user_id)
-            .await
-            .map(|session| LocalDaemonResponse::SessionRestored { session });
         (result, None)
     }
 

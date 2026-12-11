@@ -223,10 +223,6 @@ impl SessionStateStore {
         self.read().sessions_ended_by_project_archive(project_id)
     }
 
-    pub(crate) fn ended_sessions(&self) -> Result<Vec<RuntimeSession>, DaemonError> {
-        self.read().ended_sessions()
-    }
-
     pub(crate) fn durable_projects(&self) -> Vec<RuntimeProject> {
         self.read().durable_projects()
     }
