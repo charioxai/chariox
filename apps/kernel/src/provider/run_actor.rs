@@ -12,6 +12,8 @@ mod command_enqueue;
 mod command_execution;
 #[cfg(test)]
 pub(crate) use command_execution::codex_accounting_runs_for_test;
+#[cfg(test)]
+pub(crate) use submit_probe::ProviderSubmitProbe;
 mod finished_jobs;
 mod in_flight;
 mod native_interaction;
@@ -21,6 +23,8 @@ mod refusal_tests;
 mod runtime_slots;
 #[cfg(test)]
 mod safe_point_tests;
+#[cfg(test)]
+mod submit_probe;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
 
@@ -194,6 +198,11 @@ impl ProviderRunActorMailbox {
     #[cfg(test)]
     pub(crate) fn use_manual_output_polls_for_tests(&self) {
         self.manual_output_polls.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_probe_for_run(&self, run_id: &str) -> ProviderSubmitProbe {
+        self.runtime_registry.submit_probes.for_run(run_id)
     }
 
     pub(crate) fn operation_lanes(&self) -> ProviderRunOperationLanes {

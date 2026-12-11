@@ -36,6 +36,22 @@ fn slow_structured_io_delay(run: &RuntimeProviderRun) -> Duration {
     }
 }
 
+/// The reply of a provider that took the prompt comes after a short delay, or when a test that
+/// holds it lets it go.
+fn wait_before_the_lost_acknowledgement(
+    runtime_registry: &ProviderRunRuntimeRegistry,
+    run_id: &str,
+) {
+    #[cfg(test)]
+    if let Some(held) = runtime_registry.submit_probes.held_reply(run_id) {
+        held.wait_until_released();
+        return;
+    }
+    #[cfg(not(test))]
+    let _ = (runtime_registry, run_id);
+    thread::sleep(Duration::from_millis(100));
+}
+
 pub(super) fn execute_submit_command(
     runtime_registry: &ProviderRunRuntimeRegistry,
     run: RuntimeProviderRun,
@@ -52,9 +68,11 @@ pub(super) fn execute_submit_command(
         "provider prompt dispatch started",
         serde_json::json!({"provider_run_id": run_id, "prompt_id": prompt_id}),
     );
+    #[cfg(test)]
+    runtime_registry.submit_probes.record(&run_id, prompt_id);
     // The provider took the prompt but its answer never arrived.
     if run.adapter_key() == "dev-stub" && run.provider() == "lost-ack-structured" {
-        thread::sleep(Duration::from_millis(100));
+        wait_before_the_lost_acknowledgement(runtime_registry, &run_id);
         return Err(DaemonError::LocalTransport {
             operation: "submit prompt",
             message: "provider acknowledgement lost".into(),
