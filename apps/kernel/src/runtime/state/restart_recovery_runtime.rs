@@ -2,6 +2,7 @@
 
 use super::prompt_cancellation_owned_state::PromptEnding;
 use super::*;
+use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Outcome};
 
 /// Prefix stamped onto the `source_attachment_id` of every kernel-internal
 /// restart-recovery dispatch. It identifies an envelope that carries provider
@@ -1079,6 +1080,18 @@ impl KernelRuntimeState {
                 log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
                 return summary;
             }
+            let stopped_task = match self.cancel_stopped_turn_task_after_restart(
+                session.id(),
+                agent_id,
+                &prompt,
+            ) {
+                Ok(stopped_task) => stopped_task,
+                Err(error) => {
+                    summary.failed_reconciliations += 1;
+                    log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                    return summary;
+                }
+            };
             match self
                 .finalize_cancelled_local_prompt_after_restart(
                     session.id(),
@@ -1131,6 +1144,12 @@ impl KernelRuntimeState {
                     summary.note_vault_locked(session.id(), agent_id, &error);
                     log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
                 }
+            }
+            if let Some(stopped_task) = stopped_task {
+                self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
+                    stopped_task_settlements: vec![(stopped_task, prompt.clone())],
+                    ..Default::default()
+                });
             }
             return summary;
         }
@@ -1426,6 +1445,40 @@ impl KernelRuntimeState {
             }
         }
         Ok(Some(dispatches))
+    }
+
+    /// A Stop the restart caught before the provider acknowledged it ends the turn's task as that
+    /// Stop does, by its owner or by an agent, before the turn itself ends: left Working, the task
+    /// would be ended minutes later by the supervision sweep as interrupted, and the owner's Stop
+    /// lost (row 862). The kernel's own failed-delivery mark is no Stop; that turn ends with its
+    /// failure.
+    fn cancel_stopped_turn_task_after_restart(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        if prompt.cancelling_for_delivery_failure() {
+            return Ok(None);
+        }
+        let store = &self.owned.durable_state_store;
+        let Some(task) = store
+            .agent_turn_task(session_id, agent_id, prompt.id())?
+            .filter(|task| !matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled))
+        else {
+            return Ok(None);
+        };
+        let owner = self.owned.session_store.get_session(session_id)?;
+        let Outcome::Task(task) =
+            store.agent_lifecycle(task.recorded_cancel_initiator().cancel_task(
+                task.task_id.clone(),
+                owner.owner_user_id().into(),
+                task.revision,
+            ))?
+        else {
+            unreachable!()
+        };
+        Ok(Some((task, false)))
     }
 
     pub(super) async fn finalize_cancelled_local_prompt_after_restart(
@@ -3854,6 +3907,90 @@ mod tests {
         );
         assert_recovery_ends_the_turn_as_interrupted(&runtime, &session_id, &agent_id, &prompt_id)
             .await;
+    }
+
+    /// Row 862: the owner stops a running turn and the kernel stops before the provider
+    /// acknowledges that Stop. Restart recovery ends the turn and its task as the owner's Stop;
+    /// the task is not left Working for the supervision sweep to end as interrupted.
+    #[tokio::test]
+    async fn an_owner_stop_a_restart_caught_before_it_settled_ends_stopped_by_the_owner() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let (runtime, session_id, agent_id, prompt_id) = runtime_with_active_prompt_config(
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            std::env::current_dir()
+                .expect("test workspace should resolve")
+                .to_string_lossy()
+                .as_ref(),
+            config,
+        );
+        let store = &runtime.owned.durable_state_store;
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: agent_id.clone(),
+                prompt: prompt_id.clone(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .expect("the real admission creates its task before dispatch");
+        let owner = runtime
+            .attach(AttachRequest::new(
+                &session_id,
+                "owner-client-row862",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .await
+            .expect("the owner's client attaches");
+        let stop = runtime
+            .cancel_agent_prompt_if_matches_with_external_authority(
+                &session_id,
+                &agent_id,
+                owner.id(),
+                Some(&prompt_id),
+                None,
+            )
+            .await
+            .expect("the owner's Stop is accepted");
+        assert!(
+            stop.dispatch.is_some(),
+            "the Stop still has to reach the provider when the kernel stops"
+        );
+
+        let targets = runtime.durable_restart_recovery_targets();
+        let summary = runtime
+            .drive_durable_restart_recovery(
+                &targets,
+                &BTreeSet::new(),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
+
+        assert_eq!(summary.cancelled_local_prompts_finalized, 1, "{summary:?}");
+        let settlement = runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .expect("history loads")
+            .expect("the stopped turn has settlement history");
+        assert_eq!(
+            settlement.metadata["turn_outcome"]["kind"], "cancelled",
+            "{:?}",
+            settlement.metadata
+        );
+        let task = store
+            .agent_turn_task(&session_id, &agent_id, &prompt_id)
+            .expect("tasks load")
+            .expect("the turn has its task");
+        assert_eq!(
+            (&task.state, task.reason.as_str()),
+            (&ExecutionState::Cancelled, "Stopped by you"),
+            "{task:?}"
+        );
     }
 
     #[tokio::test]
