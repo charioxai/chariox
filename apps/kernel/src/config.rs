@@ -513,10 +513,7 @@ impl DaemonConfig {
         for (path, value) in changes {
             if !matches!(
                 path,
-                "agents.offload_without_asking"
-                    | "agents.offload_classes"
-                    | "agents.offload_max_machines"
-                    | "agents.offload_daily_cap_micros"
+                "agents.offload_without_asking" | "agents.offload_daily_cap_micros"
             ) {
                 return Err(DaemonError::InvalidConfig {
                     field: "agents",
@@ -565,8 +562,6 @@ impl DaemonConfig {
 pub(crate) fn no_ask_setting_path(path: &str) -> Option<&'static str> {
     match path.trim() {
         "agents.offload_without_asking" => Some("agents.offload_without_asking"),
-        "agents.offload_classes" => Some("agents.offload_classes"),
-        "agents.offload_max_machines" => Some("agents.offload_max_machines"),
         "agents.offload_daily_cap_micros" => Some("agents.offload_daily_cap_micros"),
         _ => None,
     }
@@ -712,24 +707,15 @@ impl UsageLimitResume {
     }
 }
 
-/// Machines acquired without asking at the same time when the owner set no number.
-pub const DEFAULT_OFFLOAD_MAX_MACHINES: u32 = 4;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAgentsConfig {
     /// Off by default: the owner may allow agents to offload jobs and acquire machines without a decision each time,
-    /// within the limits below; a request outside them still asks the owner.
+    /// within the daily budget below; a request outside it still asks the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload_without_asking: Option<bool>,
-    /// The machine classes agents may acquire without asking; absent allows only the smallest class offered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offload_classes: Option<Vec<String>>,
-    /// At most this many machines acquired without asking at the same time; absent is
-    /// `DEFAULT_OFFLOAD_MAX_MACHINES`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offload_max_machines: Option<u32>,
-    /// What machines acquired without asking may cost per UTC day, in millionths of the account's
-    /// currency; absent is no cap.
+    /// The daily budget: what machines acquired without asking may cost per UTC day, in millionths of
+    /// the account's currency. Any machine the agent names fits while the day's cost stays within it;
+    /// absent, the account's own daily limit is the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload_daily_cap_micros: Option<u64>,
     /// Asks by default: the owner may let the kernel resume agents stopped by a usage limit.

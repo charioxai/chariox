@@ -19,11 +19,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
     setUserConfigValue: async (path: string, value: string) => {
       sets.push([path, value])
       const key = path.replace("agents.", "")
-      agents[key] = key === "offload_without_asking"
-        ? value === "true"
-        : key === "offload_classes"
-          ? value.split(",").map(item => item.trim()).filter(Boolean)
-          : Number(value)
+      agents[key] = key === "offload_without_asking" ? value === "true" : Number(value)
       return { path: "settings", config: { version: 1, agents: { ...agents } } }
     },
     unsetUserConfigValue: async (path: string) => {
@@ -40,37 +36,27 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
   }
 
   await runSlash("/config agents-offload")
-  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(any machine size and number while the day's cost stays within the budget; the daily budget is the account's daily limit\)/)
 
   await runSlash("/config agents-offload budget")
-  await runSlash('/config agents-offload classes "small, medium"')
-  await runSlash("/config agents-offload max 2")
   await runSlash("/config agents-offload cap 5.5")
   assert.deepEqual(sets, [
     ["agents.offload_without_asking", "true"],
-    ["agents.offload_classes", "small, medium"],
-    ["agents.offload_max_machines", "2"],
     ["agents.offload_daily_cap_micros", "5500000"],
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new machines require approval once daily spend reaches 5.5 in the account's currency\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Within budget \(any machine size and number while the day's cost stays within the budget; daily budget 5.5 in the account's currency\)/)
 
-  await runSlash("/config agents-offload classes smallest")
-  await runSlash("/config agents-offload max default")
   await runSlash("/config agents-offload cap none")
   await runSlash("/config agents-offload ask")
-  assert.deepEqual(unsets, [
-    "agents.offload_classes",
-    "agents.offload_max_machines",
-    "agents.offload_daily_cap_micros",
-  ])
-  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
+  assert.deepEqual(unsets, ["agents.offload_daily_cap_micros"])
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(any machine size and number while the day's cost stays within the budget; the daily budget is the account's daily limit\)/)
 
   await runSlash("/config agents-offload bogus")
   assert.match(errors.at(-1) ?? "", /usage: \/config agents-offload \[budget\|ask\|on\|off/)
 
   const setsBeforeUnterminated = sets.length
   const unsetsBeforeUnterminated = unsets.length
-  await runSlash('/config agents-offload classes "small')
+  await runSlash('/config agents-offload cap "5')
   assert.equal(errors.at(-1), "unterminated quote")
   assert.equal(sets.length, setsBeforeUnterminated)
   assert.equal(unsets.length, unsetsBeforeUnterminated)

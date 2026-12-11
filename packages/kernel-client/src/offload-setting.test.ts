@@ -34,46 +34,41 @@ test("offload setting defaults Off, writes the kernel and reads back its confirm
   assert.match(legacyOff.message ?? "", /: Ask every time/)
 })
 
-test("offload limits change one key each, unset back to the defaults, and the summary names them", async () => {
+test("the offload budget is the one limit: set, unset back to the account's, and the summary names it", async () => {
   const agents: Record<string, unknown> = { offload_without_asking: true }
   const requests: Record<string, unknown>[] = []
   const client = { send: async (request: Record<string, unknown>) => {
     requests.push(request)
     const set = request.SetUserConfigValue as { path: string; value: string } | undefined
     const unset = request.UnsetUserConfigValue as { path: string } | undefined
-    if (set) agents[set.path.replace("agents.", "")] = set.path.endsWith("classes") ? set.value.split(",") : set.path.endsWith("asking") ? set.value === "true" : Number(set.value)
+    if (set) agents[set.path.replace("agents.", "")] = set.path.endsWith("asking") ? set.value === "true" : Number(set.value)
     if (unset) delete agents[unset.path.replace("agents.", "")]
     const config = { version: 1, agents: { ...agents } }
     return set || unset ? { UserConfigUpdated: { path: "settings", config } } : { UserConfig: { path: "settings", config } }
   } }
   const run = (line: string) => executeConfigCommand(parseShellCommand(line), { client })
-  assert.match((await run("config agents-offload")).message ?? "", /Within budget \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
-  await run("config agents-offload classes small,medium")
-  await run("config agents-offload max 2")
+  assert.match((await run("config agents-offload")).message ?? "", /Within budget \(any machine size and number while the day's cost stays within the budget; the daily budget is the account's daily limit\)/)
   const capped = await run("config agents-offload cap 5.25")
   assert.deepEqual(requests.filter(r => r.SetUserConfigValue).map(r => r.SetUserConfigValue), [
-    { path: "agents.offload_classes", value: "small,medium" },
-    { path: "agents.offload_max_machines", value: "2" },
     { path: "agents.offload_daily_cap_micros", value: "5250000" },
   ])
-  assert.match(capped.message ?? "", /allowed sizes: small, medium; at most 2 at the same time; new machines require approval once daily spend reaches 5.25 in the account's currency/)
-  await run("config agents-offload classes smallest")
-  await run("config agents-offload max default")
+  assert.match(capped.message ?? "", /daily budget 5.25 in the account's currency/)
   const reset = await run("config agents-offload cap none")
-  assert.match(reset.message ?? "", /allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold/)
-  for (const bad of ["config agents-offload cap 5.1234567", "config agents-offload cap -1", "config agents-offload max", "config agents-offload fast"]) {
+  assert.match(reset.message ?? "", /the daily budget is the account's daily limit/)
+  // Row 981: there is no class list and no machine count to set.
+  for (const bad of ["config agents-offload cap 5.1234567", "config agents-offload cap -1", "config agents-offload max 2", "config agents-offload classes small", "config agents-offload fast"]) {
     const refused = await run(bad)
     assert.equal(refused.ok, false, bad)
     assert.match(refused.message ?? "", /usage: config agents-offload/)
   }
 })
 
-test("the offload summary says when the account's limits lower the person's own", async () => {
+test("the offload summary says when the account's daily limit lowers the person's budget", async () => {
   const limits = (clamped: boolean) => ({ MachineAcquisition: { result: { limits: {
     account: { machines_at_once: 2, spend_per_day_micros: 3_000_000, currency: "EUR", version: 1 },
-    no_ask: { enabled: true, machines_at_once: 6, spend_per_day_micros: null, classes: null, effective_machines_at_once: 2, effective_spend_per_day_micros: 3_000_000, clamped },
+    no_ask: { enabled: true, spend_per_day_micros: 9_000_000, effective_spend_per_day_micros: 3_000_000, clamped },
   } } } })
-  const agents = { offload_without_asking: true, offload_max_machines: 6 }
+  const agents = { offload_without_asking: true, offload_daily_cap_micros: 9_000_000 }
   const client = (reading: Record<string, unknown> | "refused") => ({ send: async (request: Record<string, unknown>) => {
     if (request.MachineAcquisition) {
       if (reading === "refused") throw new Error("This kernel has no connected machine service")
@@ -82,9 +77,9 @@ test("the offload summary says when the account's limits lower the person's own"
     return { UserConfig: { path: "settings", config: { version: 1, agents } } }
   } })
   const read = (reading: Record<string, unknown> | "refused") => executeConfigCommand(parseShellCommand("config agents-offload"), { client: client(reading) })
-  assert.match((await read(limits(true))).message ?? "", /at most 6 at the same time; no daily approval threshold\) The account limits them: at most 2 at the same time, 3 EUR per day\.$/)
-  assert.doesNotMatch((await read(limits(false))).message ?? "", /account limits them/)
+  assert.match((await read(limits(true))).message ?? "", /daily budget 9 in the account's currency\) The account limits it: 3 EUR per day\.$/)
+  assert.doesNotMatch((await read(limits(false))).message ?? "", /account limits it/)
   const refused = await read("refused")
   assert.equal(refused.ok, true)
-  assert.doesNotMatch(refused.message ?? "", /account limits them/)
+  assert.doesNotMatch(refused.message ?? "", /account limits it/)
 })

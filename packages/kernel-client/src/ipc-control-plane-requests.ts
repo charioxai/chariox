@@ -30,17 +30,14 @@ export type ControlPlaneResponse =
 
 /**
  * What `MachineAcquisition { action: "limits" }` answers (`result.limits`): the account's limits, which
- * the connected service holds (null when it has none), and the person's own limits for acquiring without
- * asking with what applies once the account's bound them.
+ * the connected service holds (null when it has none), and the person's daily budget for acquiring without
+ * asking with what applies once the account's daily limit bounds it (null: no budget, nothing goes unasked).
  */
 export type MachineLimitsReading = {
   account: { machines_at_once: number; machines_in_use?: number; spend_per_day_micros: number; spend_today_micros?: number; currency: string; version: number } | null
   no_ask: {
     enabled: boolean
-    machines_at_once: number
     spend_per_day_micros: number | null
-    classes: string[] | null
-    effective_machines_at_once: number
     effective_spend_per_day_micros: number | null
     clamped: boolean
   }

@@ -92,7 +92,15 @@ test("machine needs a known verb and a class", async () => {
   assert.deepEqual(noClass.requests, [])
 })
 
-const reading = { limits: { account: { machines_at_once: 4, spend_per_day_micros: 10_000_000, currency: "EUR", version: 1 }, no_ask: { enabled: true, machines_at_once: 3, spend_per_day_micros: null, classes: null, effective_machines_at_once: 3, effective_spend_per_day_micros: 10_000_000, clamped: true } } }
+const reading = { limits: { account: { machines_at_once: 4, spend_per_day_micros: 10_000_000, currency: "EUR", version: 1 }, no_ask: { enabled: true, spend_per_day_micros: 15_000_000, effective_spend_per_day_micros: 10_000_000, clamped: true } } }
+
+test("machine options sends the search filters that were named", async () => {
+  const result = await run(["machine", "options", "--query", "gpu north", "--min-vcpu", "8", "--min-ram-gb", "32", "--max-rate", "0.05"], answer({ options: [], default: null }))
+  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "options", query: "gpu north", min_vcpu: 8, min_ram_gb: 32, max_rate_per_minute_micros: 50_000 } }])
+  const malformed = await run(["machine", "options", "--min-vcpu", "many"], answer({ options: [], default: null }))
+  assert.deepEqual(malformed.requests, [])
+  assert.notEqual(malformed.exit, undefined)
+})
 
 test("machine limits reads the account's limits and the no-ask limits", async () => {
   const result = await run(["machine", "limits"], answer(reading))
@@ -103,16 +111,12 @@ test("machine limits reads the account's limits and the no-ask limits", async ()
 test("machine limits with a change sends the named changes, in millionths for spend", async () => {
   const account = await run(["machine", "limits", "--machines", "3", "--spend", "7.5"], answer(reading))
   assert.deepEqual(account.requests, [{ MachineAcquisition: { action: "set_limits", scope: "account", machines_at_once: 3, spend_per_day_micros: 7_500_000 } }])
-  const classes = await run(["machine", "limits", "--scope", "no-ask", "--classes", "small, medium"], answer(reading))
-  assert.deepEqual(classes.requests, [{ MachineAcquisition: { action: "set_limits", scope: "no_ask", classes: ["small", "medium"] } }])
-  const smallest = await run(["machine", "limits", "--scope", "no-ask", "--classes", "smallest"], answer(reading))
-  assert.deepEqual(smallest.requests, [{ MachineAcquisition: { action: "set_limits", scope: "no_ask", classes: [] } }])
-  const noAsk = await run(["machine", "limits", "--scope", "no-ask", "--machines", "2"], answer(reading))
-  assert.deepEqual(noAsk.requests, [{ MachineAcquisition: { action: "set_limits", scope: "no_ask", machines_at_once: 2 } }])
+  const budget = await run(["machine", "limits", "--scope", "no-ask", "--spend", "20"], answer(reading))
+  assert.deepEqual(budget.requests, [{ MachineAcquisition: { action: "set_limits", scope: "no_ask", spend_per_day_micros: 20_000_000 } }])
 })
 
 test("machine limits refuses an empty or malformed change before the kernel is asked", async () => {
-  for (const argv of [["--scope", "account"], ["--machines", "0"], ["--machines", "two"], ["--spend", "-1"], ["--spend", "1.2345678"], ["--scope", "all", "--machines", "2"], ["--classes", "small"], ["--scope", "no-ask", "--classes", "a b"]]) {
+  for (const argv of [["--scope", "account"], ["--machines", "0"], ["--machines", "two"], ["--spend", "-1"], ["--spend", "1.2345678"], ["--scope", "all", "--machines", "2"], ["--scope", "no-ask", "--machines", "2"], ["--scope", "no-ask", "--machines", "2", "--spend", "5"], ["--classes", "small"]]) {
     const result = await run(["machine", "limits", ...argv], answer(reading))
     assert.deepEqual(result.requests, [], argv.join(" "))
     assert.notEqual(result.exit, undefined, argv.join(" "))

@@ -332,7 +332,7 @@ fn sudo_config_forbidden(path: &str) -> bool {
     .iter()
     .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}.")))
         // Acquiring machines without asking spends the owner's money: only the owner turns it on and
-        // sets its limits (classes, machine count, daily cap) (row 405).
+        // sets its daily budget (row 405).
         || path == "agents"
         || path.starts_with("agents.offload_")
 }

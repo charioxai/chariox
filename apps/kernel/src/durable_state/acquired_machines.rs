@@ -17,7 +17,7 @@ use crate::error::DaemonError;
 /// |---|---|---|---|
 /// | `Attempt`, request recorded and unsettled | the attempt's admission (`admit_without_asking`) | `Pending`/`Uncertain`, n in flight → the same, n + 1 | a counted hold; the service replays its answer |
 /// | `Attempt`, request recorded and settled | the attempt's admission | `Running`/`Deleting`/`Ended` → unchanged | an uncounted hold: its answer only replays the settled one |
-/// | `Attempt`, admitted | the attempt's admission, within the owner's classes | none → `Pending`, 1 in flight, while fewer than the maximum rows are live and today's cost is below the cap; otherwise none, and the owner is asked | a counted hold |
+/// | `Attempt`, admitted | the attempt's admission, within the owner's budget | none → `Pending`, 1 in flight, while fewer than the maximum rows are live and today's cost is below the cap; otherwise none, and the owner is asked | a counted hold |
 /// | `Accept` | the attempt answered with a machine (`settle_acquisition`), or a fenced job cleanup that found it | `Pending`/`Uncertain` → `Running`, none in flight; when the allocation is already another row's, this row is removed | the allocation |
 /// | `Release` | the attempt refused (`settle_acquisition`) or never sent (`withdraw_acquisition`) | `Pending`, 1 in flight → removed: no attempt can still make a machine. `Pending`, n > 1 → n − 1. `Uncertain`, n > 0 → n − 1: a lost answer may still hide a machine | the counted hold, consumed |
 /// | `Lost` | the attempt's answer lost (`settle_acquisition`) | `Pending`/`Uncertain`, n > 0 → `Uncertain`, n − 1 | the counted hold, consumed; the agent is told the request_id to retry with |
@@ -98,9 +98,9 @@ pub(crate) enum AcquisitionAttempt {
         agent_id: String,
         request_id: String,
     },
-    /// Within the owner's classes: counted in its request's row, which is created pending when
-    /// there is none, while fewer than `max_live` rows are live and the cost of the day that began
-    /// at `day_ms` is below `daily_cap_micros`.
+    /// Counted in its request's row, which is created pending when there is none, while fewer than
+    /// `max_live` rows are live and the cost of the day that began at `day_ms`, with this machine's
+    /// first minute, stays within `daily_cap_micros`.
     Admit {
         machine: AcquiredMachine,
         max_live: u32,
@@ -118,7 +118,7 @@ pub(crate) enum Registered {
     Replay,
 }
 
-/// What an admission within the owner's classes became.
+/// What an admission within the owner's budget became.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admitted {
     Registered(Registered),
@@ -290,7 +290,7 @@ impl DurableKernelStateStore {
         }
     }
 
-    /// Admits one attempt within the owner's classes, in one step: see
+    /// Admits one attempt within the owner's budget, in one step: see
     /// `AcquisitionAttempt::Admit`.
     pub(crate) fn admit_attempt(
         &self,
@@ -489,7 +489,8 @@ fn register(transaction: &Transaction<'_>, attempt: &AcquisitionAttempt) -> rusq
         .iter()
         .map(|row| row.cost_micros(*day_ms, admitted_at))
         .sum();
-    if daily_cap_micros.is_some_and(|cap| spent >= cap) {
+    // Any size is admitted, so the machine's own first minute must fit what is left of the day.
+    if daily_cap_micros.is_some_and(|cap| spent.saturating_add(machine.rate_micros) > cap) {
         return Ok(AT_CAP);
     }
     let live = today.iter().filter(|row| row.state.is_live()).count();
@@ -694,14 +695,14 @@ mod tests {
             .iter()
             .all(|machine| machine.request_id != "a"));
         assert_eq!(
-            admit_within(&store, "d", None, (Some(2_000), 100)),
+            admit_within(&store, "d", None, (Some(2_999), 100)),
             Admitted::AtCap,
-            "the ended machine's minute and the pending one's reach today's cap"
+            "the ended machine's minute and the pending one's leave no room for this one's first minute"
         );
         assert_eq!(
-            admit_within(&store, "d", None, (Some(2_001), 100)),
+            admit_within(&store, "d", None, (Some(3_000), 100)),
             ADMITTED,
-            "below the cap, with a place free"
+            "its first minute fits the cap, with a place free"
         );
         assert_eq!(retry(&store, "d"), Some(Counted));
         assert!(write(

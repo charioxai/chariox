@@ -663,7 +663,7 @@ pub use workspace::*;
 /// `ConfigureRelayIssuer` and `IssueRelayClientToken`; terminal pairing links carry a pairing-only kernel-signed token.
 /// Local 1015 (relay peer 452, Landing 14): the agent pane feed. `GetPaneFeed` answers `PaneFeed`, the one kernel read model of what an
 /// agent's pane shows; `ReportPaneSettings` carries the settings a provider terminal changed (docs/PROTOCOL.md 3.3.2.1).
-/// Local 1015 (relay peer 452, Landing 14): the owner's limits for machines agents acquire without asking are user config keys (`agents.offload_classes`, `agents.offload_max_machines`, `agents.offload_daily_cap_micros`).
+/// Local 1015 (relay peer 452, Landing 14): the owner's limits for machines agents acquire without asking are user config keys (`agents.offload_daily_cap_micros`, the daily budget).
 /// A Claude compaction is the history kind `context_compacted` (its text is the summary, empty when Claude wrote none), not a user prompt.
 /// Local 1015 (relay peer 452, Landing 14): a Claude compaction is one `context_compacted` terminal output row (running, done or failed), never a user prompt.
 /// Local 1015 (relay peer 452, Landing 14): `ListWorkflows` takes `include_archived`; a workflow definition
@@ -766,4 +766,8 @@ pub use workspace::*;
 /// Local 1033 (App trust tiers, relay peer unchanged): `ClientAppViewDescriptor.tier`, decided by the kernel from
 /// the package signer: `trusted` (a Chariox publisher key; carries the approved `allowed_origins`) or `untrusted`.
 /// Local 1026 (rows 1023/1024): adds `InboxCardChange::Dismiss {}` for kernel-side notice dismissal across all clients.
+/// Local 1036 (row 981): acquiring without asking has one limit, the daily budget. `NoAskLimitsReading` drops
+/// `classes`, `machines_at_once` and `effective_machines_at_once`; `set_limits` drops `classes`; `options` takes the
+/// filters `query`, `region`, `min_vcpu`, `min_ram_gb` and `max_rate_per_minute_micros`; the user config keys
+/// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;
