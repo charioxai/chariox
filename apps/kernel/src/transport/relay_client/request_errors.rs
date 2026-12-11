@@ -225,6 +225,7 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetTerminalCommandCatalog(_) => "terminal.command_catalog.get",
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => "provider_account.usage_snapshot.get",
         LocalDaemonRequest::GetAgentUsageSnapshot(_) => "agent.usage_snapshot.get",
+        LocalDaemonRequest::SetUsageAlert(_) => "usage_alert.set",
         LocalDaemonRequest::GetProviderCatalog(_) => "provider.catalog.get",
         LocalDaemonRequest::SearchRecall(_) => "recall.search",
         LocalDaemonRequest::SemanticSearchRecall(_) => "recall.semantic_search",

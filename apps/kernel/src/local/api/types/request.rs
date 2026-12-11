@@ -205,6 +205,7 @@ pub enum LocalDaemonRequest {
     ExportDebugBundle(ExportDebugBundleRequest),
     GetProviderUsageSnapshot(GetProviderUsageSnapshotRequest),
     GetAgentUsageSnapshot(GetAgentUsageSnapshotRequest),
+    SetUsageAlert(SetUsageAlertRequest),
     GetProviderRun(GetProviderRunRequest),
     UpdateProviderRunSelection(UpdateProviderRunSelectionRequest),
     GetProviderCatalog(GetProviderCatalogRequest),

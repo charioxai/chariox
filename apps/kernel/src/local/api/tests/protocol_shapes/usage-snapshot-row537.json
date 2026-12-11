@@ -1,0 +1,111 @@
+{
+  "local_protocol": 1025,
+  "peer_protocol": 461,
+  "requests": [
+    {
+      "SetUsageAlert": {
+        "target": {
+          "kind": "agent",
+          "session_id": "room-1",
+          "agent_id": "agent-1"
+        },
+        "unit": "percent_per_hour",
+        "threshold": 5.0
+      }
+    },
+    {
+      "SetUsageAlert": {
+        "target": {
+          "kind": "account",
+          "provider": "claude",
+          "profile_id": "work"
+        },
+        "unit": "window_percent",
+        "threshold": 80.0
+      }
+    },
+    {
+      "SetUsageAlert": {
+        "target": {
+          "kind": "account",
+          "provider": "claude",
+          "profile_id": "work"
+        },
+        "unit": "window_percent",
+        "threshold": null
+      }
+    }
+  ],
+  "responses": [
+    {
+      "UsageAlertUpdated": {
+        "rule": {
+          "target": {
+            "kind": "agent",
+            "session_id": "room-1",
+            "agent_id": "agent-1"
+          },
+          "unit": "percent_per_hour",
+          "threshold": 5.0
+        }
+      }
+    },
+    {
+      "UsageAlertUpdated": {
+        "rule": null
+      }
+    },
+    {
+      "ProviderUsageSnapshot": {
+        "accounts": [
+          {
+            "account_id": "opaque-account-id",
+            "auth_state": "authenticated",
+            "services": [],
+            "provider": "claude",
+            "profile_id": "work",
+            "label": "Work",
+            "identity_summary": "work@example.test",
+            "usage": {
+              "profile_id": "work",
+              "provider": "claude",
+              "availability": "available",
+              "source": "claude.native_usage"
+            },
+            "alert": {
+              "target": {
+                "kind": "account",
+                "provider": "claude",
+                "profile_id": "work"
+              },
+              "unit": "window_percent",
+              "threshold": 80.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "AgentUsageSnapshot": {
+        "snapshot": {
+          "session_id": "room-1",
+          "agent_id": "agent-1",
+          "route": {
+            "target": "home",
+            "target_kernel_id": "home-kernel"
+          },
+          "models": [],
+          "alert": {
+            "target": {
+              "kind": "agent",
+              "session_id": "room-1",
+              "agent_id": "agent-1"
+            },
+            "unit": "percent_per_hour",
+            "threshold": 5.0
+          }
+        }
+      }
+    }
+  ]
+}

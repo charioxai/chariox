@@ -66,11 +66,13 @@ mod owner_view;
 pub(crate) mod person_doc;
 mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
+mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS,
-    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
+pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
 pub(crate) use event_connection_imports::{
     EventConnectionImportChange, EventConnectionImportClaims, IMPORTED_BY_TRANSFER_ID,
@@ -259,6 +261,7 @@ enum DurableWriterRequest {
     AppWake(Box<app_wakes::AppWakeRequest>),
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
+    UsageAlert(Box<usage_alerts::UsageAlertRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
@@ -600,6 +603,10 @@ impl DurableKernelStateStore {
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_doc",
+            message: error.to_string(),
+        })?;
+        usage_alerts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.usage_alerts",
             message: error.to_string(),
         })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
@@ -1922,6 +1929,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::AppLog(request) => {
                 app_logs::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::UsageAlert(request) => {
+                usage_alerts::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppOwnerEnrollment(request) => {

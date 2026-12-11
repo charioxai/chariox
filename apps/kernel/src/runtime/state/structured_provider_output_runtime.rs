@@ -686,6 +686,45 @@ impl KernelRuntimeState {
                 if let Err(error) = recorded {
                     // Usage is advisory. A failed write must not consume the reply's completion.
                     tracing::warn!(session_id, agent_id, %error, "could not record model usage");
+                } else {
+                    if let Err(error) =
+                        crate::runtime::usage_alerts::evaluate_agent_alert_from_runtime(
+                            self, session_id, agent_id,
+                        )
+                    {
+                        tracing::warn!(session_id, agent_id, %error, "could not evaluate agent usage alert");
+                    }
+                    if !owned
+                        .provider_run_projection
+                        .is_leased_provider_run(provider_run_id)
+                    {
+                        let account_owner_user_id = self
+                            .provider_account_authority_owner_user_id(provider_run.owner_user_id());
+                        if let Ok(profile) = owned.provider_account_profiles.get(
+                            &account_owner_user_id,
+                            provider_run.provider(),
+                            projected_provider_run.account_profile(),
+                        ) {
+                            if let Ok(Some(rule)) =
+                                owned.durable_state_store.usage_alert_rule_for_target(
+                                    &account_owner_user_id,
+                                    &crate::local::UsageAlertTarget::Account {
+                                        provider: profile.provider.clone(),
+                                        profile_id: profile.profile_id.clone(),
+                                    },
+                                )
+                            {
+                                let _ = crate::runtime::usage_alerts::evaluate_account_rule_with_profile(
+                                    &owned.durable_state_store,
+                                    &owned.operational_history_store,
+                                    || self.record_person_inbox_change(),
+                                    &rule,
+                                    &profile,
+                                    recorded_at_ms,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

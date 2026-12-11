@@ -1299,7 +1299,7 @@ impl Default for RegistryDocument {
     }
 }
 
-type UsageSampleObserver = Arc<dyn Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync>;
+type UsageSampleObserver = Arc<dyn Fn(&ProviderAccountProfile) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProviderAccountProfileRegistry {
@@ -1316,8 +1316,8 @@ pub struct ProviderAccountProfileRegistry {
     auth_changes: Arc<discovery::AuthChanges>,
     /// Machine locations whose last probe found no usable login; memory only.
     probe_backoff: Arc<discovery::ProbeBackoff>,
-    /// Invoked after `update_usage` persists new provider meter observations.
-    usage_sample_observer: Option<UsageSampleObserver>,
+    /// Invoked in registration order after `update_usage` persists new provider meter observations.
+    usage_sample_observers: Arc<Mutex<Vec<UsageSampleObserver>>>,
 }
 
 type ProviderAccountUsageRefreshKey = (String, String, String);
@@ -1411,7 +1411,7 @@ impl ProviderAccountProfileRegistry {
             copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
             probe_backoff: Arc::default(),
-            usage_sample_observer: None,
+            usage_sample_observers: Arc::new(Mutex::new(Vec::new())),
         };
         if changed {
             let document = registry.read_document()?;
@@ -1448,11 +1448,20 @@ impl ProviderAccountProfileRegistry {
     }
 
     pub(crate) fn with_usage_sample_observer(
-        mut self,
-        observer: impl Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync + 'static,
+        self,
+        observer: impl Fn(&ProviderAccountProfile) + Send + Sync + 'static,
     ) -> Self {
-        self.usage_sample_observer = Some(Arc::new(observer));
+        self.add_usage_sample_observer(observer);
         self
+    }
+
+    pub(crate) fn add_usage_sample_observer(
+        &self,
+        observer: impl Fn(&ProviderAccountProfile) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut observers) = self.usage_sample_observers.lock() {
+            observers.push(Arc::new(observer));
+        }
     }
 
     pub fn migrate_effective_defaults(
@@ -2000,8 +2009,13 @@ impl ProviderAccountProfileRegistry {
         let result = profile.public.clone();
         self.persist_locked(&document)?;
         drop(document);
-        if let Some(observer) = self.usage_sample_observer.as_ref() {
-            observer(&result.owner_user_id, &result.usage);
+        let observers = self
+            .usage_sample_observers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            observer(&result);
         }
         Ok(result)
     }
