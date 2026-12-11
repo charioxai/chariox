@@ -543,6 +543,20 @@ fn resolve_permission_request_with_origin(
                 }));
             }
         }
+        if is_user_question {
+            if let Some(option_id) = resolution
+                .reply
+                .as_deref()
+                .and_then(|reply| match_question_reply_option_id(options, reply))
+            {
+                return Ok(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                }));
+            }
+        }
         return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
     }
 
@@ -588,7 +602,11 @@ fn build_antigravity_interaction_choices(
             _ => Some(RuntimeInteractionChoiceStyle::Secondary),
         };
         let preferred_id = if is_user_question {
-            option_id.to_string()
+            if option_id.eq_ignore_ascii_case("other") {
+                format!("option-{index}")
+            } else {
+                option_id.to_string()
+            }
         } else {
             match kind {
                 Some("allow_once") => "allow_once".to_string(),
@@ -600,7 +618,9 @@ fn build_antigravity_interaction_choices(
         };
         let choice_id = if !choice_to_option_id.contains_key(&preferred_id) {
             preferred_id
-        } else if !choice_to_option_id.contains_key(option_id) {
+        } else if !(is_user_question && option_id.eq_ignore_ascii_case("other"))
+            && !choice_to_option_id.contains_key(option_id)
+        {
             option_id.to_string()
         } else {
             format!("{preferred_id}-{index}")
@@ -614,6 +634,47 @@ fn build_antigravity_interaction_choices(
         ));
     }
     (choices, choice_to_option_id)
+}
+
+fn match_question_reply_option_id<'a>(options: &'a [Value], reply: &str) -> Option<&'a str> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for opt in options {
+        let Some(option_id) = opt
+            .get("optionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let name = opt
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if option_id.eq_ignore_ascii_case(trimmed)
+            || name.is_some_and(|label| label.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(option_id);
+        }
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index >= 1 {
+            return options
+                .iter()
+                .filter_map(|opt| {
+                    opt.get("optionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                })
+                .nth(index - 1);
+        }
+    }
+    None
 }
 
 fn is_chariox_runtime_mcp_tool_call(run: &RuntimeProviderRun, tool_call: &Value) -> bool {
@@ -1358,5 +1419,139 @@ mod tests {
         assert_eq!(accounting.output, Some(16));
         assert_eq!(accounting.reasoning, Some(12));
         assert_eq!(usage.accounting, Some(accounting));
+    }
+
+    #[test]
+    fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_reply() {
+        struct StubQuestionBridge {
+            seen: std::sync::Mutex<Vec<crate::session::RuntimeInteraction>>,
+            resolution: crate::provider::ProviderNativeInteractionResolution,
+        }
+
+        impl ProviderNativeInteractionBridge for StubQuestionBridge {
+            fn capture_turn_origin(
+                &self,
+                _session_id: &str,
+                _agent_id: &str,
+                provider_run_id: &str,
+            ) -> Option<crate::session::NativeInteractionOrigin> {
+                Some(crate::session::NativeInteractionOrigin::Prompt {
+                    provider_run_id: provider_run_id.to_string(),
+                    prompt_id: "prompt-1".to_string(),
+                })
+            }
+
+            fn request_blocking(
+                &self,
+                _session_id: &str,
+                interaction: crate::session::RuntimeInteraction,
+            ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError>
+            {
+                crate::runtime::state::InteractionSurface::native(&interaction)?;
+                self.seen.lock().unwrap().push(interaction);
+                Ok(self.resolution.clone())
+            }
+        }
+
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-carbon",
+        )
+        .with_agent_id("agent-1")
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        request = request.with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:9999/mcp",
+            "tok-1",
+        ));
+        let run = RuntimeProviderRun::new(
+            "run-q",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: Default::default(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        );
+        let question_params = json!({
+            "toolCall": {
+                "toolCallId": "interaction_q1",
+                "title": "Pick deployment target"
+            },
+            "options": [
+                {"optionId": "opt-staging", "name": "Staging"},
+                {"optionId": "other", "name": "Other region"}
+            ]
+        });
+
+        // 1. Preset choice (including optionId == "other" renamed to avoid colliding with custom_choice).
+        let preset_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("option-1".to_string()),
+                    reply: Some("option-1".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let preset = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&preset_bridge),
+        )
+        .expect("question card should pass card_registry admission and resolve preset choice");
+        assert_eq!(preset["outcome"]["outcome"], "selected");
+        assert_eq!(preset["outcome"]["optionId"], "other");
+
+        // 2. Free-text custom_choice reply matching an option label resolves to that optionId.
+        let custom_match_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("other".to_string()),
+                    reply: Some("staging".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let custom_match = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&custom_match_bridge),
+        )
+        .expect("free-text reply matching option label should select option");
+        assert_eq!(custom_match["outcome"]["outcome"], "selected");
+        assert_eq!(custom_match["outcome"]["optionId"], "opt-staging");
+
+        // 3. Free-text custom_choice reply that matches no option cancels cleanly.
+        let custom_unmatched_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("other".to_string()),
+                    reply: Some("abort everything".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let unmatched = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&custom_unmatched_bridge),
+        )
+        .expect("unmatched custom reply should cancel cleanly");
+        assert_eq!(unmatched["outcome"]["outcome"], "cancelled");
     }
 }
