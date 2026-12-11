@@ -39,7 +39,7 @@ install -m 0644 "$CALL_AUDIO"/*.ko "$CALL_AUDIO/MANIFEST" "$CALL_AUDIO/SHA256SUM
 git -C "$repo" archive --format=tar "$rev:deploy/local-linux" \
   install-user.sh start-kernel.sh chariox-kernel.service chariox-app-bwrap.apparmor | tar -xf - -C "${B:?}/local-linux"
 git -C "$repo" archive --format=tar "$rev:devices/oneplus6/bundle" | tar -xf - -C "${B:?}"
-git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
+git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh lockdown.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
 {
   echo "oss_head=$rev"
   echo "target=aarch64-unknown-linux-gnu (Debian trixie glibc)"

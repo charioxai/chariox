@@ -74,7 +74,7 @@ done
 # 4. bring the evidence home (WAV files: a few MB over a slow tunnel)
 echo "fetching the evidence (can take 1-3 minutes)"
 ok=0
-for try in 1 2 3 4; do
+for _ in 1 2 3 4; do
 	if ph "tar cz -C /root/chariox-call-test/runs call-test-$TS" > "$EV.tgz.part" 2>/dev/null &&
 	   [ "$(sha256sum < "$EV.tgz.part" | cut -d' ' -f1)" = "$(ph "tar cz -C /root/chariox-call-test/runs call-test-$TS | sha256sum | cut -d' ' -f1" 2>/dev/null)" ]; then
 		tar xz -C "$(dirname "${EV:?}")" -f "$EV.tgz.part" && ok=1

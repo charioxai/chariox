@@ -2,14 +2,14 @@
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #
-#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--kiosk [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
+#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--lockdown product|dev [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
 #
 # Image layout (next to this script): bin/{chariox-kernel,chariox-app-wasm-worker,chariox-app-node-worker,chariox},
 # lib/chariox/display-codecs/ (product build-ffmpeg.sh), lib/chariox/call-audio/ (build-modules.sh output: the
 # call-audio sound modules, MANIFEST, SHA256SUMS), SHA256SUMS,
 # local-linux/ (the product's install-user.sh, start-kernel.sh, chariox-kernel.service, chariox-app-bwrap.apparmor),
 # app/ (chariox.desktop, chariox-app.service), polkit/ (50-chariox-device.rules),
-# kiosk/ (chariox-kiosk.service, chariox-kiosk.pam, headless.conf), call-audio/call-audio-modules.sh.
+# lockdown.sh + lockdown/ (the full-screen profile), call-audio/call-audio-modules.sh.
 #
 # It installs packages, the pinned arm64 provider CLIs, the kernel as the product's systemd --user unit
 # (delegated cgroup subtree, start-kernel.sh checks it), the polkit rule for the kernel's device and call services,
@@ -17,11 +17,13 @@
 # OnePlus 6 the call-audio sound modules (they load at the next start of the phone; this script never restarts
 # it). Modules built for another kernel build are refused and nothing of them is installed: the phone keeps its
 # stock sound and calls without an agent.
-# Without --kiosk (the default: phosh keeps Wi-Fi, Bluetooth, data, sound, battery, lock screen) the phone keeps
+# Without --lockdown (the default: phosh keeps Wi-Fi, Bluetooth, data, sound, battery, lock screen) the phone keeps
 # its shell and the Chariox web app at --app-url is an ordinary app in it: the owner's systemd --user unit
 # chariox-app.service (Chromium --app window; starts with the graphical session, starts again after a crash) and
-# an app grid entry. --kiosk disables the phone shell (phosh) and runs the web app full screen as
-# chariox-kiosk.service instead. --dry-run makes no change and prints every change it would make.
+# an app grid entry. --lockdown product|dev (lockdown.sh) makes the phone boot from the Chariox boot screen straight
+# into full-screen Chariox (phoc + on-screen keyboard + Chromium kiosk) with no phone shell, consoles or password
+# login; product turns SSH off, dev keeps it with keys only. The way back is physical: fastboot. --dry-run makes no
+# change and prints every change it would make.
 # --enroll URL links the kernel to the owner's Chariox account the way Setup does: the kernel's own
 # device enrollment (chariox-kernel --owner-managed-device-enroll-stdin) prints an approval link and code
 # for the owner, waits for the approval and stores the relay profile; the unit then restarts linked.
@@ -30,20 +32,21 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; KIOSK=0; APP_URL=
+U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; LOCKDOWN=; APP_URL=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user) U=${2:?--user needs a name}; shift 2 ;;
-    --kiosk) KIOSK=1; shift ;;
+    --lockdown) LOCKDOWN=${2:?--lockdown needs product or dev}; shift 2 ;;
     --headless) HEADLESS=1; SCALE=1; shift ;;
     --scale) SCALE=${2:?--scale needs a number}; shift 2 ;;
     --app-url) APP_URL=${2:?--app-url needs the address of the Chariox web app}; shift 2 ;;
     --enroll) ENROLL=${2:?--enroll needs the address of the Chariox web app}; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--kiosk [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
+    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--lockdown product|dev [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
   esac
 done
 [[ $APP_URL == https://?* ]] || { echo "provision-phone.sh: --app-url https://... (the Chariox web app the phone opens) is required" >&2; exit 2; }
+[[ -z $LOCKDOWN || $LOCKDOWN == product || $LOCKDOWN == dev ]] || { echo "provision-phone.sh: --lockdown product or dev" >&2; exit 2; }
 
 say() { printf '[provision-phone] %s\n' "$*"; }
 err() { printf '[provision-phone] error: %s\n' "$*" >&2; }
@@ -75,7 +78,6 @@ PROVIDERS=(
 # Node Apps need Node.js >= 22 (Debian trixie ships 20): the official arm64 build, pinned by its nodejs.org SHASUMS256 entry.
 NODE_VERSION=v22.22.1; NODE_SHA256=0f3550d58d45e5d3cf7103d9e3f69937f09fe82fb5dd474c66a5d816fa58c9ee
 PACKAGES=(bubblewrap chromium grim ca-certificates curl python3 git openssh-server libglib2.0-bin)
-SHELL_UNITS=(phosh.service greetd.service gdm.service gdm3.service lightdm.service sddm.service)
 SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
 
 # --- 1. Preflight (read-only) ---------------------------------------------------------------
@@ -95,12 +97,15 @@ ok "kernel owner $U uid $UID_ home $HOME_"
 ( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "bundle checksum mismatch (SHA256SUMS)"
 for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
-         local-linux/chariox-kernel.service kiosk/chariox-kiosk.service kiosk/chariox-kiosk.pam kiosk/headless.conf \
+         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
-(( KIOSK )) && PACKAGES+=(cage)
+# A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
+if [[ -z $LOCKDOWN && -f /etc/chariox/lockdown ]]; then
+  die "this phone is locked down ($(cat /etc/chariox/lockdown)); run with --lockdown, or reflash it (fastboot) for the phone shell"
+fi
 ok "bundle verified ($(cd "$here" && sha256sum bin/chariox-kernel | cut -c1-16)… chariox-kernel)"
 
 as_user() { runuser -u "$U" -- env HOME="$HOME_" XDG_RUNTIME_DIR="/run/user/$UID_" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_/bus" "$@"; }
@@ -165,7 +170,7 @@ if as_user gsettings list-keys "$power" >/dev/null 2>&1; then
     if [[ $(as_user gsettings get "$power" "$key") == "'nothing'" ]]; then ok "$U's $key is nothing"
     else act "set $U's $power $key to nothing" set_power_key "$key"; fi
   done
-elif (( KIOSK )); then ok "no $power settings for $U (no phone shell): nothing suspends on idle"
+elif [[ -n $LOCKDOWN ]]; then ok "no $power settings for $U (no phone shell): nothing suspends on idle"
 elif (( DRY )); then say "would: set $U's $power sleep-inactive-ac-type and sleep-inactive-battery-type to nothing once gsettings is installed"
 else die "cannot read $U's $power settings (gsettings from libglib2.0-bin, schema from gnome-settings-daemon): the phone shell would still suspend when idle"; fi
 
@@ -324,9 +329,9 @@ PY
   fi
 fi
 
-# --- 6. Screen: the Chariox web app as an app of the phone shell (default), or the kiosk -----------------
+# --- 6. Screen: the Chariox web app as an app of the phone shell (default), or full screen (--lockdown) ----------
 app_started=0
-if (( ! KIOSK )); then
+if [[ -z $LOCKDOWN ]]; then
   desktop=$(sed -e "s#@APP_HOME@#$HOME_#g" -e "s#@APP_URL@#$APP_URL#g" "$here/app/chariox.desktop")
   # The app grid entry (root's) only lists the app; the owner's unit below starts it and keeps it running.
   grid=/usr/share/applications/chariox.desktop
@@ -362,28 +367,11 @@ if (( ! KIOSK )); then
     elif (( app_changed )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
     else ok "chariox-app.service running"; fi
   else say "chariox-app.service starts with $U's next graphical session"; fi
-  if systemctl is-enabled --quiet chariox-kiosk.service 2>/dev/null; then act "disable the kiosk (the phone shell stays)" systemctl disable --now chariox-kiosk.service; fi
 else
-if as_user systemctl --user is-enabled --quiet chariox-app.service 2>/dev/null; then act "disable chariox-app.service (the kiosk replaces the phone shell)" as_user systemctl --user disable --now chariox-app.service; fi
-for unit in "${SHELL_UNITS[@]}"; do
-  if systemctl cat "$unit" >/dev/null 2>&1 && systemctl is-enabled --quiet "$unit" 2>/dev/null; then
-    act "disable the desktop shell $unit" systemctl disable --now "$unit"
-  fi
-done
-kunit=/etc/systemd/system/chariox-kiosk.service
-rendered=$(sed -e "s#@KIOSK_USER@#$U#g" -e "s#@KIOSK_HOME@#$HOME_#g" "$here/kiosk/chariox-kiosk.service")
-if [[ -f $kunit && "$(cat "$kunit")" == "$rendered" ]] && cmp -s "$here/kiosk/chariox-kiosk.pam" /etc/pam.d/chariox-kiosk; then ok "kiosk unit current"
-else act "install $kunit and /etc/pam.d/chariox-kiosk" bash -c "printf '%s\n' \"\$1\" > '$kunit' && install -m 0644 '$here/kiosk/chariox-kiosk.pam' /etc/pam.d/chariox-kiosk" _ "$rendered"; fi
-want_kiosk_env=$'CHARIOX_KIOSK_URL='"$APP_URL"$'\nCHARIOX_KIOSK_SCALE='"$SCALE"
-if [[ "$(cat /etc/chariox/kiosk.env 2>/dev/null)" == "$want_kiosk_env" ]]; then ok "kiosk $APP_URL at scale $SCALE"
-else act "write /etc/chariox/kiosk.env ($APP_URL, scale $SCALE)" bash -c 'install -d /etc/chariox && printf "%s\n" "$1" > /etc/chariox/kiosk.env' _ "$want_kiosk_env"; fi
-if (( HEADLESS )); then
-  act "install the headless drop-in (no display: wlroots headless + pixman)" install -D -m 0644 "$here/kiosk/headless.conf" /etc/systemd/system/chariox-kiosk.service.d/headless.conf
-fi
-act "reload systemd" systemctl daemon-reload
-act "boot to the graphical target" systemctl set-default graphical.target
-act "enable and start chariox-kiosk.service" systemctl enable --now chariox-kiosk.service
-
+  lockdown=(bash "$here/lockdown.sh" --profile "$LOCKDOWN" --user "$U" --app-url "$APP_URL" --scale "$SCALE")
+  (( HEADLESS )) && lockdown+=(--headless)
+  (( DRY )) && lockdown+=(--dry-run)
+  "${lockdown[@]}"
 fi
 
 # --- 7. Checks ------------------------------------------------------------------------------
@@ -396,9 +384,9 @@ sub=$(cat "/sys/fs/cgroup$cg/cgroup.subtree_control")
 ok "kernel active, cgroup $cg delegated to $U (subtree: $sub; apps: $(cat "/sys/fs/cgroup$cg/apps/cgroup.subtree_control"))"
 for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || die "$t is not masked: the phone can still suspend"; done
 ok "suspend off"
-if (( KIOSK )); then
-  systemctl is-active --quiet chariox-kiosk.service || die "chariox-kiosk.service is not active: journalctl -u chariox-kiosk"
-  ok "kiosk active ($(systemctl show -p MainPID --value chariox-kiosk.service))"
+if [[ -n $LOCKDOWN ]]; then
+  systemctl is-enabled --quiet chariox-kiosk.service || die "chariox-kiosk.service is not enabled: the phone would not start full screen"
+  ok "full screen ($LOCKDOWN) from the next boot: chariox-kiosk.service"
 else
   as_user systemctl --user is-enabled --quiet chariox-app.service || die "chariox-app.service is not enabled for $U"
   if as_user systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
