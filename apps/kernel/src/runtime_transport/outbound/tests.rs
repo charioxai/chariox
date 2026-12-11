@@ -442,6 +442,7 @@ fn account_copy_refusals_keep_their_words_at_public_error_boundary() {
         "provider_account_copy_profile",
         "provider_account_copy_unavailable",
         "provider_account_copy_unsupported",
+        "provider_account_copy_peer_newer",
         "provider_account_copy_vault_locked",
         "provider_account_copy_target_vault_locked",
         "provider_account_copy_vault_unreadable",

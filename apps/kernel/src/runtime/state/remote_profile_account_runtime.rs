@@ -267,7 +267,7 @@ impl KernelRuntimeState {
         recovery: Option<u64>,
     ) -> Result<(), DaemonError> {
         use crate::provider_account_copy::{
-            failure, TRANSFER_SIGN_IN_REQUIRED, TRANSFER_TARGET_NOT_OWNED, TRANSFER_WORKER_OUTDATED,
+            failure, TRANSFER_SIGN_IN_REQUIRED, TRANSFER_TARGET_NOT_OWNED,
         };
         let config = self.config_snapshot().await;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
@@ -348,25 +348,10 @@ impl KernelRuntimeState {
             ),
             replace: false,
         };
-        match self
-            .copy_provider_account_to_kernel(crate::session::DEFAULT_LOCAL_USER_ID, request)
+        self.copy_provider_account_to_kernel(crate::session::DEFAULT_LOCAL_USER_ID, request)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(DaemonError::ProviderAccountCopy {
-                code: "provider_account_copy_unauthorized",
-                ..
-            }) => Err(failure(TRANSFER_TARGET_NOT_OWNED)),
-            Err(DaemonError::ProviderAccountCopy {
-                code: "provider_account_copy_unsupported",
-                ..
-            }) => Err(failure(TRANSFER_WORKER_OUTDATED)),
-            Err(DaemonError::ProviderAccountCopy {
-                code: "provider_account_copy_profile",
-                ..
-            }) => Err(failure(TRANSFER_SIGN_IN_REQUIRED)),
-            Err(error) => Err(error),
-        }
+            .map(|_| ())
+            .map_err(map_claude_worker_copy_error)
     }
 
     /// The official Claude sign-in as the existing provider-login card, started on this kernel
@@ -404,6 +389,27 @@ impl KernelRuntimeState {
         );
         self.wait_for_account_login(agent.session_id(), agent_id, &owner, &id, login)
             .await
+    }
+}
+
+fn map_claude_worker_copy_error(error: DaemonError) -> DaemonError {
+    use crate::provider_account_copy::{
+        failure, TRANSFER_SIGN_IN_REQUIRED, TRANSFER_TARGET_NOT_OWNED, TRANSFER_WORKER_OUTDATED,
+    };
+    match error {
+        DaemonError::ProviderAccountCopy {
+            code: "provider_account_copy_unauthorized",
+            ..
+        } => failure(TRANSFER_TARGET_NOT_OWNED),
+        DaemonError::ProviderAccountCopy {
+            code: "provider_account_copy_unsupported",
+            ..
+        } => failure(TRANSFER_WORKER_OUTDATED),
+        DaemonError::ProviderAccountCopy {
+            code: "provider_account_copy_profile",
+            ..
+        } => failure(TRANSFER_SIGN_IN_REQUIRED),
+        other => other,
     }
 }
 
@@ -537,5 +543,46 @@ mod lease_copy_operation_tests {
             8,
         )];
         assert_eq!(lost_copy_generation(&done, "worker"), None);
+    }
+
+    #[test]
+    fn newer_worker_decode_refusal_is_not_rewritten_as_outdated_worker() {
+        let local = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let decode_err = DaemonError::LocalTransport {
+            operation: "decode relay peer response",
+            message: "unknown variant `FutureVariant`".into(),
+        };
+        let refusal =
+            crate::provider_account_copy::peer_request_failure(&decode_err, Some(local + 3), local);
+        let mapped = map_claude_worker_copy_error(refusal);
+        match mapped {
+            DaemonError::ProviderAccountCopy {
+                code,
+                message,
+                retryable,
+            } => {
+                assert_eq!(code, crate::provider_account_copy::PEER_RESPONSE_UNREADABLE);
+                assert!(!retryable);
+                assert!(
+                    message.contains("newer Chariox release")
+                        && message.contains("update this kernel")
+                        && !message.contains("Nothing was sent"),
+                    "unexpected worker copy refusal: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // An older worker refused before sending still maps to TRANSFER_WORKER_OUTDATED.
+        let older_worker = crate::provider_account_copy::failure_with_message(
+            "provider_account_copy_unsupported",
+            "The target kernel does not advertise provider account copy support; upgrade the target kernel before retrying.",
+        );
+        match map_claude_worker_copy_error(older_worker) {
+            DaemonError::ProviderAccountCopy { code, .. } => {
+                assert_eq!(code, crate::provider_account_copy::TRANSFER_WORKER_OUTDATED);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
