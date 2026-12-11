@@ -19,6 +19,7 @@ fn seen_list(studio: bool, at_ms: u64) -> KernelPresenceSeen {
             .into_iter()
             .collect(),
         at_ms,
+        over_own_link: true,
     }
 }
 
@@ -539,6 +540,7 @@ async fn while_its_own_link_is_down_the_kernel_tells_that_once_and_no_other_kern
     // went away meanwhile is told once and the one still there not at all. The first list may
     // come before the others registered again, so the absence is told by the next one.
     set_relay_link(&kernel, true).await;
+    projection.relay_link_up();
     projection.update(Default::default(), vec![studio.clone()]);
     projection.update(Default::default(), vec![studio.clone()]);
     assert_eq!(
@@ -786,6 +788,7 @@ async fn a_kernel_not_listed_again_yet_after_this_kernels_link_returned_is_not_t
     // The relay restarted: this kernel's link went and came back, and its first list came
     // before laptop registered again.
     projection.retain_remembered(Default::default());
+    projection.relay_link_up();
     projection.update(Default::default(), vec![studio.clone()]);
     projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
     // Nothing was told about laptop; studio leaving afterwards is the first record.
@@ -849,6 +852,38 @@ async fn the_person_sees_a_kernel_offline_in_the_inbox_until_it_is_back() {
     );
     projection.update(Default::default(), vec![studio]);
     inbox_titles(&router, <[String]>::is_empty).await;
+    drop((follower, router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn a_list_asked_over_a_socket_of_its_own_while_the_link_is_down_tells_no_absence() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = following_grant(&router, &f).await;
+    let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+    let projection = kernel.owned.notification_inventory_projection.clone();
+    let (studio, laptop) = (
+        listed_kernel("kernel-b", "studio"),
+        listed_kernel("kernel-c", "laptop"),
+    );
+    projection.relay_link_up();
+    projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
+    // The relay restarts. While this kernel's link is down a listing of its sources asks over
+    // a socket of its own, before laptop registered again.
+    projection.retain_remembered(Default::default());
+    projection.update(Default::default(), vec![studio.clone()]);
+    // The link is back; its first list also comes before laptop registered again.
+    projection.relay_link_up();
+    projection.update(Default::default(), vec![studio.clone()]);
+    projection.update(Default::default(), vec![studio.clone(), laptop.clone()]);
+    // Nothing was told about laptop; studio leaving afterwards is the first record.
+    projection.update(Default::default(), vec![laptop]);
+    assert_eq!(
+        told(&delivered(&router, &grant, 1).await),
+        [("offline", "studio")]
+    );
     drop((follower, router, kernel));
     cleanup(f);
 }

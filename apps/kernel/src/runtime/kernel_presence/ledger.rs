@@ -28,12 +28,13 @@ pub(crate) struct KernelPresenceLedger {
     /// Every kernel a list held. A kernel no list held before joins silently, so the first list
     /// this kernel ever compares tells nothing.
     kernels: BTreeMap<String, ToldKernel>,
-    /// Since when this kernel's relay link is down, once that was told. No list comes meanwhile:
-    /// the projection publishes no live list after the link dropped (`retain_remembered`).
+    /// Since when this kernel's relay link is down, once that was told. Lists may still come
+    /// meanwhile, asked over a socket of their own; `settling` keeps them from telling absences.
     link_lost_at_ms: Option<u64>,
     /// Since when this kernel is degraded, once that was told.
     degraded_since_ms: Option<u64>,
-    /// The projection gave up its live list since the last list: the next one tells no absence.
+    /// The projection gave up its live list, and no list over this kernel's link came since: a
+    /// list tells no absence.
     settling: bool,
 }
 
@@ -79,7 +80,11 @@ impl KernelPresenceLedger {
             since_ms,
         };
         match *seen {
-            KernelPresenceSeen::List { ref kernels, at_ms } => self.listed(kernels, at_ms),
+            KernelPresenceSeen::List {
+                ref kernels,
+                at_ms,
+                over_own_link,
+            } => self.listed(kernels, at_ms, over_own_link),
             KernelPresenceSeen::Remembered => {
                 self.settling = true;
                 Vec::new()
@@ -159,12 +164,19 @@ impl KernelPresenceLedger {
             .collect()
     }
 
-    fn listed(&mut self, listed: &[ListedKernel], now_ms: u64) -> Vec<KernelPresenceChange> {
+    fn listed(
+        &mut self,
+        listed: &[ListedKernel],
+        now_ms: u64,
+        over_own_link: bool,
+    ) -> Vec<KernelPresenceChange> {
         let mut changes = Vec::new();
-        // The first list after the live list was given up tells returns and restarts only: a
-        // kernel it lacks may not have registered again yet. The next list tells it offline,
-        // since the last list that held it.
-        let settling = std::mem::take(&mut self.settling);
+        // After the live list was given up, the lists asked over a socket of this kernel's own
+        // and the first one over its link once it is back tell returns and restarts only: a
+        // kernel they lack may not have registered again yet. The next list over the link tells
+        // it offline, since the last list that held it.
+        let settling = self.settling;
+        self.settling &= !over_own_link;
         for (kernel_id, told) in self.kernels.iter_mut().filter(|_| !settling) {
             if told.online && !listed.iter().any(|kernel| &kernel.kernel_id == kernel_id) {
                 told.online = false;
@@ -232,10 +244,20 @@ mod tests {
         }
     }
 
+    /// A list over this kernel's own relay link.
     fn list(
         ledger: &mut KernelPresenceLedger,
         kernels: &[ListedKernel],
         at_ms: u64,
+    ) -> Vec<(KernelPresenceEvent, String, u64, u64)> {
+        list_over(ledger, kernels, at_ms, true)
+    }
+
+    fn list_over(
+        ledger: &mut KernelPresenceLedger,
+        kernels: &[ListedKernel],
+        at_ms: u64,
+        over_own_link: bool,
     ) -> Vec<(KernelPresenceEvent, String, u64, u64)> {
         ledger
             .apply(
@@ -243,6 +265,7 @@ mod tests {
                 &KernelPresenceSeen::List {
                     kernels: kernels.to_vec(),
                     at_ms,
+                    over_own_link,
                 },
             )
             .into_iter()
@@ -350,6 +373,9 @@ mod tests {
         list(&mut ledger, &[b.clone(), c.clone()], 10);
         ledger.apply(OWN, &KernelPresenceSeen::Remembered);
         ledger.apply(OWN, &KernelPresenceSeen::Remembered);
+        // Lists asked over a socket of this kernel's own while its link is down end nothing.
+        assert!(list_over(&mut ledger, &[], 15, false).is_empty());
+        assert!(list_over(&mut ledger, std::slice::from_ref(&b), 17, false).is_empty());
         assert!(list(&mut ledger, std::slice::from_ref(&b), 20).is_empty());
         // Still away at the next list: offline since the last list that held it.
         assert_eq!(

@@ -74,6 +74,10 @@ struct RemoteRelayInventoryProjectionState {
     /// The removal generation: raised by every Remove while the registry is held, so a live pass
     /// that started before a Remove does not publish (`publish_live`).
     registry_revision: u64,
+    /// Row 682: the number of the last pass started before this kernel's relay link came up,
+    /// while it is up (`relay_link_up`); none since the live list was given up. A pass with a
+    /// higher number began over the link; any other asked over a socket of its own.
+    link_up_after_pass: Option<u64>,
 }
 
 impl RemoteRelayInventoryProjectionStore {
@@ -367,6 +371,9 @@ impl RemoteRelayInventoryProjectionStore {
             .report([crate::runtime::kernel_presence::KernelPresenceSeen::List {
                 kernels: state.remote_kernels.iter().map(Into::into).collect(),
                 at_ms: state.refreshed_at_ms,
+                over_own_link: state
+                    .link_up_after_pass
+                    .is_some_and(|before| pass.number > before),
             }]);
         LivePassVerdict::Publish
     }
@@ -439,6 +446,17 @@ impl RemoteRelayInventoryProjectionStore {
         )
     }
 
+    /// Row 682: this kernel's relay link is up. The passes that start from now on ask over it, so
+    /// their lists are the ones that may end the settle after the live list was given up
+    /// (`KernelPresenceSeen::List::over_own_link`).
+    pub(crate) fn relay_link_up(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.link_up_after_pass = Some(state.passes);
+    }
+
     /// The relay is unreachable: no kernel is live and the projection holds only what the kernel
     /// remembers (reconnecting and offline machines). It stays stale, so the next refresh asks the relay.
     /// It is a pass that starts and publishes at once: a live pass that started before it saw the
@@ -458,6 +476,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.directory_reads.clear();
         state.machine_directory_reads.clear();
         state.fresh_linked_kernels = None;
+        state.link_up_after_pass = None;
         // Row 682: reported under the lock, so the feed keeps it in order with the lists.
         self.presence_feed
             .report([crate::runtime::kernel_presence::KernelPresenceSeen::Remembered]);

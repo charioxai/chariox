@@ -8273,12 +8273,11 @@ again is delivered once. An outside event's `summary` is the `title`. Snapshot:
 
 `relay_link_lost` and `relay_link_restored` follow the relay client's own connection state: one record
 per loss and one when the link is back; a kernel that has not connected since it started is not told to
-have lost its link. While its link is down a kernel has no list of the others (no live list is published
-after the link dropped), so it tells no other kernel `offline`; the lists after the link is back are
-compared with the last one before the loss. The first list after the kernel's live list was given up
-(its link dropped, or it just started) tells returns and restarts only: a relay that restarted lists each
-kernel as it registers again, so a kernel that list lacks is told `offline` by the next list, `since_ms`
-being the last list that held it. `degraded` is written exactly when the kernel's
+have lost its link. While its link is down a kernel tells no other kernel `offline`: once its live list
+was given up (its link dropped, or it just started), the lists it reads, over a socket of its own while
+the link is down and the first one over the link once it is back, tell returns and restarts only, since a
+relay that restarted lists each kernel as it registers again. A kernel those lists lack is told `offline`
+by the next list over the link, `since_ms` being the last list that held it. `degraded` is written exactly when the kernel's
 wedge watchdog (one look every two seconds) finds a wedge and nothing would start the kernel again: a
 wedge is the app lock held by one holder, or one operation of the stall registry open past its own
 limit, for longer than the lifetime (`exp - iat`) of the relay token the kernel holds, so a kernel

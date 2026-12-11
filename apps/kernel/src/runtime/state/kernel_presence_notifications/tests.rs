@@ -93,6 +93,7 @@ fn list(studio: bool, at_ms: u64) -> KernelPresenceSeen {
             .into_iter()
             .collect(),
         at_ms,
+        over_own_link: true,
     }
 }
 

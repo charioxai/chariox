@@ -1145,6 +1145,9 @@ async fn run_daemon_relay_connector_inner(
                 // not at the next 30 s presence refresh.
                 let mut published_machine_name = router.machine_name();
                 let refresh_remote_inventory = owns_remote_inventory(&router, &static_relay);
+                if refresh_remote_inventory {
+                    router.remote_relay_inventory_link_up();
+                }
                 let mut inventory_refresh_task = refresh_remote_inventory
                     .then(|| spawn_remote_inventory_projection_refresh(Arc::clone(&router)));
                 let mut heartbeat_interval = tokio::time::interval(heartbeat);

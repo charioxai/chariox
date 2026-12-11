@@ -358,6 +358,11 @@ impl CommandRouter {
         )
     }
 
+    /// Row 682: this kernel's relay link is up; the list passes from now on ask over it.
+    pub(crate) fn remote_relay_inventory_link_up(&self) {
+        self.remote_relay_inventory_projection.relay_link_up();
+    }
+
     pub(crate) async fn refresh_remote_relay_inventory_projection(
         &self,
     ) -> Result<(), DaemonError> {
