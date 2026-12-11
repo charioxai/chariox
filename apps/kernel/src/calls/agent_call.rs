@@ -1,0 +1,403 @@
+//! An agent on a phone call (row 1029, B5). The kernel opens the call's audio streams and runs row 1037's voice loop
+//! ([`run_call_voice_duplex`]) on its own thread: caller speech -> transcript -> the bound agent, the agent's words
+//! -> speech -> the caller. The agent talks through its `chariox.call.*` tools, which meet the loop in one
+//! [`AgentConversation`]: `speak` queues words and waits for what the caller says next; the loop plays the words,
+//! stops them when the caller talks over them, and hands each finished caller utterance back. The kernel itself
+//! speaks the disclosure first. Audio stays in the loop's bounded buffers and ends with the call.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::error::DaemonError;
+use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker};
+use crate::voice::engine::TtsEngine;
+
+use super::agent_loop::{
+    run_call_voice_duplex, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
+    CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent,
+    CallTranscriptObserver, CallTranscriptSpeaker, DuplexConversation,
+};
+use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
+use super::bridge::BridgeHandle;
+
+/// What the kernel says before any agent word, on every agent call (design 1029, section 6).
+pub const DISCLOSURE_INCOMING: &str =
+    "Hello, this is the automated assistant of the person you called.";
+pub const DISCLOSURE_OUTGOING: &str =
+    "Hello, this is an automated assistant, calling for the person I work for.";
+/// The services a cascade call uses on the phone itself.
+pub const LOCAL_VOICE_SERVICES: [&str; 2] = ["whisper (on this phone)", "piper (on this phone)"];
+/// A `speak` that waits gives up after this much caller silence.
+pub const SPEAK_WAIT: Duration = Duration::from_secs(20);
+
+/// The streams and engines of one agent call.
+pub struct CallVoiceParts {
+    pub capture: Box<dyn CallAudioCapture>,
+    pub sink: Arc<dyn CallAudioSink>,
+    pub transcriber: Arc<dyn CallTranscriber>,
+    pub tts: Arc<dyn TtsEngine>,
+    pub voice_dir: PathBuf,
+}
+
+/// Opens the voice of a call whose audio path the bridge holds.
+pub trait CallVoiceKit: Send + Sync {
+    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError>;
+}
+
+/// A machine without call audio: an agent cannot talk on its calls.
+pub struct NoCallVoice;
+
+impl CallVoiceKit for NoCallVoice {
+    fn open(&self, _handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+        Err(super::refuse(
+            "calls_voice_unavailable",
+            "This machine has no call voice for an agent.",
+            false,
+        ))
+    }
+}
+
+/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local Whisper and the warm Piper worker.
+pub struct PhoneVoiceKit {
+    streams: AlsaCallBridge,
+    dictation_dir: PathBuf,
+    voice_dir: PathBuf,
+    tts: Arc<super::PersistentPiperEngine>,
+}
+
+impl PhoneVoiceKit {
+    /// `state_root` is the kernel's private state, where dictation keeps its model and voice its voices.
+    pub fn new(state_root: &std::path::Path) -> Self {
+        Self {
+            streams: AlsaCallBridge::new(),
+            dictation_dir: state_root.join("dictation"),
+            voice_dir: state_root.join("voice"),
+            tts: Arc::new(super::PersistentPiperEngine::new()),
+        }
+    }
+}
+
+impl CallVoiceKit for PhoneVoiceKit {
+    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+        Ok(CallVoiceParts {
+            capture: Box::new(self.streams.open_capture(handle)?),
+            sink: Arc::new(self.streams.open_sink(handle)?),
+            transcriber: Arc::new(super::LocalWhisperCallTranscriber::from_dictation_dir(
+                &self.dictation_dir,
+            )),
+            tts: self.tts.clone(),
+            voice_dir: self.voice_dir.clone(),
+        })
+    }
+}
+
+/// How the agent's part of a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationEnd {
+    CallEnded,
+    PersonTookOver,
+}
+
+/// What a waiting `speak` gets back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// The caller answered.
+    Reply(String),
+    /// The caller talked over the agent; the rest of its words were not said.
+    Interrupted(String),
+    /// The person steered the agent.
+    Instruction(String),
+    /// Nothing within [`SPEAK_WAIT`].
+    Silence,
+    Ended(ConversationEnd),
+}
+
+#[derive(Default)]
+struct ConversationState {
+    lines: Vec<CallTranscriptLine>,
+    speech: VecDeque<String>,
+    heard: VecDeque<Heard>,
+    /// The caller talked over the agent since the last utterance.
+    barged_in: bool,
+    agent_speaking: bool,
+    spoken_chars: usize,
+    ended: Option<ConversationEnd>,
+    tools_used: BTreeSet<String>,
+}
+
+/// One agent call's meeting point of the voice loop, the agent's tools and the person.
+pub struct AgentConversation {
+    pub call_id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub instruction: String,
+    state: Mutex<ConversationState>,
+    changed: tokio::sync::Notify,
+    cancel: AtomicBool,
+    on_line: Box<dyn Fn() + Send + Sync>,
+}
+
+impl AgentConversation {
+    pub fn new(
+        call_id: String,
+        session_id: String,
+        agent_id: String,
+        instruction: String,
+        on_line: Box<dyn Fn() + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            call_id,
+            session_id,
+            agent_id,
+            instruction,
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+            cancel: AtomicBool::new(false),
+            on_line,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ConversationState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push_line(&self, speaker: LineSpeaker, text: &str) {
+        {
+            let mut state = self.lock();
+            let seq = state.lines.len() as u64 + 1;
+            state.lines.push(CallTranscriptLine {
+                seq,
+                at_ms: crate::session::unix_epoch_ms(),
+                speaker,
+                text: crate::secret_redaction::redact_secrets(text.trim()).into_owned(),
+                is_final: true,
+            });
+        }
+        (self.on_line)();
+    }
+
+    pub fn lines_after(&self, after_seq: u64) -> Vec<CallTranscriptLine> {
+        self.lock()
+            .lines
+            .iter()
+            .filter(|line| line.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    pub fn tools_used(&self) -> Vec<String> {
+        self.lock().tools_used.iter().cloned().collect()
+    }
+
+    pub fn record_tool(&self, tool: &str) {
+        self.lock().tools_used.insert(tool.to_string());
+    }
+
+    pub fn ended(&self) -> Option<ConversationEnd> {
+        self.lock().ended
+    }
+
+    pub fn is_agent_speaking(&self) -> bool {
+        let state = self.lock();
+        state.agent_speaking || !state.speech.is_empty()
+    }
+
+    /// Queues the agent's words; with `wait`, returns what comes next from the caller or the person.
+    pub async fn speak(&self, text: &str, wait: bool) -> (Heard, usize) {
+        {
+            let mut state = self.lock();
+            if let Some(end) = state.ended {
+                return (Heard::Ended(end), 0);
+            }
+            if !text.trim().is_empty() {
+                state.speech.push_back(text.trim().to_string());
+                state.spoken_chars = text.trim().chars().count();
+            }
+        }
+        let spoken = self.lock().spoken_chars;
+        if !wait {
+            return (Heard::Silence, spoken);
+        }
+        (self.next_heard(SPEAK_WAIT).await, spoken)
+    }
+
+    async fn next_heard(&self, within: Duration) -> Heard {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let notified = self.changed.notified();
+            {
+                let mut state = self.lock();
+                if let Some(heard) = state.heard.pop_front() {
+                    return heard;
+                }
+                if let Some(end) = state.ended {
+                    return Heard::Ended(end);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Heard::Silence;
+            }
+        }
+    }
+
+    /// Waits until the agent's queued words have been played (or the call ended), at most `within`.
+    pub async fn finish_speaking(&self, within: Duration) {
+        let deadline = tokio::time::Instant::now() + within;
+        while self.is_agent_speaking() && self.ended().is_none() {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn note(&self, text: &str) {
+        self.push_line(LineSpeaker::Note, text);
+    }
+
+    pub fn instruct(&self, text: &str) {
+        self.push_line(LineSpeaker::PersonInstruction, text);
+        self.lock()
+            .heard
+            .push_back(Heard::Instruction(text.trim().to_string()));
+        self.changed.notify_waiters();
+    }
+
+    /// Ends the agent's part: the voice loop stops writing at its next frame and every waiting `speak` returns.
+    pub fn end(&self, how: ConversationEnd) {
+        {
+            let mut state = self.lock();
+            if state.ended.is_none() {
+                state.ended = Some(how);
+            }
+            state.speech.clear();
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+
+    fn caller_said(&self, text: String) {
+        {
+            let mut state = self.lock();
+            let barged = std::mem::take(&mut state.barged_in);
+            state.heard.push_back(if barged {
+                Heard::Interrupted(text)
+            } else {
+                Heard::Reply(text)
+            });
+        }
+        self.changed.notify_waiters();
+    }
+}
+
+/// The loop's responder: a caller utterance goes to the agent's waiting `speak`; the reply comes as `speak` words.
+struct ToConversation(Arc<AgentConversation>);
+
+impl CallAgentResponder for ToConversation {
+    fn reply(&self, turn: CallAgentTurn) -> CallFuture<'_, String> {
+        self.0.caller_said(turn.caller_transcript);
+        Box::pin(async { Ok(String::new()) })
+    }
+}
+
+impl CallTranscriptObserver for ToConversation {
+    fn on_transcript(&self, event: CallTranscriptEvent) {
+        if !event.is_final {
+            return;
+        }
+        let speaker = match event.speaker {
+            CallTranscriptSpeaker::Caller => LineSpeaker::Caller,
+            CallTranscriptSpeaker::Agent => LineSpeaker::Agent,
+        };
+        self.0.push_line(speaker, &event.text);
+    }
+}
+
+struct LoopHook(Arc<AgentConversation>);
+
+impl DuplexConversation for LoopHook {
+    fn next_speech(&mut self) -> Option<String> {
+        let mut state = self.0.lock();
+        let next = state.speech.pop_front();
+        if next.is_some() {
+            state.agent_speaking = true;
+        }
+        next
+    }
+
+    fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {
+        let mut state = self.0.lock();
+        state.agent_speaking = agent_speaking;
+        if matches!(event, CallLoopEvent::BargeInInterrupted) {
+            state.barged_in = true;
+        }
+    }
+}
+
+/// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said.
+pub fn start_voice(
+    conversation: Arc<AgentConversation>,
+    parts: CallVoiceParts,
+    mut config: CallAgentConfig,
+    greeting: String,
+) -> Result<std::thread::JoinHandle<()>, DaemonError> {
+    config.voice_dir = parts.voice_dir.clone();
+    std::thread::Builder::new()
+        .name(format!("call-voice-{}", conversation.call_id))
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.voice",
+                        "the call's voice could not start",
+                        serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
+                    );
+                    conversation.end(ConversationEnd::CallEnded);
+                    return;
+                }
+            };
+            let to_conversation = Arc::new(ToConversation(conversation.clone()));
+            let mut session = CallAgentSession::new(
+                config,
+                parts.transcriber,
+                to_conversation.clone(),
+                parts.tts,
+                parts.sink,
+            )
+            .with_transcript_observer(to_conversation);
+            let mut capture = parts.capture;
+            let mut hook = LoopHook(conversation.clone());
+            let result = runtime.block_on(run_call_voice_duplex(
+                &mut session,
+                capture.as_mut(),
+                &conversation.cancel,
+                Some(&greeting),
+                &mut hook,
+            ));
+            if let Err(error) = result {
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "the call's voice stopped on an error",
+                    serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
+                );
+            }
+            conversation.lock().agent_speaking = false;
+            conversation.changed.notify_waiters();
+        })
+        .map_err(|error| {
+            super::refuse(
+                "calls_voice_unavailable",
+                format!("The call's voice thread could not start: {error}."),
+                true,
+            )
+        })
+}

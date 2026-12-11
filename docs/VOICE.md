@@ -239,6 +239,21 @@ concise speech:
   `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
   The person's answer keeps the phone's microphone (`CallAudioUse::Person`); only the kernel's call voice cuts it.
   CLI: `chariox call ACTION [CALL_ID|NUMBER]`.
+- **An agent on a call (row 1029 B5)**: the person hands a call to a Room agent (`answer`/`place` with an
+  `agent` handler, or the ringing card's Agent choices when `CallPolicy.default_agent` is set). The kernel answers
+  with the call audio of `DspCallBridge` (microphone cut at the codec), opens the call's streams (`arecord`/`aplay`
+  on the DSP PCMs), and runs row 1037's voice loop on its own thread (`run_call_voice_duplex`: voice detection and
+  barge-in, local Whisper, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of
+  the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
+  agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
+  person_took_over or ended), `note`, `send_dtmf` (up to 6 tones), `hand_over` (a 20 s card), and ends with
+  `hang_up {farewell, summary}`; the summary is the audit row's and a notice to the person. `status`, `place` and
+  `answer` come with a watched modem: `place` dials when the person or the agent's instructions ask (no confirmation;
+  every client sees the call with Hang up and Take over) and never dials an emergency number;
+  `answer` needs a prompt the person sent while that call rang. The person steers with `instruct` and takes the
+  call with `take_over` (the phone's own client): the agent's voice stops at its next 20 ms frame and the
+  microphone goes back. Every line of the transcript is in `read` and in the `calls` resource; it is stored with
+  the audit row at the end. Mode b only (`voice_mode: cascade`); duplex providers come with row 1027.
 - Hardware-only cells (`AP-11` VoLTE/call audio on O2 & Vodafone, `AP-12`
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.

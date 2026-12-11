@@ -185,7 +185,9 @@ impl KernelRuntimeOwnedState {
             || credential_owner.is_some()
             || interaction.agent_id().is_some()
             || interaction.kind() != crate::session::RuntimeInteractionKind::Permission
-            || interaction.custom_choice().is_some()
+            || interaction.custom_choice().is_some_and(|reply| {
+                reply.input_kind() != crate::session::RuntimeInteractionInputKind::Text
+            })
             || interaction.default_on_timeout().is_some()
             || interaction
                 .choices()

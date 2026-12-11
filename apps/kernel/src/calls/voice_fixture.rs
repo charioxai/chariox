@@ -1,0 +1,171 @@
+//! A call voice for tests: the caller's audio is 20 ms frames the test sends (silence when it sends none), each
+//! finished utterance is transcribed from a script, and the agent's voice is recorded.
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::dictation::streaming::{
+    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
+};
+use crate::error::DaemonError;
+use crate::voice::catalog::VoiceSpec;
+use crate::voice::engine::{SynthesizedAudio, TtsEngine};
+
+use super::agent_call::{CallVoiceKit, CallVoiceParts};
+use super::agent_loop::{BufferCallAudioSink, CallFuture, CallTranscriber};
+use super::alsa_bridge::CallAudioCapture;
+use super::bridge::BridgeHandle;
+
+/// Agent words become 0.4 s of tone per sentence at 16 kHz.
+const TTS_SAMPLES: usize = 6_400;
+
+pub struct ScriptedVoiceKit {
+    caller: Mutex<Option<Sender<Vec<u8>>>>,
+    script: Arc<Mutex<VecDeque<String>>>,
+    pub sink: Arc<BufferCallAudioSink>,
+    pub tts: Arc<RecordingTts>,
+    opened: Mutex<usize>,
+}
+
+impl Default for ScriptedVoiceKit {
+    fn default() -> Self {
+        Self {
+            caller: Mutex::new(None),
+            script: Arc::default(),
+            sink: Arc::new(BufferCallAudioSink::new()),
+            tts: Arc::new(RecordingTts::default()),
+            opened: Mutex::new(0),
+        }
+    }
+}
+
+pub fn speech_frame() -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(VAD_FRAME_BYTES);
+    for idx in 0..(VAD_FRAME_BYTES / 2) {
+        let sample: i16 = if idx % 2 == 0 { 8_000 } else { -8_000 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    pcm
+}
+
+impl ScriptedVoiceKit {
+    pub fn opened(&self) -> usize {
+        *self.opened.lock().unwrap()
+    }
+
+    /// The caller says `text`: speech frames, then the silence that ends an utterance.
+    pub fn caller_says(&self, text: &str) {
+        self.script.lock().unwrap().push_back(text.to_string());
+        let caller = self.caller.lock().unwrap();
+        let caller = caller.as_ref().expect("the call's voice is open");
+        for _ in 0..(DEFAULT_MIN_SPEECH_FRAMES + 25) {
+            let _ = caller.send(speech_frame());
+        }
+        for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+            let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
+        }
+    }
+
+    /// What the agent's voice said, in order (the TTS input).
+    pub fn spoken(&self) -> Vec<String> {
+        self.tts.calls.lock().unwrap().clone()
+    }
+
+    /// Ends the caller's audio stream (the call's capture stops).
+    pub fn close(&self) {
+        self.caller.lock().unwrap().take();
+    }
+}
+
+impl CallVoiceKit for ScriptedVoiceKit {
+    fn open(&self, _handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+        let (caller, frames) = std::sync::mpsc::channel();
+        *self.caller.lock().unwrap() = Some(caller);
+        *self.opened.lock().unwrap() += 1;
+        Ok(CallVoiceParts {
+            capture: Box::new(FrameCapture { frames }),
+            sink: self.sink.clone(),
+            transcriber: Arc::new(ScriptedTranscriber(self.script.clone())),
+            tts: self.tts.clone(),
+            voice_dir: PathBuf::from("/nonexistent/voice"),
+        })
+    }
+}
+
+struct FrameCapture {
+    frames: Receiver<Vec<u8>>,
+}
+
+impl CallAudioCapture for FrameCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        let frame = match self.frames.recv_timeout(Duration::from_millis(5)) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => vec![0; VAD_FRAME_BYTES],
+            Err(RecvTimeoutError::Disconnected) => return Ok(0),
+        };
+        let len = frame.len().min(buf.len());
+        buf[..len].copy_from_slice(&frame[..len]);
+        Ok(len)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+}
+
+struct ScriptedTranscriber(Arc<Mutex<VecDeque<String>>>);
+
+impl CallTranscriber for ScriptedTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, String> {
+        let text = self.0.lock().unwrap().pop_front().unwrap_or_default();
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+#[derive(Default)]
+pub struct RecordingTts {
+    pub calls: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for RecordingTts {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        let mut pcm = Vec::with_capacity(TTS_SAMPLES * 2);
+        for i in 0..TTS_SAMPLES {
+            let sample = ((i as i32 * 131) % 8000 - 4000) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        Ok(SynthesizedAudio {
+            pcm,
+            sample_rate_hz: 16_000,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+/// Writes 16 kHz mono s16le PCM as a WAV file, so a test keeps what the caller heard as a recording.
+pub fn write_wav(path: &Path, pcm: &[u8]) {
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(pcm);
+    std::fs::write(path, wav).unwrap();
+}

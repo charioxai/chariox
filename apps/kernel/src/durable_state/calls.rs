@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, Transaction};
 
 use super::{DurableKernelStateStore, DurableWriteOperation};
 use crate::error::DaemonError;
-use crate::local::CallSnapshot;
+use crate::local::{CallSnapshot, CallTranscriptLine};
 
 /// An audit row is kept one year (design 1029, section 3).
 pub(crate) const CALL_RETENTION_MS: u64 = 365 * 24 * 60 * 60 * 1000;
@@ -13,6 +13,7 @@ pub(crate) struct CallWrite {
     call_id: String,
     started_at_ms: u64,
     snapshot_json: String,
+    transcript_json: String,
 }
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
@@ -20,20 +21,28 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS durable_calls (
             call_id TEXT PRIMARY KEY NOT NULL,
             started_at_ms INTEGER NOT NULL,
-            snapshot_json TEXT NOT NULL
+            snapshot_json TEXT NOT NULL,
+            transcript_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE INDEX IF NOT EXISTS durable_calls_started ON durable_calls (started_at_ms);",
     )
 }
 
 impl DurableKernelStateStore {
-    pub(crate) fn save_call(&self, call: &CallSnapshot) -> Result<(), DaemonError> {
+    /// Stores a call's audit row and what was said on it (only the agent's calls have lines).
+    pub(crate) fn save_call(
+        &self,
+        call: &CallSnapshot,
+        lines: &[CallTranscriptLine],
+    ) -> Result<(), DaemonError> {
         let snapshot_json = serde_json::to_string(call).map_err(|_| state_error())?;
+        let transcript_json = serde_json::to_string(lines).map_err(|_| state_error())?;
         self.writer
             .execute(DurableWriteOperation::Call(CallWrite {
                 call_id: call.call_id.clone(),
                 started_at_ms: call.started_at_ms,
                 snapshot_json,
+                transcript_json,
             }))
             .map(|_| ())
     }
@@ -64,13 +73,16 @@ impl DurableKernelStateStore {
         .collect()
     }
 
-    pub(crate) fn call(&self, call_id: &str) -> Result<Option<CallSnapshot>, DaemonError> {
+    pub(crate) fn call(
+        &self,
+        call_id: &str,
+    ) -> Result<Option<(CallSnapshot, Vec<CallTranscriptLine>)>, DaemonError> {
         let connection = self.lock_connection("calls.read")?;
-        let json: Option<String> = connection
+        let json: Option<(String, String)> = connection
             .query_row(
-                "SELECT snapshot_json FROM durable_calls WHERE call_id = ?1",
+                "SELECT snapshot_json, transcript_json FROM durable_calls WHERE call_id = ?1",
                 params![call_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map(Some)
             .or_else(|error| match error {
@@ -78,17 +90,29 @@ impl DurableKernelStateStore {
                 other => Err(other),
             })
             .map_err(|_| state_error())?;
-        json.map(|json| serde_json::from_str(&json).map_err(|_| state_error()))
-            .transpose()
+        json.map(|(call, lines)| {
+            Ok((
+                serde_json::from_str(&call).map_err(|_| state_error())?,
+                serde_json::from_str(&lines).map_err(|_| state_error())?,
+            ))
+        })
+        .transpose()
     }
 }
 
 pub(super) fn apply(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Result<u64> {
     let started = i64::try_from(write.started_at_ms).unwrap_or(i64::MAX);
     transaction.execute(
-        "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json) VALUES (?1, ?2, ?3)
-         ON CONFLICT(call_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
-        params![write.call_id, started, write.snapshot_json],
+        "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json, transcript_json)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(call_id) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+             transcript_json = excluded.transcript_json",
+        params![
+            write.call_id,
+            started,
+            write.snapshot_json,
+            write.transcript_json
+        ],
     )?;
     let oldest_kept =
         i64::try_from(write.started_at_ms.saturating_sub(CALL_RETENTION_MS)).unwrap_or(0);

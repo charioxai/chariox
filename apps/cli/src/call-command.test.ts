@@ -16,10 +16,12 @@ test("call actions are the kernel's Call commands with the person as handler", (
   assert.deepEqual(command("history"), { op: "history", limit: 20 })
   assert.deepEqual(command("history", "--limit", "5", "--before", "1765450000000"), { op: "history", limit: 5, before_ms: 1765450000000 })
   assert.deepEqual(command("place", "+49 170 1234567"), { op: "place", number: "+49 170 1234567", handler: { kind: "person" } })
+  assert.deepEqual(command("takeover", "call-1"), { op: "take_over", call_id: "call-1" })
+  assert.deepEqual(command("instruct", "call-1", "Say Thursday is fine."), { op: "instruct", call_id: "call-1", text: "Say Thursday is fine." })
 })
 
 test("call refuses a missing call id, misplaced flags and unknown actions before sending", () => {
-  for (const argv of [["answer"], ["route"], ["place"], ["status", "call-1"], ["status", "--muted"], ["answer", "call-1", "--limit", "3"], ["history", "--limit", "0"], ["dial", "112"], [], ["route", "call-1", "--muted", "--muted"], ["history", "--limit"], ["status", "--bogus"], ["answer", "a", "b"]]) {
+  for (const argv of [["answer"], ["route"], ["place"], ["status", "call-1"], ["status", "--muted"], ["answer", "call-1", "--limit", "3"], ["history", "--limit", "0"], ["dial", "112"], [], ["route", "call-1", "--muted", "--muted"], ["history", "--limit"], ["status", "--bogus"], ["answer", "a", "b"], ["instruct", "call-1"], ["takeover"], ["read", "call-1", "extra"]]) {
     assert.throws(() => command(...argv), CommandFailure, argv.join(" "))
   }
 })

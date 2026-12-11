@@ -37,6 +37,7 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | kernel_enrollment | person action or answer |
 | machine_acquisition | person action or answer |
 | incoming_call | person action or answer |
+| call_hand_over | person action or answer |
 | app_binding_permission | person action or answer |
 | workspace_live_sync_permission | person action or answer |
 | extension_registration_permission | person action or answer |

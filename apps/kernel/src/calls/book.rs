@@ -6,11 +6,11 @@
 use crate::error::DaemonError;
 use crate::local::{
     CallActor, CallAudioRoute, CallAudit, CallDirection, CallEndReason, CallHandler,
-    CallHandlerChoice, CallModemState, CallSnapshot, CallState, CallVoiceMode,
+    CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
 use super::bridge::CallAudioUse;
-use super::emergency::{is_emergency_number, normalize_dial_number};
+use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
 use super::{refuse, CallService, IncomingCallOutcome};
 
@@ -76,6 +76,18 @@ fn end(snapshot: &mut CallSnapshot, reason: CallEndReason, by: Option<CallActor>
     if snapshot.audit.ended_by.is_none() {
         snapshot.audit.ended_by = by;
     }
+}
+
+/// A call the kernel dialled, as it stands right after dialling.
+pub(super) fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapshot {
+    let mut snapshot = new_snapshot(call, CallDirection::Outgoing, now_ms);
+    snapshot.number = Some(number.to_string());
+    snapshot.state = match call.state {
+        ModemCallState::RingingOut => CallState::RingingOut,
+        ModemCallState::Active => CallState::Active,
+        _ => CallState::Dialing,
+    };
+    snapshot
 }
 
 /// How a call the modem ended by itself ended, from what we last saw of it.
@@ -174,6 +186,7 @@ impl CallService {
         let mut changed = Vec::new();
         let mut new_incoming = Vec::new();
         let mut ended = Vec::new();
+        let mut agent_answered = Vec::new();
         {
             let mut state = self.lock();
             let tracked_ids: Vec<String> = state.calls.keys().cloned().collect();
@@ -199,6 +212,9 @@ impl CallService {
                         if before.state != CallState::Active {
                             tracked.snapshot.state = CallState::Active;
                             tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
+                            if matches!(before.handler, CallHandler::Agent { .. }) {
+                                agent_answered.push(call_id.clone());
+                            }
                         }
                         if before.handler == CallHandler::None {
                             // Answered outside Chariox: the person is on the call.
@@ -249,13 +265,26 @@ impl CallService {
             state.calls.retain(|_, tracked| {
                 let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
                 if !open {
-                    ended.push((tracked.modem_id.clone(), tracked.modem_call_id.clone()));
+                    ended.push((
+                        tracked.snapshot.call_id.clone(),
+                        tracked.modem_id.clone(),
+                        tracked.modem_call_id.clone(),
+                    ));
                 }
                 open
             });
         }
-        for (modem_id, modem_call_id) in ended {
+        for (call_id, modem_id, modem_call_id) in ended {
+            self.stop_agent_voice(&call_id);
             self.release_bridge(modem_id, modem_call_id).await;
+        }
+        for call_id in agent_answered {
+            self.start_answered_agent_voice(&call_id).await;
+            if let Some(open) = self.open_call(&call_id) {
+                if let Some(entry) = changed.iter_mut().find(|call| call.call_id == call_id) {
+                    *entry = open;
+                }
+            }
         }
         for call in new_incoming {
             changed.push(self.admit_incoming(call, minute_of_day, now_ms).await?);
@@ -327,7 +356,7 @@ impl CallService {
     }
 
     /// Takes an open call for one action of the person; `ready` checks its state first.
-    fn begin_action(
+    pub(super) fn begin_action(
         &self,
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
@@ -350,7 +379,11 @@ impl CallService {
     }
 
     /// Ends an action: stores the call's new snapshot, or leaves it as it was when the action failed.
-    fn finish_action(&self, call_id: &str, snapshot: Option<CallSnapshot>) -> Option<CallSnapshot> {
+    pub(super) fn finish_action(
+        &self,
+        call_id: &str,
+        snapshot: Option<CallSnapshot>,
+    ) -> Option<CallSnapshot> {
         let mut state = self.lock();
         let tracked = state.calls.get_mut(call_id)?;
         tracked.acting = false;
@@ -368,16 +401,8 @@ impl CallService {
     pub async fn answer(
         &self,
         call_id: &str,
-        handler: &CallHandlerChoice,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        if let CallHandlerChoice::Agent { .. } = handler {
-            return Err(refuse(
-                "call_agent_not_available",
-                "An agent cannot take calls on this kernel yet; answer the call yourself.",
-                false,
-            ));
-        }
         let tracked = self.begin_action(call_id, |call| match call.state {
             CallState::RingingIn => Ok(()),
             _ => Err(refuse(
@@ -425,7 +450,7 @@ impl CallService {
                 false,
             )),
         })?;
-        self.end_on_modem(call_id, tracked, CallEndReason::Declined, actor)
+        self.end_tracked(call_id, tracked, CallEndReason::Declined, actor)
             .await
     }
 
@@ -444,17 +469,19 @@ impl CallService {
             )),
             CallState::Ended { .. } => Err(not_found(&call.call_id)),
         })?;
-        self.end_on_modem(call_id, tracked, CallEndReason::HungUp, actor)
+        self.end_tracked(call_id, tracked, CallEndReason::HungUp, actor)
             .await
     }
 
-    async fn end_on_modem(
+    pub(super) async fn end_tracked(
         &self,
         call_id: &str,
         tracked: TrackedCall,
         reason: CallEndReason,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
+        // An agent's voice stops before the call's audio path goes away.
+        self.stop_agent_voice(call_id);
         let result = self
             .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
             .await;
@@ -543,29 +570,9 @@ impl CallService {
 
     /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
     /// agent binding.
-    pub async fn place(
-        &self,
-        number: &str,
-        handler: &CallHandlerChoice,
-        actor: CallActor,
-    ) -> Result<PlaceOutcome, DaemonError> {
+    pub async fn place(&self, number: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
         let number = normalize_dial_number(number)
             .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
-        if let CallHandlerChoice::Agent { .. } = handler {
-            if is_emergency_number(&number, &[]) {
-                crate::logging::info_with_fields(
-                    "calls.emergency",
-                    "an agent call to an emergency number was refused",
-                    serde_json::json!({ "number": number }),
-                );
-                return Ok(PlaceOutcome::EmergencyNumber(number));
-            }
-            return Err(refuse(
-                "call_agent_not_available",
-                "An agent cannot place calls on this kernel yet; place the call yourself.",
-                false,
-            ));
-        }
         let modem_id = self
             .lock()
             .modem
@@ -599,15 +606,9 @@ impl CallService {
                 serde_json::json!({ "error": error.to_string() }),
             ),
         }
-        let mut snapshot = new_snapshot(&call, CallDirection::Outgoing, now_ms);
-        snapshot.number = Some(number);
+        let mut snapshot = outgoing_snapshot(&call, &number, now_ms);
         snapshot.handler = CallHandler::Person;
         snapshot.audit.handler_chosen_by = Some(actor);
-        snapshot.state = match call.state {
-            ModemCallState::RingingOut => CallState::RingingOut,
-            ModemCallState::Active => CallState::Active,
-            _ => CallState::Dialing,
-        };
         self.lock().calls.insert(
             snapshot.call_id.clone(),
             TrackedCall {
@@ -617,6 +618,6 @@ impl CallService {
                 acting: false,
             },
         );
-        Ok(PlaceOutcome::Placed(Box::new(snapshot)))
+        Ok(snapshot)
     }
 }

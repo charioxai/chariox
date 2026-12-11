@@ -233,5 +233,16 @@
         "class": "person action or answer"
       }
     ]
+  },
+  {
+    "id": "miguel-20261211-call-hand-over",
+    "approved_by": "Miguel",
+    "source": "Miguel 2026-12-11 16:25 Berlin, via Mac coordinator chat: call_hand_over card approved (Take over / Decline, 20 s, Take over only on the phone, no answer = agent takes a message)",
+    "types": [
+      {
+        "type": "call_hand_over",
+        "class": "person action or answer"
+      }
+    ]
   }
 ]

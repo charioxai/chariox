@@ -346,7 +346,8 @@ pub use api::{
 pub use api::{
     CallActor, CallAudioRoute, CallAudit, CallCommand, CallDirection, CallEndReason, CallHandler,
     CallHandlerChoice, CallModemState, CallRequest, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallVoiceMode, CALL_HISTORY_MAX_LIMIT,
+    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
+    CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,

@@ -38,6 +38,20 @@ pub enum CallCommand {
         muted: bool,
         speaker: bool,
     },
+    /// The person takes the call from the agent: the agent's voice stops and the phone's microphone and earpiece
+    /// carry the call. Only the phone's own client (the kernel's machine) can take over.
+    TakeOver {
+        call_id: String,
+    },
+    /// The person steers the agent on the call ("say Thursday is fine").
+    Instruct {
+        call_id: String,
+        text: String,
+    },
+    /// The person's call rules, including the agent that answers from the ringing card.
+    SetPolicy {
+        policy: crate::calls::CallPolicy,
+    },
     /// One call and its transcript lines after `after_seq`, for a client that (re)connects.
     Read {
         call_id: String,
@@ -90,7 +104,16 @@ pub enum CallResult {
 #[serde(deny_unknown_fields)]
 pub struct CallServiceStatus {
     pub modem: CallModemState,
-    pub open_calls: Vec<CallSnapshot>,
+    pub policy: crate::calls::CallPolicy,
+    pub open_calls: Vec<OpenCall>,
+}
+
+/// An open call and what was said on it so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCall {
+    pub call: CallSnapshot,
+    pub lines: Vec<CallTranscriptLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +172,12 @@ pub enum CallHandler {
     Person,
     /// The person's auto-answer rule answered it for the kernel's call voice.
     AutoAnswer,
+    /// A Room agent talks for the person, under the person's instruction.
+    Agent {
+        session_id: String,
+        agent_id: String,
+        instruction: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +192,8 @@ pub struct CallAudioRoute {
 pub enum CallVoiceMode {
     /// No kernel voice on the call: a person talks, or nobody.
     None,
+    /// Speech to text, the agent, text to speech (design 1029 mode b).
+    Cascade,
 }
 
 /// Who chose the call's handler (or ended it), and from where.
@@ -175,6 +206,8 @@ pub enum CallActor {
     Policy,
     /// The phone shell (another dialler on the same modem).
     PhoneShell,
+    /// The agent bound to the call.
+    Agent { agent_id: String },
 }
 
 /// The audit fields of one call (design 1029 section 6). No audio is ever stored.

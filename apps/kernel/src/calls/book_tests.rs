@@ -2,10 +2,10 @@
 //! actions) on the simulated modem.
 use std::sync::Arc;
 
+use super::agent_book::AgentBinding;
 use super::*;
 use crate::local::{
-    CallActor, CallEndReason, CallHandler, CallHandlerChoice, CallModemState, CallSnapshot,
-    CallState,
+    CallActor, CallEndReason, CallHandler, CallModemState, CallSnapshot, CallState,
 };
 use crate::test_temp_dir::TestTempDir;
 
@@ -73,11 +73,7 @@ async fn a_ringing_call_is_answered_by_the_person_with_a_live_microphone_and_end
 
     let answered = phone
         .service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone"),
-        )
+        .answer(&ringing.call_id, person("phone"))
         .await
         .unwrap();
     assert_eq!(answered.state, CallState::Active);
@@ -177,11 +173,7 @@ async fn a_call_answered_in_the_phone_shell_shows_the_person_on_it() {
     );
     let error = phone
         .service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("laptop"),
-        )
+        .answer(&ringing.call_id, person("laptop"))
         .await
         .unwrap_err();
     assert_eq!(code(&error), "call_not_ringing");
@@ -193,11 +185,7 @@ async fn the_first_answer_wins() {
     let (ringing, _) = phone.ring("+491701234567").await;
 
     let (first, second) = tokio::join!(
-        phone.service.answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone")
-        ),
+        phone.service.answer(&ringing.call_id, person("phone")),
         phone.service.decline(&ringing.call_id, person("laptop")),
     );
 
@@ -221,11 +209,7 @@ async fn hang_up_ends_an_active_call_and_refuses_a_ringing_one() {
     assert_eq!(code(&error), "call_not_active");
     phone
         .service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone"),
-        )
+        .answer(&ringing.call_id, person("phone"))
         .await
         .unwrap();
 
@@ -273,11 +257,7 @@ async fn audio_route_changes_only_on_the_persons_active_call() {
     assert_eq!(code(&error), "call_not_active");
     phone
         .service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone"),
-        )
+        .answer(&ringing.call_id, person("phone"))
         .await
         .unwrap();
 
@@ -306,6 +286,9 @@ async fn a_refused_audio_route_leaves_the_route_as_it_was() {
         fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError> {
             self.0.stop_bridge(call_id)
         }
+        fn hand_to_person(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
         fn set_audio_route(&self, _: &str, _: bool, _: bool) -> Result<(), DaemonError> {
             Err(refuse(
                 "call_audio_route_refused",
@@ -325,11 +308,7 @@ async fn a_refused_audio_route_leaves_the_route_as_it_was() {
     modem.simulate_incoming_call("0", "+491701234567").unwrap();
     let ringing = service.reconcile(600).await.unwrap().remove(0);
     service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone"),
-        )
+        .answer(&ringing.call_id, person("phone"))
         .await
         .unwrap();
 
@@ -384,15 +363,16 @@ async fn an_auto_answered_call_keeps_the_microphone_from_the_audio_route() {
 async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and_national_numbers()
 {
     let phone = Phone::new("calls-book-place").await;
-    let agent = CallHandlerChoice::Agent {
+    let agent = AgentBinding {
         session_id: "room".into(),
-        agent_id: None,
+        agent_id: "agent".into(),
         instruction: "ask for help".into(),
+        opening: None,
     };
     for number in ["112", "+112", "911", " 1 1 0 "] {
         let outcome = phone
             .service
-            .place(number, &agent, person("phone"))
+            .place_for_agent(number, agent.clone(), person("phone"))
             .await
             .unwrap();
         assert!(
@@ -405,29 +385,19 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
         "nothing dialled"
     );
     assert!(phone.service.open_calls().is_empty());
-    let error = phone
-        .service
-        .place("+491701234567", &agent, person("phone"))
-        .await
-        .err()
-        .expect("agent calls come with the agent binding");
-    assert_eq!(code(&error), "call_agent_not_available");
 
-    let PlaceOutcome::Placed(placed) = phone
+    let placed = phone
         .service
-        .place("0170 1234567", &CallHandlerChoice::Person, person("phone"))
+        .place("0170 1234567", person("phone"))
         .await
-        .unwrap()
-    else {
-        panic!("the person's call is placed");
-    };
+        .unwrap();
 
     assert_eq!(placed.number.as_deref(), Some("01701234567"));
     assert_eq!(placed.handler, CallHandler::Person);
     let dialled = phone.modem.list_calls("0").await.unwrap();
     assert_eq!(dialled.len(), 1);
     assert_eq!(dialled[0].number, "01701234567");
-    assert_eq!(phone.service.open_calls(), vec![*placed]);
+    assert_eq!(phone.service.open_calls(), vec![placed]);
 }
 
 #[tokio::test]
@@ -438,6 +408,9 @@ async fn a_persons_answer_survives_missing_call_audio() {
             Err(refuse("calls_audio_path_missing", "no in-call path", false))
         }
         fn stop_bridge(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn hand_to_person(&self, _: &str) -> Result<(), DaemonError> {
             Ok(())
         }
         fn set_audio_route(&self, _: &str, _: bool, _: bool) -> Result<(), DaemonError> {
@@ -453,11 +426,7 @@ async fn a_persons_answer_survives_missing_call_audio() {
     let ringing = service.reconcile(600).await.unwrap().remove(0);
 
     let answered = service
-        .answer(
-            &ringing.call_id,
-            &CallHandlerChoice::Person,
-            person("phone"),
-        )
+        .answer(&ringing.call_id, person("phone"))
         .await
         .unwrap();
 

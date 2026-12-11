@@ -655,6 +655,12 @@ impl RuntimeInteraction {
     pub fn related_agent_id(&self) -> Option<&str> {
         self.related_agent_id.as_deref()
     }
+    /// A kernel decision whose choices may carry the person's words (a ringing call's instruction for the agent).
+    pub(crate) fn with_text_reply(mut self, reply: RuntimeInteractionCustomChoice) -> Self {
+        self.custom_choice = Some(reply);
+        self
+    }
+
     /// An agent's question to the owner: a choice with a reply box instead of a permission.
     pub(crate) fn with_question_reply(mut self, reply: RuntimeInteractionCustomChoice) -> Self {
         self.kind = RuntimeInteractionKind::Choice;

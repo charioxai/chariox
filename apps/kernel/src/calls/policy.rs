@@ -207,6 +207,17 @@ pub struct CallPolicy {
     /// caller IDs reported by modems to canonical E.164 when evaluating inbound rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_country_code: Option<String>,
+    /// The agent the ringing card's "Agent answers" choices bind (design 1029, open decision 7). Unset: the card
+    /// offers only Answer and Decline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<CallDefaultAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallDefaultAgent {
+    pub session_id: String,
+    pub agent_id: String,
 }
 
 impl Default for CallPolicy {
@@ -220,6 +231,7 @@ impl Default for CallPolicy {
             max_call_duration_secs: DEFAULT_MAX_CALL_DURATION_SECS,
             quiet_hours: None,
             default_country_code: None,
+            default_agent: None,
         }
     }
 }
@@ -272,6 +284,7 @@ impl CallPolicy {
             max_call_duration_secs: self.max_call_duration_secs,
             quiet_hours: self.quiet_hours,
             default_country_code,
+            default_agent: self.default_agent.clone(),
         })
     }
 

@@ -1,5 +1,7 @@
 //! Kernel phone call service: ModemManager backend, person-owned call policy, and audio bridge.
 
+mod agent_book;
+pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
 mod book;
@@ -14,6 +16,8 @@ pub mod policy;
 pub mod watcher;
 
 #[cfg(test)]
+mod agent_call_tests;
+#[cfg(test)]
 mod agent_loop_tests;
 #[cfg(test)]
 mod book_tests;
@@ -23,6 +27,8 @@ mod dsp_bridge_tests;
 mod row1037_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod voice_fixture;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -30,13 +36,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
     resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
     CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
-    CallTranscriptSpeaker, DuplexCallRunSummary, InterruptibleReplyOutcome,
-    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, VecTranscriptObserver,
-    DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+    CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation, InterruptibleReplyOutcome,
+    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, ResponderOnly,
+    VecTranscriptObserver, DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES,
+    MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use alsa_bridge::{
     AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,
@@ -56,8 +64,8 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
-    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
+    save_policy, CallDefaultAgent, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision,
+    QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
     POLICY_FILE_NAME,
 };
 
@@ -129,22 +137,33 @@ pub struct CallService {
     bridge: Arc<dyn CallAudioBridge>,
     state: Mutex<CallServiceState>,
     /// Moves whenever a call changes; the `calls` kernel resource follows it.
-    changes: crate::runtime::state::RuntimeChangeSignal,
+    changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
+    /// The voice an agent talks through on a call.
+    voice_kit: Arc<dyn agent_call::CallVoiceKit>,
+    /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
+    agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
     /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
     follows_modem_manager: bool,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_parts: Option<(Arc<MockModemBackend>, Arc<LoopbackCallBridge>)>,
+    #[cfg(test)]
+    test_voice: Option<Arc<voice_fixture::ScriptedVoiceKit>>,
 }
 
 impl CallService {
     pub fn new_with_mmcli(dir: PathBuf) -> Arc<Self> {
+        let state_root = dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.clone());
         let mut service = Self::build(
             dir,
             Arc::new(MmcliModemBackend::new()),
             Arc::new(DspCallBridge::new()),
         );
+        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
         service.follows_modem_manager = true;
         Arc::new(service)
     }
@@ -158,9 +177,20 @@ impl CallService {
     pub fn with_test_modem(dir: PathBuf) -> Arc<Self> {
         let backend = Arc::new(MockModemBackend::new());
         let bridge = Arc::new(LoopbackCallBridge::new());
+        let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
         let mut service = Self::build(dir, backend.clone(), bridge.clone());
         service.test_parts = Some((backend, bridge));
+        service.voice_kit = voice.clone();
+        service.test_voice = Some(voice);
         Arc::new(service)
+    }
+
+    /// The scripted caller and recorded agent voice of a test kernel's calls.
+    #[cfg(test)]
+    pub fn test_voice(&self) -> Arc<voice_fixture::ScriptedVoiceKit> {
+        self.test_voice
+            .clone()
+            .expect("a test kernel's calls service")
     }
 
     #[cfg(test)]
@@ -208,10 +238,14 @@ impl CallService {
                 calls: BTreeMap::new(),
             }),
             changes: Default::default(),
+            voice_kit: Arc::new(agent_call::NoCallVoice),
+            agent_calls: Mutex::new(BTreeMap::new()),
             follows_modem_manager: false,
             reconciling: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_parts: None,
+            #[cfg(test)]
+            test_voice: None,
         }
     }
 

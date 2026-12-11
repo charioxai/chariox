@@ -7,17 +7,19 @@ export const CALL_USAGE = [
   "  status                          the phone modem and the open calls",
   "  answer|decline|hangup CALL_ID   act on a call (a ringing call is also a card in every client and the Inbox)",
   "  route CALL_ID [--muted] [--speaker]   the microphone mute and loudspeaker, as the full new state",
-  "  read CALL_ID                    one call, open or ended",
+  "  takeover CALL_ID                take the call from the agent (on the phone itself)",
+  "  instruct CALL_ID TEXT           tell the agent on the call what to do",
+  "  read CALL_ID                    one call, open or ended, with what was said",
   "  history [--limit N] [--before MS]     calls, newest first (default 20)",
   "  place NUMBER                    dial a number for you",
 ].join("\n")
 
-const NEEDS_CALL = new Set(["answer", "decline", "hangup", "route", "read"])
+const NEEDS_CALL = new Set(["answer", "decline", "hangup", "route", "read", "takeover", "instruct"])
 const VALUE_FLAGS = new Set(["--limit", "--before", "--kernel", "--socket"])
 const SWITCHES = new Set(["--muted", "--speaker"])
 const DEFAULT_HISTORY = 20
 
-export type CallArguments = { action: string; target: string | undefined; flags: Map<string, string | true> }
+export type CallArguments = { action: string; target: string | undefined; text: string | undefined; flags: Map<string, string | true> }
 
 export function parseCallArguments(argv: readonly string[]): CallArguments {
   const flags = new Map<string, string | true>()
@@ -29,8 +31,9 @@ export function parseCallArguments(argv: readonly string[]): CallArguments {
     if (value === undefined || flags.has(arg)) throw new CommandFailure("usage", CALL_USAGE)
     flags.set(arg, value)
   }
-  if (positionals.length < 1 || positionals.length > 2) throw new CommandFailure("usage", CALL_USAGE)
-  return { action: positionals[0]!, target: positionals[1], flags }
+  const most = positionals[0] === "instruct" ? 3 : 2
+  if (positionals.length < 1 || positionals.length > most) throw new CommandFailure("usage", CALL_USAGE)
+  return { action: positionals[0]!, target: positionals[1], text: positionals[2], flags }
 }
 
 function positiveInteger(value: string | true | undefined, name: string): number | undefined {
@@ -41,7 +44,7 @@ function positiveInteger(value: string | true | undefined, name: string): number
 }
 
 /** The kernel's `Call` command for `chariox call ACTION [CALL_ID|NUMBER]`. */
-export function callCommandOf({ action, target, flags }: CallArguments): Record<string, unknown> {
+export function callCommandOf({ action, target, text, flags }: CallArguments): Record<string, unknown> {
   if (NEEDS_CALL.has(action) && !target) throw new CommandFailure("usage", `call ${action} needs the CALL_ID from call status`)
   if (!NEEDS_CALL.has(action) && action !== "place" && target) throw new CommandFailure("usage", CALL_USAGE)
   if ((flags.has("--muted") || flags.has("--speaker")) && action !== "route") throw new CommandFailure("usage", "--muted and --speaker belong to call route")
@@ -53,6 +56,10 @@ export function callCommandOf({ action, target, flags }: CallArguments): Record<
     case "hangup": return { op: "hangup", call_id: target }
     case "route": return { op: "set_audio_route", call_id: target, muted: flags.has("--muted"), speaker: flags.has("--speaker") }
     case "read": return { op: "read", call_id: target, after_seq: 0 }
+    case "takeover": return { op: "take_over", call_id: target }
+    case "instruct":
+      if (!text?.trim()) throw new CommandFailure("usage", "call instruct needs the TEXT the agent should follow")
+      return { op: "instruct", call_id: target, text }
     case "history": {
       const before = positiveInteger(flags.get("--before"), "--before")
       return { op: "history", limit: positiveInteger(flags.get("--limit"), "--limit") ?? DEFAULT_HISTORY, ...before === undefined ? {} : { before_ms: before } }

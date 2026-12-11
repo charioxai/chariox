@@ -9,7 +9,7 @@ fn calls_1026_snapshot() {
     let bytes = include_bytes!("calls-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d0257473f7bee253a541bbf0cc4d0214e3729bfbec29fbac3d2ab8f993080919"
+        "52866153611f2b50234e320a9b61a3d6a0307debf6ff546a700bced32910de0e"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for (key, request) in snapshot["requests"].as_object().unwrap() {

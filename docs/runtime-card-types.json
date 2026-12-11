@@ -116,6 +116,10 @@
     "class": "person action or answer"
   },
   {
+    "type": "call_hand_over",
+    "class": "person action or answer"
+  },
+  {
     "type": "app_binding_permission",
     "class": "person action or answer"
   },

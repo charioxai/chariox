@@ -39,7 +39,11 @@ fn try_call(
 
 fn open_calls(harness: &LocalRouterTestHarness) -> Vec<CallSnapshot> {
     match call(harness, "laptop", CallCommand::Status) {
-        CallResult::Status { status } => status.open_calls,
+        CallResult::Status { status } => status
+            .open_calls
+            .into_iter()
+            .map(|open| open.call)
+            .collect(),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -468,7 +472,7 @@ fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringi
     );
     assert_eq!(
         ringing.agent_unavailable.as_deref(),
-        Some("the agent can't answer calls on this phone yet")
+        Some("no agent is set to answer calls on this phone")
     );
     // The card is up again with all its choices, and Answer still works.
     wait_until(&harness, "the card again", || {

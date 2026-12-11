@@ -306,6 +306,23 @@ impl CallAudioBridge for DspCallBridge {
         restored
     }
 
+    fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        let active = self.lock();
+        let current = active
+            .as_ref()
+            .filter(|current| current.call_id == call_id)
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_bridge_inactive",
+                    format!("Call `{call_id}` has no call audio on this phone."),
+                    false,
+                )
+            })?;
+        // The microphone as it was when the call started: the "Voice Call" verb's live microphone.
+        self.mixer.set(MIC_MUX, &current.saved[MIC_MUX])
+    }
+
     fn set_audio_route(
         &self,
         call_id: &str,

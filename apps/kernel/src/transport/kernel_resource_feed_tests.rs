@@ -407,10 +407,9 @@ async fn the_calls_resource_moves_with_the_modem_and_every_call_change() {
         .unwrap();
     assert!(refused.is_empty(), "{refused:?}");
     let (_, body) = next_change(&mut events).await;
-    assert_eq!(
-        body["snapshot"]["data"]["result"]["status"],
-        json!({ "modem": { "state": "no_modem" }, "open_calls": [] })
-    );
+    let status = &body["snapshot"]["data"]["result"]["status"];
+    assert_eq!(status["modem"], json!({ "state": "no_modem" }));
+    assert_eq!(status["open_calls"], json!([]));
 
     let runtime = kernel.router.runtime_state();
     runtime.reconcile_calls(ModemSignal::Modems).await;
@@ -425,8 +424,9 @@ async fn the_calls_resource_moves_with_the_modem_and_every_call_change() {
     runtime.reconcile_calls(ModemSignal::Calls).await;
     let (_, body) = next_change(&mut events).await;
     let open = &body["snapshot"]["data"]["result"]["status"]["open_calls"];
-    assert_eq!(open[0]["state"], json!({ "phase": "ringing_in" }));
-    assert_eq!(open[0]["number"], "+491701234567");
+    assert_eq!(open[0]["call"]["state"], json!({ "phase": "ringing_in" }));
+    assert_eq!(open[0]["call"]["number"], "+491701234567");
+    assert_eq!(open[0]["lines"], json!([]));
 
     let (inbox, _events) = kernel.feed();
     let refused = submit_watch_set(&inbox, vec![watch("calls", None)], collaborator())

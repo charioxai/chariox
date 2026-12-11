@@ -172,6 +172,7 @@ fn call_policy_validation_and_persistence_roundtrip() {
             end_minute: 7 * 60,
         }),
         default_country_code: None,
+        default_agent: None,
     };
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
