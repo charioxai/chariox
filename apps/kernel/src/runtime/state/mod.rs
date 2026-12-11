@@ -55,6 +55,8 @@ mod native_prompt_handoff;
 use crate::local::SettingsApplies;
 pub(crate) use agent_model_choice::Source as ModelSource;
 pub(crate) use agent_settings_change::{SettingsContext, SettingsOrigin};
+#[cfg(unix)]
+pub(crate) use agent_settings_swap_runtime::HeldSettingsSwap;
 use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -652,6 +654,9 @@ mod agent_profile_owned_state;
 mod agent_profile_turn_end;
 mod agent_release_notes;
 mod agent_settings_change;
+pub(crate) use agent_settings_change::{
+    can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
+};
 mod agent_settings_swap_runtime;
 mod agent_trigger_gateway;
 mod agent_trigger_http;

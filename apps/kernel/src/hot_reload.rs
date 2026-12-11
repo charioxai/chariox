@@ -1988,13 +1988,23 @@ pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static st
     })
 }
 
-/// Work a planned reload's closed admission held instead of refusing: an agent's queue head that
-/// was not promoted, or the promoted prompt whose submit the reload refused (it stays active).
+/// What a planned reload's closed admission held for one agent instead of refusing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldForReloadWork {
+    /// An agent's queue head that was not promoted while admission was closed.
+    QueuedPrompt,
+    /// A promoted prompt whose submit the reload refused (it stays active).
+    PromotedPrompt { prompt_id: String },
+    /// A mid-turn settings swap whose continuation the reload refused (the turn stays active).
+    SettingsSwap(crate::runtime::state::HeldSettingsSwap),
+}
+
+/// Work a planned reload's closed admission held instead of refusing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HeldForReload {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
-    pub(crate) refused_prompt_id: Option<String>,
+    pub(crate) work: HeldForReloadWork,
 }
 
 /// What a reload holds. One that commits leaves it to the next kernel, whose restart recovery
@@ -3209,7 +3219,9 @@ mod tests {
         HeldForReload {
             session_id: "room-1".into(),
             agent_id: agent.into(),
-            refused_prompt_id: Some(format!("prompt-{agent}")),
+            work: HeldForReloadWork::PromotedPrompt {
+                prompt_id: format!("prompt-{agent}"),
+            },
         }
     }
 

@@ -98,6 +98,12 @@ impl ProviderRunActorMailbox {
         }
         self.mark_structured_prompt_io_in_flight(provider_run_id.clone());
         drop(admission);
+        #[cfg(test)]
+        let recorded_submit = (
+            provider_run_id.clone(),
+            prompt_id.clone(),
+            envelope.visible_user_prompt.clone(),
+        );
         let sender = self.worker_for_run(&provider_run_id);
         match sender.try_send(ProviderRunActorCommand::Submit {
             session_id,
@@ -109,6 +115,11 @@ impl ProviderRunActorMailbox {
             acceptance,
         }) {
             Ok(()) => {
+                #[cfg(test)]
+                self.recorded_submits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(recorded_submit);
                 self.operation_lanes.record_command_enqueued();
                 Ok(receipt)
             }

@@ -118,6 +118,74 @@ impl DaemonApp {
         self.initialize_prompt_provider_run(run)
     }
 
+    fn run_eligible_for_mid_turn_settings_swap(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        agent: &crate::agent::AgentInstance,
+    ) -> bool {
+        let relaunchable = crate::runtime::state::can_relaunch_run_with_held_credential(
+            &self.config,
+            &self.provider_account_profiles,
+            self.provider_run_projection
+                .is_leased_provider_run(run.id()),
+            agent,
+        );
+        crate::runtime::state::run_eligible_for_mid_turn_settings_swap(
+            run,
+            agent,
+            self.providers
+                .adapter_resumes_conversation_in_new_process(run.adapter_key()),
+            relaunchable,
+        )
+    }
+
+    /// While an active turn continuation is in progress (e.g. resuming a held settings swap),
+    /// an `AtTurnEnd`-stale interim run must finish the current turn rather than being retired
+    /// early or authenticating the deferred target profile mid-turn.
+    fn reusable_at_turn_end_stale_continuation_run(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<Option<PromptProviderRun>, DaemonError> {
+        let session = self.sessions.get_session(session_id)?;
+        let active_continuation = self
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(&session, agent_id)
+            .is_some_and(|prompt| {
+                prompt.status() == crate::session::PromptStatus::Running
+                    && prompt.durable_recovery_operation_id().is_some()
+            });
+        if !active_continuation {
+            return Ok(None);
+        }
+        let Some(run) = self
+            .providers
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| {
+                run.settings_stale()
+                    && run.client_interface().is_chariox()
+                    && run.state() != ProviderRunState::Ended
+            })
+        else {
+            return Ok(None);
+        };
+        if self.run_eligible_for_mid_turn_settings_swap(&run, agent) {
+            return Ok(None);
+        }
+        match run.state() {
+            ProviderRunState::Running | ProviderRunState::Starting => {
+                Ok(Some(PromptProviderRun::Ready(run.id().to_string())))
+            }
+            ProviderRunState::Parked => {
+                let resumed = self.providers.resume_run_detached(run.id())?;
+                self.update_provider_run_projection(resumed.clone());
+                Ok(Some(PromptProviderRun::Ready(resumed.id().to_string())))
+            }
+            ProviderRunState::Ended => Ok(None),
+        }
+    }
+
     fn launch_prompt_provider_run_for_agent(
         &mut self,
         session_id: &str,
@@ -129,6 +197,11 @@ impl DaemonApp {
         // Worker-local login and Project changes must not replace that authority.
         if let Some(run) = self.reusable_leased_claude_run_for_agent(session_id, &agent)? {
             return Ok(PromptProviderRun::Ready(run.id().to_string()));
+        }
+        if let Some(run) =
+            self.reusable_at_turn_end_stale_continuation_run(session_id, agent_id, &agent)?
+        {
+            return Ok(run);
         }
         let account_owner = self.provider_account_authority_owner_for_agent(&agent)?;
         if let Some(provider_family) = crate::provider::canonical_provider_family(agent.provider())

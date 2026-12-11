@@ -535,7 +535,7 @@ impl KernelRuntimeOwnedState {
                 crate::hot_reload::hold_for_reload(crate::hot_reload::HeldForReload {
                     session_id: session_id.to_string(),
                     agent_id: agent_id.to_string(),
-                    refused_prompt_id: None,
+                    work: crate::hot_reload::HeldForReloadWork::QueuedPrompt,
                 });
                 return completion;
             }
