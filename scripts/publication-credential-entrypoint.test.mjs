@@ -23,6 +23,7 @@ async function execFileAsync(command, args, options) {
     .replace("readonly CHARIOX_GATEWAY_HOME=/home/chariox-gateway", `readonly CHARIOX_GATEWAY_HOME=${JSON.stringify(join(root, "gateway-home"))}`)
     .replace("readonly CHARIOX_CAPABILITY_ROOT=/run/chariox-publication-capabilities", `readonly CHARIOX_CAPABILITY_ROOT=${JSON.stringify(join(root, "capabilities"))}`)
     .replace(/\bchariox(?:-action|-gateway)?:chariox(?:-action|-gateway)?\b/g, "$(id -u):$(id -g)")
+    .replace(/\/usr\/sbin\/runuser -u chariox(?:-action|-gateway)?(?: --preserve-environment)? -- /g, "")
   await writeFile(script, fixture, {mode: 0o600, flag: "wx"})
   try { return await rawExecFileAsync(command, [script, ...args.slice(1)], options) }
   finally { await rm(script, {force:true}) }
