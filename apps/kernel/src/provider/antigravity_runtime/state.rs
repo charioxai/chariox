@@ -82,6 +82,7 @@ pub struct AntigravityRuntimeState {
     pub(super) active_prompt_request_id: Option<u64>,
     pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
+    pub(super) turn_emitted_assistant_output: bool,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,

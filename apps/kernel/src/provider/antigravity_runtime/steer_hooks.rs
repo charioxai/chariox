@@ -24,8 +24,10 @@ const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
-/// a fence that sits longer while the turn is still active came from a mid-turn `Stop`.
-const STOP_ALLOWED_STALE_AFTER: Duration = Duration::from_secs(5);
+/// a fence that sits longer than the idle-settle grace while a steer arrives directly
+/// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
+/// (5 s) so steers racing the idle-settle boundary queue cleanly instead of deleting the fence.
+const STOP_ALLOWED_STALE_AFTER: Duration = Duration::from_secs(8);
 
 pub(crate) struct AntigravitySteerHookRoot {
     path: PathBuf,
@@ -91,6 +93,12 @@ impl AntigravitySteerChannel {
 
     pub(super) fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
+    }
+
+    pub(super) fn stop_allowed_age(&self) -> Option<Duration> {
+        let metadata = fs::metadata(self.stop_allowed_path()).ok()?;
+        let modified = metadata.modified().ok()?;
+        Some(modified.elapsed().unwrap_or(Duration::ZERO))
     }
 
     pub(super) fn clear_pending(&self) {

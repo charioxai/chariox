@@ -46,11 +46,12 @@ pub(super) fn apply_antigravity_message(
     if let Some(id) = message.get("id").and_then(Value::as_u64) {
         if state.active_prompt_request_id == Some(id) {
             let was_cancelling = state.cancel_requested_at.take().is_some();
+            let previous_retry = state.active_prompt_retry.take();
             state.active_prompt_request_id = None;
-            state.active_prompt_retry = None;
             state.active_tool_ids.clear();
+            state.turn_emitted_assistant_output = false;
             state.turn_watchdog.settle();
-            apply_prompt_response(run, state, &message, was_cancelling, batch);
+            apply_prompt_response(run, state, &message, was_cancelling, previous_retry, batch);
         }
         return Ok(());
     }
@@ -117,6 +118,9 @@ fn apply_session_update(
         "agent_message_chunk" => {
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
+                    if !text.trim().is_empty() {
+                        state.turn_emitted_assistant_output = true;
+                    }
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
                         merge_key: Some(format!("antigravity-output:{provider_run_id}:{turn_key}")),
@@ -139,7 +143,7 @@ fn apply_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
-            track_active_tool(state, update);
+            track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
         }
         "config_option_update" => {
@@ -188,6 +192,7 @@ fn apply_prompt_response(
     state: &mut AntigravityRuntimeState,
     message: &Value,
     was_cancelling: bool,
+    previous_retry: Option<ActiveAntigravityPromptRetry>,
     batch: &mut ProviderPromptSignalBatch,
 ) {
     let has_error = message.get("error").is_some();
@@ -237,15 +242,31 @@ fn apply_prompt_response(
                             }),
                         ) {
                             Ok(next_request_id) => {
+                                let (
+                                    session_append_context,
+                                    session_append_hash,
+                                    hidden_base,
+                                    pending_hidden_base,
+                                ) = previous_retry
+                                    .map(|retry| {
+                                        (
+                                            retry.session_append_context,
+                                            retry.session_append_hash,
+                                            retry.hidden_base,
+                                            retry.pending_hidden_base,
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
                                     prompt_blocks,
-                                    session_append_context: String::new(),
-                                    session_append_hash: None,
-                                    hidden_base: None,
-                                    pending_hidden_base: None,
+                                    session_append_context,
+                                    session_append_hash,
+                                    hidden_base,
+                                    pending_hidden_base,
                                 });
                                 state.active_tool_ids.clear();
+                                state.turn_emitted_assistant_output = false;
                                 state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
@@ -666,12 +687,28 @@ fn unwrap_lazy_chariox_call_mcp_tool(name: &str, input: &Value) -> Option<(Strin
 
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled" | "error" | "denied" | "rejected"
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "complete"
+            | "done"
+            | "succeeded"
+            | "success"
+            | "finished"
+            | "failed"
+            | "failure"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+            | "error"
+            | "errored"
+            | "denied"
+            | "rejected"
+            | "timed_out"
+            | "timeout"
     )
 }
 
-fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
+fn track_active_tool(state: &mut AntigravityRuntimeState, kind: &str, update: &Value) {
     let Some(tool_call_id) = update
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -683,11 +720,21 @@ fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
     let status = update
         .get("status")
         .and_then(Value::as_str)
-        .unwrap_or("in_progress");
-    if is_terminal_tool_status(status) {
-        state.active_tool_ids.remove(tool_call_id);
-    } else {
-        state.active_tool_ids.insert(tool_call_id.to_string());
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (kind, status) {
+        (_, Some(status)) if is_terminal_tool_status(status) => {
+            state.active_tool_ids.remove(tool_call_id);
+        }
+        (_, Some(_)) => {
+            state.active_tool_ids.insert(tool_call_id.to_string());
+        }
+        ("tool_call", None) => {
+            state.active_tool_ids.insert(tool_call_id.to_string());
+        }
+        // ACP `tool_call_update` frames may carry trailing content/diff updates
+        // without repeating `status`; never re-insert a completed tool id.
+        (_, None) => {}
     }
 }
 
