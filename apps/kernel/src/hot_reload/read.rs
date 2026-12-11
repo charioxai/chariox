@@ -292,6 +292,23 @@ fn provider_part(part: &Value) -> Salvaged {
             .collect(),
             text(codex, &["pty", "cgroup"]).map(PathBuf::from),
         )
+    } else if let Some(antigravity) = part.pointer("/process/antigravity") {
+        (
+            number(antigravity, &["pid"]),
+            ["stdin", "stdout", "stderr"]
+                .iter()
+                .filter_map(|key| number(antigravity, &[key]))
+                .collect::<Vec<_>>(),
+            None,
+        )
+    } else if let Some(opencode) = part.pointer("/process/opencode") {
+        (
+            number(opencode, &["pty", "pid"]),
+            number(opencode, &["pty", "master_fd"])
+                .into_iter()
+                .collect(),
+            text(opencode, &["pty", "cgroup"]).map(PathBuf::from),
+        )
     } else {
         (None, Vec::new(), None)
     };
@@ -1163,5 +1180,48 @@ mod tests {
             .unreadable
             .iter()
             .any(|part| part.part == "agent_covered" && part.name == run_id));
+    }
+
+    #[test]
+    fn unreadable_antigravity_and_opencode_provider_parts_salvage_pids_fds_and_cgroup() {
+        let antigravity = serde_json::json!({
+            "run_id": "run-ag-corrupt",
+            "agent_id": "agent-ag",
+            "session_id": "sess-1",
+            "process": {
+                "antigravity": {
+                    "pid": 4101,
+                    "stdin": 41,
+                    "stdout": 42,
+                    "stderr": 43,
+                }
+            }
+        });
+        let salvaged_ag = provider_part(&antigravity);
+        assert!(salvaged_ag.name.contains("run-ag-corrupt"));
+        assert_eq!(salvaged_ag.pids, vec![4101]);
+        assert_eq!(salvaged_ag.fds, vec![41, 42, 43]);
+        assert!(salvaged_ag.cgroups.is_empty());
+
+        let oc_cgroup = PathBuf::from("/sys/fs/cgroup/chariox-1/unit-oc/process-oc");
+        let opencode = serde_json::json!({
+            "run_id": "run-oc-corrupt",
+            "agent_id": "agent-oc",
+            "session_id": "sess-1",
+            "process": {
+                "opencode": {
+                    "pty": {
+                        "pid": 5202,
+                        "master_fd": 52,
+                        "cgroup": oc_cgroup,
+                    }
+                }
+            }
+        });
+        let salvaged_oc = provider_part(&opencode);
+        assert!(salvaged_oc.name.contains("run-oc-corrupt"));
+        assert_eq!(salvaged_oc.pids, vec![5202]);
+        assert_eq!(salvaged_oc.fds, vec![52]);
+        assert_eq!(salvaged_oc.cgroups, vec![oc_cgroup]);
     }
 }

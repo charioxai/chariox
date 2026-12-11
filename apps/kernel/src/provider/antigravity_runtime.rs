@@ -1,4 +1,6 @@
 mod events;
+#[cfg(unix)]
+mod handover;
 mod lifecycle;
 mod process;
 mod protocol;
@@ -6,6 +8,8 @@ mod state;
 mod steer_hooks;
 mod watchdog;
 
+#[cfg(unix)]
+pub(crate) use handover::{hand_over_antigravity_runtime, AntigravityHandover};
 #[cfg(test)]
 pub(crate) use lifecycle::initialize_antigravity_runtime;
 pub(crate) use lifecycle::{
@@ -3360,6 +3364,260 @@ for line in sys.stdin:
             !err_prompts[2].contains(base_v1),
             "subsequent turn after successful delivery must omit hidden_base: {}",
             err_prompts[2]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_mid_turn_handover_adopts_live_child_and_continues_turn_without_resending_prompt()
+    {
+        let tag = format!("{}-{:08x}", std::process::id(), rand::random::<u32>());
+        let gate_path = std::env::temp_dir().join(format!("chariox-ag-handover-gate-{tag}"));
+        let count_path = std::env::temp_dir().join(format!("chariox-ag-handover-count-{tag}"));
+        let script_path = std::env::temp_dir().join(format!("chariox-ag-handover-{tag}.py"));
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+gate = {gate:?}
+count_file = {count:?}
+prompt_count = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{"_meta": {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}}}
+            }}
+        }})
+    elif method == "session/new":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "ag-handover-session-1",
+                "configOptions": [
+                    {{"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-carbon", "options": []}},
+                    {{"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high", "options": []}},
+                    {{"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": []}}
+                ]
+            }}
+        }})
+    elif method == "session/prompt":
+        prompt_count += 1
+        with open(count_file, "w") as f:
+            f.write(f"{{os.getpid()}}:{{prompt_count}}")
+        if prompt_count == 1:
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "ag-handover-session-1",
+                    "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "BEFORE_SWAP "}}}}
+                }}
+            }})
+            deadline = time.time() + 10.0
+            while not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.02)
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "ag-handover-session-1",
+                    "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "AFTER_SWAP"}}}}
+                }}
+            }})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "ag-handover-session-1",
+                    "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"TURN2_PID={{os.getpid()}}"}}}}
+                }}
+            }})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate = gate_path.display().to_string(),
+            count = count_path.display().to_string(),
+        );
+        fs::write(&script_path, script).expect("write handover script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod handover script");
+
+        let mut steer_before =
+            super::steer_hooks::create_antigravity_steer_hook_root().expect("steer root 1");
+        steer_before.persist_for_launch();
+        let steer_before_path = steer_before.path().to_path_buf();
+
+        let make_run = |run_id: &str, steer_dir: &std::path::Path| {
+            let request = LaunchProviderRequest::new(
+                "session-handover",
+                "antigravity",
+                "antigravity",
+                "default",
+                "gemini-4-carbon",
+            )
+            .with_working_directory(std::env::temp_dir())
+            .with_execution_mode(AgentExecutionMode::Build)
+            .with_permission_level(AgentPermissionLevel::Yolo);
+            let mut env = BTreeMap::new();
+            env.insert(
+                super::ANTIGRAVITY_STEER_HOOK_DIR_ENV.to_string(),
+                steer_dir.display().to_string(),
+            );
+            let launch = ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script_path.display().to_string()),
+                pty_args: vec!["--add-dir".to_string(), steer_dir.display().to_string()],
+                pty_env: env,
+                pty_env_remove: Vec::new(),
+                working_directory: Some(std::env::temp_dir()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            };
+            RuntimeProviderRun::new(run_id, &request, launch)
+        };
+
+        let run_id = format!("run-ag-handover-{tag}");
+        let run_before = make_run(&run_id, &steer_before_path);
+        let mut binding = initialize_antigravity_runtime(&run_before).expect("init before swap");
+
+        // An idle runtime must not be handed over.
+        binding.state = match super::hand_over_antigravity_runtime(binding.state) {
+            Ok(_) => panic!("idle Antigravity runtime must not hand over"),
+            Err(returned) => *returned,
+        };
+
+        let turn1 = PromptEnvelope::new("turn one", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run_before, &mut binding.state, &turn1).expect("submit turn 1");
+
+        // Wait until the child has streamed its pre-swap chunk.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pre_swap_output = String::new();
+        while Instant::now() < deadline && !pre_swap_output.contains("BEFORE_SWAP") {
+            let batch = drain_antigravity_events(&run_before, &mut binding.state, None)
+                .expect("drain before swap");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    pre_swap_output.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(!batch.prompt_completed, "turn 1 must still be in flight");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pre_swap_output.contains("BEFORE_SWAP"),
+            "expected pre-swap chunk, got: {pre_swap_output:?}"
+        );
+
+        let handover = super::hand_over_antigravity_runtime(binding.state)
+            .expect("active Antigravity turn must hand over");
+        let child_pid = handover.pid();
+        let round_tripped: super::AntigravityHandover =
+            serde_json::from_slice(&serde_json::to_vec(&handover).expect("serialize handover"))
+                .expect("deserialize handover");
+        crate::hot_reload::adopt_antigravity_for_tests(&run_id, round_tripped);
+
+        // Next kernel plans a fresh steer dir; adopting must keep the handed-over dir
+        // and clean up the unused planned dir.
+        let mut planned_steer =
+            super::steer_hooks::create_antigravity_steer_hook_root().expect("steer root 2");
+        planned_steer.persist_for_launch();
+        let planned_steer_path = planned_steer.path().to_path_buf();
+
+        let run_after = make_run(&run_id, &planned_steer_path);
+        let mut adopted = initialize_antigravity_runtime(&run_after).expect("adopt after swap");
+        assert!(
+            !planned_steer_path.exists(),
+            "unused newly planned steer dir should be cleaned up on adopt"
+        );
+        assert!(
+            steer_before_path.exists(),
+            "handed-over steer dir must stay alive for the adopted child"
+        );
+
+        // Recovered prompt dispatch releases the adopted turn without re-sending session/prompt.
+        submit_antigravity_prompt(&run_after, &mut adopted.state, &turn1)
+            .expect("adopt turn release must succeed");
+        fs::write(&gate_path, "go").expect("release gate");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut post_swap_output = String::new();
+        let mut completed = false;
+        while Instant::now() < deadline && !completed {
+            let batch = drain_antigravity_events(&run_after, &mut adopted.state, None)
+                .expect("drain after swap");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    post_swap_output.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            if batch.prompt_completed {
+                assert!(batch.terminal_failure.is_none());
+                completed = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(completed, "adopted turn 1 must complete");
+        assert!(
+            post_swap_output.contains("AFTER_SWAP"),
+            "expected post-swap chunk, got: {post_swap_output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&count_path).expect("read count"),
+            format!("{child_pid}:1"),
+            "session/prompt must NOT be re-sent during adoption"
+        );
+
+        // Turn 2 runs on the exact same adopted child PID.
+        let turn2 = PromptEnvelope::new("turn two", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run_after, &mut adopted.state, &turn2).expect("submit turn 2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut turn2_output = String::new();
+        let mut turn2_done = false;
+        while Instant::now() < deadline && !turn2_done {
+            let batch = drain_antigravity_events(&run_after, &mut adopted.state, None)
+                .expect("drain turn 2");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    turn2_output.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            if batch.prompt_completed {
+                assert!(batch.terminal_failure.is_none());
+                turn2_done = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(turn2_done, "turn 2 on adopted child must complete");
+        assert!(
+            turn2_output.contains(&format!("TURN2_PID={child_pid}")),
+            "turn 2 must run on same child PID {child_pid}, got: {turn2_output:?}"
+        );
+
+        drop(adopted);
+        let _ = fs::remove_file(&gate_path);
+        let _ = fs::remove_file(&count_path);
+        let _ = fs::remove_file(&script_path);
+        assert!(
+            !steer_before_path.exists(),
+            "handed-over steer dir must be cleaned up when adopted runtime drops"
         );
     }
 }

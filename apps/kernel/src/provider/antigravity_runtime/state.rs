@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin};
-use std::sync::mpsc::Receiver;
+use std::process::ChildStdin;
 
 use serde_json::Value;
 
@@ -14,7 +13,7 @@ use crate::runtime::process_resources::{ProcessDomain, Run};
 use crate::session::NativeInteractionOrigin;
 use crate::usage_accounting::Usage as AccountingUsage;
 
-use super::process::{stop_child, AntigravityRuntimeMessage};
+use super::process::{stop_child, AntigravityChild, AntigravityOutput};
 use super::steer_hooks::AntigravitySteerChannel;
 use super::watchdog::AntigravityTurnWatchdog;
 
@@ -38,7 +37,7 @@ pub(crate) struct AntigravityRuntimeBinding {
     pub selection: AntigravityRunSelection,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AntigravityToolCallMeta {
     pub(super) name: String,
     pub(super) title: Value,
@@ -57,11 +56,11 @@ pub struct AntigravityRuntimeState {
     pub(super) spawn_gate: ProviderSpawnGate,
     pub(super) env_remove: Vec<String>,
     pub(super) working_directory: Option<PathBuf>,
-    pub(super) child: Child,
+    pub(super) child: AntigravityChild,
     pub(super) domain_run: Option<Run>,
     pub(super) resources: Option<ProcessDomain>,
     pub(super) stdin: ChildStdin,
-    pub(super) receiver: Receiver<AntigravityRuntimeMessage>,
+    pub(super) output: AntigravityOutput,
     pub(super) output_notifier: ProviderEventNotifier,
     pub(super) buffered_messages: VecDeque<Value>,
     pub(super) next_request_id: u64,
@@ -93,6 +92,7 @@ pub struct AntigravityRuntimeState {
     /// Metadata for tool calls observed during the active turn so `tool_call_update`
     /// keeps each call's name/input and tracks native background/subagent launches.
     pub(super) tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
+    pub(super) adopted_turn: bool,
 }
 
 impl std::fmt::Debug for AntigravityRuntimeState {
