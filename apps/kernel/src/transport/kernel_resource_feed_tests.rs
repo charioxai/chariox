@@ -397,6 +397,48 @@ async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_ne
     assert_eq!(refused[0].code, "not_owner");
 }
 
+#[tokio::test]
+async fn the_calls_resource_moves_with_the_modem_and_every_call_change() {
+    use crate::calls::watcher::ModemSignal;
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["result"]["status"],
+        json!({ "modem": { "state": "no_modem" }, "open_calls": [] })
+    );
+
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["result"]["status"]["modem"]["state"],
+        "watching"
+    );
+
+    let (modem, _) = runtime.calls().test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let (_, body) = next_change(&mut events).await;
+    let open = &body["snapshot"]["data"]["result"]["status"]["open_calls"];
+    assert_eq!(open[0]["state"], json!({ "phase": "ringing_in" }));
+    assert_eq!(open[0]["number"], "+491701234567");
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.len(),
+        1,
+        "only the owner sees the phone: {refused:?}"
+    );
+}
+
 #[test]
 fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     let ends_at_ms = crate::session::unix_epoch_ms() + 2_000;
