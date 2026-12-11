@@ -943,3 +943,31 @@ async fn live_mmcli_phone_modem_and_call_list() {
         calls.len()
     );
 }
+
+#[tokio::test]
+async fn a_call_that_ends_between_the_list_and_its_read_is_skipped_not_a_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TestTempDir::new("calls-mmcli-gone");
+    let call = r#"{"call":{"dbus-path":"/org/freedesktop/ModemManager1/Call/3","properties":{"number":"+447700900456","direction":"incoming","state":"ringing-in","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}"#;
+    std::fs::write(dir.path().join("call3.json"), call).unwrap();
+    let script = dir.path().join("mmcli");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *--voice-list-calls*) echo '{{\"modem.voice.call\":[\"/org/freedesktop/ModemManager1/Call/2\",\"/org/freedesktop/ModemManager1/Call/3\"]}}' ;;\n  *\"-o 2\"*) echo \"error: couldn't find call at '/org/freedesktop/ModemManager1/Call/2': 'not found in any modem'\" >&2; exit 1 ;;\n  *\"-o 3\"*) cat {} ;;\n  *) exit 2 ;;\nesac\n",
+            dir.path().join("call3.json").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+    );
+
+    let calls = backend.list_calls("0").await.expect("the read goes on");
+
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "3");
+    assert_eq!(calls[0].state, ModemCallState::RingingIn);
+}

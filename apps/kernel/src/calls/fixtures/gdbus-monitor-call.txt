@@ -1,0 +1,11 @@
+Monitoring signals from all objects owned by org.freedesktop.ModemManager1
+The name org.freedesktop.ModemManager1 is owned by :1.9
+/org/freedesktop/ModemManager1: org.freedesktop.DBus.ObjectManager.InterfacesAdded (objectpath '/org/freedesktop/ModemManager1/Call/0', {'org.freedesktop.ModemManager1.Call': {'State': <3>, 'StateReason': <0>, 'Direction': <1>, 'Number': <'+491701234567'>, 'Multiparty': <false>, 'AudioPort': <''>, 'AudioFormat': <@a{sv} {}>}})
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallAdded (objectpath '/org/freedesktop/ModemManager1/Call/0',)
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Modem.Voice', {'Calls': <[objectpath '/org/freedesktop/ModemManager1/Call/0']>}, @as [])
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.ModemManager1.Call.StateChanged (3, 4, uint32 2)
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Call', {'State': <4>, 'StateReason': <2>}, @as [])
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.ModemManager1.Call.StateChanged (4, 7, uint32 3)
+/org/freedesktop/ModemManager1/Call/0: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Call', {'State': <7>, 'StateReason': <3>}, @as [])
+/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallDeleted (objectpath '/org/freedesktop/ModemManager1/Call/0',)
+/org/freedesktop/ModemManager1: org.freedesktop.DBus.ObjectManager.InterfacesRemoved (objectpath '/org/freedesktop/ModemManager1/Call/0', ['org.freedesktop.ModemManager1.Call'])

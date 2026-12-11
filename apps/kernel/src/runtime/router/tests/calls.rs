@@ -500,3 +500,20 @@ fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringi
             .is_some_and(|call| call.state == CallState::Active)
     });
 }
+
+#[test]
+fn a_call_signal_looks_for_the_modem_when_none_was_watched_yet() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    // No modem signal first: the SIM became ready after the kernel started.
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+
+    signal(&harness, ModemSignal::Calls);
+
+    let ringing = open_calls(&harness);
+    assert_eq!(ringing.len(), 1);
+    assert_eq!(ringing[0].state, CallState::RingingIn);
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+}

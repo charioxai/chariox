@@ -657,7 +657,11 @@ impl KernelRuntimeState {
 
     /// Brings the calls in line with ModemManager after one of its signals.
     pub(crate) async fn reconcile_calls(&self, signal: ModemSignal) {
-        if signal == ModemSignal::Modems {
+        // While no voice modem is watched (ModemManager or the SIM was not ready at start), every signal looks again:
+        // the first call after the SIM unlock is not missed.
+        if signal == ModemSignal::Modems
+            || self.owned.calls.modem_state() == crate::local::CallModemState::NoModem
+        {
             self.owned.calls.watch_modem().await;
             self.owned.calls.changes().record_change();
         }

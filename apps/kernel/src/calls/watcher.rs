@@ -27,14 +27,21 @@ pub fn classify(line: &str) -> Option<ModemSignal> {
     let line = line.trim();
     if line.contains(MODEM_MANAGER_BUS_NAME)
         && (line.contains("is owned by") || line.contains("does not have an owner"))
-        || line.contains("org.freedesktop.DBus.ObjectManager.InterfacesAdded")
-        || line.contains("org.freedesktop.DBus.ObjectManager.InterfacesRemoved")
     {
         return Some(ModemSignal::Modems);
     }
+    // ObjectManager announces every new and removed object: a call object is a call, anything else a modem.
+    if line.contains("org.freedesktop.DBus.ObjectManager.InterfacesAdded")
+        || line.contains("org.freedesktop.DBus.ObjectManager.InterfacesRemoved")
+    {
+        return Some(if line.contains(CALL_PATH_PREFIX) {
+            ModemSignal::Calls
+        } else {
+            ModemSignal::Modems
+        });
+    }
     if line.starts_with(CALL_PATH_PREFIX)
-        || line.contains(".Modem.Voice.CallAdded")
-        || line.contains(".Modem.Voice.CallDeleted")
+        || line.contains("org.freedesktop.ModemManager1.Modem.Voice")
     {
         return Some(ModemSignal::Calls);
     }
@@ -94,14 +101,33 @@ where
             "following ModemManager for calls",
             serde_json::json!({ "pid": child.id() }),
         );
-        on_signal(ModemSignal::Modems).await;
-        let mut lines =
-            tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(signal) = classify(&line) {
-                on_signal(signal).await;
+        // Lines are read on their own task, so a slow read of ModemManager never holds them back.
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (signals, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(signal) = classify(&line) {
+                    if signals.send(signal).is_err() {
+                        break;
+                    }
+                }
             }
+        });
+        on_signal(ModemSignal::Modems).await;
+        // A call comes with a burst of signals (added, then each property and state change). Everything that
+        // arrived while a read ran is one more read, not one read per line: the kernel stays at most one read
+        // behind ModemManager.
+        while let Some(first) = pending.recv().await {
+            let mut signal = first;
+            while let Ok(next) = pending.try_recv() {
+                if next == ModemSignal::Modems {
+                    signal = ModemSignal::Modems;
+                }
+            }
+            on_signal(signal).await;
         }
+        let _ = reader.await;
         let status = child.wait().await;
         crate::logging::warn_with_fields(
             "calls.watcher",
@@ -164,6 +190,67 @@ mod tests {
         ] {
             assert_eq!(classify(line), expected, "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_signals_is_one_read_and_a_slow_read_never_falls_behind() {
+        let dir = crate::test_temp_dir::TestTempDir::new("calls-watcher-burst");
+        let script = dir.path().join("gdbus");
+        let fixture = dir.path().join("signals.txt");
+        std::fs::write(&fixture, include_str!("fixtures/gdbus-monitor-call.txt")).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do cat {}; done\nsleep 30\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let program = script.display().to_string();
+        let seen = reads.clone();
+        let follower = tokio::spawn(async move {
+            follow_modem_manager(&program, move |signal| {
+                seen.lock().unwrap().push(signal);
+                // A read of ModemManager on the phone takes a few mmcli runs.
+                async { tokio::time::sleep(Duration::from_millis(200)).await }
+            })
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        follower.abort();
+        let reads = reads.lock().unwrap().clone();
+        let lines = include_str!("fixtures/gdbus-monitor-call.txt")
+            .lines()
+            .filter(|line| classify(line).is_some())
+            .count();
+        assert!(lines >= 5, "the fixture is a burst: {lines} signal lines");
+        assert_eq!(reads.first(), Some(&ModemSignal::Modems));
+        assert!(
+            (2..=3).contains(&reads.len()),
+            "{} signal lines became {} reads: {reads:?}",
+            lines * 10,
+            reads.len()
+        );
+    }
+
+    #[test]
+    fn every_line_of_a_real_call_is_a_call_or_modem_signal() {
+        let fixture = include_str!("fixtures/gdbus-monitor-call.txt");
+        let signals: Vec<_> = fixture.lines().filter_map(classify).collect();
+        assert!(signals.contains(&ModemSignal::Calls));
+        assert!(
+            fixture
+                .lines()
+                .filter(|line| line.contains("/Call/"))
+                .all(|line| classify(line).is_some()),
+            "every line about a call object wakes the calls service"
+        );
     }
 
     #[tokio::test]

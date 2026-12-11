@@ -292,7 +292,12 @@ impl ModemBackend for MmcliModemBackend {
             let call_ids = parse_call_list_json(&list_stdout)?;
             let mut calls = Vec::with_capacity(call_ids.len());
             for call_id in call_ids {
-                calls.push(self.fetch_call_detail(&modem_id, &call_id).await?);
+                match self.fetch_call_detail(&modem_id, &call_id).await {
+                    Ok(call) => calls.push(call),
+                    // A call that ended between the list and its read is gone: the others are still read.
+                    Err(error) if super::is_call_already_gone_error(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
             Ok(calls)
         })
