@@ -1656,6 +1656,7 @@ impl KernelRuntimeState {
                 super::leased_background_hold::HeldProjection {
                     worked,
                     notification_ended: outcome.notification_ended,
+                    notification_failed: outcome.notification_failed.clone(),
                     run_ended: outcome.held_run_ended,
                 },
             )

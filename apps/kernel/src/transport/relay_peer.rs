@@ -2133,11 +2133,21 @@ pub struct RelayProjectedCompletion {
 /// about an ended background call. A drain scopes every completion to the prompt its leased agent
 /// last answered, so the record is told by its id alone; it never completes a home prompt.
 pub const LEASED_NOTIFICATION_COMPLETION_PREFIX: &str = "notification-complete:";
+/// Marker prefix (a subtype of `LEASED_NOTIFICATION_COMPLETION_PREFIX`) emitted when a worker's
+/// provider-started notification turn ends with a terminal failure so the home fails held tasks
+/// instead of settling them as done.
+pub const LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX: &str = "notification-complete:failed:";
 
 impl RelayProjectedCompletion {
     pub fn is_notification_end(&self) -> bool {
         self.message_id
             .starts_with(LEASED_NOTIFICATION_COMPLETION_PREFIX)
+    }
+
+    pub fn is_notification_failure(&self) -> bool {
+        self.message_id
+            .starts_with(LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX)
+            || (self.is_notification_end() && self.failure.is_some())
     }
 }
 

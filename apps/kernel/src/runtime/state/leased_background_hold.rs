@@ -61,7 +61,11 @@ impl KernelRuntimeState {
             .background_holds
             .leased_run_of_agent(session_id, agent_id)
             .is_some();
-        if held || outcome.notification_ended || outcome.run_ended {
+        if held
+            || outcome.notification_ended
+            || outcome.notification_failed.is_some()
+            || outcome.run_ended
+        {
             crate::logging::debug_with_fields(
                 "daemon.agent_lifecycle",
                 "a worker projection reached a leased agent's held task",
@@ -72,6 +76,7 @@ impl KernelRuntimeState {
                     "held": held,
                     "worked": outcome.worked,
                     "notification_ended": outcome.notification_ended,
+                    "notification_failed": outcome.notification_failed.is_some(),
                     "run_ended": outcome.run_ended,
                 }),
             );
@@ -81,6 +86,21 @@ impl KernelRuntimeState {
             self.owned
                 .background_holds
                 .note_output_of_run(projected_run, None);
+        }
+        if let Some(reason) = outcome.notification_failed.as_deref() {
+            if outcome.run_ended {
+                return self
+                    .end_held_leased_tasks(session_id, agent_id, reason)
+                    .await;
+            }
+            return self
+                .fail_held_leased_tasks_for_notification(
+                    session_id,
+                    agent_id,
+                    projected_run,
+                    reason,
+                )
+                .await;
         }
         if outcome.notification_ended {
             return self
@@ -177,10 +197,40 @@ impl KernelRuntimeState {
             crate::app::ProviderToolEnding::Failed,
         )?;
         self.end_lost_leased_provider_run(session_id, &run)?;
+        self.fail_held_tasks_for_run(session_id, agent_id, &run, &outcome)
+            .await
+    }
+
+    /// A worker notification follow-up turn failed while the worker's provider run is still alive:
+    /// fail only the held tasks with a normal turn failure without ending the still-running
+    /// projected run or failing open tools belonging to any newer prompt on that run.
+    async fn fail_held_leased_tasks_for_notification(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        projected_run: &str,
+        reason: &str,
+    ) -> Result<(), DaemonError> {
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::Other,
+            false,
+            reason,
+        );
+        self.fail_held_tasks_for_run(session_id, agent_id, projected_run, &outcome)
+            .await
+    }
+
+    async fn fail_held_tasks_for_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run: &str,
+        outcome: &crate::provider::TurnOutcome,
+    ) -> Result<(), DaemonError> {
         for (task_id, held) in self
             .owned
             .background_holds
-            .of_run(session_id, agent_id, &run)
+            .of_run(session_id, agent_id, run)
         {
             self.owned.background_holds.release(&task_id);
             let prompt = crate::session::PromptQueueItem::new(
@@ -200,8 +250,8 @@ impl KernelRuntimeState {
             }
             let settlement = self
                 .owned
-                .end_failed_agent_task(session_id, agent_id, &prompt, &run, &outcome)?;
-            Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(&outcome)))
+                .end_failed_agent_task(session_id, agent_id, &prompt, run, outcome)?;
+            Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(outcome)))
                 .await?;
         }
         Ok(())
@@ -209,12 +259,14 @@ impl KernelRuntimeState {
 }
 
 /// What one drained projection said about the run a task is held on.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct HeldProjection {
     /// The provider did work of a turn: its follow-up turn is executing.
     pub(super) worked: bool,
-    /// The follow-up turn ended on the worker.
+    /// The follow-up turn ended cleanly on the worker.
     pub(super) notification_ended: bool,
+    /// The follow-up turn ended with a terminal failure on the worker.
+    pub(super) notification_failed: Option<String>,
     /// The worker's run ended.
     pub(super) run_ended: bool,
 }
