@@ -621,7 +621,7 @@
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "98bb0a5c9b453232273e9fa668eb25f7b5ac2301f65d17aa11023e3eda65028b",
         "provider_commands": "780c00ad439be58b175c04fc5f7d70cd188f0d30c1578f4956944609f86dd74b",
-        "terminal_commands": "sha256:f19bb570878e3dfe46a665cfcd67da18ccf7d67cee8768792317df1766d6db7b"
+        "terminal_commands": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
       },
       "terminal_commands": {
         "nodes": [
@@ -5555,7 +5555,7 @@
                 "value": "/stop"
               },
               {
-                "description": "Go to the waiting room",
+                "description": "Go to the start screen",
                 "execution_target": "kernel",
                 "id": "waiting",
                 "kind": "command",
@@ -5589,7 +5589,7 @@
             "value": "/misc "
           },
           {
-            "description": "Go to the waiting room",
+            "description": "Go to the start screen",
             "execution_target": "kernel",
             "id": "waiting",
             "kind": "command",
@@ -6240,7 +6240,7 @@
             "value": "/app"
           }
         ],
-        "revision": "sha256:f19bb570878e3dfe46a665cfcd67da18ccf7d67cee8768792317df1766d6db7b"
+        "revision": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
       }
     }
   }

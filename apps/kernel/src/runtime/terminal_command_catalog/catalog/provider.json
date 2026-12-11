@@ -217,7 +217,7 @@
       {
         "id": "waiting",
         "label": "/waiting",
-        "description": "Go to the waiting room",
+        "description": "Go to the start screen",
         "value": "/waiting"
       },
       {
@@ -232,7 +232,7 @@
   {
     "id": "waiting",
     "label": "/waiting",
-    "description": "Go to the waiting room",
+    "description": "Go to the start screen",
     "value": "/waiting",
     "surfaces": ["session", "room_list"]
   }
