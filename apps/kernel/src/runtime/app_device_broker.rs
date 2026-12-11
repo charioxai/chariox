@@ -54,15 +54,11 @@ impl AppDeviceBroker {
                 });
             }
         }
-        let host = self
-            .host
-            .get()
-            .and_then(|weak| weak.upgrade())
-            .ok_or_else(|| RemoteError {
-                code: "UNAVAILABLE".into(),
-                message: "Device services are not attached to this kernel runtime".into(),
-                retryable: Some(true),
-            })?;
+        let host = self.host.get().ok_or_else(|| RemoteError {
+            code: "UNAVAILABLE".into(),
+            message: "Device services are not attached to this kernel runtime".into(),
+            retryable: Some(true),
+        })?;
         let result = host.state.device_request(command).await.map_err(|error| {
             let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
             RemoteError {
@@ -104,20 +100,33 @@ fn parse_area(name: &str) -> Option<DeviceArea> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, OnceLock};
 
     fn empty_slot() -> RoutingHostSlot {
-        Arc::new(OnceLock::new())
+        RoutingHostSlot::default()
+    }
+
+    fn request(method: &str, params: Value) -> BrokerRequest {
+        let (_signal, cancellation) =
+            chariox_app_runtime::worker_peer::BrokerCancellation::fixture();
+        BrokerRequest {
+            id: "call".into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            cancellation,
+            callers: vec![],
+            open_calls: vec![],
+        }
     }
 
     #[tokio::test]
     async fn refuses_without_device_capability() {
         let broker = AppDeviceBroker::new(None, empty_slot());
         let err = broker
-            .dispatch(BrokerRequest {
-                method: "device.call".into(),
-                params: serde_json::json!({"op": "messaging", "action": "list"}),
-            })
+            .dispatch(request(
+                "device.call",
+                serde_json::json!({"op": "messaging", "action": "list"}),
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code, "CAPABILITY_REQUIRED");
@@ -132,10 +141,10 @@ mod tests {
             empty_slot(),
         );
         let err = broker
-            .dispatch(BrokerRequest {
-                method: "device.call".into(),
-                params: serde_json::json!({"op": "messaging", "action": "list"}),
-            })
+            .dispatch(request(
+                "device.call",
+                serde_json::json!({"op": "messaging", "action": "list"}),
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code, "CAPABILITY_REQUIRED");
@@ -150,10 +159,10 @@ mod tests {
             empty_slot(),
         );
         let err = broker
-            .dispatch(BrokerRequest {
-                method: "device.call".into(),
-                params: serde_json::json!({"op": "messaging", "action": "list"}),
-            })
+            .dispatch(request(
+                "device.call",
+                serde_json::json!({"op": "messaging", "action": "list"}),
+            ))
             .await
             .unwrap_err();
         // Passed capability & argument checks; only fails because test slot has no attached host.

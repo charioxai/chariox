@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Messages</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./phone.css" />
+</head>
+<body>
+  <div id="messages-app" class="messages-shell" data-mobile-pane="list" data-rules-open="false">
+    <div id="banner" class="banner hidden" role="status" aria-live="polite">
+      <span id="banner-text"></span>
+      <button id="btn-banner-close" type="button" class="icon-btn" aria-label="Dismiss">×</button>
+    </div>
+
+    <div class="messages-layout">
+      <aside class="threads-pane" aria-label="Conversations">
+        <header class="pane-header">
+          <div class="brand">
+            <span class="brand-title">Messages</span>
+            <span id="unread-badge" class="badge hidden">0</span>
+          </div>
+          <div class="header-actions">
+            <button id="btn-sync" type="button" class="ghost-btn" title="Sync SMS from modem">Sync</button>
+            <button id="btn-rules" type="button" class="ghost-btn" title="Agent rules and activity">Rules</button>
+            <button id="btn-new" type="button" class="primary-btn" title="New SMS">New</button>
+          </div>
+        </header>
+
+        <div class="search-row">
+          <input id="search-input" type="search" placeholder="Search messages or contacts…" aria-label="Search messages or contacts" />
+        </div>
+
+        <ul id="thread-list" class="thread-list" role="listbox" aria-label="Conversation threads"></ul>
+        <div id="thread-empty" class="empty-state hidden">
+          <p>No conversations yet.</p>
+          <button id="btn-empty-new" type="button" class="primary-btn">Start a message</button>
+        </div>
+      </aside>
+
+      <main class="conversation-pane" aria-label="Active conversation">
+        <div id="conversation-empty" class="empty-state">
+          <p>Select a conversation or start a new SMS.</p>
+        </div>
+
+        <section id="conversation-view" class="conversation-view hidden">
+          <header class="pane-header conversation-header">
+            <div class="conversation-title-group">
+              <button id="btn-back" type="button" class="ghost-btn mobile-only" aria-label="Back to conversations">←</button>
+              <div id="conv-avatar" class="avatar" aria-hidden="true"></div>
+              <div class="conversation-meta">
+                <h1 id="conv-name" class="conv-name"></h1>
+                <div id="conv-sub" class="conv-sub"></div>
+              </div>
+            </div>
+            <div class="header-actions">
+              <button id="btn-mark-read" type="button" class="ghost-btn hidden">Mark read</button>
+            </div>
+          </header>
+
+          <div id="draft-banner" class="draft-banner hidden">
+            <span id="draft-banner-text"></span>
+            <button id="btn-use-draft" type="button" class="ghost-btn">Use draft</button>
+          </div>
+
+          <div id="message-list" class="message-list" role="log" aria-live="polite"></div>
+
+          <form id="reply-form" class="composer">
+            <textarea id="reply-input" rows="1" placeholder="Text message…" aria-label="Reply text"></textarea>
+            <div class="composer-footer">
+              <span id="segment-info" class="segment-info">0 chars</span>
+              <button id="btn-send-reply" type="submit" class="primary-btn">Send</button>
+            </div>
+          </form>
+        </section>
+      </main>
+
+      <aside id="rules-drawer" class="rules-drawer hidden" aria-label="Rules and activity">
+        <header class="pane-header">
+          <span class="brand-title">Rules &amp; Activity</span>
+          <button id="btn-rules-close" type="button" class="icon-btn" aria-label="Close rules">×</button>
+        </header>
+        <div class="rules-scroll">
+          <section class="rules-section">
+            <h2>Standing Rules</h2>
+            <form id="rule-form" class="rule-form">
+              <input id="rule-name" type="text" placeholder="Rule name (e.g. Tag delivery alerts)" required />
+              <input id="rule-sender" type="text" placeholder="Sender contains (optional)" />
+              <input id="rule-text" type="text" placeholder="Text contains (optional)" />
+              <select id="rule-action" aria-label="Rule action">
+                <option value="tag">Tag thread</option>
+                <option value="mark_read">Mark read</option>
+                <option value="draft_reply">Prepare draft reply</option>
+              </select>
+              <input id="rule-arg" type="text" placeholder="Tag name or draft reply text" />
+              <button type="submit" class="primary-btn">Save rule</button>
+            </form>
+            <ul id="rules-list" class="rules-list"></ul>
+          </section>
+
+          <section class="rules-section">
+            <h2>Recent Activity</h2>
+            <ul id="activity-list" class="activity-list"></ul>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <div id="compose-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="compose-title">
+      <div class="modal-card">
+        <header class="pane-header">
+          <h2 id="compose-title" class="brand-title">New Message</h2>
+          <button id="btn-compose-close" type="button" class="icon-btn" aria-label="Close">×</button>
+        </header>
+        <form id="compose-form" class="compose-form">
+          <label class="field-label" for="compose-to">To (phone number or search contact)</label>
+          <input id="compose-to" type="text" placeholder="+49 170 1234567" autocomplete="off" required />
+          <ul id="contacts-picker" class="contacts-picker hidden" aria-label="Matching contacts"></ul>
+          <label class="field-label" for="compose-text">Message</label>
+          <textarea id="compose-text" rows="4" placeholder="Write your SMS…" required></textarea>
+          <div class="composer-footer">
+            <span id="compose-segment-info" class="segment-info">0 chars</span>
+            <button id="btn-compose-send" type="submit" class="primary-btn">Send SMS</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

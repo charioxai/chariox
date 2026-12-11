@@ -5936,6 +5936,16 @@ that waits for its PIN are also Inbox notices of origin `kernel` (card type
 `notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
 as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
 
+Row 1039 extends the `Device` request with `messaging` (`action`: `list`, `send { number, text }`,
+`delete { id }`) under the `modem` area, backed by `org.freedesktop.ModemManager1.Modem.Messaging`
+and `org.freedesktop.ModemManager1.Sms` (requiring the polkit rule on Linux phones to allow
+`org.freedesktop.ModemManager1.Messaging` for the kernel user). SMS numbers and bodies are redacted
+from `Debug` output, command records, receipt fingerprints and kernel logs. Incoming SMS signals
+(`Modem.Messaging::Added(path, true)`) emit `sms_received` on the `device` notification source and
+raise a deduplicated Inbox notice (`device:sms_<fingerprint>`) without re-notifying across restarts.
+Built-in and v2 Node Apps declaring `capabilities.device.areas` and `requiredFeatures: ["device"]`
+access only their declared areas through `chariox:app/device@1.2.0` (`device.call`).
+
 1034 also serves a machine's device settings as kernel resources (section 4.1.1), so no settings
 panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
 (`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`) is

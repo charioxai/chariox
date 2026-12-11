@@ -1,0 +1,54 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.chariox.messages",
+  "version": "0.1.0",
+  "displayName": "Messages",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.chariox",
+    "keyId": "builtin-1",
+    "name": "Chariox"
+  },
+  "appContractVersion": 2,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "brokerContract": "1.2.0",
+  "requiredFeatures": [
+    "node-v8",
+    "ui-actions",
+    "directed-events",
+    "device"
+  ],
+  "runtime": {
+    "engine": "node",
+    "entry": "runtime/index.mjs"
+  },
+  "build": {
+    "language": "javascript",
+    "toolchain": "node-lts@24",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "capabilities": {
+    "device": {
+      "areas": ["contacts", "modem"]
+    }
+  },
+  "idempotentTools": [
+    "messages_activity_log",
+    "messages_contacts",
+    "messages_read",
+    "messages_rules_list",
+    "messages_search",
+    "messages_send_preview",
+    "messages_summarize_thread",
+    "messages_threads",
+    "view_actions",
+    "view_changes",
+    "view_state"
+  ]
+}

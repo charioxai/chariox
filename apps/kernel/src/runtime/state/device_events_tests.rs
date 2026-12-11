@@ -206,3 +206,75 @@ async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_la
     says(DeviceCondition::SimPinRequired, false);
     assert_eq!(rig.device_notices(), vec![]);
 }
+
+#[tokio::test]
+async fn an_incoming_sms_wakes_subscribers_and_raises_one_deduplicated_inbox_notice() {
+    let rig = rig().await;
+    rig.runtime
+        .take_device_signal(DeviceSignal::Present)
+        .unwrap();
+    let source = rig.device_source().await.expect("device source listed");
+    rig.tool(
+        "chariox.notification_subscribe",
+        json!({
+            "source": source["source"],
+            "prompt": "Handle incoming SMS according to Miguel's rules.",
+            "options": [{"name": "event", "value": "sms_received"}],
+        }),
+    )
+    .await;
+
+    let sms_event = DeviceEvent::SmsReceived {
+        sender: "Alice Weber".into(),
+        number: "+4915111111111".into(),
+        snippet: "Are we still on for 18:00?".into(),
+        timestamp: Some("2026-12-11T09:00:00Z".into()),
+        fingerprint: "sms-fp-unique-001".into(),
+    };
+    rig.report(sms_event.clone());
+    rig.deliver().await;
+
+    let prompts = rig.queued_prompts();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|p| p.contains("SMS from Alice Weber"))
+            .count(),
+        1,
+        "incoming SMS wakes subscribed agent once: {prompts:?}"
+    );
+    let notices = rig.device_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "SMS from Alice Weber");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("Are we still on for 18:00?")
+    );
+
+    // Repeating the same SMS fingerprint (e.g. across a kernel restart, even after dismissal)
+    // neither wakes the agent a second time nor re-raises the Inbox notice (AP-02).
+    let owner = rig
+        .runtime
+        .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id());
+    rig.runtime
+        .durable_state_store()
+        .remove_person_notice(&owner, "device:sms_sms-fp-unique-001")
+        .unwrap();
+    assert_eq!(rig.device_notices().len(), 0);
+
+    rig.report(sms_event);
+    rig.deliver().await;
+    assert_eq!(
+        rig.queued_prompts()
+            .iter()
+            .filter(|p| p.contains("SMS from Alice Weber"))
+            .count(),
+        1,
+        "duplicate SMS fingerprint must not wake subscriber again"
+    );
+    assert_eq!(
+        rig.device_notices().len(),
+        0,
+        "duplicate SMS fingerprint must not re-raise dismissed Inbox notice"
+    );
+}

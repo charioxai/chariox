@@ -258,7 +258,7 @@ struct Rig {
 impl Rig {
     async fn start() -> Self {
         let dir = TestTempDir::new("device-messaging");
-        let bus = PrivateBus::start(dir.path()).await;
+        let bus = PrivateBus::start(dir.path(), "messaging");
         let shared = Shared(Arc::new(Mutex::new(MockWorld::new())));
         let server = zbus::connection::Builder::address(bus.address())
             .unwrap()

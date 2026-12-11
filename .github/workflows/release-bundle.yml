@@ -185,6 +185,7 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
+          node scripts/pack-builtin-messages.mjs --bundle-only --stage-out "$RUNNER_TEMP/messages-bundle"
       - name: Pack and sign built-in Mail
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
@@ -200,6 +201,12 @@ jobs:
           printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
           node scripts/pack-builtin-mail.mjs \
             --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-messages.mjs \
+            --from-stage "$RUNNER_TEMP/messages-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
@@ -265,6 +272,7 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
+          node scripts/pack-builtin-messages.mjs --bundle-only --stage-out "$RUNNER_TEMP/messages-bundle"
       - name: Load the Developer ID identity and notary profile into a temporary keychain
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
@@ -304,6 +312,12 @@ jobs:
           printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
           node scripts/pack-builtin-mail.mjs \
             --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-messages.mjs \
+            --from-stage "$RUNNER_TEMP/messages-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \

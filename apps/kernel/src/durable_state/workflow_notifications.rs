@@ -1161,7 +1161,7 @@ fn emit_kernel_occurrence(
         completion::publish_in(tx, &source, occurrence_id, output, Vec::new(), at)?;
         prune_occurrences(tx).map_err(sql)?;
     }
-    Ok(NotificationOutcome::Source(source))
+    Ok(NotificationOutcome::Published(inserted != 0))
 }
 
 fn cached_peer_sources(

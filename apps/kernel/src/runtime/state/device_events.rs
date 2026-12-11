@@ -118,21 +118,26 @@ impl KernelRuntimeState {
                     }
                     _ => format!("device:{}:{at}:{:08x}", event.name(), rand::random::<u32>()),
                 };
-                self.durable_state_store()
-                    .notify(NotificationOperation::EmitDeviceEvent {
-                        source_id: source.source_id,
-                        occurrence_id,
-                        output: occurrence(&event),
-                        at,
-                    })?;
-                if let DeviceEvent::SmsReceived {
-                    sender,
-                    snippet,
-                    fingerprint,
-                    ..
-                } = &event
-                {
-                    self.notify_sms_received(sender, snippet, fingerprint)?;
+                let published = matches!(
+                    self.durable_state_store()
+                        .notify(NotificationOperation::EmitDeviceEvent {
+                            source_id: source.source_id,
+                            occurrence_id,
+                            output: occurrence(&event),
+                            at,
+                        })?,
+                    NotificationOutcome::Published(true)
+                );
+                if published {
+                    if let DeviceEvent::SmsReceived {
+                        sender,
+                        snippet,
+                        fingerprint,
+                        ..
+                    } = &event
+                    {
+                        self.notify_sms_received(sender, snippet, fingerprint)?;
+                    }
                 }
                 Ok(())
             }

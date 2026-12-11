@@ -1,0 +1,24 @@
+@media (max-width: 720px) {
+  .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
+
+  button { min-height: 44px; padding: 8px 12px; }
+  .thread-item { min-height: 64px; }
+
+  .threads-pane,
+  .conversation-pane,
+  .rules-drawer {
+    width: 100%;
+    min-width: 0;
+    border-right: none;
+    border-left: none;
+  }
+
+  .messages-shell[data-mobile-pane="list"] .conversation-pane { display: none; }
+  .messages-shell[data-mobile-pane="conversation"] .threads-pane { display: none; }
+  .messages-shell[data-rules-open="true"] .threads-pane,
+  .messages-shell[data-rules-open="true"] .conversation-pane { display: none; }
+  .messages-shell[data-rules-open="true"] .rules-drawer { display: flex !important; width: 100%; }
+
+  .msg-row { max-width: 88%; }
+  .composer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+}

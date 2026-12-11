@@ -141,11 +141,35 @@ fn device_rejects_unknown_operations_and_fields() {
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "set_enabled", "enabled": true, "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "bluetooth", "action": "pair"}}}),
         serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "send", "number": "+49151"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "delete"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "list", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "areas"}, "extra": true}}),
     ] {
         assert!(
             serde_json::from_value::<crate::local::LocalDaemonRequest>(invalid.clone()).is_err(),
             "{invalid}"
         );
+    }
+}
+
+#[test]
+fn device_messaging_shapes_roundtrip() {
+    for raw in [
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "list"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "send", "number": "+4915111111111", "text": "hello"}}}),
+        serde_json::json!({"Device": {"command": {"op": "messaging", "action": "delete", "id": "/org/freedesktop/ModemManager1/SMS/1"}}}),
+    ] {
+        let req: crate::local::LocalDaemonRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), raw);
+    }
+    for raw in [
+        serde_json::json!({"Device": {"result": {"kind": "messaging", "messaging": {"kind": "list", "messages": [{"id": "/org/freedesktop/ModemManager1/SMS/1", "number": "+4915111111111", "text": "hello", "direction": "incoming", "state": "received", "timestamp": "2026-12-11T08:00:00Z"}]}}}}),
+        serde_json::json!({"Device": {"result": {"kind": "messaging", "messaging": {"kind": "sent", "message": {"id": "/org/freedesktop/ModemManager1/SMS/2", "number": "+4915111111111", "text": "hi", "direction": "outgoing", "state": "sent"}}}}}),
+        serde_json::json!({"Device": {"result": {"kind": "messaging", "messaging": {"kind": "deleted", "id": "/org/freedesktop/ModemManager1/SMS/1"}}}}),
+    ] {
+        let res: LocalDaemonResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(res).unwrap(), raw);
     }
 }

@@ -355,7 +355,7 @@ impl Watcher {
                 },
                 sms = self.sms_added.next() => {
                     if let Some(Ok(message)) = sms {
-                        if let Some(event) = self.take_sms_added(&message).await {
+                        if let Some(event) = take_sms_added(&self.reading, self.session.as_ref(), &message).await {
                             if !self.present_told {
                                 self.present_told = true;
                                 if self.signals.send(DeviceSignal::Present).await.is_err() {
@@ -382,49 +382,6 @@ impl Watcher {
                     self.take(area, &message);
                 }
             }
-        }
-    }
-
-    /// Reads an incoming SMS announced by `Modem.Messaging::Added(path, received)` immediately
-    /// (without waiting for the debounced state hold), resolving the sender name from Contacts.
-    async fn take_sms_added(&self, message: &Message) -> Option<DeviceEvent> {
-        let (path, received): (OwnedObjectPath, bool) = message.body().deserialize().ok()?;
-        if !received {
-            return None;
-        }
-        let sms = messaging::read_received_sms(&self.reading, path.as_str()).await?;
-        let sender = self
-            .resolve_contact_name(&sms.number)
-            .await
-            .unwrap_or_else(|| sms.number.clone());
-        let snippet = messaging::sms_snippet(&sms.text);
-        let fingerprint =
-            messaging::sms_fingerprint(&sms.number, sms.timestamp.as_deref(), &sms.text);
-        Some(DeviceEvent::SmsReceived {
-            sender,
-            number: sms.number,
-            snippet,
-            timestamp: sms.timestamp,
-            fingerprint,
-        })
-    }
-
-    async fn resolve_contact_name(&self, number: &str) -> Option<String> {
-        let session = self.session.as_ref()?;
-        let result = contacts::Contacts::new(session)
-            .run(ContactsCommand::List {
-                query: Some(number.to_owned()),
-                limit: Some(1),
-            })
-            .await
-            .ok()?;
-        match result {
-            ContactsResult::List { contacts, .. } => contacts
-                .into_iter()
-                .next()
-                .map(|contact| contact.name)
-                .filter(|name| !name.trim().is_empty()),
-            _ => None,
         }
     }
 
@@ -493,6 +450,51 @@ impl Watcher {
                 Some(reading)
             }
         }
+    }
+}
+
+/// Reads an incoming SMS announced by `Modem.Messaging::Added(path, received)` immediately
+/// (without waiting for the debounced state hold), resolving the sender name from Contacts.
+async fn take_sms_added(
+    reading: &DeviceServices,
+    session: Option<&Connection>,
+    message: &Message,
+) -> Option<DeviceEvent> {
+    let (path, received): (OwnedObjectPath, bool) = message.body().deserialize().ok()?;
+    if !received {
+        return None;
+    }
+    let sms = messaging::read_received_sms(reading, path.as_str()).await?;
+    let sender = resolve_contact_name(session, &sms.number)
+        .await
+        .unwrap_or_else(|| sms.number.clone());
+    let snippet = messaging::sms_snippet(&sms.text);
+    let fingerprint = messaging::sms_fingerprint(&sms.number, sms.timestamp.as_deref(), &sms.text);
+    Some(DeviceEvent::SmsReceived {
+        sender,
+        number: sms.number,
+        snippet,
+        timestamp: sms.timestamp,
+        fingerprint,
+    })
+}
+
+async fn resolve_contact_name(session: Option<&Connection>, number: &str) -> Option<String> {
+    let session = session?;
+    let result = contacts::Contacts::new(session)
+        .run(ContactsCommand::List {
+            query: Some(number.to_owned()),
+            limit: Some(1),
+        })
+        .await
+        .ok()?;
+    match result {
+        ContactsResult::List { contacts, .. } => contacts
+            .into_iter()
+            .next()
+            .map(|contact| contact.name)
+            .filter(|name| !name.trim().is_empty()),
+        _ => None,
     }
 }
 

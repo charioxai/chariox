@@ -1,0 +1,54 @@
+{
+  "events": [
+    {
+      "name": "sms_received",
+      "schemaVersion": 1,
+      "direction": "outgoing",
+      "payloadSchema": {
+        "type": "object",
+        "title": "New SMS",
+        "required": [
+          "threadId",
+          "messageId",
+          "from",
+          "contactName",
+          "snippet",
+          "text",
+          "timestampMs",
+          "unreadCount"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "threadId": { "type": "string" },
+          "messageId": { "type": "string" },
+          "from": { "type": "string" },
+          "contactName": { "type": "string" },
+          "snippet": { "type": "string" },
+          "text": { "type": "string" },
+          "timestampMs": { "type": "integer" },
+          "unreadCount": { "type": "integer" }
+        },
+        "x-chariox-options": [
+          {
+            "name": "from",
+            "label": "Sender phone number",
+            "type": "text",
+            "field": "from"
+          },
+          {
+            "name": "contact_name",
+            "label": "Contact name",
+            "type": "text",
+            "field": "contactName"
+          },
+          {
+            "name": "thread_id",
+            "label": "Thread",
+            "type": "text",
+            "field": "threadId"
+          }
+        ]
+      }
+    }
+  ]
+}

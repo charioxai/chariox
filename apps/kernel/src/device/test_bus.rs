@@ -50,6 +50,7 @@ impl PrivateBus {
                 bluetooth_link: wait,
                 bluetooth_unblock: wait,
                 bluetooth_scan: Duration::from_secs(120),
+                sms_send: wait,
                 shell_notify: wait,
                 event_hold: Duration::from_secs(5),
             },

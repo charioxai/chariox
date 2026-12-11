@@ -3,7 +3,7 @@
 //!
 //! SMS numbers and message text are the person's personal data. Logs record only error names and
 //! object ids, never phone numbers or message bodies.
-use super::{error_name, log_debug, log_warn, refusal_name, timed_out};
+use super::{error_name, log_debug, log_warn, timed_out};
 use crate::error::DaemonError;
 use crate::local::{MessagingCommand, MessagingResult, SmsDirection, SmsMessage, SmsState};
 use sha2::{Digest, Sha256};
@@ -352,7 +352,7 @@ fn validate_sms_id(id: &str) -> Result<ObjectPath<'_>, DaemonError> {
 
 fn is_gone_error(error: &zbus::Error) -> bool {
     matches!(
-        error_name(error),
+        error_name(error).as_str(),
         "org.freedesktop.DBus.Error.UnknownObject"
             | "org.freedesktop.DBus.Error.UnknownInterface"
             | "org.freedesktop.DBus.Error.UnknownMethod"
@@ -377,8 +377,10 @@ fn messaging_error(step: &str, error: &zbus::Error) -> DaemonError {
         "ModemManager SMS call failed",
         serde_json::json!({"step": step, "error": name}),
     );
-    let short = refusal_name(name, MODEM_MANAGER_ERROR);
-    let (code, message) = match name {
+    let short = name
+        .strip_prefix(MODEM_MANAGER_ERROR)
+        .unwrap_or(name.as_str());
+    let (code, message) = match name.as_str() {
         "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => {
             (
                 "device_service_unavailable",

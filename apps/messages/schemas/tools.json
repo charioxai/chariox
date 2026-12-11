@@ -1,0 +1,225 @@
+{
+  "tools": [
+    {
+      "name": "view_actions",
+      "description": "Return declared Messages UI actions",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "view_state",
+      "description": "Return current Messages App view state (threads, unread counts, modem availability, rules, activity)",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "view_changes",
+      "description": "Return incremental state changes since a revision",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sinceRevision": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "name": "messages_threads",
+      "description": "List SMS conversation threads grouped per contact, newest first",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": { "type": "string", "maxLength": 256 },
+          "unreadOnly": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "messages_read",
+      "description": "Read messages in a thread by threadId or phone number",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "threadId": { "type": "string", "maxLength": 128 },
+          "number": { "type": "string", "maxLength": 64 },
+          "markRead": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "messages_search",
+      "description": "Search SMS messages and threads by text, contact name, or phone number",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "messages_summarize_thread",
+      "description": "Return structured thread context (contact, participants, unread count, recent messages) for summarisation",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "threadId": { "type": "string", "maxLength": 128 },
+          "number": { "type": "string", "maxLength": 64 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "messages_contacts",
+      "description": "Search phone contacts from the shared address book",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": { "type": "string", "maxLength": 256 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "messages_send_preview",
+      "description": "Preview an SMS send or reply before sending",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "recipient": { "type": "string", "maxLength": 64 },
+          "threadId": { "type": "string", "maxLength": 128 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
+    {
+      "name": "messages_send",
+      "description": "Send an SMS message to a recipient number through the phone modem",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recipient", "text"],
+        "properties": {
+          "recipient": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
+    {
+      "name": "messages_reply",
+      "description": "Reply to an existing SMS conversation thread through the phone modem",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["threadId", "text"],
+        "properties": {
+          "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
+    {
+      "name": "messages_sync",
+      "description": "Sync SMS messages from the phone modem, refresh contact names, emit new sms_received events, and evaluate rules",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "messages_mark_read",
+      "description": "Mark all messages in a thread as read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["threadId"],
+        "properties": {
+          "threadId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
+      "name": "messages_delete",
+      "description": "Delete a message from the local Messages store and optionally from the modem",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageId"],
+        "properties": {
+          "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "deleteFromModem": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "messages_rules_list",
+      "description": "List the person's standing SMS automation rules",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "messages_rule_save",
+      "description": "Create or update a standing SMS rule",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "match", "actions"],
+        "properties": {
+          "id": { "type": "string", "maxLength": 64 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "enabled": { "type": "boolean" },
+          "match": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "senderContains": { "type": "string", "maxLength": 128 },
+              "textContains": { "type": "string", "maxLength": 256 },
+              "knownContactOnly": { "type": "boolean" }
+            }
+          },
+          "actions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "enum": ["mark_read", "tag", "draft_reply", "auto_reply"] },
+                "tag": { "type": "string", "maxLength": 64 },
+                "replyText": { "type": "string", "maxLength": 1000 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "messages_rule_delete",
+      "description": "Delete a standing SMS rule by id",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    {
+      "name": "messages_activity_log",
+      "description": "List recent agent and rule activity in Messages",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    }
+  ]
+}
