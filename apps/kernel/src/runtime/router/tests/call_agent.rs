@@ -626,3 +626,62 @@ fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
     assert!(rig.spoken().is_empty(), "nothing was said to the caller");
     rig.until("the card again", || rig.card("incoming_call").is_some());
 }
+
+#[test]
+fn a_summary_sent_right_after_the_voice_stopped_lands_on_the_ended_record() {
+    let rig = Rig::new("call-agent-teardown");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            session_id: rig.session_id.clone(),
+            agent_id: Some(rig.agent_id.clone()),
+            instruction: "Take a message.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    // Giving the call's audio back is slow (a slow mixer): the kernel's teardown is still running when the
+    // agent learns that its voice stopped.
+    let (_, loopback) = rig.harness.runtime_state().calls().test_parts();
+    loopback.delay_stops(Duration::from_millis(500));
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+
+    rig.harness.runtime_state().calls().test_voice().close();
+
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "The line went silent before the caller left a message."}),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+    assert_eq!(
+        ended["call"]["state"],
+        serde_json::json!({"phase": "ended", "reason": "voice_stopped"})
+    );
+    assert_eq!(
+        ended["call"]["audit"]["summary"],
+        "The line went silent before the caller left a message."
+    );
+    // A later publish does not overwrite the summary with the bare ended record.
+    rig.signal(ModemSignal::Calls);
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("history");
+    };
+    assert_eq!(calls[0].call_id, ringing.call_id);
+    assert_eq!(
+        calls[0].state,
+        CallState::Ended {
+            reason: crate::local::CallEndReason::VoiceStopped
+        }
+    );
+    assert_eq!(
+        calls[0].audit.summary.as_deref(),
+        Some("The line went silent before the caller left a message.")
+    );
+    assert!(rig.open_calls().is_empty());
+}

@@ -137,6 +137,9 @@ pub struct AgentConversation {
     state: Mutex<ConversationState>,
     changed: tokio::sync::Notify,
     cancel: AtomicBool,
+    /// True while the kernel itself is ending the call (its voice stopped): the agent's summary waits for the
+    /// ended record.
+    teardown: tokio::sync::watch::Sender<bool>,
     on_line: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -156,6 +159,7 @@ impl AgentConversation {
             state: Mutex::default(),
             changed: tokio::sync::Notify::new(),
             cancel: AtomicBool::new(false),
+            teardown: tokio::sync::watch::Sender::new(false),
             on_line,
         })
     }
@@ -269,6 +273,21 @@ impl AgentConversation {
     }
 
     /// Ends the agent's part: the voice loop stops writing at its next frame and every waiting `speak` returns.
+    /// The kernel starts ending the call by itself; the agent's `hang_up` waits for [`Self::teardown_done`].
+    pub fn begin_teardown(&self) {
+        self.teardown.send_replace(true);
+    }
+
+    pub fn teardown_done(&self) {
+        self.teardown.send_replace(false);
+    }
+
+    /// Waits, at most `within`, until no kernel teardown of the call is running.
+    pub async fn until_torn_down(&self, within: Duration) {
+        let mut busy = self.teardown.subscribe();
+        let _ = tokio::time::timeout(within, busy.wait_for(|running| !*running)).await;
+    }
+
     pub fn end(&self, how: ConversationEnd) {
         {
             let mut state = self.lock();

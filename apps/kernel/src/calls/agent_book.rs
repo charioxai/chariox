@@ -159,6 +159,15 @@ impl CallService {
         if conversation.ended().is_some() {
             return;
         }
+        // Marked before the agent is woken: its summary waits until the ended record is queued.
+        conversation.begin_teardown();
+        struct TornDown<'a>(&'a AgentConversation);
+        impl Drop for TornDown<'_> {
+            fn drop(&mut self) {
+                self.0.teardown_done();
+            }
+        }
+        let _torn_down = TornDown(&conversation);
         conversation.end(ConversationEnd::CallEnded);
         crate::logging::warn_with_fields(
             "calls.voice",
@@ -520,6 +529,11 @@ impl CallService {
         let conversation = self
             .conversation(call_id)
             .ok_or_else(|| refuse("call_not_found", "There is no such agent call.", false))?;
+        // The kernel may still be ending the call by itself (its voice stopped): the summary goes onto the ended
+        // record, so wait for it.
+        conversation
+            .until_torn_down(std::time::Duration::from_secs(15))
+            .await;
         let ended = conversation.ended();
         let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
@@ -550,7 +564,24 @@ impl CallService {
                 false,
             ));
         } else {
-            AgentHangUp::AlreadyEnded
+            // A record the kernel ended but nobody published yet takes the summary before it is stored.
+            let queued = {
+                let mut unpublished = self
+                    .unpublished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                unpublished
+                    .iter()
+                    .position(|call| call.call_id == call_id)
+                    .map(|index| unpublished.remove(index))
+            };
+            match queued {
+                Some(mut snapshot) => {
+                    snapshot.audit.summary = Some(summary.trim().to_string());
+                    AgentHangUp::Ended(Box::new(snapshot))
+                }
+                None => AgentHangUp::AlreadyEnded,
+            }
         };
         self.join_voice(call_id).await;
         self.agent_calls
