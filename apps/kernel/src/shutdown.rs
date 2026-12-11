@@ -16,6 +16,8 @@ thread_local! {
     static STOP_CANCELS: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static STOPPING_HERE: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static STOPPING_SIGNAL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Held by a blocking job that must end when the kernel stops, not outlive it.
@@ -47,6 +49,11 @@ pub(crate) fn in_progress() -> bool {
 #[cfg(test)]
 fn stopping_here() -> bool {
     STOPPING_HERE.with(Cell::get)
+        || STOPPING_SIGNAL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        })
 }
 
 #[cfg(not(test))]
@@ -58,6 +65,25 @@ fn stopping_here() -> bool {
 #[cfg(test)]
 pub(crate) fn stop_begins_on_this_thread() {
     STOPPING_HERE.with(|flag| flag.set(true));
+}
+
+/// Installs an external test trigger that simulates shutdown starting on this thread
+/// while a blocking call is already in flight.
+#[cfg(test)]
+pub(crate) struct StopSignalGuard(Option<Arc<AtomicBool>>);
+
+#[cfg(test)]
+pub(crate) fn stop_signal_for_this_thread(signal: Arc<AtomicBool>) -> StopSignalGuard {
+    let previous = STOPPING_SIGNAL.with(|slot| slot.borrow_mut().replace(signal));
+    StopSignalGuard(previous)
+}
+
+#[cfg(test)]
+impl Drop for StopSignalGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        STOPPING_SIGNAL.with(|slot| *slot.borrow_mut() = previous);
+    }
 }
 
 struct State {

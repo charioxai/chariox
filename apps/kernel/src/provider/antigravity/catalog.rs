@@ -654,6 +654,14 @@ fn wait_for_acp_response(
 ) -> Result<Value, DaemonError> {
     let deadline = Instant::now() + timeout;
     loop {
+        if crate::shutdown::cancelled() {
+            return Err(DaemonError::LocalTransport {
+                operation: "antigravity_acp_probe_cancelled",
+                message: format!(
+                    "Antigravity ACP probe cancelled during shutdown while waiting for request {expected_id}"
+                ),
+            });
+        }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(DaemonError::LocalTransport {
                 operation: "antigravity_acp_probe_timeout",
@@ -662,13 +670,14 @@ fn wait_for_acp_response(
                 ),
             });
         };
-        match receiver.recv_timeout(remaining) {
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(message) => {
                 if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
                     return Ok(message);
                 }
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(DaemonError::LocalTransport {
                     operation: "antigravity_acp_probe_closed",
                     message: format!(

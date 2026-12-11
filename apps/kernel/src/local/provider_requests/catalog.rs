@@ -59,6 +59,16 @@ pub(crate) fn load_provider_catalog(
     )
 }
 
+fn check_catalog_load_cancelled() -> Result<(), DaemonError> {
+    if crate::shutdown::cancelled() {
+        return Err(DaemonError::LocalTransport {
+            operation: "get_provider_catalog",
+            message: "provider catalog load cancelled by kernel shutdown".to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn load_provider_catalog_for(
     config: DaemonConfig,
     registry: crate::account_profile::ProviderAccountProfileRegistry,
@@ -66,9 +76,11 @@ pub(crate) fn load_provider_catalog_for(
     request: GetProviderCatalogRequest,
     load: CatalogLoad,
 ) -> Result<OpenCodeProviderCatalog, DaemonError> {
+    check_catalog_load_cancelled()?;
     if config.provider_catalog_read_delay_ms > 0 {
         thread::sleep(Duration::from_millis(config.provider_catalog_read_delay_ms));
     }
+    check_catalog_load_cancelled()?;
 
     let selected_profiles =
         resolve_catalog_profiles_for(&config, &registry, &owner_user_id, &request, load)?;
@@ -79,6 +91,7 @@ pub(crate) fn load_provider_catalog_for(
     } else {
         crate::provider::claude_provider_catalog()
     };
+    check_catalog_load_cancelled()?;
     let mut catalogs = vec![claude_catalog];
     if crate::provider::dev_stub_enabled() {
         catalogs.push(dev_stub_provider_catalog());
@@ -86,6 +99,7 @@ pub(crate) fn load_provider_catalog_for(
     let mut source_errors = Vec::new();
 
     if let Some(opencode_profile) = selected_profiles.get("opencode") {
+        check_catalog_load_cancelled()?;
         let opencode_environment = registry.resolve_environment(
             &opencode_profile.owner_user_id,
             "opencode",
@@ -99,6 +113,7 @@ pub(crate) fn load_provider_catalog_for(
         .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
         .and_then(|client| client.provider_catalog())
         .map(opencode_backend_catalog);
+        check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
             &request,
@@ -109,6 +124,7 @@ pub(crate) fn load_provider_catalog_for(
     }
 
     if let Some(codex_profile) = selected_profiles.get("codex") {
+        check_catalog_load_cancelled()?;
         let codex_environment = registry.resolve_environment(
             &codex_profile.owner_user_id,
             "codex",
@@ -121,10 +137,12 @@ pub(crate) fn load_provider_catalog_for(
         )
         .and_then(|endpoint| CodexClient::new("catalog", endpoint.as_str()))
         .and_then(|client| client.provider_catalog());
+        check_catalog_load_cancelled()?;
         append_catalog_source("codex", &request, result, &mut catalogs, &mut source_errors)?;
     }
 
     if let Some(antigravity_profile) = selected_profiles.get("antigravity") {
+        check_catalog_load_cancelled()?;
         let antigravity_environment = registry.resolve_environment(
             &antigravity_profile.owner_user_id,
             "antigravity",
@@ -135,9 +153,11 @@ pub(crate) fn load_provider_catalog_for(
             &antigravity_profile.profile_id,
             &antigravity_environment,
         );
+        check_catalog_load_cancelled()?;
         catalogs.push(antigravity_catalog);
     }
 
+    check_catalog_load_cancelled()?;
     let remote_machines = if config.relay_url.is_some() && config.relay_token.is_some() {
         match block_on_relay_query(crate::transport::relay_discovery::list_live_machines(
             &config,
@@ -3334,6 +3354,69 @@ mod bounded_output_tests {
         assert!(
             !survived.exists(),
             "the timed-out probe's descendant is ended"
+        );
+    }
+
+    #[test]
+    fn load_provider_catalog_for_skips_relay_query_when_shutdown_cancelled() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let temp = crate::test_support::TestTempDir::new("row-715-catalog-cancel-relay");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake relay listener");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop_listener = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_clone = Arc::clone(&accepted);
+        let stop_clone = Arc::clone(&stop_listener);
+        let server = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_clone.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(temp.path().join("h"));
+        config.relay_url = Some(format!("http://{addr}"));
+        config.relay_token = Some("test-token".to_string());
+        let registry =
+            crate::account_profile::ProviderAccountProfileRegistry::open(temp.path().join("acct"))
+                .expect("registry");
+
+        let handle = std::thread::spawn(move || {
+            let _stops = crate::shutdown::stop_cancels_this_thread();
+            crate::shutdown::stop_begins_on_this_thread();
+            load_provider_catalog_for(
+                config,
+                registry,
+                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                GetProviderCatalogRequest::default(),
+                CatalogLoad::Requested,
+            )
+        });
+        let result = handle.join().expect("catalog thread should not panic");
+        stop_listener.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let error = result.expect_err("cancelled catalog load must return an error");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "expected cancellation error, got: {error}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "cancelled catalog load must not start relay queries"
         );
     }
 }
