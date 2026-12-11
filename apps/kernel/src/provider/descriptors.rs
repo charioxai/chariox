@@ -115,13 +115,27 @@ pub(crate) const PROVIDER_IDS: [&str; PROVIDERS.len()] = {
 
 /// The provider with exactly this id (its adapter key or account provider).
 pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescriptor> {
-    PROVIDERS.iter().find(|descriptor| descriptor.id == id)
+    provider_descriptor_in(&PROVIDERS, id)
+}
+
+pub(crate) fn provider_descriptor_in<'a>(
+    providers: &'a [ProviderDescriptor],
+    id: &str,
+) -> Option<&'a ProviderDescriptor> {
+    providers.iter().find(|descriptor| descriptor.id == id)
 }
 
 /// The provider an id belongs to, naming it directly or through a launch variant.
 pub(crate) fn provider_descriptor_for_launch_id(id: &str) -> Option<&'static ProviderDescriptor> {
+    provider_descriptor_for_launch_id_in(&PROVIDERS, id)
+}
+
+pub(crate) fn provider_descriptor_for_launch_id_in<'a>(
+    providers: &'a [ProviderDescriptor],
+    id: &str,
+) -> Option<&'a ProviderDescriptor> {
     let id = id.trim().to_ascii_lowercase();
-    PROVIDERS.iter().find(|descriptor| {
+    providers.iter().find(|descriptor| {
         descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id)
     })
 }
@@ -179,6 +193,148 @@ mod tests {
                     advertised.iter().any(|id| id == backend.id),
                     "{}",
                     backend.id
+                );
+            }
+        }
+    }
+
+    fn sample_copy_binding(
+        provider: &str,
+    ) -> crate::provider_account_copy::ProviderAccountCopyBinding {
+        crate::provider_account_copy::ProviderAccountCopyBinding {
+            operation_id: "copy-op-1".to_string(),
+            provider: provider.to_string(),
+            source_profile_id: "profile-1".to_string(),
+            source_kernel_id: "kernel-source".to_string(),
+            source_key_thumbprint: "a".repeat(64),
+            target_kernel_id: "kernel-target".to_string(),
+            target_key_thumbprint: "b".repeat(64),
+            replace: false,
+        }
+    }
+
+    #[test]
+    fn fifth_provider_added_to_table_reaches_all_kernel_consumers() {
+        const FIFTH: ProviderDescriptor = ProviderDescriptor {
+            id: "dev-fifth",
+            display_name: "Dev Fifth",
+            backends: &[
+                ProviderBackend {
+                    id: "dev-fifth",
+                    label: "Dev Fifth",
+                },
+                ProviderBackend {
+                    id: "dev-fifth-cli",
+                    label: "Dev Fifth CLI",
+                },
+            ],
+            hosts_third_party_models: false,
+            capabilities: ProviderCapabilities {
+                native_login_command: true,
+                waits_for_workflow_publication_completion: true,
+                refreshes_mcp_catalog_by_notification: true,
+            },
+        };
+
+        let registry = crate::provider::ProviderRegistry::new();
+
+        assert!(!crate::provider::provider_command_catalogs_from(&PROVIDERS).contains_key(FIFTH.id));
+        assert!(!registry
+            .advertised_provider_ids_from(&PROVIDERS)
+            .iter()
+            .any(|id| id == FIFTH.id || id == "dev-fifth-cli"));
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&PROVIDERS, FIFTH.id),
+            None
+        );
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&PROVIDERS, "dev-fifth-cli"),
+            None
+        );
+        assert!(crate::account_profile::normalize_provider_in(&PROVIDERS, FIFTH.id).is_err());
+        assert!(
+            crate::account_profile::normalize_provider_in(&PROVIDERS, "dev-fifth-cli").is_err()
+        );
+
+        let with_fifth: Vec<ProviderDescriptor> = PROVIDERS
+            .iter()
+            .copied()
+            .chain(std::iter::once(FIFTH))
+            .collect();
+
+        let catalogs = crate::provider::provider_command_catalogs_from(&with_fifth);
+        let entry = catalogs
+            .get(FIFTH.id)
+            .expect("fifth provider should appear in default command catalogs");
+        assert_eq!(entry.provider, FIFTH.id);
+        assert_eq!(entry.display_name, FIFTH.display_name);
+        assert_eq!(entry.backends.len(), 2);
+        assert_eq!(entry.backends[0].id, "dev-fifth");
+        assert_eq!(entry.backends[1].id, "dev-fifth-cli");
+
+        let advertised = registry.advertised_provider_ids_from(&with_fifth);
+        assert!(advertised.iter().any(|id| id == "dev-fifth"));
+        assert!(advertised.iter().any(|id| id == "dev-fifth-cli"));
+
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&with_fifth, "dev-fifth"),
+            Some("dev-fifth")
+        );
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&with_fifth, " Dev-Fifth-CLI "),
+            Some("dev-fifth")
+        );
+
+        assert_eq!(
+            crate::account_profile::normalize_provider_in(&with_fifth, "dev-fifth").ok(),
+            Some("dev-fifth")
+        );
+        assert_eq!(
+            crate::account_profile::normalize_provider_in(&with_fifth, "dev-fifth-cli").ok(),
+            Some("dev-fifth")
+        );
+    }
+
+    #[test]
+    fn every_provider_in_table_reaches_every_real_consumer() {
+        let catalogs = crate::provider::default_provider_command_catalogs();
+        let advertised = crate::provider::ProviderRegistry::new().advertised_provider_ids();
+        for descriptor in &PROVIDERS {
+            let entry = catalogs
+                .get(descriptor.id)
+                .unwrap_or_else(|| panic!("missing catalog for {}", descriptor.id));
+            assert_eq!(entry.display_name, descriptor.display_name);
+            assert!(
+                advertised.iter().any(|id| id == descriptor.id),
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                crate::provider::canonical_provider_family(descriptor.id),
+                Some(descriptor.id)
+            );
+            assert!(
+                sample_copy_binding(descriptor.id).validate().is_ok(),
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                crate::account_profile::normalize_provider(descriptor.id).ok(),
+                Some(descriptor.id)
+            );
+            for backend in descriptor.backends {
+                assert!(
+                    advertised.iter().any(|id| id == backend.id),
+                    "{}",
+                    backend.id
+                );
+                assert_eq!(
+                    crate::provider::canonical_provider_family(backend.id),
+                    Some(descriptor.id)
+                );
+                assert_eq!(
+                    crate::account_profile::normalize_provider(backend.id).ok(),
+                    Some(descriptor.id)
                 );
             }
         }
