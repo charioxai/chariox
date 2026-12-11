@@ -171,10 +171,15 @@ pub async fn connect(kernel: &Kernel) -> Socket {
         if let Ok((socket, _)) = connect_async(request).await {
             return socket;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the kernel did not accept a connection"
-        );
+        if Instant::now() >= deadline {
+            let log =
+                std::fs::read_to_string(kernel.scratch.join("kernel.log")).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(20).collect();
+            panic!(
+                "the kernel did not accept a connection; the end of its log:\n{}",
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

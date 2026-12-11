@@ -116,6 +116,17 @@ fn wire_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/client-wire")
 }
 
+/// A Unix socket path holds at most 107 bytes and a build host's temp directory can be long (the
+/// farm's is), so each kernel's socket lives in a short directory of its own, as in hot_reload.rs.
+fn short_socket(scenario: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/cw-{}-{scenario}/k.sock", std::process::id()))
+}
+
+fn stop(kernel: Kernel, scenario: &str) {
+    drop(kernel);
+    let _ = std::fs::remove_dir_all(short_socket(scenario).parent().unwrap());
+}
+
 fn catalog_snapshot_request() -> Value {
     json!({"GetClientCatalogSnapshot": {"scope": {"provider": null, "account_profiles": {},
         "execution_location": {"kind": "local"}}, "known": null}})
@@ -142,7 +153,17 @@ async fn ask(
 async fn record_without_providers(scratch: &Path) -> Vec<Recorded> {
     let empty_path = scratch.join("empty-path");
     std::fs::create_dir_all(&empty_path).unwrap();
-    let kernel = real_kernel::start(scratch, &[("PATH", empty_path.into_os_string())], None);
+    let kernel = real_kernel::start(
+        scratch,
+        &[
+            ("PATH", empty_path.into_os_string()),
+            (
+                "CHARIOX_DAEMON_SOCKET",
+                short_socket("no-provider").into_os_string(),
+            ),
+        ],
+        None,
+    );
     let mut socket = connect(&kernel).await;
     let mut recorded = vec![
         ask(
@@ -185,7 +206,7 @@ async fn record_without_providers(scratch: &Path) -> Vec<Recorded> {
         )
         .await,
     );
-    drop(kernel);
+    stop(kernel, "no-provider");
     recorded
 }
 
@@ -236,6 +257,10 @@ async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
                 scratch.join("codex-record").into_os_string(),
             ),
             ("CODEX_HOME", scratch.join("codex-home").into_os_string()),
+            (
+                "CHARIOX_DAEMON_SOCKET",
+                short_socket("codex").into_os_string(),
+            ),
         ],
         None,
     );
@@ -257,7 +282,7 @@ async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
             .as_array()
             .is_some_and(|ids| ids.contains(&json!("codex")))
         {
-            drop(kernel);
+            stop(kernel, "codex");
             return vec![snapshot];
         }
         assert!(
@@ -315,7 +340,7 @@ fn files(mut recorded: Vec<Recorded>) -> Vec<(Recorded, String)> {
         *time = json!(RECORDED_AT_MS);
     }
     // Longest first, so a value that contains another (a path, a branch) is replaced whole.
-    values.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
+    values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
     let replace = |text: String| {
         values.iter().fold(text, |text, (value, placeholder)| {
             text.replace(value, placeholder)
