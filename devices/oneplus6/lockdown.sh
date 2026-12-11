@@ -192,5 +192,4 @@ put /etc/chariox/lockdown 644 "profile=$PROFILE"
 if booted && ! systemctl is-active --quiet chariox-kiosk.service; then
   say "the full screen starts at the next boot (reboot to leave the phone shell)"
 fi
-(( DRY )) && say "dry run: no change made"
-say "lockdown $PROFILE done"
+if (( DRY )); then say "dry run: no change made"; else say "lockdown $PROFILE done"; fi
