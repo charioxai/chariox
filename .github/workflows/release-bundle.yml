@@ -69,6 +69,9 @@ jobs:
             runner: ubuntu-22.04
             # The Room browser's resize and native capture run through this kernel ELF's native display worker.
             kernel_features: --features chariox-kernel/native-display
+          - platform: linux-arm64
+            # Debian/Mobian arm64 phones (glibc 2.39+); desktop X11 display worker is not shipped on arm64.
+            runner: ubuntu-24.04-arm
           - platform: darwin-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
@@ -232,6 +235,85 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  linux-arm64:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04-arm
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+      BUNDLE: chariox-${{ needs.prepare.outputs.version }}-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: node --test scripts/release-bundle.test.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-linux-arm64
+      - name: Bundle built-in Mail (no signing secrets)
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          npm --prefix apps/mail ci --omit=dev --ignore-scripts
+          node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
+      - name: Pack and sign built-in Mail
+        env:
+          BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
+          BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/builtin-app.key" "$RUNNER_TEMP/builtin-app.trust.json"' EXIT
+          mkdir -p "$RUNNER_TEMP/executables" && tar -xzf unsigned-linux-arm64.tar.gz -C "$RUNNER_TEMP/executables"
+          if [[ -z "$BUILTIN_APP_KEY" || -z "$BUILTIN_APP_TRUST" ]]; then
+            echo "::error::CHARIOX_BUILTIN_APP_KEY and CHARIOX_BUILTIN_APP_TRUST must be configured in the release environment"
+            exit 1
+          fi
+          (umask 077; printf '%s\n' "$BUILTIN_APP_KEY" > "$RUNNER_TEMP/builtin-app.key")
+          printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
+          node scripts/pack-builtin-mail.mjs \
+            --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+      - name: Assemble, sign and verify the bundle
+        env:
+          RELEASE_KEY: ${{ secrets.CHARIOX_RELEASE_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.CHARIOX_RELEASE_PUBLIC_KEY }}
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/release.pem"' EXIT
+          out="$RUNNER_TEMP/out"
+          node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
+          node scripts/release-bundle.mjs assemble --platform linux-arm64 --version "$VERSION" --source-commit "$COMMIT" \
+            --executables "$RUNNER_TEMP/executables" \
+            --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
+            --output "$out/$BUNDLE"
+          (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
+          node scripts/release-bundle.mjs sign --bundle "$out/$BUNDLE" --signing-key "$RUNNER_TEMP/release.pem"
+          node scripts/release-bundle.mjs verify --bundle "$out/$BUNDLE" --public-key "$RELEASE_PUBLIC_KEY"
+          "$out/$BUNDLE/install.sh" --check --release-key "$RELEASE_PUBLIC_KEY"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${{ needs.prepare.outputs.epoch }}" \
+            -czf "$BUNDLE.tar.gz" -C "$out" "$BUNDLE"
+          cp "$out/$BUNDLE/manifest.json" "$BUNDLE.manifest.json"
+          cp "$out/$BUNDLE/manifest.sig" "$BUNDLE.manifest.sig"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-linux-arm64
+          path: chariox-*-linux-arm64.*
+          if-no-files-found: error
+          retention-days: 30
+
   macos:
     needs: [prepare, build]
     runs-on: macos-15
@@ -340,7 +422,7 @@ jobs:
           retention-days: 30
 
   draft-release:
-    needs: [prepare, linux, macos]
+    needs: [prepare, linux, linux-arm64, macos]
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 10
@@ -358,5 +440,5 @@ jobs:
         run: |
           sha256sum chariox-"$VERSION"-* > SHA256SUMS
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chariox $VERSION" \
-            --notes "Signed release bundles for linux-x64 and darwin-arm64. Check a bundle with its install.sh --check or scripts/release-bundle.mjs verify and the published release key." \
+            --notes "Signed release bundles for linux-x64, linux-arm64 and darwin-arm64. Check a bundle with its install.sh --check or scripts/release-bundle.mjs verify and the published release key." \
             chariox-"$VERSION"-* SHA256SUMS

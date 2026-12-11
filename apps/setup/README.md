@@ -6,7 +6,7 @@ own shell downloads this Setup and redeems its single-use code with `--enroll`.
 Chariox does not log in to the machine or install over SSH.
 
 One generic executable contains public release selection and verification inputs,
-never a user enrollment code or credential. Linux x86_64 and macOS arm64 share
+never a user enrollment code or credential. Linux x86_64, Linux arm64 and macOS arm64 share
 PR1's marked per-user installer, signed immutable release trees, isolated service
 and state roots. Linux uses systemd --user; macOS uses launchd in the user's GUI
 domain. Setup requires Python 3 for the existing bounded archive extractor.
@@ -36,8 +36,8 @@ The Codex package's bwrap is for Codex. The kernel still needs the host's
 Bubblewrap and namespace support for its own agent confinement.
 
 The Linux executable carries its JavaScript runtime (no Node/Bun install); its
-libc floor is the build target's. CI also packages an unsigned amd64 `.deb`
-for Linux (libc 2.35+); it contains only the generic executable and metadata,
+libc floor is the build target's. CI also packages unsigned amd64 and arm64 `.deb`
+packages for Linux (libc 2.35+); each contains only the generic executable and metadata,
 with no install scripts or service activation. Kernel setup still runs as the
 intended user. The executable/install script is the default per-user path without
 sudo. macOS .app packaging is an unsigned skeleton
@@ -116,7 +116,8 @@ App helpers or configure Docker/system services.
 
 ### Publish Linux Setup
 
-Prepare the Linux x86_64 `bin/` tree from the release commit with the standalone
+Prepare the Linux `bin/` tree (`linux-x64` or `linux-arm64`; pass `--platform linux-arm64`
+to `prepare-linux-setup.mjs` for arm64 phones) from the release commit with the standalone
 `chariox`, `chariox-kernel`, `chariox-relay`, `chariox-app-package`, and
 `chariox-app-wasm-worker` executables. Use the Linux build instructions in
 [`release-bundle.yml`](../../.github/workflows/release-bundle.yml), including the

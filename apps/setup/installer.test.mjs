@@ -29,8 +29,10 @@ async function harness(t, overrides = {}) {
   return { dir, home, f, responses, requests, calls, root, options, serve }
 }
 test("MP-07 platform and URL admission reject credential URLs and unsupported targets", () => {
-  assert.equal(targetPlatform("linux", "x64"), "linux-x64"); assert.equal(targetPlatform("darwin", "arm64"), "darwin-arm64")
-  for (const pair of [["win32", "x64"], ["linux", "arm64"]]) assert.throws(() => targetPlatform(...pair))
+  assert.equal(targetPlatform("linux", "x64"), "linux-x64")
+  assert.equal(targetPlatform("linux", "arm64"), "linux-arm64")
+  assert.equal(targetPlatform("darwin", "arm64"), "darwin-arm64")
+  for (const pair of [["win32", "x64"], ["darwin", "x64"], ["linux", "ia32"]]) assert.throws(() => targetPlatform(...pair))
   for (const value of ["http://remote.example", "https://user:password@remote.example", "https://remote.example?code=x"]) assert.throws(() => publicUrl(value))
 })
 test("MP-07 signed CLI/kernel install is idempotent and retains staging plus runtime state on remove", async t => {
@@ -220,11 +222,11 @@ test("MP-08/MP-11 launchd preserves independent active/enabled state during roll
   assert.ok(calls.filter(args => ["bootout", "bootstrap", "disable", "enable"].includes(args[0])).every(args => args.includes(`${domain}/${label}`) || args.includes(`${home}/Library/LaunchAgents/${label}.plist`)))
 })
 
-for (const platform of ["linux-x64", "darwin-arm64"]) {
+for (const platform of ["linux-x64", "linux-arm64", "darwin-arm64"]) {
   test(`MP-07/MP-08/MP-11 ${platform} repairs the original service after PATH changes`, async t => {
     const h = await harness(t, { platform })
     await installLocal(h.options)
-    const unit = platform === "linux-x64"
+    const unit = platform.startsWith("linux")
       ? join(h.home, ".config/systemd/user/chariox-machine-local.service")
       : join(h.home, "Library/LaunchAgents/com.chariox.kernel.local.plist")
     const previous = await readFile(unit)
