@@ -23,6 +23,7 @@ impl KernelRuntimeOwnedState {
                         request,
                         LocalDaemonRequest::SpawnAgent(_)
                             | LocalDaemonRequest::DestroyAgent(_)
+                            | LocalDaemonRequest::DeleteFinishedAgents(_)
                             | LocalDaemonRequest::UpdateAgentConfig(_)
                     )
                 {

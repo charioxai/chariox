@@ -1,0 +1,52 @@
+{
+  "local": 1026,
+  "requests": [
+    {
+      "DeleteFinishedAgents": {
+        "session_id": "session-1",
+        "agent_id": "agent-root"
+      }
+    },
+    {
+      "DeleteFinishedAgents": {
+        "session_id": "session-1",
+        "agent_id": "agent-root",
+        "dry_run": true
+      }
+    }
+  ],
+  "responses": [
+    {
+      "FinishedAgentsDeleted": {
+        "deleted": [
+          {
+            "agent_id": "agent-leaf",
+            "alias": "leaf",
+            "session_id": "session-1"
+          }
+        ],
+        "kept": [
+          {
+            "agent_id": "agent-busy",
+            "alias": "busy",
+            "session_id": "session-2",
+            "reason": "agent is currently working"
+          }
+        ]
+      }
+    },
+    {
+      "FinishedAgentsDeleted": {
+        "dry_run": true,
+        "deleted": [],
+        "kept": [
+          {
+            "agent_id": "agent-root",
+            "session_id": "session-1",
+            "reason": "kept because descendant agent-busy is still active"
+          }
+        ]
+      }
+    }
+  ]
+}

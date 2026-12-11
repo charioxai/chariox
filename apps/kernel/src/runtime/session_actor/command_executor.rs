@@ -470,6 +470,11 @@ impl SessionRuntimeCommandExecutor {
                     .destroy_agent(request, caller_user_id, caller_metaagent_id.is_some())
                     .await
             }),
+            LocalDaemonRequest::DeleteFinishedAgents(request) => Box::pin(async move {
+                self.store
+                    .delete_finished_agents(request, caller_user_id, caller_metaagent_id)
+                    .await
+            }),
             LocalDaemonRequest::EndSession(request) => {
                 Box::pin(async move { self.store.end_session(request, caller_user_id).await })
             }

@@ -554,6 +554,11 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
+        LocalDaemonRequest::DeleteFinishedAgents(request) => {
+            LocalRequestMetadata::new("agent.delete_finished", Interactive)
+                .session(&request.session_id)
+                .agent(&request.agent_id)
+        }
         LocalDaemonRequest::GetSessionUsage(request) => {
             LocalRequestMetadata::new("session.usage", Background).session(&request.session_id)
         }
@@ -1129,6 +1134,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::HideAgent(_) => "agent.hide",
         LocalDaemonRequest::SetAgentParent(_) => "agent.parent.set",
         LocalDaemonRequest::DestroyAgent(_) => "agent.destroy",
+        LocalDaemonRequest::DeleteFinishedAgents(_) => "agent.delete_finished",
         LocalDaemonRequest::GrantAgentExtension(_) => "agent.extension.grant",
         LocalDaemonRequest::RevokeAgentExtension(_) => "agent.extension.revoke",
         LocalDaemonRequest::SyncRemoteExtensionManifest(_) => "agent.extension.manifest_sync",

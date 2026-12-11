@@ -267,6 +267,22 @@ impl CommandRouter {
             Some("delete" | "destroy" | "remove")
                 if args
                     .iter()
+                    .any(|arg| matches!(arg.as_str(), "--finished" | "--dry-run")) =>
+            {
+                Some(
+                    self.dispatch_meta_agent_delete_finished_command(
+                        provider_run,
+                        session,
+                        caller,
+                        command,
+                        args,
+                    )
+                    .await,
+                )
+            }
+            Some("delete" | "destroy" | "remove")
+                if args
+                    .iter()
                     .any(|arg| matches!(arg.as_str(), "--room" | "--kernel" | "--machine")) =>
             {
                 let result = async {
@@ -423,6 +439,116 @@ impl CommandRouter {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// `agent delete <agent> --finished [--dry-run] [--room <room>]`: deletes only finished
+    /// agents of the target subtree under an atomic cross-Room admission fence, keeping active
+    /// agents and their ancestor chain with reasons.
+    async fn dispatch_meta_agent_delete_finished_command(
+        &self,
+        provider_run: Option<&crate::provider::RuntimeProviderRun>,
+        session: &crate::session::RuntimeSession,
+        caller: &crate::agent::AgentInstance,
+        command: &str,
+        args: &[String],
+    ) -> RuntimeToolResult {
+        let result = async {
+            let mut reference: Option<String> = None;
+            let mut room_arg: Option<String> = None;
+            let mut finished = false;
+            let mut dry_run = false;
+            let mut index = 0;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--finished" => {
+                        finished = true;
+                        index += 1;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        index += 1;
+                    }
+                    "--room" => {
+                        let Some(value) = args.get(index + 1).filter(|v| !v.starts_with("--"))
+                        else {
+                            return Err(meta_command_error(
+                                "usage: agent delete <agent> --finished [--dry-run] [--room <room>]",
+                            ));
+                        };
+                        room_arg = Some(value.clone());
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(meta_command_error(
+                            "usage: agent delete <agent> --finished [--dry-run] [--room <room>]",
+                        ));
+                    }
+                    other => {
+                        if reference.replace(other.to_string()).is_some() {
+                            return Err(meta_command_error(
+                                "usage: agent delete <agent> --finished [--dry-run] [--room <room>]",
+                            ));
+                        }
+                        index += 1;
+                    }
+                }
+            }
+            let Some(reference) = reference else {
+                return Err(meta_command_error(
+                    "usage: agent delete <agent> --finished [--dry-run] [--room <room>]",
+                ));
+            };
+            if !finished {
+                return Err(meta_command_error(
+                    "usage: agent delete <agent> --finished [--dry-run] [--room <room>]",
+                ));
+            }
+            let (target_room, target) = if let Some(room_ref) = room_arg.as_deref() {
+                let room_id = self
+                    .runtime_state
+                    .resolve_session_ref_id(room_ref, None)
+                    .await?;
+                let target = self.runtime_state.resolve_message_target(
+                    session,
+                    caller,
+                    Some(&room_id),
+                    &reference,
+                )?;
+                (room_id, target)
+            } else {
+                let agents = self.runtime_state.session_agents(session.id());
+                let target = crate::runtime::room_tool_admission::resolve_agent(
+                    &agents,
+                    session.id(),
+                    &reference,
+                )?
+                .clone();
+                if target.parent_agent_id() != Some(caller.id()) {
+                    self.runtime_state.authorize_delete_scope(caller, &target)?;
+                }
+                (session.id().to_string(), target)
+            };
+            let request = LocalDaemonRequest::DeleteFinishedAgents(
+                crate::local::DeleteFinishedAgentsRequest {
+                    session_id: target_room,
+                    agent_id: target.id().into(),
+                    dry_run,
+                },
+            );
+            Box::pin(self.dispatch(meta_kernel_command(provider_run, caller, &request), request))
+                .await
+        }
+        .await;
+        match result {
+            Ok(response) => super::result::meta_command_success_result(
+                command,
+                &response,
+                session,
+                caller,
+                self.runtime_state.room_agent_tools_enabled(),
+            ),
+            Err(error) => meta_command_failure_result(command, error),
+        }
     }
 
     /// `agent delete <agent>` for an agent that is not the caller's own child: the owner's delete.

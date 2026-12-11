@@ -164,6 +164,16 @@ impl KernelRuntimeState {
         agent: crate::agent::AgentInstance,
         target_ref: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        if self
+            .owned
+            .prompt_state_owner
+            .is_fenced_for_deletion(agent.id())
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "move agent",
+                message: format!("agent `{}` is being deleted", agent.id()),
+            });
+        }
         let session = self.owned.session_store.get_session(session_id)?;
         if self
             .owned
@@ -384,6 +394,16 @@ impl KernelRuntimeState {
         target_ref: Option<String>,
         wait: Option<MoveWait>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        if self
+            .owned
+            .prompt_state_owner
+            .is_fenced_for_deletion(agent.id())
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "move agent",
+                message: format!("agent `{}` is being deleted", agent.id()),
+            });
+        }
         let agent = self.owned.agent_store.get_agent(agent.id())?;
         if let Some(previous) = self.owned.agent_moves.for_agent(session_id, agent.id()) {
             if matches!(previous.phase, HomeMovePhase::Complete { .. })

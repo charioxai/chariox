@@ -173,6 +173,7 @@ mod vault_secret;
 mod vault_unlock;
 mod vault_use;
 
+mod agent_finished_cleanup;
 mod agent_release_notes;
 mod async_questions;
 mod provider_login;

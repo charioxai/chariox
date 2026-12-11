@@ -93,6 +93,27 @@ impl DurableKernelStateStore {
             .collect()
     }
 
+    /// Whether this agent owns any live wake (`scheduled`, `starting`, `running`, or
+    /// `cancelling`), including timers, watched processes, or jobs retained by completed tasks.
+    pub(crate) fn agent_has_live_wakes(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.agent_has_live_wakes")?;
+        let mut q = db
+            .prepare_cached(
+                "SELECT EXISTS(\
+                    SELECT 1 FROM agent_wakes INDEXED BY agent_wakes_room_armed \
+                    WHERE room_id=?1 AND agent_id=?2 \
+                    AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling')\
+                 )",
+            )
+            .map_err(sql)?;
+        q.query_row(params![room, agent], |row| row.get::<_, bool>(0))
+            .map_err(sql)
+    }
+
     #[cfg(test)]
     pub(crate) fn last_waiting_wake_read_steps_for_test() -> i32 {
         WAITING_WAKE_STEPS.with(std::cell::Cell::get)

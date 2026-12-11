@@ -160,6 +160,9 @@ pub(super) async fn resolve_session_lane_key(
         LocalDaemonRequest::DestroyAgent(request) => {
             resolve_direct_session_lane_key(session_projection, &request.session_id)
         }
+        LocalDaemonRequest::DeleteFinishedAgents(request) => {
+            resolve_direct_session_lane_key(session_projection, &request.session_id)
+        }
         LocalDaemonRequest::EndSession(request) => {
             resolve_direct_session_lane_key(session_projection, &request.session_id)
         }

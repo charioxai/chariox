@@ -97,6 +97,25 @@ impl KernelRuntimeOwnedState {
                     operation: "runtime interaction",
                     message: "Interaction store is unavailable".into(),
                 })?;
+        if self
+            .prompt_state_owner
+            .is_fenced_for_deletion(&request.agent_id)
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "set agent parent",
+                message: format!("agent `{}` is being deleted", request.agent_id),
+            });
+        }
+        if let Some(parent_id) = request
+            .parent_agent_id
+            .as_deref()
+            .filter(|parent_id| self.prompt_state_owner.is_fenced_for_deletion(parent_id))
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "set agent parent",
+                message: format!("parent agent `{parent_id}` is being deleted"),
+            });
+        }
         let agents = self.agent_store.get_session_agents(&request.session_id);
         let find = |id: &str| {
             agents
