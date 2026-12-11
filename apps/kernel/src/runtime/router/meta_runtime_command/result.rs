@@ -194,6 +194,16 @@ fn summarize_meta_command_response(
             "type": "AgentDestroyed",
             "agent": summarize_meta_agent(agent),
         }),
+        LocalDaemonResponse::FinishedAgentsDeleted {
+            dry_run,
+            deleted,
+            kept,
+        } => serde_json::json!({
+            "type": "FinishedAgentsDeleted",
+            "dry_run": dry_run,
+            "deleted": deleted,
+            "kept": kept,
+        }),
         LocalDaemonResponse::AgentFocused { agent } => serde_json::json!({
             "type": "AgentFocused",
             "agent": summarize_meta_agent(agent),

@@ -601,6 +601,7 @@ impl SessionRuntimeStore {
                             request,
                             LocalDaemonRequest::SpawnAgent(_)
                                 | LocalDaemonRequest::DestroyAgent(_)
+                                | LocalDaemonRequest::DeleteFinishedAgents(_)
                                 | LocalDaemonRequest::UpdateAgentConfig(_)
                                 | LocalDaemonRequest::AliasAgent(_)
                                 | LocalDaemonRequest::UpdateAgentProfile(_)

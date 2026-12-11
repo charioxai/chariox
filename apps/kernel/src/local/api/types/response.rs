@@ -609,6 +609,12 @@ pub enum LocalDaemonResponse {
     AgentHidden { session: RuntimeSession, agent: AgentInstance, },
     AgentParentChanged { agent: AgentInstance },
     AgentDestroyed { agent: AgentInstance, },
+    FinishedAgentsDeleted {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
+        deleted: Vec<FinishedCleanupAgent>,
+        kept: Vec<KeptCleanupAgent>,
+    },
     AgentFocused { agent: AgentInstance, },
     AgentOutputSeenAcknowledged { session_id: String, agent_id: String, },
     AgentFocusCycled { agent: Option<AgentInstance>, },

@@ -49,6 +49,11 @@ pub(crate) fn focus_projection_refresh(request: &LocalDaemonRequest) -> FocusPro
         LocalDaemonRequest::DestroyAgent(request) => FocusProjectionRefresh::SnapshotSession {
             session_id: request.session_id.clone(),
         },
+        LocalDaemonRequest::DeleteFinishedAgents(request) => {
+            FocusProjectionRefresh::SnapshotSession {
+                session_id: request.session_id.clone(),
+            }
+        }
         _ => FocusProjectionRefresh::None,
     }
 }
@@ -152,7 +157,10 @@ pub(crate) fn session_projection_refresh(request: &LocalDaemonRequest) -> Sessio
         | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(_)
         | LocalDaemonRequest::UpdateAgentSubstitutes(_)
         | LocalDaemonRequest::HideAgent(_)
-        | LocalDaemonRequest::DestroyAgent(_) => SessionProjectionRefresh::SnapshotAgentResponse,
+        | LocalDaemonRequest::DestroyAgent(_)
+        | LocalDaemonRequest::DeleteFinishedAgents(_) => {
+            SessionProjectionRefresh::SnapshotAgentResponse
+        }
         LocalDaemonRequest::CompletePrompt(_) | LocalDaemonRequest::CancelActivePrompt(_) => {
             SessionProjectionRefresh::None
         }

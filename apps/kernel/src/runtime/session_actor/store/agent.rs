@@ -6,9 +6,9 @@ use crate::agent::CreateAgentRequest;
 use crate::error::DaemonError;
 use crate::local::KernelConnectionClass;
 use crate::local::{
-    AliasAgentRequest, DestroyAgentRequest, ForkAgentRequest, LocalDaemonResponse,
-    SpawnAgentRequest, SpawnAgentsRequest, UndoTurnRequest, UpdateAgentConfigRequest,
-    UpdateAgentProfileRequest, UpdateAgentSubstitutesRequest,
+    AliasAgentRequest, DeleteFinishedAgentsRequest, DestroyAgentRequest, ForkAgentRequest,
+    LocalDaemonResponse, SpawnAgentRequest, SpawnAgentsRequest, UndoTurnRequest,
+    UpdateAgentConfigRequest, UpdateAgentProfileRequest, UpdateAgentSubstitutesRequest,
 };
 
 use super::super::projection_policy::SessionProjectionAction;
@@ -1096,6 +1096,67 @@ impl SessionRuntimeStore {
                         .await
                         .map(|_| LocalDaemonResponse::AgentDestroyed { agent }),
                     Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        self.with_session_projection_action_result(result).await
+    }
+
+    pub(in crate::runtime::session_actor) async fn delete_finished_agents(
+        &self,
+        request: DeleteFinishedAgentsRequest,
+        caller_user_id: String,
+        caller_metaagent_id: Option<String>,
+    ) -> (
+        Result<LocalDaemonResponse, DaemonError>,
+        Option<SessionProjectionAction>,
+    ) {
+        let result = match self
+            .state
+            .delete_finished_agents_in_session(
+                &request.session_id,
+                &request.agent_id,
+                &caller_user_id,
+                caller_metaagent_id.as_deref(),
+                request.dry_run,
+            )
+            .await
+        {
+            Ok((deleted, kept)) => {
+                if !request.dry_run && !deleted.is_empty() {
+                    let mut touched_rooms = std::collections::BTreeSet::new();
+                    touched_rooms.insert(request.session_id.clone());
+                    for entry in &deleted {
+                        touched_rooms.insert(entry.session_id.clone());
+                    }
+                    let mut refresh_error = None;
+                    for room_id in touched_rooms {
+                        if let Err(error) =
+                            self.reconcile_room_environment_actors_if_started(&room_id)
+                        {
+                            refresh_error = Some(error);
+                            break;
+                        }
+                        if let Err(error) = self.state.session_snapshot(&room_id).await {
+                            refresh_error = Some(error);
+                            break;
+                        }
+                    }
+                    match refresh_error {
+                        Some(error) => Err(error),
+                        None => Ok(LocalDaemonResponse::FinishedAgentsDeleted {
+                            dry_run: request.dry_run,
+                            deleted,
+                            kept,
+                        }),
+                    }
+                } else {
+                    Ok(LocalDaemonResponse::FinishedAgentsDeleted {
+                        dry_run: request.dry_run,
+                        deleted,
+                        kept,
+                    })
                 }
             }
             Err(error) => Err(error),

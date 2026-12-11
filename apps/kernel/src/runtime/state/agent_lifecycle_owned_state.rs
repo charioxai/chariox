@@ -1,7 +1,7 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
-    pub(super) fn spawn_agent(
+    pub(crate) fn spawn_agent(
         &self,
         mut request: crate::agent::CreateAgentRequest,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
@@ -10,6 +10,18 @@ impl KernelRuntimeOwnedState {
             &self.provider_account_profiles,
             &mut request,
         )?;
+        if let Some(parent_id) = request
+            .parent_agent_id
+            .as_ref()
+            .map(crate::agent::AgentRef::agent_id)
+        {
+            if self.prompt_state_owner.is_fenced_for_deletion(parent_id) {
+                return Err(DaemonError::LocalTransport {
+                    operation: "agent.spawn",
+                    message: format!("parent agent `{parent_id}` is being deleted"),
+                });
+            }
+        }
         let obligation = request
             .parent_agent_id
             .as_ref()
@@ -19,6 +31,25 @@ impl KernelRuntimeOwnedState {
             .transpose()?
             .flatten();
         let mut sessions = self.session_store.write();
+        if let Some(parent_id) = request
+            .parent_agent_id
+            .as_ref()
+            .map(crate::agent::AgentRef::agent_id)
+        {
+            if self.prompt_state_owner.is_fenced_for_deletion(parent_id) {
+                drop(sessions);
+                crate::runtime::room_dispatch_registration::receipt(
+                    &self.durable_state_store,
+                    obligation.as_deref(),
+                    false,
+                    None,
+                )?;
+                return Err(DaemonError::LocalTransport {
+                    operation: "agent.spawn",
+                    message: format!("parent agent `{parent_id}` is being deleted"),
+                });
+            }
+        }
         let created = self.agent_store.create_agent(request, &mut sessions);
         drop(sessions);
         let agent = match created {
@@ -68,6 +99,18 @@ impl KernelRuntimeOwnedState {
                 request,
             )?;
         }
+        if let Some(parent_id) = requests.iter().find_map(|request| {
+            request
+                .parent_agent_id
+                .as_ref()
+                .map(crate::agent::AgentRef::agent_id)
+                .filter(|parent_id| self.prompt_state_owner.is_fenced_for_deletion(parent_id))
+        }) {
+            return Err(DaemonError::LocalTransport {
+                operation: "agent.spawn",
+                message: format!("parent agent `{parent_id}` is being deleted"),
+            });
+        }
         let mut obligations = Vec::with_capacity(requests.len());
         for request in &requests {
             let registered = request
@@ -86,6 +129,21 @@ impl KernelRuntimeOwnedState {
             }
         }
         let mut sessions = self.session_store.write();
+        if let Some(parent_id) = requests.iter().find_map(|request| {
+            request
+                .parent_agent_id
+                .as_ref()
+                .map(crate::agent::AgentRef::agent_id)
+                .filter(|parent_id| self.prompt_state_owner.is_fenced_for_deletion(parent_id))
+        }) {
+            let parent_id = parent_id.to_string();
+            drop(sessions);
+            self.reject_agent_creation_obligations(&obligations)?;
+            return Err(DaemonError::LocalTransport {
+                operation: "agent.spawn",
+                message: format!("parent agent `{parent_id}` is being deleted"),
+            });
+        }
         let created = self.agent_store.create_agents(requests, &mut sessions);
         drop(sessions);
         let agents = match created {
@@ -452,6 +510,10 @@ impl KernelRuntimeOwnedState {
         let mut sessions = self.session_store.write();
         let destroyed = self.agent_store.destroy_agent(agent_id, &mut sessions)?;
         drop(sessions);
+        // Keep the deletion fence active until the agent is permanently removed
+        // from agent_store so no prompt, message, move, or child spawn can sneak
+        // in between prompt-state teardown and store removal.
+        self.prompt_state_owner.unfence_for_deletion([agent_id]);
         let _ = self.retract_stale_task_owner_interactions(&session_id);
         self.forget_leased_computer_grant(agent_id);
         self.external_provider_sessions

@@ -165,6 +165,7 @@ impl KernelRuntimeState {
         // the peer check below, like one in the caller's room.
         let cross_room_target = match request {
             LocalDaemonRequest::DestroyAgent(r) => r.session_id != actor.session_id(),
+            LocalDaemonRequest::DeleteFinishedAgents(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::AliasAgent(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::UpdateAgentConfig(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::UpdateAgentProfile(r) => r.session_id != actor.session_id(),
@@ -187,6 +188,7 @@ impl KernelRuntimeState {
                 return Ok(());
             }
             LocalDaemonRequest::DestroyAgent(r) => (&r.session_id, &r.agent_id, true),
+            LocalDaemonRequest::DeleteFinishedAgents(r) => (&r.session_id, &r.agent_id, true),
             LocalDaemonRequest::UpdateAgentConfig(r) => (&r.session_id, &r.agent_id, false),
             LocalDaemonRequest::UpdateAgentProfile(r)
             | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(r) => {

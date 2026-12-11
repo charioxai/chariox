@@ -364,6 +364,58 @@ struct PromptStateOwnerState {
     agent_profiles: Option<crate::agent::AgentServiceStore>,
     room_setup: crate::session::RoomSetupStore,
     queue_promotions: BTreeSet<PromptStateKey>,
+    /// Agents atomically fenced for finished-tree deletion: no prompt, turn adoption,
+    /// inbox message, or new child may be admitted while an agent is in this set.
+    fenced_for_deletion: BTreeSet<String>,
+}
+
+/// Read-only view of prompt state held inside `plan_and_fence_deletion` while
+/// the `prompt_state_owner` mutex is locked.
+pub(crate) struct DeletionFenceView<'a> {
+    owner: &'a mut PromptStateOwnerState,
+    ended_turns: &'a std::sync::Mutex<
+        BTreeMap<PromptStateKey, crate::durable_prompt_state::EndedTurnSettlement>,
+    >,
+}
+
+impl DeletionFenceView<'_> {
+    pub(crate) fn is_fenced(&self, agent_id: &str) -> bool {
+        self.owner.fenced_for_deletion.contains(agent_id)
+    }
+
+    pub(crate) fn has_active_or_transitioning_prompt(
+        &mut self,
+        session: &RuntimeSession,
+        agent_id: &str,
+    ) -> bool {
+        let key = PromptStateKey::new(session.id(), agent_id);
+        let holds_ended = self
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key);
+        let state = self.owner.ensure_agent_state(session, agent_id);
+        state.active_prompt.is_some()
+            || !matches!(state.provider_turn, ProviderOwnTurn::None)
+            || self.owner.execution_transition_pending(&key)
+            || self.owner.agent_profile_waiting_for_settlement(agent_id)
+            || holds_ended
+    }
+
+    pub(crate) fn has_queued_prompts(&mut self, session: &RuntimeSession, agent_id: &str) -> bool {
+        !self
+            .owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .is_empty()
+    }
+}
+
+fn agent_being_deleted_error(operation: &'static str, agent_id: &str) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation,
+        message: format!("agent `{agent_id}` is being deleted"),
+    }
 }
 
 impl PromptStateOwner {
@@ -922,6 +974,9 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.fenced_for_deletion.contains(&agent_id) {
+            return Err(agent_being_deleted_error("submit prompt", &agent_id));
+        }
         if session
             .agents()
             .iter()
@@ -1366,6 +1421,9 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.fenced_for_deletion.contains(agent) {
+            return false;
+        }
         let Some(hold) = owner
             .ensure_agent_state(session, agent)
             .sudo_work
@@ -1730,6 +1788,9 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
+        if owner.fenced_for_deletion.contains(agent_id) {
+            return Ok(None);
+        }
         let state = owner.ensure_agent_state(session, agent_id);
         if let Some(active_prompt) = state.active_prompt.as_ref() {
             return Err(DaemonError::LocalTransport {
@@ -1777,7 +1838,8 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
-        if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
+        if owner.fenced_for_deletion.contains(agent_id)
+            || owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
             || self.holds_ended_turn(session.id(), agent_id)
         {
@@ -1803,7 +1865,8 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
-        if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
+        if owner.fenced_for_deletion.contains(agent_id)
+            || owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
             || self.holds_ended_turn(session.id(), agent_id)
         {
@@ -1899,6 +1962,12 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
+        if owner
+            .fenced_for_deletion
+            .contains(fresh_prompt.target_agent_id())
+        {
+            return ProviderTurnAdoption::Pending { newly: false };
+        }
         let state = owner.ensure_agent_state(session, fresh_prompt.target_agent_id());
         let (newly, binding, output) = match &state.provider_turn {
             ProviderOwnTurn::Pending(pending) if pending.provider_run_id == provider_run_id => {
@@ -2149,6 +2218,9 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
+        if owner.fenced_for_deletion.contains(&agent_id) {
+            return Err(agent_being_deleted_error("activate prompt", &agent_id));
+        }
         let state = owner.ensure_agent_state(session, &agent_id);
         if let Some(active_prompt) = state.active_prompt.as_ref() {
             if active_prompt.id() != prompt.id() {
@@ -2180,6 +2252,9 @@ impl PromptStateOwner {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
+        if owner.fenced_for_deletion.contains(agent_id) {
+            return false;
+        }
         let state = owner.ensure_agent_state(session, agent_id);
         match active_prompt {
             Some(mut prompt) => {
@@ -2522,6 +2597,56 @@ impl PromptStateOwner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
+    }
+
+    pub(crate) fn is_fenced_for_deletion(&self, agent_id: &str) -> bool {
+        let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner.fenced_for_deletion.contains(agent_id)
+    }
+
+    pub(crate) fn unfence_for_deletion<'a>(&self, agent_ids: impl IntoIterator<Item = &'a str>) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for agent_id in agent_ids {
+            owner.fenced_for_deletion.remove(agent_id);
+        }
+    }
+
+    pub(crate) fn while_agent_not_fenced<R>(
+        &self,
+        agent_id: &str,
+        operation: &'static str,
+        action: impl FnOnce() -> Result<R, DaemonError>,
+    ) -> Result<R, DaemonError> {
+        let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.fenced_for_deletion.contains(agent_id) {
+            return Err(agent_being_deleted_error(operation, agent_id));
+        }
+        action()
+    }
+
+    /// Evaluates a deletion plan and atomically fences the selected agent IDs
+    /// under one `prompt_state_owner` critical section so no prompt, turn
+    /// adoption, or message can be admitted to any selected agent afterward.
+    pub(crate) fn plan_and_fence_deletion<R>(
+        &self,
+        plan: impl FnOnce(&mut DeletionFenceView<'_>) -> Result<(R, Vec<String>), DaemonError>,
+    ) -> Result<R, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut view = DeletionFenceView {
+            owner: &mut owner,
+            ended_turns: &self.ended_turns,
+        };
+        let (result, to_fence) = plan(&mut view)?;
+        for agent_id in to_fence {
+            owner.fenced_for_deletion.insert(agent_id);
+        }
+        Ok(result)
     }
 
     fn remove_queued_prompts_matching(

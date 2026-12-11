@@ -1975,6 +1975,7 @@ mod provider_terminal_pane;
 mod spawned_agent_facts;
 pub(crate) use spawned_agent_facts::SpawnedAgentFacts;
 mod agent_delivery_settlement;
+pub(crate) mod agent_finished_cleanup;
 mod agent_goal_context;
 mod agent_goal_migration;
 mod agent_goal_native_approval;

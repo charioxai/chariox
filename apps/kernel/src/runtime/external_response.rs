@@ -519,6 +519,7 @@ response_policies! {
         AgentHidden,
         AgentParentChanged,
         AgentDestroyed,
+        FinishedAgentsDeleted,
         AgentFocused,
         AgentOutputSeenAcknowledged,
         AgentFocusCycled,

@@ -799,14 +799,19 @@ impl KernelRuntimeState {
             .durable_state_store
             .agent_turn_task(session.id(), sender.id(), current.id())?
             .ok_or_else(|| ledger::error("sender task unavailable"))?;
-        let Outcome::Event(event) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Send {
-                    task: task.task_id,
-                    prompt: current.id().into(),
-                    event,
-                })?
+        let Outcome::Event(event) = self.owned.prompt_state_owner.while_agent_not_fenced(
+            target.id(),
+            "send agent message",
+            || {
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::Send {
+                        task: task.task_id,
+                        prompt: current.id().into(),
+                        event,
+                    })
+            },
+        )?
         else {
             unreachable!()
         };
