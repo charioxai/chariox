@@ -163,11 +163,19 @@ impl KernelRuntimeState {
             .number
             .clone()
             .unwrap_or_else(|| "Unknown caller".into());
+        // Every client of the owner shows the card: it names the phone that rings, and its operation the kernel.
+        let config = self.owned.config_projection.snapshot();
+        let phone = config
+            .machine_name()
+            .unwrap_or_else(|| "this phone".to_string());
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
-            format!("{CALL_OPERATION_PREFIX}{modem_id}:{modem_call_id}"),
-            "Incoming call",
-            format!("{caller} is calling."),
+            format!(
+                "{CALL_OPERATION_PREFIX}{}:{modem_id}:{modem_call_id}",
+                config.daemon_id
+            ),
+            format!("Incoming call on {phone}"),
+            format!("{caller} is calling {phone}."),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",

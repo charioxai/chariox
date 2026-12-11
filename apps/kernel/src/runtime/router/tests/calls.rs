@@ -128,7 +128,13 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
     });
     let (scope, card) = ringing_cards(&harness, "laptop").remove(0);
     assert_eq!(ringing_cards(&harness, "phone").len(), 1);
-    assert_eq!(card.title(), Some("Incoming call"));
+    assert_eq!(card.title(), Some("Incoming call on this phone"));
+    let kernel_id = harness.with_app(|app| app.config().daemon_id.clone());
+    assert_eq!(
+        card.kernel_operation_id(),
+        Some(format!("call:{kernel_id}:0:{}", first.id).as_str()),
+        "the card names the kernel and the modem call it rings for"
+    );
     assert!(
         card.message().contains("+491701234567"),
         "{}",

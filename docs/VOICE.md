@@ -229,7 +229,7 @@ concise speech:
   too. A new incoming call goes through `CallPolicy`: blocked numbers (or `reject_all`) are declined, the default
   (`ask_owner`) rings, allow-listed numbers under `auto_answer_allowed` are answered for the kernel's call voice.
   A ringing call is one `incoming_call` card on the kernel-wide board (every client of the owner and the Inbox,
-  operation `call:<modem>:<call>`, no passkey): Answer or Decline, first answer wins, it closes when the call
+  operation `call:<kernel>:<modem>:<call>`, titled with the ringing phone's name, no passkey): Answer or Decline, first answer wins, it closes when the call
   stops ringing. `LocalDaemonRequest::Call(CallRequest { command })` (owner only):
   `status | place {number, handler} | answer {call_id, handler} | decline | hangup {call_id} |
   set_audio_route {call_id, muted, speaker} | read {call_id, after_seq} | history {before_ms?, limit}`; replies
