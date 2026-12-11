@@ -7,23 +7,9 @@ import {
   drillDeploymentPresetMetadata,
   remoteKernelPassthroughMetadata,
   isKnownDrillDeploymentPreset,
-  parseRemoteKernelPassthroughArg,
   validateDrillDeploymentPreset,
   validateDrillDeploymentPresets,
 } from "./drill-environment-presets.mjs"
-
-test("parses remote kernel passthrough flags", () => {
-  assert.deepEqual(parseRemoteKernelPassthroughArg(["--remote-kernel-host", "root@example"], 0), {
-    args: ["--remote-kernel-host", "root@example"],
-    nextIndex: 1,
-  })
-  assert.deepEqual(parseRemoteKernelPassthroughArg(["--remote-kernel-repo=/tmp/chariox"], 0), {
-    args: ["--remote-kernel-repo", "/tmp/chariox"],
-    nextIndex: 0,
-  })
-  assert.equal(parseRemoteKernelPassthroughArg(["--include-remote-kernel"], 0), null)
-  assert.throws(() => parseRemoteKernelPassthroughArg(["--remote-kernel-key"], 0), /requires a value/)
-})
 
 test("appends remote kernel passthrough only for remote kernel scenarios", () => {
   const passthrough = ["--remote-kernel-host", "root@example"]

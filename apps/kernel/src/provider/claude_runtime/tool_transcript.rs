@@ -764,18 +764,41 @@ mod tests {
     }
 
     #[test]
-    fn a_monitor_runs_past_its_launch_and_its_turn_until_its_stream_ends() {
-        let mut transcript = ClaudeToolTranscript::default();
-        let id = "toolu_01KamQyLbeQDEZ46fKLMXvGg";
-        let launch = transcript.observe_at(&monitor_launch(id, false), 1_000);
-        assert_eq!(launch[0]["background"], true, "{}", launch[0]);
-        let launched = transcript.observe_at(&monitor_launch_result(id, "br087zy1c"), 1_200);
-        assert_eq!(launched[0]["background"], true, "{}", launched[0]);
-        assert!(launched[0]["finished_at_ms"].is_null(), "{}", launched[0]);
-        let ended = transcript.observe_at(&task_notification("br087zy1c", id, "completed"), 41_000);
-        assert_eq!(ended.len(), 1, "{ended:?}");
-        assert_eq!(ended[0]["id"], id);
-        assert_eq!(ended[0]["finished_at_ms"], 41_000);
+    fn a_monitor_or_helper_agent_runs_past_its_launch_until_its_stream_ends() {
+        {
+            // A monitor runs past its launch and its turn until its stream ends.
+            let mut transcript = ClaudeToolTranscript::default();
+            let id = "toolu_01KamQyLbeQDEZ46fKLMXvGg";
+            let launch = transcript.observe_at(&monitor_launch(id, false), 1_000);
+            assert_eq!(launch[0]["background"], true, "{}", launch[0]);
+            let launched = transcript.observe_at(&monitor_launch_result(id, "br087zy1c"), 1_200);
+            assert_eq!(launched[0]["background"], true, "{}", launched[0]);
+            assert!(launched[0]["finished_at_ms"].is_null(), "{}", launched[0]);
+            let ended =
+                transcript.observe_at(&task_notification("br087zy1c", id, "completed"), 41_000);
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(ended[0]["id"], id);
+            assert_eq!(ended[0]["finished_at_ms"], 41_000);
+        }
+        {
+            // A background helper agent runs past its launch until its task notification.
+            let mut transcript = ClaudeToolTranscript::default();
+            let id = "toolu_01T7cHLskcwCF9XiXUh2xNCy";
+            let launch = transcript.observe_at(&helper_launch(id, true), 1_000);
+            assert_eq!(launch[0]["background"], true, "{}", launch[0]);
+            let launched =
+                transcript.observe_at(&helper_launch_result(id, "a578456522a670c66"), 1_200);
+            assert_eq!(launched[0]["status"], "completed");
+            assert_eq!(launched[0]["background"], true);
+            assert!(launched[0]["finished_at_ms"].is_null(), "{}", launched[0]);
+            let ended = transcript.observe_at(
+                &task_notification("a578456522a670c66", id, "completed"),
+                9_000,
+            );
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(ended[0]["id"], id);
+            assert_eq!(ended[0]["finished_at_ms"], 9_000);
+        }
     }
 
     #[test]
@@ -803,25 +826,6 @@ mod tests {
             "content":[{"type":"text","text":format!("Async agent launched successfully.\nagentId: {agent_id} (internal ID)\nThe agent is working in the background. You will be notified automatically when it completes.")}]
         }]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":agent_id,
             "description":"Map the display lifecycle","outputFile":format!("/tmp/claude-0/tasks/{agent_id}.output")}})
-    }
-
-    #[test]
-    fn a_background_helper_agent_runs_past_its_launch_until_its_task_notification() {
-        let mut transcript = ClaudeToolTranscript::default();
-        let id = "toolu_01T7cHLskcwCF9XiXUh2xNCy";
-        let launch = transcript.observe_at(&helper_launch(id, true), 1_000);
-        assert_eq!(launch[0]["background"], true, "{}", launch[0]);
-        let launched = transcript.observe_at(&helper_launch_result(id, "a578456522a670c66"), 1_200);
-        assert_eq!(launched[0]["status"], "completed");
-        assert_eq!(launched[0]["background"], true);
-        assert!(launched[0]["finished_at_ms"].is_null(), "{}", launched[0]);
-        let ended = transcript.observe_at(
-            &task_notification("a578456522a670c66", id, "completed"),
-            9_000,
-        );
-        assert_eq!(ended.len(), 1, "{ended:?}");
-        assert_eq!(ended[0]["id"], id);
-        assert_eq!(ended[0]["finished_at_ms"], 9_000);
     }
 
     #[test]

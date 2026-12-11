@@ -3,91 +3,87 @@ use super::*;
 use std::fs;
 
 #[tokio::test]
-async fn native_context_rejection_keeps_the_run_idle_and_allows_retry() {
-    rejection_scenario(NativeContextScenario::default()).await;
-}
-
-#[tokio::test]
-async fn native_context_rejection_survives_subscription_mailbox_interleaving() {
-    rejection_scenario(NativeContextScenario {
-        subscription: true,
-        before_submit: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn native_context_rejection_notifies_metaagent_once() {
-    rejection_scenario(NativeContextScenario {
-        with_meta: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn native_context_rejection_survives_subscription_failure_interleaving() {
-    rejection_scenario(NativeContextScenario {
-        subscription: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn home_projection_drain_pumps_leased_native_hooks() {
-    rejection_scenario(NativeContextScenario {
-        leased: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn headless_native_prompt_fails_on_recent_terminal_error() {
-    rejection_scenario(NativeContextScenario {
-        recent_failure: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn headless_native_prompt_keeps_running_when_the_model_mentions_credit_balance() {
-    rejection_scenario(NativeContextScenario {
-        recent_reply: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn home_projection_drain_leaves_hook_for_a_busy_provider_lane() {
-    rejection_scenario(NativeContextScenario {
-        leased: true,
-        hold_provider_lane: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn native_context_rejection_does_not_drop_a_retry_in_the_same_batch() {
-    rejection_scenario(NativeContextScenario {
-        same_batch: true,
-        ..Default::default()
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn expired_managed_hook_replaces_a_settled_previous_delivery() {
-    rejection_scenario(NativeContextScenario {
-        stale_expired_delivery: true,
-        ..Default::default()
-    })
-    .await;
+async fn rejection_scenario_cases() {
+    {
+        eprintln!("case: native_context_rejection_keeps_the_run_idle_and_allows_retry");
+        rejection_scenario(NativeContextScenario::default()).await;
+    }
+    {
+        eprintln!("case: native_context_rejection_survives_subscription_mailbox_interleaving");
+        rejection_scenario(NativeContextScenario {
+            subscription: true,
+            before_submit: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: native_context_rejection_notifies_metaagent_once");
+        rejection_scenario(NativeContextScenario {
+            with_meta: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: native_context_rejection_survives_subscription_failure_interleaving");
+        rejection_scenario(NativeContextScenario {
+            subscription: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: home_projection_drain_pumps_leased_native_hooks");
+        rejection_scenario(NativeContextScenario {
+            leased: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: headless_native_prompt_fails_on_recent_terminal_error");
+        rejection_scenario(NativeContextScenario {
+            recent_failure: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!(
+            "case: headless_native_prompt_keeps_running_when_the_model_mentions_credit_balance"
+        );
+        rejection_scenario(NativeContextScenario {
+            recent_reply: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: home_projection_drain_leaves_hook_for_a_busy_provider_lane");
+        rejection_scenario(NativeContextScenario {
+            leased: true,
+            hold_provider_lane: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: native_context_rejection_does_not_drop_a_retry_in_the_same_batch");
+        rejection_scenario(NativeContextScenario {
+            same_batch: true,
+            ..Default::default()
+        })
+        .await;
+    }
+    {
+        eprintln!("case: expired_managed_hook_replaces_a_settled_previous_delivery");
+        rejection_scenario(NativeContextScenario {
+            stale_expired_delivery: true,
+            ..Default::default()
+        })
+        .await;
+    }
 }
 
 #[derive(Default)]

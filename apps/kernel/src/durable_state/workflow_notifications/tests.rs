@@ -838,15 +838,15 @@ fn notification_prompt_header_is_reserved_before_source_persistence_and_target_a
     assert_eq!(prompt_len, MAX_PROMPT_BYTES);
 }
 
-// MP-08 / MP-10 / MP-11: reactivation adds an active subscriber at both ceilings.
 #[test]
-fn disabled_binding_reactivation_respects_source_fanout_limit() {
+fn disabled_binding_reactivation_respects_fanout_and_subscription_limits() {
+    // MP-08 / MP-10 / MP-11: reactivation adds an active subscriber at both ceilings.
+    eprintln!("case disabled_binding_reactivation_respects_source_fanout_limit");
     reactivation_limit_drill(false);
-}
-#[test]
-fn disabled_binding_reactivation_respects_owner_subscription_limit() {
+    eprintln!("case disabled_binding_reactivation_respects_owner_subscription_limit");
     reactivation_limit_drill(true);
 }
+
 fn reactivation_limit_drill(owner_limit: bool) {
     let mut f = Fixture::new();
     let (a, _, _) = f.workflow("limited-source");

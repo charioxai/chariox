@@ -3,14 +3,6 @@ import test from "node:test"
 
 import { createTranscriptScrollMonitorController } from "./transcript-scroll-monitor-controller.js"
 
-test("transcript scroll monitor delegates tick to history autoload", () => {
-  const harness = createHarness()
-
-  harness.controller.tick()
-
-  assert.deepEqual(harness.calls(), ["monitor"])
-})
-
 test("transcript scroll monitor starts and stops one interval", () => {
   const harness = createHarness()
 

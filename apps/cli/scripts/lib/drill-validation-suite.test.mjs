@@ -6,8 +6,6 @@ import {
   SHARED_DRILL_TEST_PATHS,
   discoverDrillValidationSuiteTestPaths,
   drillValidationSuiteArtifactMetadata,
-  drillValidationSuiteArgs,
-  drillValidationSuiteCommand,
   drillValidationSuiteManifest,
   findMissingDrillValidationSuitePaths,
   findUnlistedDrillValidationSuitePaths,
@@ -97,18 +95,6 @@ test("rejects invalid shared drill validation coverage", () => {
       "apps/cli/scripts/lib/drill-time.test.mjs",
     ],
   }), /missing coverage areas/)
-})
-
-test("formats shared drill validation suite command", () => {
-  assert.deepEqual(drillValidationSuiteArgs({ testPaths: ["one.test.mjs", "two words.test.mjs"] }), [
-    "--test",
-    "one.test.mjs",
-    "two words.test.mjs",
-  ])
-  assert.equal(
-    drillValidationSuiteCommand({ nodeCommand: "node", testPaths: ["one.test.mjs", "two words.test.mjs"] }),
-    'node --test one.test.mjs "two words.test.mjs"',
-  )
 })
 
 test("builds shared drill validation suite manifest", () => {

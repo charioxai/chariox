@@ -74,35 +74,39 @@ mod tests {
     }
 
     #[test]
-    fn cached_openai_only_snapshot_cannot_admit_a_connected_go_account() {
-        let services = [
-            service("openai", ProviderAccountAuthState::Authenticated),
-            service("opencode-go", ProviderAccountAuthState::Authenticated),
-        ];
-        assert!(validate_connected_models(b"openai/gpt-6.1-sol\n", &services).is_err());
-        assert!(validate_connected_models(
-            b"openai/gpt-6.1-sol\nopencode-go/claude-haiku-5-5\n",
-            &services
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn refresh_requires_exact_connected_service_without_requiring_logged_out_services() {
-        let services = [
-            service("opencode-go", ProviderAccountAuthState::Authenticated),
-            service("opencode", ProviderAccountAuthState::NotConfigured),
-        ];
-        assert!(validate_connected_models(b"opencode-go-other/model\n", &services).is_err());
-        assert!(validate_connected_models(b"opencode-go/gpt-6-luna\n", &services).is_ok());
-    }
-    #[test]
-    fn r5_review_extra_custom_service_does_not_block_a_listed_go_account() {
-        let services = [
-            service("opencode-go", ProviderAccountAuthState::Authenticated),
-            service("custom-home-only", ProviderAccountAuthState::Authenticated),
-        ];
-        assert!(validate_connected_models(b"opencode-go/gpt-6-luna\n", &services).is_ok());
-        assert!(validate_connected_models(b"custom-home-only/model\n", &services).is_err());
+    fn connected_model_validation_requires_exactly_the_connected_services() {
+        eprintln!("case cached_openai_only_snapshot_cannot_admit_a_connected_go_account");
+        {
+            let services = [
+                service("openai", ProviderAccountAuthState::Authenticated),
+                service("opencode-go", ProviderAccountAuthState::Authenticated),
+            ];
+            assert!(validate_connected_models(b"openai/gpt-6.1-sol\n", &services).is_err());
+            assert!(validate_connected_models(
+                b"openai/gpt-6.1-sol\nopencode-go/claude-haiku-5-5\n",
+                &services
+            )
+            .is_ok());
+        }
+        eprintln!(
+            "case refresh_requires_exact_connected_service_without_requiring_logged_out_services"
+        );
+        {
+            let services = [
+                service("opencode-go", ProviderAccountAuthState::Authenticated),
+                service("opencode", ProviderAccountAuthState::NotConfigured),
+            ];
+            assert!(validate_connected_models(b"opencode-go-other/model\n", &services).is_err());
+            assert!(validate_connected_models(b"opencode-go/gpt-6-luna\n", &services).is_ok());
+        }
+        eprintln!("case r5_review_extra_custom_service_does_not_block_a_listed_go_account");
+        {
+            let services = [
+                service("opencode-go", ProviderAccountAuthState::Authenticated),
+                service("custom-home-only", ProviderAccountAuthState::Authenticated),
+            ];
+            assert!(validate_connected_models(b"opencode-go/gpt-6-luna\n", &services).is_ok());
+            assert!(validate_connected_models(b"custom-home-only/model\n", &services).is_err());
+        }
     }
 }

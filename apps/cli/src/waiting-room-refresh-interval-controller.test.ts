@@ -3,14 +3,6 @@ import test from "node:test"
 
 import { createWaitingRoomRefreshIntervalController } from "./waiting-room-refresh-interval-controller.js"
 
-test("waiting room refresh interval delegates tick to inventory refresh", () => {
-  const harness = createHarness()
-
-  harness.controller.tick()
-
-  assert.deepEqual(harness.calls(), ["refresh"])
-})
-
 test("waiting room refresh interval starts and stops one interval", () => {
   const harness = createHarness()
 

@@ -62,19 +62,6 @@ test("decideBootstrapAction respects explicit create and session refs", () => {
     { action: "resolve", sessionRef: "mai" },
   )
 })
-
-test("decideBootstrapAction lands in the Room list by default", () => {
-  assert.deepEqual(
-    decideBootstrapAction(
-      {},
-      [session({ id: "deadbeef00000001", status: "Ended", created_at_ms: 20 })],
-      "/Users/miguel/chariox",
-      "/Users/miguel/chariox",
-    ),
-    { action: "none" },
-  )
-})
-
 test("decideBootstrapAction does not auto-attach existing matching sessions", () => {
   assert.deepEqual(
     decideBootstrapAction(

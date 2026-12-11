@@ -218,31 +218,33 @@ mod tests {
     }
 
     #[test]
-    fn authorizer_rejects_stale_projected_version_hash() {
-        let current = tool(Some("hash-current"));
-        let hinted = tool(Some("hash-stale"));
-        let error = validate_projected_tool_matches_current(&current, &hinted)
-            .expect_err("stale projected version hash should be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("stale; retry after manifest sync"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn authorizer_rejects_stale_projected_timeout() {
-        let current = tool(Some("hash-current"));
-        let mut hinted = tool(Some("hash-current"));
-        hinted.timeout_sec = Some(5);
-        let error = validate_projected_tool_matches_current(&current, &hinted)
-            .expect_err("stale projected timeout should be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("stale; retry after manifest sync"),
-            "{error}"
-        );
+    fn tool_cases() {
+        {
+            eprintln!("case: authorizer_rejects_stale_projected_version_hash");
+            let current = tool(Some("hash-current"));
+            let hinted = tool(Some("hash-stale"));
+            let error = validate_projected_tool_matches_current(&current, &hinted)
+                .expect_err("stale projected version hash should be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("stale; retry after manifest sync"),
+                "{error}"
+            );
+        }
+        {
+            eprintln!("case: authorizer_rejects_stale_projected_timeout");
+            let current = tool(Some("hash-current"));
+            let mut hinted = tool(Some("hash-current"));
+            hinted.timeout_sec = Some(5);
+            let error = validate_projected_tool_matches_current(&current, &hinted)
+                .expect_err("stale projected timeout should be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("stale; retry after manifest sync"),
+                "{error}"
+            );
+        }
     }
 }

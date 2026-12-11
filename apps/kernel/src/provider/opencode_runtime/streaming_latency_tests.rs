@@ -10,13 +10,15 @@ use crate::terminal::TerminalOutputKind;
 use super::{drain_opencode_events, tests::test_run, OpenCodeRuntimeState};
 
 #[test]
-fn panes_stream_opencode_busy_status_does_not_hold_ready_text_for_http() {
-    check_ready_text(true);
-}
-
-#[test]
-fn panes_stream_opencode_idle_reconciliation_follows_ready_text() {
-    check_ready_text(false);
+fn panes_stream_opencode_ready_text_while_busy_and_on_idle() {
+    {
+        // Panes stream opencode busy status does not hold ready text for http.
+        check_ready_text(true);
+    }
+    {
+        // Panes stream opencode idle reconciliation follows ready text.
+        check_ready_text(false);
+    }
 }
 
 fn check_ready_text(busy_before_text: bool) {

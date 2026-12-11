@@ -153,21 +153,24 @@ fn home_archive_stream_failed_tar_removes_partial_and_preserves_prior() {
     f.no_layer_archive();
 }
 #[test]
-fn home_archive_stream_empty_tar_is_rejected_and_removed() {
+fn home_archive_stream_failure_removes_the_created_file() {
     let _lock = crate::env_lock::lock();
-    let f = Fixture::new("empty");
-    assert!(f.capture().is_err());
-    assert!(!f.root.join("home.tar.zst").exists());
-    f.no_layer_archive();
+    {
+        // Home archive stream empty tar is rejected and removed.
+        let f = Fixture::new("empty");
+        assert!(f.capture().is_err());
+        assert!(!f.root.join("home.tar.zst").exists());
+        f.no_layer_archive();
+    }
+    {
+        // Home archive stream spawn failure removes created file.
+        let f = Fixture::new("spawnfailed");
+        assert!(f.capture().is_err());
+        assert!(!f.root.join("home.tar.zst").exists());
+        f.no_layer_archive();
+    }
 }
-#[test]
-fn home_archive_stream_spawn_failure_removes_created_file() {
-    let _lock = crate::env_lock::lock();
-    let f = Fixture::new("spawnfailed");
-    assert!(f.capture().is_err());
-    assert!(!f.root.join("home.tar.zst").exists());
-    f.no_layer_archive();
-}
+
 #[test]
 fn home_archive_stream_large_output_is_file_backed() {
     let _lock = crate::env_lock::lock();

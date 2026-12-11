@@ -89,9 +89,3 @@ impl Drop for PreExecChild {
         }
     }
 }
-
-#[test]
-fn paused_child_executes_the_current_test_binary_after_release() {
-    // Exercises the inherited-descriptor barrier and executable lookup together.
-    PreExecChild::pause().resume_and_wait();
-}

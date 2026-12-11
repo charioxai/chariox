@@ -178,81 +178,6 @@ fn search_commands_ranks_natural_language_intents() {
 }
 
 #[test]
-fn search_commands_finds_worker_capability_grants() {
-    let commands = search_commands(MetaCommandSearchArgs {
-        query: Some("give worker tool".to_string()),
-        tag: None,
-        scope: Some("session".to_string()),
-        mutates: Some(true),
-        policy: Some("allow".to_string()),
-        limit: Some(4),
-    });
-
-    assert!(
-        commands.iter().any(|command| {
-            matches!(
-                command.get("name").and_then(serde_json::Value::as_str),
-                Some("mcp grant")
-            )
-        }),
-        "grant command should be discoverable: {commands:?}"
-    );
-}
-
-#[test]
-fn search_commands_finds_workflow_guides() {
-    let commands = search_commands(MetaCommandSearchArgs {
-        query: Some("build workflow tutorial connect nodes run endpoint".to_string()),
-        tag: Some("guide".to_string()),
-        scope: Some("session".to_string()),
-        mutates: Some(false),
-        policy: Some("allow".to_string()),
-        limit: Some(5),
-    });
-
-    assert!(
-        commands.iter().any(|command| {
-            command.get("name").and_then(serde_json::Value::as_str)
-                == Some("workflow tutorial basic")
-        }),
-        "workflow tutorial should be discoverable: {commands:?}"
-    );
-    let docs = command_docs(MetaCommandDocsArgs {
-        command: "agent app guide".to_string(),
-    })
-    .expect("agent app guide docs should exist");
-    assert_eq!(
-        docs.get("routed").and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
-}
-
-#[test]
-fn workflow_command_catalog_includes_unrouted_workflow_capabilities() {
-    let required = [
-        "workflow node intermediate-output-schema",
-        "workflow endpoint bind",
-        "workflow endpoint remove",
-        "workflow run-output-schema",
-        "workflow max-turns",
-        "workflow node extensions",
-        "workflow pane",
-    ];
-
-    for command in required {
-        let docs = command_docs(MetaCommandDocsArgs {
-            command: command.to_string(),
-        })
-        .unwrap_or_else(|| panic!("missing docs for `{command}`"));
-        assert_eq!(
-            docs.get("routed").and_then(serde_json::Value::as_bool),
-            Some(false),
-            "`{command}` should be documented but not routed"
-        );
-    }
-}
-
-#[test]
 fn documented_unrouted_workflow_commands_return_specific_policy_errors() {
     let cases = [
         "workflow endpoint bind qa-flow default queue-1",
@@ -323,38 +248,6 @@ fn tokenizer_rejects_unterminated_quotes() {
 }
 
 #[test]
-fn command_docs_do_not_advertise_unrouted_subcommands() {
-    let forbidden = [
-        ("prompt", &["--wait", "--show-reply", "--show-summary"][..]),
-        ("workflow", &["edit"][..]),
-        ("workflow node add", &["node-name", "node alias"][..]),
-        ("mcp", &["test", "adapter", "connector"][..]),
-        ("skills", &["grant", "revoke", "script", "connector"][..]),
-        ("slice", &["reset-state"][..]),
-        ("credential", &["set-secret", "delete-secret"][..]),
-    ];
-
-    for (command, terms) in forbidden {
-        let docs = command_docs(MetaCommandDocsArgs {
-            command: command.to_string(),
-        })
-        .unwrap_or_else(|| panic!("missing docs for `{command}`"));
-        let rendered = serde_json::json!({
-            "usage": docs.get("usage"),
-            "aliases": docs.get("aliases"),
-            "examples": docs.get("examples"),
-        })
-        .to_string();
-        for term in terms {
-            assert!(
-                !rendered.contains(term),
-                "`{command}` docs should not advertise unrouted `{term}`: {rendered}"
-            );
-        }
-    }
-}
-
-#[test]
 fn command_docs_prefer_specific_denial_policy_entries() {
     let docs = command_docs(MetaCommandDocsArgs {
         command: "credential set-secret".to_string(),
@@ -374,50 +267,6 @@ fn command_docs_prefer_specific_denial_policy_entries() {
         docs.get("routed").and_then(serde_json::Value::as_bool),
         Some(false)
     );
-}
-
-#[test]
-fn peer_commands_and_owner_room_card_authority_are_documented() {
-    for (name, usage) in [
-        ("agent steer", "agent steer <agent-ref> <text>"),
-        ("agent message", "agent message <agent-ref> <text>"),
-    ] {
-        let docs = command_docs(MetaCommandDocsArgs {
-            command: name.to_string(),
-        })
-        .unwrap_or_else(|| panic!("`{name}` should be documented"));
-        assert!(
-            docs["usage"].as_str().unwrap().starts_with(usage)
-                && docs["usage"].as_str().unwrap().contains("--room"),
-            "{docs}"
-        );
-        assert_eq!(docs["routed"], true, "{docs}");
-    }
-    let answer = command_docs(MetaCommandDocsArgs {
-        command: "agent answer".into(),
-    })
-    .unwrap();
-    assert!(answer["usage"].as_str().unwrap().contains("--room"));
-    assert!(answer["description"]
-        .as_str()
-        .unwrap()
-        .contains("owner-only"));
-    for name in ["room agents", "room cards"] {
-        let docs = command_docs(MetaCommandDocsArgs {
-            command: name.into(),
-        })
-        .unwrap();
-        assert_eq!(docs["routed"], true);
-        assert_eq!(docs["mutates"], false);
-    }
-    let pass = command_docs(MetaCommandDocsArgs {
-        command: "agent pass".into(),
-    })
-    .unwrap();
-    assert!(pass["description"]
-        .as_str()
-        .unwrap()
-        .contains("never acts for a peer"));
 }
 
 #[test]

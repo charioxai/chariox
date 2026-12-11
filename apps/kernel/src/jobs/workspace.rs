@@ -343,36 +343,40 @@ mod tests {
         }
     }
     #[test]
-    fn offload_job_snapshot_ignores_runtime_state_and_includes_declared_artifact() {
-        let tree = crate::test_support::TestWorktree::new("job-snapshot");
-        let root = tree.path();
-        std::fs::create_dir_all(root.join("target/release")).unwrap();
-        std::fs::write(root.join("target/release/build-output"), b"binary").unwrap();
-        std::fs::write(root.join("source.rs"), b"source").unwrap();
-        std::fs::write(root.join(".env"), b"not copied").unwrap();
-        let workspace = TransferWorkspace::new(root, root).unwrap();
-        let normal = workspace.snapshot(&[]).unwrap();
-        assert!(normal.contains_key("source.rs"));
-        assert!(!normal.contains_key(".env"));
-        assert!(!normal.contains_key("target/release/build-output"));
-        let artifacts = workspace.snapshot(&["target/release/*".into()]).unwrap();
-        assert!(artifacts.contains_key("target/release/build-output"));
-        assert!(!artifacts.contains_key(".env"));
+    fn offload_job_snapshot_ignores_runtime_state_but_includes_declared_outputs() {
+        {
+            // Offload job snapshot ignores runtime state and includes declared artifact.
+            let tree = crate::test_support::TestWorktree::new("job-snapshot");
+            let root = tree.path();
+            std::fs::create_dir_all(root.join("target/release")).unwrap();
+            std::fs::write(root.join("target/release/build-output"), b"binary").unwrap();
+            std::fs::write(root.join("source.rs"), b"source").unwrap();
+            std::fs::write(root.join(".env"), b"not copied").unwrap();
+            let workspace = TransferWorkspace::new(root, root).unwrap();
+            let normal = workspace.snapshot(&[]).unwrap();
+            assert!(normal.contains_key("source.rs"));
+            assert!(!normal.contains_key(".env"));
+            assert!(!normal.contains_key("target/release/build-output"));
+            let artifacts = workspace.snapshot(&["target/release/*".into()]).unwrap();
+            assert!(artifacts.contains_key("target/release/build-output"));
+            assert!(!artifacts.contains_key(".env"));
+        }
+        {
+            // Offload job snapshot enters nested ignored folders below a recursive output pattern.
+            let tree = crate::test_support::TestWorktree::new("job-snapshot-recursive");
+            let root = tree.path();
+            std::fs::create_dir_all(root.join("target/release/deps")).unwrap();
+            std::fs::write(root.join("target/release/app"), b"binary").unwrap();
+            std::fs::write(root.join("target/release/deps/lib.rlib"), b"lib").unwrap();
+            let artifacts = TransferWorkspace::new(root, root)
+                .unwrap()
+                .snapshot(&["target/**".into()])
+                .unwrap();
+            assert!(artifacts.contains_key("target/release/app"));
+            assert!(artifacts.contains_key("target/release/deps/lib.rlib"));
+        }
     }
-    #[test]
-    fn offload_job_snapshot_enters_nested_ignored_folders_below_a_recursive_output_pattern() {
-        let tree = crate::test_support::TestWorktree::new("job-snapshot-recursive");
-        let root = tree.path();
-        std::fs::create_dir_all(root.join("target/release/deps")).unwrap();
-        std::fs::write(root.join("target/release/app"), b"binary").unwrap();
-        std::fs::write(root.join("target/release/deps/lib.rlib"), b"lib").unwrap();
-        let artifacts = TransferWorkspace::new(root, root)
-            .unwrap()
-            .snapshot(&["target/**".into()])
-            .unwrap();
-        assert!(artifacts.contains_key("target/release/app"));
-        assert!(artifacts.contains_key("target/release/deps/lib.rlib"));
-    }
+
     #[test]
     fn offload_job_return_preserves_local_edit_and_records_remote_conflict() {
         let tree = crate::test_support::TestWorktree::new("job-conflict");

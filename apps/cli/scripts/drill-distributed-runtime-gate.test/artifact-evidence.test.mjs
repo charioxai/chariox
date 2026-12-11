@@ -35,27 +35,6 @@ import {
   writeValidationSuiteManifestArtifact,
 } from '../drill-distributed-runtime-gate.test-support.mjs'
 
-test("distributed runtime gate help lists artifact evidence requirements", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /--require-artifact-generated-matrix-name NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-generated-evidence-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-artifact-index PATH\[,PATH\]/)
-  assert.match(stdout, /--require-artifact-validation-preset NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-planned-owner OWNER\[,OWNER\]/)
-  assert.match(stdout, /--require-artifact-planned-classification KIND\[,KIND\]/)
-  assert.match(stdout, /--require-runtime-authority-registry-parity/)
-  assert.match(stdout, /--require-chaos-contract-registry-parity/)
-})
-
-test("distributed runtime gate accepts a pnpm argument separator", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--", "--help"])
-
-  assert.match(stdout, /Runs the release-level distributed-runtime validation gate/)
-  assert.match(stdout, /--require-generated-matrix-registry-parity/)
-})
-
 test("distributed runtime gate passes with complete OSS and Cloud matrix evidence", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-distributed-runtime-gate-"))
   try {

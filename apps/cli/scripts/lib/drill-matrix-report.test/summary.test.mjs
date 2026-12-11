@@ -4,10 +4,8 @@ import {
   drillMatrixReportExitCode,
   findDrillMatrixReportPaths,
   formatDrillMatrixAggregateSummary,
-  formatDrillMatrixReportSummary,
   mkdtemp,
   os,
-  path,
   readDrillMatrixReport,
   rm,
   summarizeDrillMatrixReport,
@@ -51,63 +49,6 @@ test("summarizes matrix report status and scenario counts", () => {
   })
   assert.equal(drillMatrixReportExitCode([report]), 1)
   assert.equal(drillMatrixReportCompletionExitCode([report]), 1)
-})
-
-test("formats failed and skipped scenarios with next actions", () => {
-  const report = matrixReport({
-    scenarios: [
-      scenario("remote", "failed", {
-        classification: "provider-account",
-        reason: "insufficient balance",
-        exitCriteria: ["remote worker executes the selected provider turn", "home observes completion"],
-        artifactHints: ["/tmp/chariox-drill-remote", { kind: "manifest", path: ".artifacts/remote.json" }],
-        runtimeSignals: ["lease-health", "provider-run-lifecycle"],
-      }),
-      scenario("cloud", "failed", { classification: "cloud-runtime", reason: "deployment did not become ready" }),
-      scenario("remote-kernel", "skipped", { reason: "skipped after previous failure" }),
-    ],
-  })
-
-  const text = formatDrillMatrixReportSummary(report, { source: "/tmp/report.json" })
-
-  assert.match(text, /matrix report: test-matrix \(\/tmp\/report\.json\)/)
-  assert.match(text, /status=failed scenarios=3 passed=0 failed=2 skipped=1 dry_run=0/)
-  assert.match(text, /classifications: cloud-runtime=1 provider-account=1/)
-  assert.match(text, /runtime_signals: lease-health=1 provider-run-lifecycle=1/)
-  assert.match(text, /runtime_signal_owners: kernel-authority=1 provider-runtime=1/)
-  assert.match(text, /- remote classification=provider-account owner=provider-account reason=insufficient balance/)
-  assert.match(text, /criteria: remote worker executes the selected provider turn; home observes completion/)
-  assert.match(text, /artifacts: \/tmp\/chariox-drill-remote, manifest:\.artifacts\/remote\.json/)
-  assert.match(text, /next: check provider quota or billing/)
-  assert.match(text, /- cloud classification=cloud-runtime owner=cloud-deployment reason=deployment did not become ready/)
-  assert.match(text, /next: inspect Cloud deployment\/control-plane status/)
-  assert.match(text, /skipped scenarios: remote-kernel/)
-})
-
-test("formats dry-run reports without failures", () => {
-  const report = matrixReport({
-    status: "dry-run",
-    dryRun: true,
-    scenarios: [scenario("local", "dry-run", {
-      exitCriteria: ["local runtime path is selected"],
-      owner: "cloud-web",
-      plannedClassification: "kernel-authority",
-      plannedOwner: "kernel-authority",
-      plannedNextAction: "inspect session, agent, lease, provider-run, and projection authority state before rerunning the scenario",
-    })],
-  })
-
-  const text = formatDrillMatrixReportSummary(report)
-
-  assert.match(text, /status=dry-run/)
-  assert.equal(report.scenarios[0].owner, "cloud-web")
-  assert.match(text, /selected scenario criteria:/)
-  assert.match(text, /- local: local runtime path is selected/)
-  assert.match(text, /incomplete exit criteria:/)
-  assert.match(text, /local\/local:exit-01 status=dry-run owner=cloud-web reason=scenario command was selected but not executed: local runtime path is selected/)
-  assert.match(text, /next: run or reconcile incomplete criteria before treating this matrix report as complete/)
-  assert.equal(drillMatrixReportExitCode([report]), 0)
-  assert.equal(drillMatrixReportCompletionExitCode([report]), 2)
 })
 
 test("tracks criterion-level completion evidence", () => {

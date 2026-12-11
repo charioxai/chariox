@@ -514,20 +514,17 @@ fn amfix_r11_missing_downstream_account_rejects_before_any_workflow_agents() {
         .is_empty());
 }
 
-// MP-08 / MP-10 / MP-11: shared spawn and launch must agree about the
-// runtime owner's exact replica and the home default alias.
 #[test]
-fn amfix_r12_spawn_launch_accepts_replica_only_account() {
+fn amfix_r12_spawn_and_generated_launches_keep_the_account_namespace() {
+    // One isolated child runs every case (the helper guards each call on its own).
+    crate::test_support::isolated_env_test!();
+    // MP-08 / MP-10 / MP-11: shared spawn and launch must agree about the
+    // runtime owner's exact replica and the home default alias.
+    eprintln!("case amfix_r12_spawn_launch_accepts_replica_only_account");
     spawn_launch_account_namespace("replica-only");
-}
-
-#[test]
-fn amfix_r12_generated_default_launch_keeps_home_namespace() {
+    eprintln!("case amfix_r12_generated_default_launch_keeps_home_namespace");
     spawn_launch_account_namespace("default");
-}
-
-#[test]
-fn amfix_r12_generated_label_launch_keeps_home_namespace() {
+    eprintln!("case amfix_r12_generated_label_launch_keeps_home_namespace");
     spawn_launch_account_namespace("Home account");
 }
 

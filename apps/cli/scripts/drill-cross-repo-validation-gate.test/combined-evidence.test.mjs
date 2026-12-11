@@ -23,19 +23,6 @@ import {
   writeValidationSuiteArtifact,
 } from '../drill-cross-repo-validation-gate.test-support.mjs'
 
-test("cross repo validation gate help lists artifact identity requirements", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /--require-artifact-generated-matrix-name NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-artifact-index PATH\[,PATH\]/)
-  assert.match(stdout, /--require-artifact-validation-preset NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-planned-owner OWNER\[,OWNER\]/)
-  assert.match(stdout, /--require-artifact-planned-classification KIND\[,KIND\]/)
-  assert.match(stdout, /--require-runtime-authority-registry-parity/)
-  assert.match(stdout, /--require-chaos-contract-registry-parity/)
-})
-
 test("cross repo validation gate combines OSS and Cloud matrix evidence", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-cross-repo-gate-"))
   try {

@@ -375,13 +375,15 @@ async fn local_batch_sends_no_cancelled_fire(label: &str, cancelled: Cancelled) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_fire_leading_a_message_batch_is_cut_from_the_send() {
-    local_batch_sends_no_cancelled_fire("recurring-cut-lead", Cancelled::Lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_fire_following_a_message_is_cut_from_the_send() {
-    local_batch_sends_no_cancelled_fire("recurring-cut-follower", Cancelled::Follower).await;
+async fn local_batch_sends_no_cancelled_fire_cases() {
+    {
+        eprintln!("case: a_cancelled_fire_leading_a_message_batch_is_cut_from_the_send");
+        local_batch_sends_no_cancelled_fire("recurring-cut-lead", Cancelled::Lead).await;
+    }
+    {
+        eprintln!("case: a_cancelled_fire_following_a_message_is_cut_from_the_send");
+        local_batch_sends_no_cancelled_fire("recurring-cut-follower", Cancelled::Follower).await;
+    }
 }
 
 /// Finding 2, leased child: the batch's relay waits for the leased agent's lane and the person
@@ -417,14 +419,16 @@ async fn leased_batch_relays_no_cancelled_fire(label: &str, cancelled: Cancelled
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_fire_leading_a_leased_message_batch_is_cut_from_the_relay() {
-    leased_batch_relays_no_cancelled_fire("recurring-cut-relay-lead", Cancelled::Lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_fire_following_a_leased_message_is_cut_from_the_relay() {
-    leased_batch_relays_no_cancelled_fire("recurring-cut-relay-follower", Cancelled::Follower)
-        .await;
+async fn leased_batch_relays_no_cancelled_fire_cases() {
+    {
+        eprintln!("case: a_cancelled_fire_leading_a_leased_message_batch_is_cut_from_the_relay");
+        leased_batch_relays_no_cancelled_fire("recurring-cut-relay-lead", Cancelled::Lead).await;
+    }
+    {
+        eprintln!("case: a_cancelled_fire_following_a_leased_message_is_cut_from_the_relay");
+        leased_batch_relays_no_cancelled_fire("recurring-cut-relay-follower", Cancelled::Follower)
+            .await;
+    }
 }
 
 /// Review of #1889 (round 9, design H): what a batch carries is derived from its rows, at
@@ -557,13 +561,15 @@ async fn local_cut_reopens_the_wait_row(label: &str, cancelled: Cancelled) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_fire_that_led_the_batch_reopens_the_wait_row_it_closed() {
-    local_cut_reopens_the_wait_row("recurring-cut-row-lead", Cancelled::Lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_fire_behind_a_message_reopens_the_wait_row_the_message_closed() {
-    local_cut_reopens_the_wait_row("recurring-cut-row-follower", Cancelled::Follower).await;
+async fn local_cut_reopens_the_wait_row_cases() {
+    {
+        eprintln!("case: a_cut_fire_that_led_the_batch_reopens_the_wait_row_it_closed");
+        local_cut_reopens_the_wait_row("recurring-cut-row-lead", Cancelled::Lead).await;
+    }
+    {
+        eprintln!("case: a_cut_fire_behind_a_message_reopens_the_wait_row_the_message_closed");
+        local_cut_reopens_the_wait_row("recurring-cut-row-follower", Cancelled::Follower).await;
+    }
 }
 
 /// Finding 2, a batch of the fire alone: the send boundary withdraws it and the task, which only
@@ -703,13 +709,17 @@ async fn local_cut_stopped_before_its_row(label: &str, cancelled: Cancelled) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_whose_row_a_stop_lost_reopens_the_row_at_the_next_send() {
-    local_cut_stopped_before_its_row("recurring-cut-stop-lead", Cancelled::Lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_behind_a_message_whose_row_a_stop_lost_reopens_the_row_at_the_next_send() {
-    local_cut_stopped_before_its_row("recurring-cut-stop-follower", Cancelled::Follower).await;
+async fn local_cut_stopped_before_its_row_cases() {
+    {
+        eprintln!("case: a_cut_whose_row_a_stop_lost_reopens_the_row_at_the_next_send");
+        local_cut_stopped_before_its_row("recurring-cut-stop-lead", Cancelled::Lead).await;
+    }
+    {
+        eprintln!(
+            "case: a_cut_behind_a_message_whose_row_a_stop_lost_reopens_the_row_at_the_next_send"
+        );
+        local_cut_stopped_before_its_row("recurring-cut-stop-follower", Cancelled::Follower).await;
+    }
 }
 
 /// Finding 1, leased child: the relay's send boundary committed the cut and the kernel stopped
@@ -845,13 +855,16 @@ async fn wait_for_local_send(prompt: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_fire_that_woke_a_waiting_task_leaves_it_waiting() {
-    local_cut_keeps_the_task_waiting("recurring-cut-waiting-lead", Cancelled::Lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_follower_fire_that_woke_a_waiting_task_leaves_it_waiting() {
-    local_cut_keeps_the_task_waiting("recurring-cut-waiting-follower", Cancelled::Follower).await;
+async fn local_cut_keeps_the_task_waiting_cases() {
+    {
+        eprintln!("case: a_cut_fire_that_woke_a_waiting_task_leaves_it_waiting");
+        local_cut_keeps_the_task_waiting("recurring-cut-waiting-lead", Cancelled::Lead).await;
+    }
+    {
+        eprintln!("case: a_cut_follower_fire_that_woke_a_waiting_task_leaves_it_waiting");
+        local_cut_keeps_the_task_waiting("recurring-cut-waiting-follower", Cancelled::Follower)
+            .await;
+    }
 }
 
 /// Finding 1, leased child: the same batch waits for the leased agent's lane.

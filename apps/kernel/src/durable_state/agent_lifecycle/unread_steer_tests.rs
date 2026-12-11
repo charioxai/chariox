@@ -80,63 +80,63 @@ fn read(store: &DurableKernelStateStore, sequence: u64) {
 }
 
 #[test]
-fn a_steered_row_never_read_returns_to_pending_when_the_prompt_completes() {
-    let f = Fixture::new();
-    f.begin("p");
-    let r = urgent(&f, "a");
-    steer(&f.store, &r, "p");
-    assert_eq!(row(&f.store, r.sequence).state, "accepted");
-    settle(&f.store, "p");
-    let after = row(&f.store, r.sequence);
-    assert_eq!(after.state, "pending");
-    assert!(after.prompt_id.is_none() && after.target_prompt_id.is_none());
-    assert!(
-        after.attempted_at_ms.is_some(),
-        "a reverted row is never steered again"
-    );
-    // Completing the same prompt again raises nothing further.
-    settle(&f.store, "p");
-    assert_eq!(row(&f.store, r.sequence).state, "pending");
-}
-
-#[test]
-fn a_steered_row_the_turn_read_is_not_reverted() {
-    let f = Fixture::new();
-    f.begin("p");
-    let r = urgent(&f, "a");
-    steer(&f.store, &r, "p");
-    read(&f.store, r.sequence);
-    settle(&f.store, "p");
-    assert_eq!(row(&f.store, r.sequence).state, "accepted");
-}
-
-#[test]
-fn a_settled_row_is_not_reverted() {
-    let f = Fixture::new();
-    f.begin("p");
-    let r = urgent(&f, "a");
-    steer(&f.store, &r, "p");
-    read(&f.store, r.sequence);
-    f.apply(Operation::Ack {
-        room: ROOM.into(),
-        agent: AGENT.into(),
-        sequence: r.sequence,
-        handled: false,
-        now: 11,
-        reader: None,
-    });
-    settle(&f.store, "p");
-    assert_eq!(row(&f.store, r.sequence).state, "acknowledged");
-}
-
-#[test]
-fn a_row_steered_into_another_prompt_is_not_reverted() {
-    let f = Fixture::new();
-    f.begin("p");
-    let r = urgent(&f, "a");
-    steer(&f.store, &r, "other");
-    settle(&f.store, "p");
-    assert_eq!(row(&f.store, r.sequence).state, "accepted");
+fn only_a_steered_row_never_read_returns_to_pending() {
+    eprintln!("case a_steered_row_never_read_returns_to_pending_when_the_prompt_completes");
+    {
+        let f = Fixture::new();
+        f.begin("p");
+        let r = urgent(&f, "a");
+        steer(&f.store, &r, "p");
+        assert_eq!(row(&f.store, r.sequence).state, "accepted");
+        settle(&f.store, "p");
+        let after = row(&f.store, r.sequence);
+        assert_eq!(after.state, "pending");
+        assert!(after.prompt_id.is_none() && after.target_prompt_id.is_none());
+        assert!(
+            after.attempted_at_ms.is_some(),
+            "a reverted row is never steered again"
+        );
+        // Completing the same prompt again raises nothing further.
+        settle(&f.store, "p");
+        assert_eq!(row(&f.store, r.sequence).state, "pending");
+    }
+    eprintln!("case a_steered_row_the_turn_read_is_not_reverted");
+    {
+        let f = Fixture::new();
+        f.begin("p");
+        let r = urgent(&f, "a");
+        steer(&f.store, &r, "p");
+        read(&f.store, r.sequence);
+        settle(&f.store, "p");
+        assert_eq!(row(&f.store, r.sequence).state, "accepted");
+    }
+    eprintln!("case a_settled_row_is_not_reverted");
+    {
+        let f = Fixture::new();
+        f.begin("p");
+        let r = urgent(&f, "a");
+        steer(&f.store, &r, "p");
+        read(&f.store, r.sequence);
+        f.apply(Operation::Ack {
+            room: ROOM.into(),
+            agent: AGENT.into(),
+            sequence: r.sequence,
+            handled: false,
+            now: 11,
+            reader: None,
+        });
+        settle(&f.store, "p");
+        assert_eq!(row(&f.store, r.sequence).state, "acknowledged");
+    }
+    eprintln!("case a_row_steered_into_another_prompt_is_not_reverted");
+    {
+        let f = Fixture::new();
+        f.begin("p");
+        let r = urgent(&f, "a");
+        steer(&f.store, &r, "other");
+        settle(&f.store, "p");
+        assert_eq!(row(&f.store, r.sequence).state, "accepted");
+    }
 }
 
 #[test]

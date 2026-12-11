@@ -1185,35 +1185,37 @@ fn remote_prompt_submission_classifies_pre_send_rejection_and_indeterminate_tran
 }
 
 #[test]
-fn remote_prompt_dispatch_holds_after_worker_timeout() {
-    let outcome = classify_error(
-        DaemonError::LocalTransport {
-            operation: "submit remote prepared prompt",
-            message: "remote prompt dispatch timed out waiting for worker response".to_string(),
-        },
-        true,
-    );
+fn classify_error_cases() {
+    {
+        eprintln!("case: remote_prompt_dispatch_holds_after_worker_timeout");
+        let outcome = classify_error(
+            DaemonError::LocalTransport {
+                operation: "submit remote prepared prompt",
+                message: "remote prompt dispatch timed out waiting for worker response".to_string(),
+            },
+            true,
+        );
 
-    assert!(matches!(
-        outcome,
-        RemotePromptSubmissionOutcome::Indeterminate(_)
-    ));
-}
+        assert!(matches!(
+            outcome,
+            RemotePromptSubmissionOutcome::Indeterminate(_)
+        ));
+    }
+    {
+        eprintln!("case: remote_prompt_dispatch_does_not_trust_missing_lease_text_after_send");
+        let outcome = classify_error(
+            DaemonError::LocalTransport {
+                operation: "submit remote prepared prompt",
+                message: "leased_agent_not_found".to_string(),
+            },
+            true,
+        );
 
-#[test]
-fn remote_prompt_dispatch_does_not_trust_missing_lease_text_after_send() {
-    let outcome = classify_error(
-        DaemonError::LocalTransport {
-            operation: "submit remote prepared prompt",
-            message: "leased_agent_not_found".to_string(),
-        },
-        true,
-    );
-
-    assert!(matches!(
-        outcome,
-        RemotePromptSubmissionOutcome::Indeterminate(_)
-    ));
+        assert!(matches!(
+            outcome,
+            RemotePromptSubmissionOutcome::Indeterminate(_)
+        ));
+    }
 }
 
 #[test]
@@ -1236,67 +1238,71 @@ fn remote_prompt_dispatch_refreshes_binding_for_structured_missing_lease_errors(
 }
 
 #[test]
-fn remote_prompt_dispatch_retries_disconnected_relay_targets() {
-    let error = DaemonError::LocalTransport {
-        operation: "read relay peer response",
-        message: "target daemon is not connected to relay".to_string(),
-    };
+fn remote_prompt_error_should_retry_transport_cases() {
+    {
+        eprintln!("case: remote_prompt_dispatch_retries_disconnected_relay_targets");
+        let error = DaemonError::LocalTransport {
+            operation: "read relay peer response",
+            message: "target daemon is not connected to relay".to_string(),
+        };
 
-    assert!(remote_prompt_error_should_retry_transport(&error));
+        assert!(remote_prompt_error_should_retry_transport(&error));
+    }
+    {
+        eprintln!("case: remote_prompt_dispatch_retries_relay_reported_disconnected_targets");
+        let error = DaemonError::LocalTransport {
+            operation: "read relay peer response",
+            message: "target daemon disconnected from relay".to_string(),
+        };
+
+        assert!(remote_prompt_error_should_retry_transport(&error));
+    }
+    {
+        eprintln!("case: remote_prompt_dispatch_retries_temporary_relay_responses");
+        let error = DaemonError::LocalTransport {
+            operation: "read temporary relay peer response",
+            message: "target daemon disconnected from relay".to_string(),
+        };
+
+        assert!(remote_prompt_error_should_retry_transport(&error));
+    }
+    {
+        eprintln!("case: remote_prompt_dispatch_does_not_retry_relay_authorization_failures");
+        let error = DaemonError::LocalTransport {
+            operation: "read relay peer response",
+            message: "invalid relay token".to_string(),
+        };
+
+        assert!(!remote_prompt_error_should_retry_transport(&error));
+    }
 }
 
 #[test]
-fn remote_prompt_dispatch_retries_relay_reported_disconnected_targets() {
-    let error = DaemonError::LocalTransport {
-        operation: "read relay peer response",
-        message: "target daemon disconnected from relay".to_string(),
-    };
+fn remote_prompt_error_should_retry_transport_more_cases() {
+    {
+        eprintln!("case: remote_prompt_dispatch_retries_structured_temporary_relay_responses");
+        let error = DaemonError::RelayTransport {
+            operation: "read temporary relay peer response",
+            code: "target_disconnected".to_string(),
+            message: "target daemon disconnected from relay".to_string(),
+            retryable: true,
+        };
 
-    assert!(remote_prompt_error_should_retry_transport(&error));
-}
+        assert!(remote_prompt_error_should_retry_transport(&error));
+    }
+    {
+        eprintln!(
+            "case: remote_prompt_dispatch_does_not_retry_structured_relay_authorization_failures"
+        );
+        let error = DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: "invalid_relay_token".to_string(),
+            message: "invalid relay token".to_string(),
+            retryable: false,
+        };
 
-#[test]
-fn remote_prompt_dispatch_retries_temporary_relay_responses() {
-    let error = DaemonError::LocalTransport {
-        operation: "read temporary relay peer response",
-        message: "target daemon disconnected from relay".to_string(),
-    };
-
-    assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_retries_structured_temporary_relay_responses() {
-    let error = DaemonError::RelayTransport {
-        operation: "read temporary relay peer response",
-        code: "target_disconnected".to_string(),
-        message: "target daemon disconnected from relay".to_string(),
-        retryable: true,
-    };
-
-    assert!(remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_does_not_retry_relay_authorization_failures() {
-    let error = DaemonError::LocalTransport {
-        operation: "read relay peer response",
-        message: "invalid relay token".to_string(),
-    };
-
-    assert!(!remote_prompt_error_should_retry_transport(&error));
-}
-
-#[test]
-fn remote_prompt_dispatch_does_not_retry_structured_relay_authorization_failures() {
-    let error = DaemonError::RelayTransport {
-        operation: "read relay peer response",
-        code: "invalid_relay_token".to_string(),
-        message: "invalid relay token".to_string(),
-        retryable: false,
-    };
-
-    assert!(!remote_prompt_error_should_retry_transport(&error));
+        assert!(!remote_prompt_error_should_retry_transport(&error));
+    }
 }
 
 #[test]

@@ -1282,13 +1282,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp11_credential_release_revalidates_after_vault_unlock_deduplication() {
-        mp11_vault_wait_revocation(true).await;
-    }
-
-    #[tokio::test]
-    async fn mp11_project_environment_reauthorizes_after_vault_unlock() {
-        mp11_vault_wait_revocation(false).await;
+    async fn mp11_vault_wait_revocation_cases() {
+        {
+            eprintln!("case: mp11_credential_release_revalidates_after_vault_unlock_deduplication");
+            mp11_vault_wait_revocation(true).await;
+        }
+        {
+            eprintln!("case: mp11_project_environment_reauthorizes_after_vault_unlock");
+            mp11_vault_wait_revocation(false).await;
+        }
     }
 
     async fn mp11_vault_wait_revocation(credential: bool) {
@@ -1800,15 +1802,21 @@ mod tests {
         (runtime, task, prompt, binding)
     }
 
-    // MP-08 / MP-10 / MP-11: exercise the wire projection before task settlement.
     #[tokio::test]
-    async fn leased_failed_projection_cancels_an_ordinary_task_with_failure_reason() {
-        assert_leased_failed_projection_ends_task(false).await;
-    }
-
-    #[tokio::test]
-    async fn leased_failed_projection_blocks_a_goal_without_assessing_partial_output() {
-        assert_leased_failed_projection_ends_task(true).await;
+    async fn leased_failed_projection_ends_task_cases() {
+        // MP-08 / MP-10 / MP-11: exercise the wire projection before task settlement.
+        {
+            eprintln!(
+                "case: leased_failed_projection_cancels_an_ordinary_task_with_failure_reason"
+            );
+            assert_leased_failed_projection_ends_task(false).await;
+        }
+        {
+            eprintln!(
+                "case: leased_failed_projection_blocks_a_goal_without_assessing_partial_output"
+            );
+            assert_leased_failed_projection_ends_task(true).await;
+        }
     }
 
     async fn assert_leased_failed_projection_ends_task(goal: bool) {
@@ -1899,15 +1907,17 @@ mod tests {
         );
     }
 
-    // MP-08 / MP-10 / MP-11: a prompt boundary is not an assessment identity.
     #[tokio::test]
-    async fn leased_check_reads_only_its_own_reply_after_late_output() {
-        assert_leased_check_reply_is_correlated(true).await;
-    }
-
-    #[tokio::test]
-    async fn leased_check_without_its_reply_never_accepts_an_earlier_verdict() {
-        assert_leased_check_reply_is_correlated(false).await;
+    async fn leased_check_reply_is_correlated_cases() {
+        // MP-08 / MP-10 / MP-11: a prompt boundary is not an assessment identity.
+        {
+            eprintln!("case: leased_check_reads_only_its_own_reply_after_late_output");
+            assert_leased_check_reply_is_correlated(true).await;
+        }
+        {
+            eprintln!("case: leased_check_without_its_reply_never_accepts_an_earlier_verdict");
+            assert_leased_check_reply_is_correlated(false).await;
+        }
     }
 
     async fn assert_leased_check_reply_is_correlated(has_reply: bool) {

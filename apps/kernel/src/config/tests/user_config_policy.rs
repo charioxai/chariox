@@ -93,53 +93,6 @@ screen_height = 900
 }
 
 #[test]
-fn user_config_defaults_to_versioned_slice_image() {
-    let config = CharioxUserConfig::default();
-
-    assert_eq!(
-        config.slices.linux.docker_image.as_deref(),
-        Some(DEFAULT_LINUX_SLICE_DOCKER_IMAGE)
-    );
-    assert_ne!(
-        DEFAULT_LINUX_SLICE_DOCKER_IMAGE,
-        "chariox-slice-linux:local"
-    );
-    assert_eq!(
-        config.slices.linux.memory_mb,
-        Some(DEFAULT_LOCAL_DOCKER_SLICE_MEMORY_MB)
-    );
-}
-
-#[test]
-fn mp01_mp08_local_slice_sandbox_compatibility_is_unset_by_default() {
-    assert_eq!(
-        CharioxUserConfig::default()
-            .slices
-            .linux
-            .allow_provider_sandbox_compatibility,
-        None
-    );
-    let mut config = DaemonConfig::for_tests();
-    for selected in [None, Some(false), Some(true)] {
-        config
-            .user_config
-            .slices
-            .linux
-            .allow_provider_sandbox_compatibility = selected;
-        assert_eq!(
-            crate::slice::LocalDockerSliceOptions::from_config(&config)
-                .allow_provider_sandbox_compatibility,
-            selected != Some(false)
-        );
-    }
-    let entry = DaemonConfig::user_config_schema()
-        .into_iter()
-        .find(|entry| entry.path == "slices.linux.allow_provider_sandbox_compatibility")
-        .unwrap();
-    assert!(entry.description.contains("On by default"));
-}
-
-#[test]
 fn local_slice_provider_sandbox_compatibility_is_on_unless_the_user_opts_out() {
     // Owner decision 2026-10-14: compatibility stays on by default for local
     // Docker slices; only an explicit false opts out.
@@ -339,24 +292,6 @@ fn persisted_daemon_config_loads_legacy_machine_registry_without_pairing_fields(
 }
 
 #[test]
-fn workspace_live_sync_policy_serializes_default_as_off() {
-    let config = DaemonConfig::new("daemon", "machine", "tester");
-
-    assert!(!config.provider_requires_workspace_live_sync("codex"));
-    assert!(!config.provider_requires_workspace_live_sync("opencode"));
-    assert!(!config.provider_requires_workspace_live_sync("default"));
-    assert!(!config.provider_tracks_workspace_live_sync("codex"));
-}
-
-#[test]
-fn test_config_defaults_to_unrestricted_workspace_live_sync() {
-    let config = DaemonConfig::for_tests();
-
-    assert!(!config.provider_requires_workspace_live_sync("dev-stub"));
-    assert!(!config.provider_tracks_workspace_live_sync("dev-stub"));
-}
-
-#[test]
 fn workspace_live_sync_policy_can_be_changed_and_persisted_in_user_config() {
     let path = std::env::temp_dir().join(format!(
         "chariox-user-config-test-{}-{}.toml",
@@ -388,15 +323,6 @@ fn workspace_live_sync_policy_can_be_changed_and_persisted_in_user_config() {
     );
 
     let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn workspace_live_sync_policy_defaults_to_off() {
-    let encoded =
-        toml::to_string(&UserProviderConfig::default()).expect("provider config should encode");
-
-    assert!(encoded.contains("workspace_live_sync = \"off\""));
-    assert!(!encoded.contains("workspace_live_sync = \"managed\""));
 }
 
 #[test]

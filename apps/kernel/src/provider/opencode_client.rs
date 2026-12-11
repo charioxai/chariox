@@ -141,58 +141,60 @@ mod tests {
     }
 
     #[test]
-    fn resolves_defaults_from_default_agent_before_global_model() {
-        let defaults = resolve_configured_defaults(
-            &OpenCodeConfig {
-                model: Some("opencode/gpt-5.4".to_string()),
-                default_agent: Some("build".to_string()),
-                agent: BTreeMap::new(),
-                mode: BTreeMap::new(),
-            },
-            &[
-                OpenCodeAgentInfo {
+    fn resolves_defaults_from_default_agent_or_global_model() {
+        {
+            // Resolves defaults from default agent before global model.
+            let defaults = resolve_configured_defaults(
+                &OpenCodeConfig {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    default_agent: Some("build".to_string()),
+                    agent: BTreeMap::new(),
+                    mode: BTreeMap::new(),
+                },
+                &[
+                    OpenCodeAgentInfo {
+                        name: "build".to_string(),
+                        mode: "primary".to_string(),
+                        hidden: Some(false),
+                        model: Some(OpenCodeSelectedModel {
+                            provider_id: "anthropic".to_string(),
+                            model_id: "claude-sonnet-4".to_string(),
+                        }),
+                        variant: Some("medium".to_string()),
+                    },
+                    OpenCodeAgentInfo {
+                        name: "plan".to_string(),
+                        mode: "primary".to_string(),
+                        hidden: Some(false),
+                        model: None,
+                        variant: None,
+                    },
+                ],
+            );
+            assert_eq!(defaults.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+            assert_eq!(defaults.variant.as_deref(), Some("medium"));
+            assert_eq!(defaults.selected_agent.as_deref(), Some("build"));
+        }
+        {
+            // Falls back to global model when agent has no model.
+            let defaults = resolve_configured_defaults(
+                &OpenCodeConfig {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    default_agent: Some("build".to_string()),
+                    agent: BTreeMap::new(),
+                    mode: BTreeMap::new(),
+                },
+                &[OpenCodeAgentInfo {
                     name: "build".to_string(),
                     mode: "primary".to_string(),
                     hidden: Some(false),
-                    model: Some(OpenCodeSelectedModel {
-                        provider_id: "anthropic".to_string(),
-                        model_id: "claude-sonnet-4".to_string(),
-                    }),
-                    variant: Some("medium".to_string()),
-                },
-                OpenCodeAgentInfo {
-                    name: "plan".to_string(),
-                    mode: "primary".to_string(),
-                    hidden: Some(false),
                     model: None,
-                    variant: None,
-                },
-            ],
-        );
-        assert_eq!(defaults.model.as_deref(), Some("anthropic/claude-sonnet-4"));
-        assert_eq!(defaults.variant.as_deref(), Some("medium"));
-        assert_eq!(defaults.selected_agent.as_deref(), Some("build"));
-    }
-
-    #[test]
-    fn falls_back_to_global_model_when_agent_has_no_model() {
-        let defaults = resolve_configured_defaults(
-            &OpenCodeConfig {
-                model: Some("opencode/gpt-5.4".to_string()),
-                default_agent: Some("build".to_string()),
-                agent: BTreeMap::new(),
-                mode: BTreeMap::new(),
-            },
-            &[OpenCodeAgentInfo {
-                name: "build".to_string(),
-                mode: "primary".to_string(),
-                hidden: Some(false),
-                model: None,
-                variant: Some("low".to_string()),
-            }],
-        );
-        assert_eq!(defaults.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(defaults.variant.as_deref(), Some("low"));
+                    variant: Some("low".to_string()),
+                }],
+            );
+            assert_eq!(defaults.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(defaults.variant.as_deref(), Some("low"));
+        }
     }
 
     #[test]

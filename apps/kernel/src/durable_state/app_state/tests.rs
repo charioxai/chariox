@@ -937,11 +937,9 @@ fn failed_wake_settlement_after_change(replaced: bool) {
 }
 
 #[test]
-fn failed_wake_settlement_after_cancellation_is_obsolete() {
+fn failed_wake_settlement_after_cancellation_or_replacement_is_obsolete() {
+    eprintln!("case failed_wake_settlement_after_cancellation_is_obsolete");
     failed_wake_settlement_after_change(false);
-}
-
-#[test]
-fn failed_wake_settlement_after_replacement_is_obsolete() {
+    eprintln!("case failed_wake_settlement_after_replacement_is_obsolete");
     failed_wake_settlement_after_change(true);
 }

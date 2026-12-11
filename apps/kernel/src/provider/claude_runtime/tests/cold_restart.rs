@@ -121,25 +121,26 @@ fn wait_for_launches(path: &std::path::Path, count: usize) -> String {
 }
 
 #[test]
-fn selection_restart_before_first_prompt_keeps_a_new_session() {
-    let (args, session) = restarted_session_arguments(None, false);
-    assert!(
-        args.ends_with(&format!("\t--session-id\t{session}")),
-        "an unused session must start with --session-id, never --resume: {args}"
-    );
-    assert!(!args.contains("\t--resume\t"));
-}
-
-#[test]
-fn first_selection_restart_can_resume_an_existing_conversation() {
-    let (args, session) = restarted_session_arguments(Some("persisted-conversation"), false);
-    assert!(args.ends_with(&format!("\t--resume\t{session}")));
-}
-
-#[test]
-fn selection_restart_after_prompt_submission_preserves_the_session() {
-    let (args, session) = restarted_session_arguments(None, true);
-    assert!(args.ends_with(&format!("\t--resume\t{session}")));
+fn selection_restart_resumes_only_a_used_or_persisted_session() {
+    {
+        // Selection restart before first prompt keeps a new session.
+        let (args, session) = restarted_session_arguments(None, false);
+        assert!(
+            args.ends_with(&format!("\t--session-id\t{session}")),
+            "an unused session must start with --session-id, never --resume: {args}"
+        );
+        assert!(!args.contains("\t--resume\t"));
+    }
+    {
+        // First selection restart can resume an existing conversation.
+        let (args, session) = restarted_session_arguments(Some("persisted-conversation"), false);
+        assert!(args.ends_with(&format!("\t--resume\t{session}")));
+    }
+    {
+        // Selection restart after prompt submission preserves the session.
+        let (args, session) = restarted_session_arguments(None, true);
+        assert!(args.ends_with(&format!("\t--resume\t{session}")));
+    }
 }
 
 // A job an agent's tool detached (`setsid nohup job &`) is still the agent's

@@ -1422,23 +1422,28 @@ async fn external_sudo_submit_prompt_whitespace_is_refusable(text: &str) {
 }
 
 #[tokio::test]
-async fn external_sudo_submit_prompt_accepts_leading_whitespace() {
-    external_sudo_submit_prompt_whitespace_is_refusable(
-        "  /sudo protected task\nfull second line  ",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn external_sudo_submit_prompt_accepts_newline_separator() {
-    external_sudo_submit_prompt_whitespace_is_refusable("/sudo\nprotected task\nfull second line")
+async fn external_sudo_submit_prompt_whitespace_is_refusable_cases() {
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_leading_whitespace");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "  /sudo protected task\nfull second line  ",
+        )
         .await;
-}
-
-#[tokio::test]
-async fn external_sudo_submit_prompt_accepts_tab_separator() {
-    external_sudo_submit_prompt_whitespace_is_refusable("/sudo\tprotected task\nfull second line")
+    }
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_newline_separator");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "/sudo\nprotected task\nfull second line",
+        )
         .await;
+    }
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_tab_separator");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "/sudo\tprotected task\nfull second line",
+        )
+        .await;
+    }
 }
 
 /// Before approval the card states, first, what sudo covers and until when, as this Room grants

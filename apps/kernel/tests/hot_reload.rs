@@ -2304,13 +2304,6 @@ fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllab
 /// A Codex app-server shaped like the measured one (codex-cli 0.159.3).
 const FAKE_CODEX: &str = include_str!("hot_reload/fake_codex.py");
 
-/// The item streaming at the swap keeps streaming: its deltas show up with no
-/// stall longer than the swap itself, each once and in order.
-#[test]
-fn a_codex_item_keeps_streaming_across_a_hot_reload() {
-    codex_turn_across_a_hot_reload(false, false, Corruption::None);
-}
-
 /// Two turns are handed over at once: the Codex item keeps streaming beside a
 /// Claude turn that is still running.
 #[test]

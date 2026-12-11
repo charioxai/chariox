@@ -631,134 +631,132 @@ mod tests {
     }
 
     #[test]
-    fn keeps_scoped_credit_balances_distinct() {
-        let snapshot = normalize_codex_usage(
-            "work",
-            Some(&json!({
-                "rateLimitsByLimitId": {
-                    "personal": {
-                        "limitName": "Personal credits",
-                        "creditBalance": {"balance": "5"}
-                    },
-                    "team": {
-                        "limitName": "Team credits",
-                        "creditBalance": {"balance": "9"}
+    fn scoped_credit_balances_and_limit_ids_stay_distinct() {
+        {
+            // Keeps scoped credit balances distinct.
+            let snapshot = normalize_codex_usage(
+                "work",
+                Some(&json!({
+                    "rateLimitsByLimitId": {
+                        "personal": {
+                            "limitName": "Personal credits",
+                            "creditBalance": {"balance": "5"}
+                        },
+                        "team": {
+                            "limitName": "Team credits",
+                            "creditBalance": {"balance": "9"}
+                        }
                     }
-                }
-            })),
-            None,
-        );
-
-        assert_eq!(snapshot.meters.len(), 2);
-        let ids = snapshot
-            .meters
-            .iter()
-            .map(|meter| meter.meter_id.as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&"credits/personal"));
-        assert!(ids.contains(&"credits/team"));
-        let labels = snapshot
-            .meters
-            .iter()
-            .map(|meter| meter.label.as_str())
-            .collect::<Vec<_>>();
-        assert!(labels.contains(&"Personal credits"));
-        assert!(labels.contains(&"Team credits"));
-    }
-
-    #[test]
-    fn keeps_unnamed_scoped_credit_balances_distinct() {
-        let snapshot = normalize_codex_usage(
-            "work",
-            Some(&json!({
-                "rateLimitsByLimitId": {
-                    "personal": {
-                        "limitName": null,
-                        "creditBalance": {"balance": "5"}
-                    },
-                    "team": {
-                        "creditBalance": {"balance": "9"}
+                })),
+                None,
+            );
+            assert_eq!(snapshot.meters.len(), 2);
+            let ids = snapshot
+                .meters
+                .iter()
+                .map(|meter| meter.meter_id.as_str())
+                .collect::<Vec<_>>();
+            assert!(ids.contains(&"credits/personal"));
+            assert!(ids.contains(&"credits/team"));
+            let labels = snapshot
+                .meters
+                .iter()
+                .map(|meter| meter.label.as_str())
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&"Personal credits"));
+            assert!(labels.contains(&"Team credits"));
+        }
+        {
+            // Keeps unnamed scoped credit balances distinct.
+            let snapshot = normalize_codex_usage(
+                "work",
+                Some(&json!({
+                    "rateLimitsByLimitId": {
+                        "personal": {
+                            "limitName": null,
+                            "creditBalance": {"balance": "5"}
+                        },
+                        "team": {
+                            "creditBalance": {"balance": "9"}
+                        }
                     }
-                }
-            })),
-            None,
-        );
-
-        assert_eq!(snapshot.meters.len(), 2);
-        let ids = snapshot
-            .meters
-            .iter()
-            .map(|meter| meter.meter_id.as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&"credits/personal"));
-        assert!(ids.contains(&"credits/team"));
+                })),
+                None,
+            );
+            assert_eq!(snapshot.meters.len(), 2);
+            let ids = snapshot
+                .meters
+                .iter()
+                .map(|meter| meter.meter_id.as_str())
+                .collect::<Vec<_>>();
+            assert!(ids.contains(&"credits/personal"));
+            assert!(ids.contains(&"credits/team"));
+        }
+        {
+            // Keeps numeric scoped limit ids distinct.
+            let snapshot = normalize_codex_usage(
+                "work",
+                Some(&json!({
+                    "rateLimitsByLimitId": {
+                        "2026": {"primary": {"usedPercent": 12.0, "windowDurationMins": 300}},
+                        "2027": {"primary": {"usedPercent": 60.0, "windowDurationMins": 300}}
+                    }
+                })),
+                None,
+            );
+            assert_eq!(snapshot.meters.len(), 2);
+            let ids = snapshot
+                .meters
+                .iter()
+                .map(|meter| meter.meter_id.as_str())
+                .collect::<Vec<_>>();
+            assert!(ids.contains(&"rolling/300/2026"));
+            assert!(ids.contains(&"rolling/300/2027"));
+        }
     }
 
     #[test]
-    fn keeps_numeric_scoped_limit_ids_distinct() {
-        let snapshot = normalize_codex_usage(
-            "work",
-            Some(&json!({
-                "rateLimitsByLimitId": {
-                    "2026": {"primary": {"usedPercent": 12.0, "windowDurationMins": 300}},
-                    "2027": {"primary": {"usedPercent": 60.0, "windowDurationMins": 300}}
-                }
-            })),
-            None,
-        );
-
-        assert_eq!(snapshot.meters.len(), 2);
-        let ids = snapshot
-            .meters
-            .iter()
-            .map(|meter| meter.meter_id.as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&"rolling/300/2026"));
-        assert!(ids.contains(&"rolling/300/2027"));
-    }
-
-    #[test]
-    fn dedupes_the_same_scoped_limit_across_usage_surfaces() {
-        let snapshot = normalize_codex_usage(
-            "work",
-            Some(&json!({
-                "rateLimitsByLimitId": {
-                    "codex": {"primary": {"usedPercent": 12.0, "windowDurationMins": 300}}
-                }
-            })),
-            Some(&json!({
-                "rateLimitsByLimitId": {
-                    "codex": {"primary": {"utilization": 0.55, "windowDurationMins": 300}}
-                }
-            })),
-        );
-
-        assert_eq!(snapshot.meters.len(), 1);
-        assert_eq!(snapshot.meters[0].meter_id, "rolling/300/codex");
-    }
-
-    #[test]
-    fn keeps_one_meter_per_window_across_usage_surfaces() {
-        let snapshot = normalize_codex_usage(
-            "work",
-            Some(&json!({
-                "rateLimits": {
-                    "primary": {"usedPercent": 50.0, "windowDurationMins": 300}
-                }
-            })),
-            Some(&json!({
-                "rateLimits": {
-                    "primary": {"utilization": 0.55, "windowDurationMins": 300}
-                }
-            })),
-        );
-
-        assert_eq!(snapshot.meters.len(), 1);
-        assert_eq!(snapshot.meters[0].meter_id, "rolling/300");
-        assert!(
-            (snapshot.meters[0].used_percent.expect("used percentage") - 55.0).abs()
-                < f64::EPSILON * 100.0
-        );
+    fn one_meter_per_scoped_limit_and_window_across_usage_surfaces() {
+        {
+            // Dedupes the same scoped limit across usage surfaces.
+            let snapshot = normalize_codex_usage(
+                "work",
+                Some(&json!({
+                    "rateLimitsByLimitId": {
+                        "codex": {"primary": {"usedPercent": 12.0, "windowDurationMins": 300}}
+                    }
+                })),
+                Some(&json!({
+                    "rateLimitsByLimitId": {
+                        "codex": {"primary": {"utilization": 0.55, "windowDurationMins": 300}}
+                    }
+                })),
+            );
+            assert_eq!(snapshot.meters.len(), 1);
+            assert_eq!(snapshot.meters[0].meter_id, "rolling/300/codex");
+        }
+        {
+            // Keeps one meter per window across usage surfaces.
+            let snapshot = normalize_codex_usage(
+                "work",
+                Some(&json!({
+                    "rateLimits": {
+                        "primary": {"usedPercent": 50.0, "windowDurationMins": 300}
+                    }
+                })),
+                Some(&json!({
+                    "rateLimits": {
+                        "primary": {"utilization": 0.55, "windowDurationMins": 300}
+                    }
+                })),
+            );
+            assert_eq!(snapshot.meters.len(), 1);
+            assert_eq!(snapshot.meters[0].meter_id, "rolling/300");
+            assert!(
+                (snapshot.meters[0].used_percent.expect("used percentage") - 55.0).abs()
+                    < f64::EPSILON * 100.0
+            );
+        }
     }
 
     #[test]

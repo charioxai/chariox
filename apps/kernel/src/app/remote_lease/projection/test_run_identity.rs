@@ -7,12 +7,10 @@ use crate::provider::{
 };
 
 #[test]
-fn worker_completion_preserves_a_local_turn_with_the_same_run_number() {
+fn home_run_identity_wins_over_a_local_run_number() {
+    eprintln!("case worker_completion_preserves_a_local_turn_with_the_same_run_number");
     assert_home_run_identity(false);
-}
-
-#[test]
-fn native_worker_prompt_uses_its_home_projection_instead_of_a_local_run() {
+    eprintln!("case native_worker_prompt_uses_its_home_projection_instead_of_a_local_run");
     assert_home_run_identity(true);
 }
 

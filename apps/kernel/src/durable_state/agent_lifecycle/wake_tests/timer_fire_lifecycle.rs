@@ -221,40 +221,25 @@ fn admitted_fire_is_retired_on_refusal(how: Cancel, refusal: &str, pruned: bool)
     assert_eq!(state_of(&f, &fired), "expired");
 }
 
-// Review P1 (round 4): the cancel outlives the wake history kept for the agent.
 #[test]
-fn a_busy_refusal_after_the_person_cancels_and_history_moves_on_retires_the_fire() {
+fn an_admitted_fire_is_retired_on_every_refusal_after_its_cancel() {
+    // Review P1 (round 4): the cancel outlives the wake history kept for the agent.
+    eprintln!("case a_busy_refusal_after_the_person_cancels_and_history_moves_on_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Person, "rejected", true);
-}
-
-#[test]
-fn a_restart_after_the_person_cancels_and_history_moves_on_retires_the_fire() {
+    eprintln!("case a_restart_after_the_person_cancels_and_history_moves_on_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Person, "recovered", true);
-}
-
-#[test]
-fn a_refused_start_after_the_person_cancels_and_history_moves_on_retires_the_fire() {
+    eprintln!(
+        "case a_refused_start_after_the_person_cancels_and_history_moves_on_retires_the_fire"
+    );
     admitted_fire_is_retired_on_refusal(Cancel::Person, "start_failed", true);
-}
-
-#[test]
-fn a_busy_refusal_after_the_agent_cancels_and_history_moves_on_retires_the_fire() {
+    eprintln!("case a_busy_refusal_after_the_agent_cancels_and_history_moves_on_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Agent, "rejected", true);
-}
-
-#[test]
-fn a_restart_after_stop_and_history_moves_on_retires_the_fire() {
+    eprintln!("case a_restart_after_stop_and_history_moves_on_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Stop, "recovered", true);
-}
-
-// The same transitions with the wake row still kept.
-#[test]
-fn a_refused_start_after_the_agent_cancels_retires_the_fire() {
+    // The same transitions with the wake row still kept.
+    eprintln!("case a_refused_start_after_the_agent_cancels_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Agent, "start_failed", false);
-}
-
-#[test]
-fn a_busy_refusal_after_stop_retires_the_fire() {
+    eprintln!("case a_busy_refusal_after_stop_retires_the_fire");
     admitted_fire_is_retired_on_refusal(Cancel::Stop, "rejected", false);
 }
 

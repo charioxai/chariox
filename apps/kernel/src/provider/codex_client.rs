@@ -370,30 +370,41 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_required_policy_uses_strict_native_approval() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Build,
-            AgentPermissionLevel::Required,
-        );
-
-        assert_eq!(policy.approval_policy, json!("untrusted"));
-        assert_eq!(policy.sandbox, "workspace-write");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "workspaceWrite" }));
-    }
-
-    #[test]
-    fn tracked_live_sync_build_policy_does_not_sandbox_outside_repositories() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
-            AgentExecutionMode::Build,
-            AgentPermissionLevel::Required,
-        );
-
-        assert_eq!(policy.approval_policy, json!("untrusted"));
-        assert_eq!(policy.sandbox, "danger-full-access");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
-        assert!(policy.config_overrides.is_empty());
+    fn codex_build_policy_follows_the_workspace_mode() {
+        {
+            // Unrestricted required policy uses strict native approval.
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Build,
+                AgentPermissionLevel::Required,
+            );
+            assert_eq!(policy.approval_policy, json!("untrusted"));
+            assert_eq!(policy.sandbox, "workspace-write");
+            assert_eq!(policy.sandbox_policy, json!({ "type": "workspaceWrite" }));
+        }
+        {
+            // Tracked live sync build policy does not sandbox outside repositories.
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
+                AgentExecutionMode::Build,
+                AgentPermissionLevel::Required,
+            );
+            assert_eq!(policy.approval_policy, json!("untrusted"));
+            assert_eq!(policy.sandbox, "danger-full-access");
+            assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
+            assert!(policy.config_overrides.is_empty());
+        }
+        {
+            // Unrestricted yolo build policy uses full filesystem access.
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Build,
+                AgentPermissionLevel::Yolo,
+            );
+            assert_eq!(policy.approval_policy, json!("never"));
+            assert_eq!(policy.sandbox, "danger-full-access");
+            assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
+        }
     }
 
     #[test]
@@ -420,108 +431,95 @@ mod tests {
     }
 
     #[test]
-    fn tracked_live_sync_plan_policy_remains_read_only() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
-            AgentExecutionMode::Plan,
-            AgentPermissionLevel::Yolo,
-        );
-
-        assert_eq!(policy.approval_policy, json!("never"));
-        assert_eq!(policy.sandbox, "read-only");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
-        assert_eq!(
-            policy.config_overrides.get("include_apply_patch_tool"),
-            Some(&json!(false))
-        );
-        assert_eq!(
-            policy.config_overrides.get("features.apply_patch_freeform"),
-            Some(&json!(false))
-        );
-        assert_eq!(
-            policy.config_overrides.get("tui.mode"),
-            Some(&json!("plan"))
-        );
+    fn plan_policy_remains_read_only_in_every_workspace_mode() {
+        {
+            // Tracked live sync plan policy remains read only.
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
+                AgentExecutionMode::Plan,
+                AgentPermissionLevel::Yolo,
+            );
+            assert_eq!(policy.approval_policy, json!("never"));
+            assert_eq!(policy.sandbox, "read-only");
+            assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
+            assert_eq!(
+                policy.config_overrides.get("include_apply_patch_tool"),
+                Some(&json!(false))
+            );
+            assert_eq!(
+                policy.config_overrides.get("features.apply_patch_freeform"),
+                Some(&json!(false))
+            );
+            assert_eq!(
+                policy.config_overrides.get("tui.mode"),
+                Some(&json!("plan"))
+            );
+        }
+        {
+            // Unrestricted yolo plan policy remains read only.
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Plan,
+                AgentPermissionLevel::Yolo,
+            );
+            assert_eq!(policy.approval_policy, json!("never"));
+            assert_eq!(policy.sandbox, "read-only");
+            assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
+            assert_eq!(
+                policy.config_overrides.get("include_apply_patch_tool"),
+                Some(&json!(false))
+            );
+            assert_eq!(
+                policy.config_overrides.get("features.apply_patch_freeform"),
+                Some(&json!(false))
+            );
+            assert_eq!(
+                policy.config_overrides.get("tui.mode"),
+                Some(&json!("plan"))
+            );
+        }
     }
 
     #[test]
-    fn unrestricted_yolo_build_policy_uses_full_filesystem_access() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Build,
-            AgentPermissionLevel::Yolo,
-        );
-
-        assert_eq!(policy.approval_policy, json!("never"));
-        assert_eq!(policy.sandbox, "danger-full-access");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "dangerFullAccess" }));
-    }
-
-    #[test]
-    fn unrestricted_yolo_plan_policy_remains_read_only() {
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Plan,
-            AgentPermissionLevel::Yolo,
-        );
-
-        assert_eq!(policy.approval_policy, json!("never"));
-        assert_eq!(policy.sandbox, "read-only");
-        assert_eq!(policy.sandbox_policy, json!({ "type": "readOnly" }));
-        assert_eq!(
-            policy.config_overrides.get("include_apply_patch_tool"),
-            Some(&json!(false))
-        );
-        assert_eq!(
-            policy.config_overrides.get("features.apply_patch_freeform"),
-            Some(&json!(false))
-        );
-        assert_eq!(
-            policy.config_overrides.get("tui.mode"),
-            Some(&json!("plan"))
-        );
-    }
-
-    #[test]
-    fn codex_turn_start_omits_session_scoped_hidden_context() {
-        let params = CodexClient::turn_start_params(
-            "thread-1",
-            vec![json!({"type": "text", "text": "visible"})],
-            Some("/tmp/worktree"),
-            Some("gpt-5.5"),
-            Some("low"),
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Plan,
-            AgentPermissionLevel::Yolo,
-            Some("hidden system context"),
-        );
-
-        assert_eq!(params.get("threadId"), Some(&json!("thread-1")));
-        assert_eq!(
-            params.get("sandboxPolicy"),
-            Some(&json!({ "type": "readOnly" }))
-        );
-        assert_eq!(params.get("developerInstructions"), None);
-        assert_eq!(params.get("collaborationMode"), None);
-        assert_eq!(params.get("summary"), Some(&json!("detailed")));
-    }
-
-    #[test]
-    fn codex_turn_start_omits_reasoning_summary_for_spark_models() {
-        let params = CodexClient::turn_start_params(
-            "thread-1",
-            vec![json!({"type": "text", "text": "visible"})],
-            Some("/tmp/worktree"),
-            Some("gpt-5.3-codex-spark"),
-            Some("low"),
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Build,
-            AgentPermissionLevel::Yolo,
-            None,
-        );
-
-        assert_eq!(params.get("model"), Some(&json!("gpt-5.3-codex-spark")));
-        assert_eq!(params.get("summary"), None);
+    fn codex_turn_start_omits_session_context_and_spark_reasoning_summary() {
+        {
+            // Codex turn start omits session scoped hidden context.
+            let params = CodexClient::turn_start_params(
+                "thread-1",
+                vec![json!({"type": "text", "text": "visible"})],
+                Some("/tmp/worktree"),
+                Some("gpt-5.5"),
+                Some("low"),
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Plan,
+                AgentPermissionLevel::Yolo,
+                Some("hidden system context"),
+            );
+            assert_eq!(params.get("threadId"), Some(&json!("thread-1")));
+            assert_eq!(
+                params.get("sandboxPolicy"),
+                Some(&json!({ "type": "readOnly" }))
+            );
+            assert_eq!(params.get("developerInstructions"), None);
+            assert_eq!(params.get("collaborationMode"), None);
+            assert_eq!(params.get("summary"), Some(&json!("detailed")));
+        }
+        {
+            // Codex turn start omits reasoning summary for spark models.
+            let params = CodexClient::turn_start_params(
+                "thread-1",
+                vec![json!({"type": "text", "text": "visible"})],
+                Some("/tmp/worktree"),
+                Some("gpt-5.3-codex-spark"),
+                Some("low"),
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Build,
+                AgentPermissionLevel::Yolo,
+                None,
+            );
+            assert_eq!(params.get("model"), Some(&json!("gpt-5.3-codex-spark")));
+            assert_eq!(params.get("summary"), None);
+        }
     }
 
     #[test]
@@ -569,76 +567,74 @@ mod tests {
     }
 
     #[test]
-    fn workspace_live_sync_permission_grant_removes_filesystem_write() {
-        let requested = json!({
-            "network": {
-                "enabled": true
-            },
-            "fileSystem": {
-                "read": ["/tmp/input"],
-                "write": ["/repo/main/output"]
-            }
-        });
-
-        assert_eq!(
-            workspace_live_sync_codex_permission_grant(
-                &requested,
-                &[std::path::PathBuf::from("/repo/main")],
-                None,
-            ),
-            json!({
+    fn workspace_live_sync_permission_grant_drops_only_protected_writes() {
+        {
+            // Workspace live sync permission grant removes filesystem write.
+            let requested = json!({
                 "network": {
                     "enabled": true
                 },
                 "fileSystem": {
-                    "read": ["/tmp/input"]
+                    "read": ["/tmp/input"],
+                    "write": ["/repo/main/output"]
                 }
-            })
-        );
-    }
-
-    #[test]
-    fn workspace_live_sync_permission_grant_denies_write_only_request() {
-        let requested = json!({
-            "fileSystem": {
-                "write": ["/repo/main/output"]
-            }
-        });
-
-        assert_eq!(
-            workspace_live_sync_codex_permission_grant(
-                &requested,
-                &[std::path::PathBuf::from("/repo/main")],
-                None,
-            ),
-            json!({})
-        );
-    }
-
-    #[test]
-    fn workspace_live_sync_permission_grant_allows_writes_outside_protected_roots() {
-        let requested = json!({
-            "fileSystem": {
-                "write": [
-                    "/repo/main/src/lib.rs",
-                    "/repo/main/../main/src/config.rs",
-                    "/other-repo/src/lib.rs"
-                ]
-            }
-        });
-
-        assert_eq!(
-            workspace_live_sync_codex_permission_grant(
-                &requested,
-                &[std::path::PathBuf::from("/repo/main")],
-                None,
-            ),
-            json!({
+            });
+            assert_eq!(
+                workspace_live_sync_codex_permission_grant(
+                    &requested,
+                    &[std::path::PathBuf::from("/repo/main")],
+                    None,
+                ),
+                json!({
+                    "network": {
+                        "enabled": true
+                    },
+                    "fileSystem": {
+                        "read": ["/tmp/input"]
+                    }
+                })
+            );
+        }
+        {
+            // Workspace live sync permission grant denies write only request.
+            let requested = json!({
                 "fileSystem": {
-                    "write": ["/other-repo/src/lib.rs"]
+                    "write": ["/repo/main/output"]
                 }
-            })
-        );
+            });
+            assert_eq!(
+                workspace_live_sync_codex_permission_grant(
+                    &requested,
+                    &[std::path::PathBuf::from("/repo/main")],
+                    None,
+                ),
+                json!({})
+            );
+        }
+        {
+            // Workspace live sync permission grant allows writes outside protected roots.
+            let requested = json!({
+                "fileSystem": {
+                    "write": [
+                        "/repo/main/src/lib.rs",
+                        "/repo/main/../main/src/config.rs",
+                        "/other-repo/src/lib.rs"
+                    ]
+                }
+            });
+            assert_eq!(
+                workspace_live_sync_codex_permission_grant(
+                    &requested,
+                    &[std::path::PathBuf::from("/repo/main")],
+                    None,
+                ),
+                json!({
+                    "fileSystem": {
+                        "write": ["/other-repo/src/lib.rs"]
+                    }
+                })
+            );
+        }
     }
 
     #[test]
@@ -804,42 +800,40 @@ mod tests {
     }
 
     #[test]
-    fn thread_config_overrides_include_provider_config_overrides() {
-        let mut provider_overrides = std::collections::BTreeMap::new();
-        provider_overrides.insert("features.multi_agent".to_string(), json!(false));
-        let client = CodexClient::new("run-1", "ws://127.0.0.1:43123")
-            .expect("client should construct")
-            .with_provider_config_overrides(&provider_overrides);
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Plan,
-            AgentPermissionLevel::Yolo,
-        );
-
-        let overrides = client.thread_config_overrides(&policy).unwrap();
-
-        assert_eq!(overrides.get("tui.mode"), Some(&json!("plan")));
-        assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
-    }
-
-    #[test]
-    fn thread_config_overrides_leave_out_the_marks_chariox_keeps_on_a_run() {
-        let mut provider_overrides = std::collections::BTreeMap::new();
-        provider_overrides.insert("chariox.sub_agent".to_string(), json!(true));
-        provider_overrides.insert("features.multi_agent".to_string(), json!(false));
-        let client = CodexClient::new("run-1", "ws://127.0.0.1:43123")
-            .expect("client should construct")
-            .with_provider_config_overrides(&provider_overrides);
-        let policy = codex_permission_policy(
-            ProviderWriteAccessMode::Unrestricted,
-            AgentExecutionMode::Plan,
-            AgentPermissionLevel::Yolo,
-        );
-
-        let overrides = client.thread_config_overrides(&policy).unwrap();
-
-        assert!(overrides.keys().all(|key| !key.starts_with("chariox.")));
-        assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
+    fn thread_config_overrides_carry_provider_overrides_but_not_run_marks() {
+        {
+            // Thread config overrides include provider config overrides.
+            let mut provider_overrides = std::collections::BTreeMap::new();
+            provider_overrides.insert("features.multi_agent".to_string(), json!(false));
+            let client = CodexClient::new("run-1", "ws://127.0.0.1:43123")
+                .expect("client should construct")
+                .with_provider_config_overrides(&provider_overrides);
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Plan,
+                AgentPermissionLevel::Yolo,
+            );
+            let overrides = client.thread_config_overrides(&policy).unwrap();
+            assert_eq!(overrides.get("tui.mode"), Some(&json!("plan")));
+            assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
+        }
+        {
+            // Thread config overrides leave out the marks chariox keeps on a run.
+            let mut provider_overrides = std::collections::BTreeMap::new();
+            provider_overrides.insert("chariox.sub_agent".to_string(), json!(true));
+            provider_overrides.insert("features.multi_agent".to_string(), json!(false));
+            let client = CodexClient::new("run-1", "ws://127.0.0.1:43123")
+                .expect("client should construct")
+                .with_provider_config_overrides(&provider_overrides);
+            let policy = codex_permission_policy(
+                ProviderWriteAccessMode::Unrestricted,
+                AgentExecutionMode::Plan,
+                AgentPermissionLevel::Yolo,
+            );
+            let overrides = client.thread_config_overrides(&policy).unwrap();
+            assert!(overrides.keys().all(|key| !key.starts_with("chariox.")));
+            assert_eq!(overrides.get("features.multi_agent"), Some(&json!(false)));
+        }
     }
 
     #[test]

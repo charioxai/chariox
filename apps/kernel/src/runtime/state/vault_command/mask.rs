@@ -123,79 +123,79 @@ mod unit_tests {
     }
 
     #[test]
-    fn a_value_cut_at_the_collection_limit_leaves_no_start_of_it() {
-        let value = "sk_test_51StraddleValue9f8e7d";
-        let masks = vec![mask("key", value)];
-        for kept in 1..value.len() {
-            let raw = cut_inside(b"pad\npad\n", value, kept);
+    fn mask_cases() {
+        {
+            eprintln!("case: a_value_cut_at_the_collection_limit_leaves_no_start_of_it");
+            let value = "sk_test_51StraddleValue9f8e7d";
+            let masks = vec![mask("key", value)];
+            for kept in 1..value.len() {
+                let raw = cut_inside(b"pad\npad\n", value, kept);
+                let (text, _) = masked(&raw, &masks, true);
+                assert_eq!(text, "pad\npad\n", "{kept} bytes of the value at the cut");
+            }
+            // The value's trimmed form is masked as well, so its start is dropped too.
+            let masks = vec![mask("key", "  padded-secret-value\n")];
+            let (text, _) = masked(b"out padded-sec", &masks, true);
+            assert_eq!(text, "out ");
+        }
+        {
+            eprintln!("case: a_value_ending_exactly_at_the_limit_leaves_nothing_of_it");
+            let masks = vec![mask("key", "secret-value")];
+            let (text, _) = masked(b"out secret-value", &masks, true);
+            assert_eq!(text, "out [vault:key]");
+            // A value that ends with its own start may be cut there: it is dropped whole.
+            let masks = vec![mask("key", "abab-secret-abab")];
+            for raw in [&b"out abab-secret-abab"[..], b"out abab-secret-ababab"] {
+                let (text, _) = masked(raw, &masks, true);
+                assert_eq!(text, "out ", "{}", String::from_utf8_lossy(raw));
+            }
+        }
+        {
+            eprintln!(
+                "case: a_cut_longer_value_is_dropped_even_where_a_shorter_one_inside_it_is_whole"
+            );
+            let masks = vec![mask("long", "abcdefghi"), mask("short", "abc")];
+            for kept in 1.."abcdefghi".len() {
+                let raw = cut_inside(b"pad ", "abcdefghi", kept);
+                let (text, _) = masked(&raw, &masks, true);
+                assert_eq!(text, "pad ", "{kept} bytes of the longer value at the cut");
+            }
+            // Not cut: the shorter value is masked where the command printed it.
+            let (text, _) = masked(b"pad abcdef", &masks, false);
+            assert_eq!(text, "pad [vault:short]def");
+        }
+        {
+            eprintln!("case: of_two_values_the_whole_one_is_masked_and_the_cut_one_dropped");
+            let masks = vec![
+                mask("long", "second-secret-value-longer"),
+                mask("short", "first-secret"),
+            ];
+            let (text, _) = masked(b"a first-secret b second-secret-va", &masks, true);
+            assert_eq!(text, "a [vault:short] b ");
+            let (text, _) = masked(b"a second-secret-value-longer b first-sec", &masks, true);
+            assert_eq!(text, "a [vault:long] b ");
+        }
+        {
+            eprintln!("case: a_cut_inside_a_multi_byte_character_of_a_value_leaves_no_byte_of_it");
+            let value = "pässwört-geheim-wert";
+            let masks = vec![mask("key", value)];
+            // 'ä' is two bytes: keep "p" and the first byte of 'ä' only.
+            let raw = cut_inside(b"log ", value, 2);
             let (text, _) = masked(&raw, &masks, true);
-            assert_eq!(text, "pad\npad\n", "{kept} bytes of the value at the cut");
-        }
-        // The value's trimmed form is masked as well, so its start is dropped too.
-        let masks = vec![mask("key", "  padded-secret-value\n")];
-        let (text, _) = masked(b"out padded-sec", &masks, true);
-        assert_eq!(text, "out ");
-    }
-
-    #[test]
-    fn a_value_ending_exactly_at_the_limit_leaves_nothing_of_it() {
-        let masks = vec![mask("key", "secret-value")];
-        let (text, _) = masked(b"out secret-value", &masks, true);
-        assert_eq!(text, "out [vault:key]");
-        // A value that ends with its own start may be cut there: it is dropped whole.
-        let masks = vec![mask("key", "abab-secret-abab")];
-        for raw in [&b"out abab-secret-abab"[..], b"out abab-secret-ababab"] {
-            let (text, _) = masked(raw, &masks, true);
-            assert_eq!(text, "out ", "{}", String::from_utf8_lossy(raw));
-        }
-    }
-
-    #[test]
-    fn a_cut_longer_value_is_dropped_even_where_a_shorter_one_inside_it_is_whole() {
-        let masks = vec![mask("long", "abcdefghi"), mask("short", "abc")];
-        for kept in 1.."abcdefghi".len() {
-            let raw = cut_inside(b"pad ", "abcdefghi", kept);
+            assert_eq!(text, "log ");
+            let raw = cut_inside(b"log ", value, "pässw".len() + 1);
             let (text, _) = masked(&raw, &masks, true);
-            assert_eq!(text, "pad ", "{kept} bytes of the longer value at the cut");
+            assert_eq!(text, "log ");
         }
-        // Not cut: the shorter value is masked where the command printed it.
-        let (text, _) = masked(b"pad abcdef", &masks, false);
-        assert_eq!(text, "pad [vault:short]def");
-    }
-
-    #[test]
-    fn of_two_values_the_whole_one_is_masked_and_the_cut_one_dropped() {
-        let masks = vec![
-            mask("long", "second-secret-value-longer"),
-            mask("short", "first-secret"),
-        ];
-        let (text, _) = masked(b"a first-secret b second-secret-va", &masks, true);
-        assert_eq!(text, "a [vault:short] b ");
-        let (text, _) = masked(b"a second-secret-value-longer b first-sec", &masks, true);
-        assert_eq!(text, "a [vault:long] b ");
-    }
-
-    #[test]
-    fn a_cut_inside_a_multi_byte_character_of_a_value_leaves_no_byte_of_it() {
-        let value = "pässwört-geheim-wert";
-        let masks = vec![mask("key", value)];
-        // 'ä' is two bytes: keep "p" and the first byte of 'ä' only.
-        let raw = cut_inside(b"log ", value, 2);
-        let (text, _) = masked(&raw, &masks, true);
-        assert_eq!(text, "log ");
-        let raw = cut_inside(b"log ", value, "pässw".len() + 1);
-        let (text, _) = masked(&raw, &masks, true);
-        assert_eq!(text, "log ");
-    }
-
-    #[test]
-    fn a_stream_that_ended_on_its_own_keeps_its_last_bytes() {
-        let masks = vec![mask("key", "secret-value")];
-        let (text, cut) = masked(b"build failed: see sec", &masks, false);
-        assert_eq!(text, "build failed: see sec");
-        assert!(!cut);
-        // At the limit, an end that begins no value is kept as well.
-        let (text, _) = masked(b"build failed: see log", &masks, true);
-        assert_eq!(text, "build failed: see log");
+        {
+            eprintln!("case: a_stream_that_ended_on_its_own_keeps_its_last_bytes");
+            let masks = vec![mask("key", "secret-value")];
+            let (text, cut) = masked(b"build failed: see sec", &masks, false);
+            assert_eq!(text, "build failed: see sec");
+            assert!(!cut);
+            // At the limit, an end that begins no value is kept as well.
+            let (text, _) = masked(b"build failed: see log", &masks, true);
+            assert_eq!(text, "build failed: see log");
+        }
     }
 }

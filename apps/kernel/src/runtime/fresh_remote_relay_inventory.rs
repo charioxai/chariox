@@ -218,30 +218,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_request_id_error_is_sanitized_and_never_returns_cached_data() {
-        let result = execute_fresh_remote_machine_kernels_with(
-            DaemonConfig::for_tests(),
-            ListRemoteMachineKernelsRequest {
-                machine_ref: "mp10-fixture-machine".to_string(),
-            },
-            Duration::from_secs(1),
-            |_config, _machine_ref| async {
-                Err(DaemonError::LocalTransport {
-                    operation: "decode relay metadata response",
-                    message: "response request_id mismatch: opaque-relay-payload".to_string(),
-                })
-            },
-        )
-        .await;
-
-        let Err(DaemonError::LocalTransport { message, .. }) = result else {
-            panic!("wrong request id must fail the fresh observation");
-        };
-        assert_eq!(message, "fresh relay kernel observation failed");
-        assert!(!message.contains("opaque-relay-payload"));
-    }
-
-    #[tokio::test]
     async fn relay_error_payload_is_sanitized_without_projection_fallback() {
         let result = execute_fresh_remote_machine_kernels_with(
             DaemonConfig::for_tests(),

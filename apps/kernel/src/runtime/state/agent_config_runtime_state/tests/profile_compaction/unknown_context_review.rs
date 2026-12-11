@@ -2,43 +2,41 @@
 use super::*;
 
 #[tokio::test]
-async fn downshift_after_native_relaunch_with_unknown_context_starts_fresh() {
-    check_unknown_native_downshift(false, "claude", false).await;
-}
-
-#[tokio::test]
-async fn downshift_without_a_live_run_starts_fresh_from_protected_history() {
-    check_unknown_native_downshift(true, "claude", false).await;
-}
-
-#[tokio::test]
-async fn cold_claude_p_downshift_clears_the_canonical_resume() {
-    check_unknown_native_downshift(true, "claude-p", false).await;
-}
-
-#[tokio::test]
-async fn relaunched_claude_p_downshift_clears_the_canonical_resume() {
-    check_unknown_native_downshift(false, "claude-p", false).await;
-}
-
-#[tokio::test]
-async fn cold_claude_headless_downshift_clears_the_canonical_resume() {
-    check_unknown_native_downshift(true, "claude-headless", false).await;
-}
-
-#[tokio::test]
-async fn starting_claude_headless_downshift_clears_the_canonical_resume() {
-    check_unknown_native_downshift(false, "claude-headless", false).await;
-}
-
-#[tokio::test]
-async fn live_native_tui_downshift_preserves_the_session_without_structured_usage() {
-    check_unknown_native_downshift(false, "claude", true).await;
-}
-
-#[tokio::test]
-async fn r5_review_live_headless_downshift_preserves_the_session_without_structured_usage() {
-    check_unknown_native_downshift(false, "claude-headless", true).await;
+async fn unknown_native_downshift_cases() {
+    {
+        eprintln!("case: downshift_after_native_relaunch_with_unknown_context_starts_fresh");
+        check_unknown_native_downshift(false, "claude", false).await;
+    }
+    {
+        eprintln!("case: downshift_without_a_live_run_starts_fresh_from_protected_history");
+        check_unknown_native_downshift(true, "claude", false).await;
+    }
+    {
+        eprintln!("case: cold_claude_p_downshift_clears_the_canonical_resume");
+        check_unknown_native_downshift(true, "claude-p", false).await;
+    }
+    {
+        eprintln!("case: relaunched_claude_p_downshift_clears_the_canonical_resume");
+        check_unknown_native_downshift(false, "claude-p", false).await;
+    }
+    {
+        eprintln!("case: cold_claude_headless_downshift_clears_the_canonical_resume");
+        check_unknown_native_downshift(true, "claude-headless", false).await;
+    }
+    {
+        eprintln!("case: starting_claude_headless_downshift_clears_the_canonical_resume");
+        check_unknown_native_downshift(false, "claude-headless", false).await;
+    }
+    {
+        eprintln!("case: live_native_tui_downshift_preserves_the_session_without_structured_usage");
+        check_unknown_native_downshift(false, "claude", true).await;
+    }
+    {
+        eprintln!(
+        "case: r5_review_live_headless_downshift_preserves_the_session_without_structured_usage"
+    );
+        check_unknown_native_downshift(false, "claude-headless", true).await;
+    }
 }
 
 #[tokio::test]

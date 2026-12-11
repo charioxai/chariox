@@ -3,43 +3,18 @@ use super::*;
 // MP-08 / MP-09 / MP-10 / MP-11: each finished batch owns exactly one prompt
 // identity. A proposal must not consume the registration of an ordinary poll.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_ordinary_first_app() {
-    check_plan_batch_order(false, "ordinary-first").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_proposal_first_app() {
-    check_plan_batch_order(false, "proposal-first").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_no_poll_app() {
-    check_plan_batch_order(false, "no-poll").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_two_proposals_app() {
-    check_plan_batch_order(false, "two-proposals").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_ordinary_first_owned() {
-    check_plan_batch_order(true, "ordinary-first").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_proposal_first_owned() {
-    check_plan_batch_order(true, "proposal-first").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_no_poll_owned() {
-    check_plan_batch_order(true, "no-poll").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_plan_batch_two_proposals_owned() {
-    check_plan_batch_order(true, "two-proposals").await;
+async fn claude_plan_batch_orderings_keep_one_prompt_per_batch() {
+    for owned_pump in [false, true] {
+        for ordering in [
+            "ordinary-first",
+            "proposal-first",
+            "no-poll",
+            "two-proposals",
+        ] {
+            eprintln!("case: owned_pump={owned_pump} ordering={ordering}");
+            check_plan_batch_order(owned_pump, ordering).await;
+        }
+    }
 }
 
 async fn check_plan_batch_order(owned_pump: bool, ordering: &str) {

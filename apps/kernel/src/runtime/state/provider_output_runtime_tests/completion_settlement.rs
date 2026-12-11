@@ -667,18 +667,19 @@ async fn managed_activity_reaches_zero_only_after_prompt_settlement_is_durable()
 }
 
 #[test]
-fn workflow_prompt_completion_append_failure_retains_retry_ownership() {
-    assert_workflow_completion_failure_and_restart("workflow.runtime.updated", false);
-}
-
-#[test]
-fn workflow_prompt_state_append_failure_retains_retry_ownership() {
-    assert_workflow_completion_failure_and_restart("session.prompt_state.updated", false);
-}
-
-#[test]
-fn codex_workflow_completion_retries_without_replaying_turn_completed() {
-    assert_workflow_completion_failure_and_restart("workflow.runtime.updated", true);
+fn workflow_completion_failure_and_restart_cases() {
+    {
+        eprintln!("case: workflow_prompt_completion_append_failure_retains_retry_ownership");
+        assert_workflow_completion_failure_and_restart("workflow.runtime.updated", false);
+    }
+    {
+        eprintln!("case: workflow_prompt_state_append_failure_retains_retry_ownership");
+        assert_workflow_completion_failure_and_restart("session.prompt_state.updated", false);
+    }
+    {
+        eprintln!("case: codex_workflow_completion_retries_without_replaying_turn_completed");
+        assert_workflow_completion_failure_and_restart("workflow.runtime.updated", true);
+    }
 }
 
 #[test]
@@ -3334,14 +3335,17 @@ async fn blocked_claim_retry_queued_behind_work_advances_in_fifo_order() {
     assert!(final_queue.is_empty());
 }
 
-// MP-08/MP-10/MP-11: refused steering waits through long busy turns and wakes afterward.
 #[tokio::test]
-async fn a02_r4_busy_refused_message_survives_timeout() {
-    a02_r4_busy_message_survives_timeout(false).await;
-}
-#[tokio::test]
-async fn a02_r4_busy_deferred_message_survives_timeout() {
-    a02_r4_busy_message_survives_timeout(true).await;
+async fn a02_r4_busy_message_survives_timeout_cases() {
+    // MP-08/MP-10/MP-11: refused steering waits through long busy turns and wakes afterward.
+    {
+        eprintln!("case: a02_r4_busy_refused_message_survives_timeout");
+        a02_r4_busy_message_survives_timeout(false).await;
+    }
+    {
+        eprintln!("case: a02_r4_busy_deferred_message_survives_timeout");
+        a02_r4_busy_message_survives_timeout(true).await;
+    }
 }
 async fn a02_r4_busy_message_survives_timeout(deferred: bool) {
     use crate::durable_state::agent_lifecycle::{

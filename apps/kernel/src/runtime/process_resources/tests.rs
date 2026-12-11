@@ -91,41 +91,6 @@ fn watchdog_kills_only_its_owned_memory_tree_and_names_the_limit() {
     assert!(sibling_alive);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn linux_memory_limit_kills_the_entire_cgroup_and_cleans_it_up() {
-    let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy()).unwrap();
-    let path = prepared
-        .cgroup()
-        .expect("cgroup delegation required")
-        .path()
-        .to_owned();
-    let (program, args) = prepared.command(
-        "python3".into(),
-        vec![
-            "-c".into(),
-            "import time; x=bytearray(64*1024*1024); time.sleep(30)".into(),
-        ],
-    );
-    let mut child = prepared
-        .joined(std::process::Command::new(program))
-        .args(args)
-        .spawn()
-        .unwrap();
-    let domain = prepared.start(child.id()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while domain.memory_limit_bytes().is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let limit = domain.memory_limit_bytes();
-    let _ = child.kill();
-    let _ = child.wait();
-    drop(domain);
-    assert_eq!(limit, Some(32 * MIB));
-    assert!(!path.exists(), "owned cgroup was not reclaimed");
-}
-
 #[cfg(unix)]
 #[test]
 fn outside_end_uses_issued_ids_and_keeps_an_unrelated_process_alive() {
@@ -162,53 +127,6 @@ fn outside_end_uses_issued_ids_and_keeps_an_unrelated_process_alive() {
     assert_eq!(result.unwrap(), vec![id]);
     assert!(outside);
     assert!(sibling_alive);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn cgroup_observations_include_children_that_detach_between_samples() {
-    use std::io::{BufRead, Write};
-    let prepared = PreparedDomain::in_pool("test-unit", Some(64 * MIB), roomy()).unwrap();
-    assert!(prepared.cgroup().is_some(), "cgroup delegation required");
-    let script = "import os,time,sys\nsys.stdin.readline()\np=os.fork()\nif p==0:\n c=os.fork()\n if c==0:\n  os.setsid(); time.sleep(30); os._exit(0)\n print(c,flush=True); os._exit(0)\nos.waitpid(p,0); time.sleep(30)";
-    let (program, args) = prepared.command("python3".into(), vec!["-c".into(), script.into()]);
-    let mut child = prepared
-        .joined(std::process::Command::new(program))
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let domain = prepared.start(child.id()).unwrap();
-    let key = format!("detached-tree-{}", child.id());
-    domain.bind_key(&key);
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while samples_for_key(&key).is_empty() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let detached: u32 = line.trim().parse().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut observed = false;
-    while std::time::Instant::now() < deadline {
-        if samples_for_key(&key).iter().any(|row| row.pid == detached) {
-            observed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    drop(domain);
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(
-        observed,
-        "the cgroup-owned detached child was missing from Health observations"
-    );
 }
 
 #[cfg(unix)]
@@ -293,7 +211,7 @@ fn shell_exec_keeps_owned_root_and_subsequent_children_addressable() {
     );
 }
 
-/// The cgroup-free twin of `cgroup_observations_include_children_that_detach_between_samples`.
+/// A child that detaches between samples is still observed and ended with its owner.
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_cgroup_a_child_that_detached_is_observed_and_ended_with_its_owner() {
@@ -490,34 +408,6 @@ fn watchdog_counts_an_owners_workloads_together() {
     assert!(
         limited.0 == Some(48 * MIB) || limited.1 == Some(48 * MIB),
         "the owner's workloads together passed the limit and none was stopped: {limited:?}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn an_owner_without_a_cap_has_no_default_limit() {
-    let prepared = PreparedDomain::in_pool("uncapped-test", None, roomy()).unwrap();
-    let unit = prepared
-        .cgroup()
-        .expect("cgroup delegation required")
-        .path()
-        .parent()
-        .unwrap()
-        .to_owned();
-    let read = |name: &str| std::fs::read_to_string(unit.join(name)).unwrap();
-    let (high, max, group) = (
-        read("memory.high"),
-        read("memory.max"),
-        read("memory.oom.group"),
-    );
-    drop(prepared);
-    assert_eq!(high.trim(), "max", "a default per-owner throttle");
-    assert_eq!(max.trim(), "max", "a default per-owner limit");
-    assert_eq!(
-        group.trim(),
-        "0",
-        "a breach would end every process of the owner"
     );
 }
 

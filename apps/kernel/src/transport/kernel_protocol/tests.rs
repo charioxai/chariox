@@ -1034,14 +1034,12 @@ fn review971c_task_and_prompt_queue_keep_session_snapshot() {
 }
 
 #[test]
-fn review971c_task_and_activity_keep_session_snapshot() {
+fn review971c_task_changes_keep_the_full_session_snapshot() {
+    eprintln!("case review971c_task_and_activity_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| {
         current.agent_activity.get_mut("agent-a").unwrap().busy = true;
     });
-}
-
-#[test]
-fn review971c_task_and_provider_run_keep_session_snapshot() {
+    eprintln!("case review971c_task_and_provider_run_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| {
         current.provider_run = Some(RuntimeProviderRun::from_control_capability_inference(
             "run-a",
@@ -1050,10 +1048,7 @@ fn review971c_task_and_provider_run_keep_session_snapshot() {
             "codex".into(),
         ));
     });
-}
-
-#[test]
-fn review971c_task_and_metadata_keep_session_snapshot() {
+    eprintln!("case review971c_task_and_metadata_keep_session_snapshot");
     review971c_assert_full_snapshot(|current| current.session.set_alias(Some("renamed".into())));
 }
 
@@ -1178,24 +1173,47 @@ fn env_ux01_unrelated_transport_failures_remain_retryable() {
 }
 
 #[test]
-fn dictation_command_errors_keep_the_speech_service_code() {
-    for code in [
-        "dictation_bad_key",
-        "dictation_vault_locked",
-        "dictation_no_key",
-        "dictation_quota",
-        "dictation_network",
-        "dictation_service_changed",
-    ] {
-        let error = DaemonError::RelayTransport {
-            operation: "dictation",
-            code: code.into(),
-            message: "Safe speech-service recovery advice".into(),
-            retryable: false,
-        };
-        let mapped = map_kernel_error(&error);
-        assert_eq!(mapped.code, code);
-        assert!(!mapped.retryable);
+fn typed_command_errors_keep_their_codes() {
+    eprintln!("case dictation_command_errors_keep_the_speech_service_code");
+    {
+        for code in [
+            "dictation_bad_key",
+            "dictation_vault_locked",
+            "dictation_no_key",
+            "dictation_quota",
+            "dictation_network",
+            "dictation_service_changed",
+        ] {
+            let error = DaemonError::RelayTransport {
+                operation: "dictation",
+                code: code.into(),
+                message: "Safe speech-service recovery advice".into(),
+                retryable: false,
+            };
+            let mapped = map_kernel_error(&error);
+            assert_eq!(mapped.code, code);
+            assert!(!mapped.retryable);
+        }
+    }
+    eprintln!("case control_plane_refusals_keep_their_typed_boundary");
+    {
+        for code in [
+            "control_plane_unavailable",
+            "control_plane_grant_required",
+            "control_plane_authorization_denied",
+            "control_plane_binding_invalid",
+        ] {
+            let error = DaemonError::RelayTransport {
+                operation: "connected control plane",
+                code: code.into(),
+                retryable: false,
+                message: "Action required".into(),
+            };
+            let mapped = map_kernel_error(&error);
+            assert_eq!(mapped.code, code);
+            assert_eq!(mapped.message, "Action required");
+            assert!(!mapped.retryable);
+        }
     }
 }
 
@@ -1358,27 +1376,6 @@ fn task_deltas_keep_concurrent_session_changes_in_the_snapshot() {
         );
     }
     assert!(can_skip_session_snapshot(&task_only, Some(&previous), true));
-}
-
-#[test]
-fn control_plane_refusals_keep_their_typed_boundary() {
-    for code in [
-        "control_plane_unavailable",
-        "control_plane_grant_required",
-        "control_plane_authorization_denied",
-        "control_plane_binding_invalid",
-    ] {
-        let error = DaemonError::RelayTransport {
-            operation: "connected control plane",
-            code: code.into(),
-            retryable: false,
-            message: "Action required".into(),
-        };
-        let mapped = map_kernel_error(&error);
-        assert_eq!(mapped.code, code);
-        assert_eq!(mapped.message, "Action required");
-        assert!(!mapped.retryable);
-    }
 }
 
 #[test]
