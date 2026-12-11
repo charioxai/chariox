@@ -474,7 +474,10 @@ impl KernelRuntimeState {
                     // on the fresh live lease (while still failing closed if genuinely unauthorized).
                     return Ok(());
                 }
-                Err(error) => return Err(error),
+                // The probe only saves a copy the worker already holds. When the worker cannot
+                // answer it, the copy path decides: the official sign-in without a token (row 577),
+                // the copy, or its own refusal.
+                Err(_) => {}
             }
         }
         self.ensure_tracked_worker_account_copy(
