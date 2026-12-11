@@ -262,6 +262,26 @@ async fn read_snooze_and_mute_are_kept_by_the_kernel_and_a_needs_you_card_is_onl
         .await
         .unwrap();
     assert!(!read_of(&room.inbox().await, &loud));
+
+    // Dismissing a notice removes it from the Inbox for every client; a needs-you card refuses it.
+    assert!(
+        room.set(&["waiting"], InboxCardChange::Dismiss {})
+            .await
+            .is_err(),
+        "needs-you cards close through RespondToInteraction, not SetInboxCardState Dismiss"
+    );
+    room.set(&[&first], InboxCardChange::Dismiss {})
+        .await
+        .unwrap();
+    let cards = room.inbox().await;
+    assert!(
+        cards.iter().all(|card| card.card_id != first),
+        "dismissed FYI notice leaves the Inbox"
+    );
+    assert!(
+        cards.iter().any(|card| card.card_id == second),
+        "other notices remain untouched"
+    );
 }
 
 /// Plan 5.1: past the rate limit an origin's further notices fold into one card flagged Noisy.

@@ -19,6 +19,16 @@
     {
       "SetInboxCardState": {
         "card_ids": [
+          "notice_5_ab"
+        ],
+        "change": {
+          "dismiss": {}
+        }
+      }
+    },
+    {
+      "SetInboxCardState": {
+        "card_ids": [
           "permission-1",
           "notice_5_ab"
         ],

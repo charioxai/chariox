@@ -146,8 +146,7 @@ impl KernelRuntimeState {
         let now = unix_epoch_ms();
         let store = self.durable_state_store();
         let existing = store
-            .person_inbox_state(&owner, now)?
-            .notices
+            .person_inbox_all_notices(&owner, now)?
             .into_iter()
             .filter(StoredNotice::is_cloud_machine)
             .map(|notice| notice.card_id)

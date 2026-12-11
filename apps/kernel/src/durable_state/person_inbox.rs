@@ -108,7 +108,7 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             card_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, session_id TEXT NOT NULL,
             agent_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT, link TEXT,
             priority TEXT NOT NULL, created_at_ms INTEGER NOT NULL, read INTEGER NOT NULL,
-            folded INTEGER NOT NULL
+            folded INTEGER NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS person_inbox_notices_owner
             ON person_inbox_notices (owner_user_id, created_at_ms);
@@ -135,7 +135,19 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         DELETE FROM person_inbox_notices
          WHERE (card_id GLOB 'provider-account:*' AND priority != 'high')
             OR (session_id = 'kernel' AND agent_id = 'kernel');",
-    )
+    )?;
+    let has_dismissed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('person_inbox_notices') WHERE name = 'dismissed')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_dismissed {
+        connection.execute(
+            "ALTER TABLE person_inbox_notices ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite::Result<()> {
@@ -163,7 +175,8 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                 let updated = tx.execute(
                     "UPDATE person_inbox_notices SET folded = min(folded + ?2, 4294967295), title = ?3, body = ?4,
                         link = ?5, created_at_ms = ?6, read = ?7 OR (?9 AND read),
-                        priority = CASE WHEN priority = 'high' OR ?8 = 'high' THEN 'high' ELSE 'normal' END
+                        priority = CASE WHEN priority = 'high' OR ?8 = 'high' THEN 'high' ELSE 'normal' END,
+                        dismissed = 0
                     WHERE card_id = ?1",
                     params![
                         notice.card_id,
@@ -183,11 +196,11 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
             }
             tx.execute(
                 "INSERT INTO person_inbox_notices (card_id, owner_user_id, session_id,
-                    agent_id, title, body, link, priority, created_at_ms, read, folded)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    agent_id, title, body, link, priority, created_at_ms, read, folded, dismissed)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
                 ON CONFLICT(card_id) DO UPDATE SET title = excluded.title, body = excluded.body,
                     link = excluded.link, priority = excluded.priority, created_at_ms = excluded.created_at_ms,
-                    read = excluded.read, folded = excluded.folded
+                    read = excluded.read, folded = excluded.folded, dismissed = 0
                 WHERE ?12 AND person_inbox_notices.owner_user_id = excluded.owner_user_id",
                 params![
                     notice.card_id,
@@ -256,6 +269,17 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                         "DELETE FROM person_inbox_snoozes WHERE owner_user_id = ?1 AND card_id = ?2",
                         params![state.owner_user_id, card_id],
                     )?,
+                    InboxCardChange::Dismiss {} => {
+                        tx.execute(
+                            "UPDATE person_inbox_notices SET dismissed = 1, read = 1
+                            WHERE owner_user_id = ?1 AND card_id = ?2",
+                            params![state.owner_user_id, card_id],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM person_inbox_snoozes WHERE owner_user_id = ?1 AND card_id = ?2",
+                            params![state.owner_user_id, card_id],
+                        )?
+                    }
                 };
             }
             prune(tx, &state.owner_user_id, state.at_ms)
@@ -302,7 +326,7 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
     tx.execute(
         "DELETE FROM person_inbox_notices WHERE card_id IN (
             SELECT card_id FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id NOT GLOB ?3
-            ORDER BY read DESC, created_at_ms ASC, card_id ASC
+            ORDER BY dismissed DESC, read DESC, created_at_ms ASC, card_id ASC
             LIMIT max(0, (SELECT count(*) FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id NOT GLOB ?3) - ?2)
         )",
         params![owner_user_id, NOTICES_PER_OWNER, WORKFLOW_START_NOTICE_PATTERN],
@@ -429,7 +453,7 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
-    /// Notices within retention, newest first, and the snoozes that have not ended.
+    /// Notices within retention (excluding dismissed), newest first, and the snoozes that have not ended.
     pub(crate) fn person_inbox_state(
         &self,
         owner_user_id: &str,
@@ -437,40 +461,7 @@ impl DurableKernelStateStore {
     ) -> Result<PersonInboxState, DaemonError> {
         let connection = self.lock_connection("person_inbox.read")?;
         let read = || -> rusqlite::Result<PersonInboxState> {
-            let mut notices = connection.prepare(
-                "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
-                    folded
-                FROM person_inbox_notices WHERE owner_user_id = ?1 AND (created_at_ms >= ?2 OR card_id GLOB ?3)
-                ORDER BY created_at_ms DESC, card_id ASC",
-            )?;
-            let notices = notices
-                .query_map(
-                    params![
-                        owner_user_id,
-                        now_ms.saturating_sub(RETENTION_MS) as i64,
-                        WORKFLOW_START_NOTICE_PATTERN
-                    ],
-                    |row| {
-                        Ok(StoredNotice {
-                            card_id: row.get(0)?,
-                            owner_user_id: owner_user_id.into(),
-                            session_id: row.get(1)?,
-                            agent_id: row.get(2)?,
-                            title: row.get(3)?,
-                            body: row.get(4)?,
-                            link: row.get(5)?,
-                            priority: if row.get::<_, String>(6)? == "high" {
-                                PersonInboxPriority::High
-                            } else {
-                                PersonInboxPriority::Normal
-                            },
-                            created_at_ms: row.get::<_, i64>(7)? as u64,
-                            read: row.get(8)?,
-                            folded: row.get(9)?,
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let notices = read_notices(&connection, owner_user_id, now_ms, false)?;
             let mut snoozes = connection.prepare(
                 "SELECT card_id, until_ms FROM person_inbox_snoozes
                 WHERE owner_user_id = ?1 AND until_ms > ?2",
@@ -500,6 +491,67 @@ impl DurableKernelStateStore {
         };
         read().map_err(|error| error_for(error.to_string()))
     }
+
+    /// All notices within retention, including dismissed rows, so reconcilers do not resurrect
+    /// a notice the owner already dismissed for the same unchanged condition.
+    pub(crate) fn person_inbox_all_notices(
+        &self,
+        owner_user_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<StoredNotice>, DaemonError> {
+        let connection = self.lock_connection("person_inbox.read_all")?;
+        read_notices(&connection, owner_user_id, now_ms, true)
+            .map_err(|error| error_for(error.to_string()))
+    }
+}
+
+fn read_notices(
+    connection: &Connection,
+    owner_user_id: &str,
+    now_ms: u64,
+    include_dismissed: bool,
+) -> rusqlite::Result<Vec<StoredNotice>> {
+    let sql = if include_dismissed {
+        "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
+            folded
+        FROM person_inbox_notices WHERE owner_user_id = ?1 AND (created_at_ms >= ?2 OR card_id GLOB ?3)
+        ORDER BY created_at_ms DESC, card_id ASC"
+    } else {
+        "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
+            folded
+        FROM person_inbox_notices WHERE owner_user_id = ?1 AND dismissed = 0 AND (created_at_ms >= ?2 OR card_id GLOB ?3)
+        ORDER BY created_at_ms DESC, card_id ASC"
+    };
+    let mut stmt = connection.prepare(sql)?;
+    let notices = stmt
+        .query_map(
+            params![
+                owner_user_id,
+                now_ms.saturating_sub(RETENTION_MS) as i64,
+                WORKFLOW_START_NOTICE_PATTERN
+            ],
+            |row| {
+                Ok(StoredNotice {
+                    card_id: row.get(0)?,
+                    owner_user_id: owner_user_id.into(),
+                    session_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    link: row.get(5)?,
+                    priority: if row.get::<_, String>(6)? == "high" {
+                        PersonInboxPriority::High
+                    } else {
+                        PersonInboxPriority::Normal
+                    },
+                    created_at_ms: row.get::<_, i64>(7)? as u64,
+                    read: row.get(8)?,
+                    folded: row.get(9)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(notices)
 }
 
 fn to_payload(value: &impl Serialize) -> Result<serde_json::Value, DaemonError> {
@@ -749,5 +801,65 @@ mod tests {
             .contains_key("provider-account:owner:codex:copied1"));
         assert!(!state.snoozes.contains_key("notice_kernel_watchdog"));
         assert!(state.snoozes.contains_key("notice_agent_requested"));
+    }
+
+    #[test]
+    fn dismissed_notices_leave_inbox_state_survive_restart_and_migrate_legacy_tables() {
+        let dir = crate::test_support::TestWorktree::new("person-inbox-dismiss");
+        let path = dir.path().join("state.sqlite3");
+        let now = 10 * RETENTION_MS;
+        {
+            // Legacy table without the dismissed column migrates cleanly on open.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE person_inbox_notices (
+                    card_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT, link TEXT,
+                    priority TEXT NOT NULL, created_at_ms INTEGER NOT NULL, read INTEGER NOT NULL,
+                    folded INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        {
+            let store = DurableKernelStateStore::open(path.clone()).unwrap();
+            store.record_person_notice(notice("n1", now)).unwrap();
+            store.record_person_notice(notice("n2", now + 1)).unwrap();
+            store
+                .set_person_inbox_card_state(
+                    "owner",
+                    vec!["n1".into()],
+                    InboxCardChange::Snooze {
+                        until_ms: Some(now + 60_000),
+                    },
+                    now + 2,
+                )
+                .unwrap();
+            store
+                .set_person_inbox_card_state(
+                    "owner",
+                    vec!["n1".into()],
+                    InboxCardChange::Dismiss {},
+                    now + 3,
+                )
+                .unwrap();
+        }
+        let store = DurableKernelStateStore::open(path).unwrap();
+        let state = store.person_inbox_state("owner", now + 4).unwrap();
+        assert_eq!(
+            state.notices.iter().map(|n| n.card_id.as_str()).collect::<Vec<_>>(),
+            ["n2"],
+            "dismissed notice stays out of inbox state across restart"
+        );
+        assert!(
+            !state.snoozes.contains_key("n1"),
+            "dismissing a snoozed notice clears its snooze"
+        );
+        let all = store.person_inbox_all_notices("owner", now + 4).unwrap();
+        assert_eq!(
+            all.iter().map(|n| n.card_id.as_str()).collect::<Vec<_>>(),
+            ["n2", "n1"],
+            "reconcilers still see dismissed rows so unchanged conditions are not resurrected"
+        );
     }
 }

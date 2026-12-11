@@ -765,4 +765,5 @@ pub use workspace::*;
 /// Local 1030 (rows 883/908): Archived Rooms kernel resource, RestoreSession, and full 182-action Shell UI catalogue.
 /// Local 1033 (App trust tiers, relay peer unchanged): `ClientAppViewDescriptor.tier`, decided by the kernel from
 /// the package signer: `trusted` (a Chariox publisher key; carries the approved `allowed_origins`) or `untrusted`.
+/// Local 1026 (rows 1023/1024): adds `InboxCardChange::Dismiss {}` for kernel-side notice dismissal across all clients.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1029;

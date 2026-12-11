@@ -477,9 +477,6 @@ pub struct RuntimeInteraction {
     /// Protocol 477: a protected owner hand-off (safe target metadata only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<RuntimeHandoff>,
-    /// Dismissed from the Room. The open decision still appears in the owner's Inbox.
-    #[serde(skip)]
-    room_dismissed: bool,
     /// Local only: when a forwarded decision stops being actionable.
     #[serde(skip)]
     decision_expires_at: Option<tokio::time::Instant>,
@@ -651,7 +648,6 @@ impl RuntimeInteraction {
             requester: None,
             payment: None,
             secret_request: None,
-            room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
             app_install: None,
@@ -966,7 +962,6 @@ impl RuntimeInteraction {
             requester: None,
             payment: None,
             secret_request: None,
-            room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
             app_install: None,
@@ -1040,15 +1035,6 @@ impl RuntimeInteraction {
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
-    }
-
-    pub(crate) fn with_room_dismissed(mut self, dismissed: bool) -> Self {
-        self.room_dismissed = dismissed;
-        self
-    }
-
-    pub(crate) fn room_dismissed(&self) -> bool {
-        self.room_dismissed
     }
 
     pub(crate) fn with_message(mut self, message: String) -> Self {
