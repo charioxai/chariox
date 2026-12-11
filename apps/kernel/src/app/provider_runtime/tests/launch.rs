@@ -219,6 +219,7 @@ async fn provider_launch_failure_retries_durable_resume_invalidation_automatical
         run: run.clone(),
         previous_active_run_id: None,
         older_launches: Vec::new(),
+        focus_generation: 0,
         provider_credential_env: Default::default(),
     };
     let resume_error = DaemonError::ProviderProtocol {
@@ -367,6 +368,7 @@ fn provider_launch_failure_cleans_failed_run_after_resume_was_superseded() {
         run: run.clone(),
         previous_active_run_id: None,
         older_launches: Vec::new(),
+        focus_generation: 0,
         provider_credential_env: Default::default(),
     };
     let resume_error = DaemonError::ProviderProtocol {
@@ -1048,4 +1050,187 @@ fn mk04_detached_checkpoint_launch_starts_provider_before_import() {
         .unwrap()
         .active_provider_run_id()
         .is_none());
+}
+
+#[test]
+fn explicit_focus_on_active_workflow_launch_blocks_older_and_detached_handshakes() {
+    for finish_workflow_first in [false, true] {
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests())
+            .expect("daemon bootstrap should succeed");
+        let worktree = crate::test_support::TestWorktree::new("focus-workflow-ordinary-race");
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session create should succeed");
+        let agent_b = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_alias("agent-b"))
+            .expect("second agent should spawn");
+
+        let started_a = app
+            .begin_workflow_provider_launch_for_node(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_a.id()),
+                None,
+            )
+            .expect("workflow launch for A should start");
+        assert_eq!(
+            app.sessions()
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_a.run.id()),
+        );
+
+        let started_b = app
+            .start_detached_provider_launch(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_b.id()),
+                false,
+            )
+            .expect("detached ordinary launch for B should start");
+        assert_eq!(
+            started_b.previous_active_run_id.as_deref(),
+            Some(started_a.run.id()),
+        );
+        assert!(started_b
+            .older_launches
+            .iter()
+            .any(|older| older == started_a.run.id()));
+
+        app.focus_agent(session.id(), agent_a.id())
+            .expect("explicit focus on agent A should succeed");
+        assert_eq!(
+            app.sessions()
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_a.run.id()),
+        );
+
+        if finish_workflow_first {
+            app.finish_workflow_provider_launch(&started_a, Ok(None))
+                .expect("workflow launch A should finish");
+            assert_eq!(
+                app.sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_provider_run_id(),
+                Some(started_a.run.id()),
+                "finishing A first must keep A active",
+            );
+            app.finish_detached_provider_launch(&started_b, Ok(None))
+                .expect("detached launch B should finish");
+        } else {
+            app.finish_detached_provider_launch(&started_b, Ok(None))
+                .expect("detached launch B should finish");
+            assert_eq!(
+                app.sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_provider_run_id(),
+                Some(started_a.run.id()),
+                "detached launch B must not displace explicitly focused A",
+            );
+            app.finish_workflow_provider_launch(&started_a, Ok(None))
+                .expect("workflow launch A should finish");
+        }
+
+        assert_eq!(
+            app.sessions()
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_a.run.id()),
+            "explicit focus on A must hold after both handshakes finish (finish_workflow_first={finish_workflow_first})",
+        );
+    }
+}
+
+#[test]
+fn spawning_child_agent_does_not_bump_focus_generation_or_block_detached_recovery() {
+    let mut app =
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
+    let worktree = crate::test_support::TestWorktree::new("child-spawn-focus-gen");
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session create should succeed");
+
+    let started = app
+        .start_detached_provider_launch(
+            LaunchProviderRequest::new(session.id(), "dev-stub", "dev-stub", "default", "sonnet")
+                .with_agent_id(parent.id()),
+            false,
+        )
+        .expect("detached recovery launch should start");
+    let generation_before = app.sessions().active_focus_generation(session.id());
+    assert_eq!(started.focus_generation, generation_before);
+
+    // Spawn a single child agent (parent set -> new_agent_focus_target is None).
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_alias("child-1")
+                .with_parent_agent_id(parent.id()),
+        )
+        .expect("child agent should spawn");
+    assert_ne!(child.id(), parent.id());
+    assert_eq!(
+        app.sessions().active_focus_generation(session.id()),
+        generation_before,
+        "spawning a child agent must not advance active_focus_generations"
+    );
+    assert_eq!(
+        app.sessions()
+            .get_session(session.id())
+            .unwrap()
+            .focused_agent_id(),
+        Some(parent.id()),
+        "session focus must remain on parent"
+    );
+
+    // Spawn a batch of child agents (all have parent -> new_agent_focus_target is None).
+    let mut sessions = app.sessions.write();
+    let batch = app
+        .agents
+        .create_agents(
+            vec![
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("child-2")
+                    .with_parent_agent_id(parent.id()),
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("child-3")
+                    .with_parent_agent_id(parent.id()),
+            ],
+            &mut sessions,
+        )
+        .expect("child batch should spawn");
+    drop(sessions);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(
+        app.sessions().active_focus_generation(session.id()),
+        generation_before,
+        "batch-spawning child agents must not advance active_focus_generations"
+    );
+
+    app.finish_detached_provider_launch(&started, Ok(None))
+        .expect("detached recovery launch should finish");
+    assert_eq!(
+        app.sessions()
+            .get_session(session.id())
+            .unwrap()
+            .active_provider_run_id(),
+        Some(started.run.id()),
+        "in-flight detached recovery must still publish active_provider_run_id after child spawns"
+    );
 }

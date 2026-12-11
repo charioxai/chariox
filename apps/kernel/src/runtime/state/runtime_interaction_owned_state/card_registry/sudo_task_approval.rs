@@ -23,7 +23,7 @@ impl InteractionRequest {
             "this request's first turn only, until that turn ends"
         };
         let message = format!(
-            "Sudo allows critical approvals across this kernel for {lifetime}, the window expires or the owner revokes it. Unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
+            "Sudo covers privileged operations and covered provider gates across this kernel for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
         );
         Self(
             InteractionSurface::named("sudo_task_approval"),

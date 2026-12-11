@@ -176,12 +176,17 @@ impl KernelRuntimeOwnedState {
         let outcome = self.provider_store.start_run_provider_only(request)?;
         #[cfg(test)]
         run_after_launch_planned_hook();
-        self.session_store
-            .set_active_provider_run(&session_id, Some(outcome.run().id().to_string()))?;
+        let (_, focus_generation) = self
+            .session_store
+            .set_active_provider_run_returning_generation(
+                &session_id,
+                Some(outcome.run().id().to_string()),
+            )?;
         Ok(crate::app::StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
             older_launches: Vec::new(),
+            focus_generation,
             provider_credential_env,
         })
     }
@@ -421,8 +426,13 @@ impl KernelRuntimeOwnedState {
             &self.provider_process_tracking,
             &run,
         );
-        self.session_store
-            .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+        self.session_store.publish_launched_provider_run(
+            run.session_id(),
+            run.id(),
+            Some(run.id()),
+            &started.older_launches,
+            started.focus_generation,
+        )?;
         let _ = self.session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",

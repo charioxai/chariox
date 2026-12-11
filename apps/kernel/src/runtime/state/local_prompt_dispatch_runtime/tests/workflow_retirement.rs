@@ -680,3 +680,134 @@ async fn idle_stall_redispatch_retires_predecessor_before_launching_replacement(
         .finish_provider_process_retirement(&replacement_id)
         .await;
 }
+
+#[tokio::test]
+async fn detached_workflow_launch_propagates_focus_generation_and_respects_explicit_focus() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let worktree = crate::test_support::TestWorktree::new("workflow-launch-focus-gen");
+    let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults::new("dev-stub").with_model("default"),
+        ))
+        .unwrap();
+    let agent_b = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_model("default")
+                .with_alias("agent-b"),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // 1) Normal detached workflow launch with no intervening focus change publishes its run.
+    let (wf_run_1, _) = runtime
+        .owned
+        .workflow_ensure_provider_run(session.id(), agent_a.id(), false, None)
+        .expect("workflow run 1 should start");
+    let (_, gen_after_wf_1) = runtime
+        .owned
+        .session_store
+        .active_provider_run_and_focus_generation(session.id())
+        .unwrap();
+    assert!(
+        gen_after_wf_1 > 0,
+        "starting a workflow launch advances focus generation"
+    );
+    // Simulate active_provider_run_id temporarily cleared while focus_generation stays unchanged
+    // so only a launch carrying the real captured focus_generation (not hardcoded 0) can publish.
+    runtime
+        .owned
+        .session_store
+        .set_active_provider_run(session.id(), None)
+        .unwrap();
+    runtime.spawn_detached_workflow_provider_launch_after_retiring(wf_run_1.clone(), Vec::new());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime
+                .owned
+                .provider_store
+                .get_run(&wf_run_1)
+                .is_ok_and(|run| run.state() == crate::provider::ProviderRunState::Running)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("workflow run 1 should finish");
+    assert_eq!(
+        runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_provider_run_id(),
+        Some(wf_run_1.as_str()),
+        "detached workflow launch must carry its real captured focus_generation to publish when no explicit focus intervened"
+    );
+
+    // 2) Detached workflow launch completing after an intervening explicit focus change must NOT overwrite focus.
+    let (wf_run_2, retired) = runtime
+        .owned
+        .workflow_ensure_provider_run(session.id(), agent_a.id(), true, Some("node-2"))
+        .expect("workflow run 2 should start");
+    let started_b = runtime
+        .owned
+        .start_provider_launch(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent_b.id()),
+        )
+        .expect("agent B launch should start");
+    let run_b = runtime
+        .owned
+        .finish_provider_launch_success(&started_b, None)
+        .expect("agent B launch should finish");
+    runtime
+        .owned
+        .focus_agent(
+            session.id(),
+            agent_b.id(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        )
+        .expect("explicit focus on agent B should succeed");
+
+    runtime.spawn_detached_workflow_provider_launch_after_retiring(
+        wf_run_2.clone(),
+        retired.into_iter().collect(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime
+                .owned
+                .provider_store
+                .get_run(&wf_run_2)
+                .is_ok_and(|run| run.state() == crate::provider::ProviderRunState::Running)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("workflow run 2 should finish");
+    assert_eq!(
+        runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_provider_run_id(),
+        Some(run_b.id()),
+        "detached workflow launch must not overwrite active_provider_run_id after an intervening explicit focus change"
+    );
+    let _ = runtime.finish_provider_process_retirement(&wf_run_2).await;
+    let _ = runtime.finish_provider_process_retirement(&wf_run_1).await;
+}
