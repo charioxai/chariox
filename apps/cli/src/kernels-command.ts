@@ -1,4 +1,5 @@
 import { LocalIpcError } from "@chariox/kernel-client/ipc"
+import type { KernelTarget } from "@chariox/kernel-client/kernel-transport-requests"
 import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
@@ -29,6 +30,14 @@ export function reportFailure(error: unknown, kernel: string | null = null): voi
 export async function probeKernel(socket: string | undefined, timeoutSeconds = PROBE_TIMEOUT_SECONDS): Promise<unknown> {
   const client = kernelUnixClient(socket)
   try { return await sendWithin(client.send({ ListGatewayKernels: {} }), timeoutSeconds) } finally { await client.close() }
+}
+
+/** Repeated `--kernel`: none is this kernel, one is that kernel (or "all"), several are a list. */
+export function kernelTargetOf(named: readonly string[]): KernelTarget | undefined {
+  if (named.length === 0) return undefined
+  if (named.length === 1) return named[0]
+  if (named.includes("all")) throw new CommandFailure("usage", "--kernel all is every kernel; do not repeat it with other kernels")
+  return [...new Set(named)]
 }
 
 export function parseRequestBody(text: string): Record<string, unknown> {
@@ -72,7 +81,7 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
 
 // Every request of `use` shares one connection and its own timeout; a transfer is many requests.
 export async function withKernel<T>(
-  options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined; timeoutSeconds: number },
+  options: { socket: string | undefined; kernel?: KernelTarget | undefined; commandId?: string | undefined; timeoutSeconds: number },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
   // An agent's own shell: the kernel gave its run a credential for the kernel's own endpoint
@@ -125,7 +134,7 @@ export async function withAgentKernel<T>(
 
 export function sendRequest(
   body: Record<string, unknown>,
-  options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined; timeoutSeconds: number },
+  options: { socket: string | undefined; kernel?: KernelTarget | undefined; commandId?: string | undefined; timeoutSeconds: number },
 ): Promise<unknown> {
   if ("AttachToSession" in body && !options.commandId?.trim()) {
     return Promise.reject(new CommandFailure("command_id_required", "AttachToSession changes Room state; supply --command-id ID and reuse it only to retry this attachment. Use the returned SessionAttached.attachment.id."))
@@ -234,7 +243,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
     const options = split < 0 ? rest : rest.slice(0, split)
     // `chariox kernels restart [--browser] [--kernel NAME]` restarts a kernel as a hot reload (row 551), or only its browser (row 548); a bare `kernels` still lists them.
     const kernelsRestart = command === "kernels" && rest[0] === "restart"
-    const { flags, positionals } = parseArguments(kernelsRestart ? "kernels restart" : verb ? `files ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command, verb || terminalVerb || execPlace || kernelsRestart ? options.slice(1) : options)
+    const { flags, repeated, positionals } = parseArguments(kernelsRestart ? "kernels restart" : verb ? `files ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command, verb || terminalVerb || execPlace || kernelsRestart ? options.slice(1) : options)
     const socket = flags.get("--socket") as string | undefined
     if (execPlace) {
       const session = flags.get("--session") as string | undefined
@@ -322,7 +331,10 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send))
       console.log(JSON.stringify(result))
     } else {
-      kernel = (flags.get("--kernel") as string | undefined) ?? null
+      // One --kernel is one kernel (or "all"); repeated, they are a list answered one entry per kernel.
+      const named = repeated.get("--kernel") ?? []
+      const target = kernelTargetOf(named)
+      kernel = named.length > 0 ? named.join(",") : null
       const body = parseRequestBody(await readStdin())
       const timeoutSeconds = parseTimeout(flags.get("--timeout"))
       const commandId = flags.get("--command-id") as string | undefined
@@ -331,7 +343,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         if (!variant || !body[variant] || typeof body[variant] !== "object") throw new CommandFailure("usage", "--no-subscribe applies to CreateSession, SpawnAgent or SpawnAgents")
         ;(body[variant] as Record<string, unknown>).no_subscribe = true
       }
-      const response = await sendRequest(body, { socket, timeoutSeconds, kernel: kernel ?? undefined, commandId })
+      const response = await sendRequest(body, { socket, timeoutSeconds, kernel: target, commandId })
       console.log(JSON.stringify(response))
     }
   } catch (error) {

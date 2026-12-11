@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { LocalIpcError } from "@chariox/kernel-client/ipc"
-import { CommandFailure, exitCodeFor } from "./agent-command-table.js"
-import { eventsMcpRoutes, failureOf, lostConnectionFailure, parseRequestBody, runKernelsCommand, sendRequest, watchKernel, withAgentKernel, withKernel } from "./kernels-command.js"
+import { CommandFailure, exitCodeFor, parseArguments } from "./agent-command-table.js"
+import { eventsMcpRoutes, failureOf, kernelTargetOf, lostConnectionFailure, parseRequestBody, runKernelsCommand, sendRequest, watchKernel, withAgentKernel, withKernel } from "./kernels-command.js"
 import { PassThrough, Readable, Writable } from "node:stream"
 import { runExec } from "./exec-command.js"
 import type { WebSocket } from "ws"
@@ -112,6 +112,30 @@ test("a request carries kernel and command id and prints the kernel's answer", a
     assert.equal(kernel.frames[1]!.command_id, "cmd-1")
     await sendRequest({ Ping: {} }, { socket: kernel.path, timeoutSeconds: 5 })
     assert.equal(kernel.frames[2]!.kernel, undefined)
+  } finally { await kernel.close() }
+})
+
+test("--kernel once is one kernel or all; repeated it is a list, and all cannot be mixed into a list", () => {
+  const named = (...argv: string[]) => parseArguments("request", argv).repeated.get("--kernel") ?? []
+  assert.equal(kernelTargetOf(named()), undefined)
+  assert.equal(kernelTargetOf(named("--kernel", "b3")), "b3")
+  assert.equal(kernelTargetOf(named("--kernel", "all")), "all")
+  assert.deepEqual(kernelTargetOf(named("--kernel", "b3", "--kernel", "mac", "--kernel", "b3")), ["b3", "mac"])
+  assert.throws(() => kernelTargetOf(named("--kernel", "all", "--kernel", "b3")), (error: unknown) => failureOf(error).code === "usage")
+})
+
+test("a request to several kernels or all of them is one frame whose answer lists every kernel", async () => {
+  const fanOut = { GatewayFanOut: { results: [
+    { kernel: "b3", outcome: "answered", response: { Pong: {} } },
+    { kernel: "mac", outcome: "not_applicable", reason: "this computer has no modem" },
+    { kernel: "pi", outcome: "failed", error: { code: "kernel_offline", message: "offline", retryable: false } },
+  ] } }
+  const kernel = await startFakeKernel((socket, frame) => replyWith(socket, frame, "RelayStatus" in frame.request ? relayStatus(["kernel_gateway_v1"]) : { response: fanOut }))
+  try {
+    assert.deepEqual(await sendRequest({ Ping: {} }, { socket: kernel.path, kernel: ["b3", "mac", "pi"], timeoutSeconds: 5 }), fanOut)
+    await sendRequest({ Ping: {} }, { socket: kernel.path, kernel: "all", timeoutSeconds: 5 })
+    assert.deepEqual(requestNames(kernel.frames), ["RelayStatus", "Ping", "RelayStatus", "Ping"])
+    assert.deepEqual(kernel.frames.filter(frame => "Ping" in frame.request).map(frame => frame.kernel), [["b3", "mac", "pi"], "all"])
   } finally { await kernel.close() }
 })
 
