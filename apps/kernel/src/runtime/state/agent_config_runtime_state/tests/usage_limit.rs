@@ -2489,3 +2489,103 @@ async fn a_usage_limit_retry_succeeds_while_the_previous_process_takes_time_to_r
         .await;
     assert!(first_gone, "the first retry process must finish retiring");
 }
+
+/// Row 1025: an account at its weekly limit until a reset days ahead. The kernel's own usage read
+/// of it every few minutes reports the same window used up, and must not be read as the limit
+/// lifting: no resume goes to the provider before the reset it stated.
+#[tokio::test]
+async fn a_usage_read_of_the_same_used_up_window_resumes_nothing_before_the_stated_reset() {
+    let team = team_claude(config(UsageLimitResume::Automatic), 1).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry.create_managed(OWNER, "claude", "Limited").unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    // 16:00 UTC two days ahead, in the words of the official CLI's refusal.
+    let now = crate::session::unix_epoch_ms();
+    let day = (now / 86_400_000 + 2) * 86_400_000;
+    let reset = day + 16 * 3_600_000;
+    let text = format!(
+        "You've hit your weekly limit \u{b7} resets {}, 4pm (UTC)",
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(reset as i64)
+            .unwrap()
+            .format("%b %-d")
+    );
+    team.hit_the_limit_saying(0, &text).await;
+    let stop = team.stop(0).expect("the limit stopped the turn");
+    assert_eq!(stop.state, UsageLimitStopState::Armed { at_ms: reset });
+    let blocked = |at| {
+        registry
+            .get(OWNER, "claude", &profile.profile_id)
+            .unwrap()
+            .blocked_until("default", at)
+            .is_some()
+    };
+    assert!(blocked(now), "the refusal blocks the account");
+    // The reset watch first sees the account blocked.
+    let watched = crate::session::unix_epoch_ms();
+    team.rt().tick_provider_usage_resets(watched).await;
+    // The kernel's usage read: Claude's rate_limit_event of a minimal turn on that account.
+    let read = |utilization: f64, resets_s: u64| {
+        crate::provider::claude_rate_limit_snapshot(&serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": if utilization >= 1.0 { "rejected" } else { "allowed" },
+                "resetsAt": resets_s, "rateLimitType": "seven_day", "utilization": utilization,
+                "overageStatus": "rejected", "isUsingOverage": false,
+                "unifiedWindows": { "seven_day": { "utilization": utilization, "resetsAt": resets_s } }
+            }
+        }))
+        .with_reading_source("refresh")
+    };
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            read(1.0, reset / 1000),
+        )
+        .unwrap();
+    let later = crate::session::unix_epoch_ms() + 10_001;
+    assert!(
+        blocked(later),
+        "the same used-up window keeps the account refused"
+    );
+    assert!(!team
+        .rt()
+        .owned
+        .usage_limit_capacity_is_back(&team.agent(0), &stop, later));
+    team.rt().tick_provider_usage_resets(later).await;
+    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    tick(team.rt(), later + stagger).await;
+    assert_eq!(
+        team.stop(0).map(|stop| stop.state),
+        Some(UsageLimitStopState::Armed { at_ms: reset }),
+        "no resume before the stated reset"
+    );
+    assert!(!team.has_turn(0));
+
+    // The window really starts over: the account is back, and the reset watch makes the stop due.
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            read(0.02, (reset + 7 * 86_400_000) / 1000),
+        )
+        .unwrap();
+    let back = later + 20_002;
+    assert!(!blocked(back));
+    team.rt().tick_provider_usage_resets(back).await;
+    assert_eq!(
+        team.stop(0).map(|stop| stop.state),
+        Some(UsageLimitStopState::Armed { at_ms: back })
+    );
+}
