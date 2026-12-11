@@ -260,7 +260,7 @@ impl Rig {
         let dir = TestTempDir::new("device-messaging");
         let bus = PrivateBus::start(dir.path(), "messaging");
         let shared = Shared(Arc::new(Mutex::new(MockWorld::new())));
-        let server = zbus::connection::Builder::address(bus.address())
+        let server = zbus::connection::Builder::address(bus.address.as_str())
             .unwrap()
             .name("org.freedesktop.ModemManager1")
             .unwrap()
@@ -277,7 +277,7 @@ impl Rig {
             .await
             .unwrap();
         let mut env = DeviceEnvironment::without_buses(dir.path());
-        env.system_bus = BusAddress::At(bus.address().to_owned());
+        env.system_bus = BusAddress::At(bus.address.clone());
         env.waits.event_hold = Duration::from_millis(20);
         let services = DeviceServices::new(env);
         Self {

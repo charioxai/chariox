@@ -456,7 +456,7 @@ impl Watcher {
 /// Reads an incoming SMS announced by `Modem.Messaging::Added(path, received)` immediately
 /// (without waiting for the debounced state hold), resolving the sender name from Contacts.
 async fn take_sms_added(
-    reading: &DeviceServices,
+    reading: &Connection,
     session: Option<&Connection>,
     message: &Message,
 ) -> Option<DeviceEvent> {
