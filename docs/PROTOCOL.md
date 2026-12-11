@@ -5938,8 +5938,8 @@ as long as the condition lasts: raised when it begins or is found at start, remo
 
 1034 also serves a machine's device settings as kernel resources (section 4.1.1), so no settings
 panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
-(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`) is
-the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
+(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`,
+`lock`) is the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
 the watching caller; a client paints the copy it holds and is answered `unchanged` or the
 snapshot, as for every resource. `contacts` is the exception: its data is `{ mark }` and holds no
 contact, and a client lists again with its own query when the revision moves. The mark is not
@@ -5959,6 +5959,20 @@ backlight class notifies on every change; the address book by an EDS book view
 request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
 answers every area absent and each `device_area` but `contacts` is refused with
 `device_unsupported`.
+
+Allocated 1035 (provisional, relay peer unchanged) adds `DeviceArea::Lock` (`op: "lock"`) and
+kernel-enforced device screen lock (row 1013 / plan 3c): `status`, `lock`, `unlock { pin }`,
+`set_pin { current_pin?, new_pin }`, `clear_pin { current_pin }`, and `set_auto_lock { seconds? }`
+returning `DeviceResult::Lock { lock: LockState }`. PINs are Argon2id-hashed at rest with
+exponential backoff (`pin_incorrect`, `pin_rate_limited`), redacted from command logs, and
+`unlock` / `set_pin` / `clear_pin` are human-terminal-only (`kernel_access_human_only`). On Linux,
+the kernel also observes `org.freedesktop.login1` `LockedHint`, `org.gnome.ScreenSaver`
+`ActiveChanged`, and backlight `bl_power` (triggering auto-lock after blanking). While locked, the
+kernel refuses agent inference and data requests (and non-lock resource watches/subscriptions) from
+the device's own screen — matched both by local transport (`same_computer`) and by persisted
+`public_key_thumbprint` of browsers that previously connected over local loopback so reloading the
+phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
+unaffected. `device-1035.json` pins the shape (Rust hash test `device_1035_lock_snapshot`).
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the

@@ -23,10 +23,12 @@ pub enum DeviceArea {
     Power,
     /// The address book shared with the phone's own apps (evolution-data-server).
     Contacts,
+    /// Screen lock (Chariox PIN lock and the desktop shell's lock state).
+    Lock,
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 7] = [
+    pub const ALL: [DeviceArea; 8] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
@@ -34,6 +36,7 @@ impl DeviceArea {
         DeviceArea::Display,
         DeviceArea::Power,
         DeviceArea::Contacts,
+        DeviceArea::Lock,
     ];
 }
 
@@ -56,6 +59,8 @@ pub enum DeviceCommand {
     Power(PowerCommand),
     /// The person's address book through evolution-data-server, the one the phone's own apps use.
     Contacts(ContactsCommand),
+    /// Screen lock on this device: Chariox PIN lock and shell lock state.
+    Lock(LockCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -79,6 +84,7 @@ impl DeviceCommand {
                 | Self::Display(DisplayCommand::Status)
                 | Self::Power(PowerCommand::Status)
                 | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
+                | Self::Lock(LockCommand::Status)
         )
     }
 
@@ -93,6 +99,7 @@ impl DeviceCommand {
             Self::Display(_) => DeviceArea::Display,
             Self::Power(_) => DeviceArea::Power,
             Self::Contacts(_) => DeviceArea::Contacts,
+            Self::Lock(_) => DeviceArea::Lock,
         })
     }
 
@@ -107,6 +114,7 @@ impl DeviceCommand {
             DeviceArea::Display => Self::Display(DisplayCommand::Status),
             DeviceArea::Power => Self::Power(PowerCommand::Status),
             DeviceArea::Contacts => return None,
+            DeviceArea::Lock => Self::Lock(LockCommand::Status),
         })
     }
 
@@ -398,6 +406,59 @@ impl Drop for SimPin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LockCommand {
+    /// Current screen-lock state (whether a PIN is set, locked status, auto-lock timeout).
+    Status,
+    /// Locks this device immediately.
+    Lock,
+    /// Unlocks Chariox's screen lock with the person's PIN.
+    Unlock { pin: DevicePin },
+    /// Sets or changes the Chariox screen-lock PIN (4 to 12 digits). Changing an existing PIN
+    /// requires `current_pin`.
+    SetPin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_pin: Option<DevicePin>,
+        new_pin: DevicePin,
+    },
+    /// Clears the Chariox screen-lock PIN after verifying `current_pin`.
+    ClearPin { current_pin: DevicePin },
+    /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
+    SetAutoLock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u64>,
+    },
+}
+
+/// A device screen-lock PIN the person typed. Redacted in `Debug`, request logs and replays;
+/// zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DevicePin(String);
+
+impl DevicePin {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DevicePin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DevicePin([REDACTED])")
+    }
+}
+
+impl Drop for DevicePin {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceRequest {
     pub command: DeviceCommand,
@@ -438,6 +499,8 @@ pub enum DeviceResult {
     Power { power: PowerState },
     /// What the contacts command found or left in the address book.
     Contacts { contacts: ContactsResult },
+    /// The device screen-lock state after the command.
+    Lock { lock: LockState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,4 +776,32 @@ impl fmt::Debug for Contact {
             .field("emails", &self.emails.len())
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockState {
+    /// Whether a Chariox screen-lock PIN is configured on this machine.
+    pub pin_configured: bool,
+    /// True when either Chariox's PIN lock or the desktop shell lock is active.
+    pub locked: bool,
+    /// True when Chariox's own PIN lock is active (unlocks with `LockCommand::Unlock`).
+    pub chariox_locked: bool,
+    /// True when the Linux desktop shell (logind `LockedHint` or `org.gnome.ScreenSaver`) is locked.
+    pub shell_locked: bool,
+    /// True when the screen backlight reports blanked (`bl_power != 0`).
+    pub screen_blanked: bool,
+    /// Delay in seconds before auto-locking after screen blank (`None` = manual only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_lock_secs: Option<u64>,
+    /// Consecutive failed PIN attempts since the last unlock.
+    pub failed_attempts: u32,
+    /// Milliseconds remaining before another PIN attempt is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// True when the requesting client is this device's own screen (loopback/local direct
+    /// transport or a persisted screen browser thumbprint), so the client renders the full-screen
+    /// lock overlay while `locked` is true. Remote owner clients receive `false`.
+    #[serde(default)]
+    pub enforced_for_client: bool,
 }

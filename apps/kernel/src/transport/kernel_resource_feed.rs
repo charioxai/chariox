@@ -95,6 +95,7 @@ impl KernelResourceChanges {
 pub(crate) struct WatchUpdate {
     pub(crate) watches: Vec<KernelResourceWatch>,
     pub(crate) caller: KernelCaller,
+    pub(crate) same_computer: bool,
     pub(crate) reply: oneshot::Sender<Vec<KernelResourceRefusal>>,
 }
 
@@ -105,10 +106,11 @@ pub(crate) fn watch_inbox() -> (KernelResourceWatchSender, mpsc::Receiver<WatchU
 }
 
 /// Hands a watch set to the subscription's feed and waits for its refusals.
-pub(crate) async fn submit_watch_set(
+pub(crate) async fn submit_watch_set_with_locality(
     inbox: &KernelResourceWatchSender,
     watches: Vec<KernelResourceWatch>,
     caller: KernelCaller,
+    same_computer: bool,
 ) -> Result<Vec<KernelResourceRefusal>, DaemonError> {
     let (reply, refused) = oneshot::channel();
     let ended = || DaemonError::MachineRequest {
@@ -119,6 +121,7 @@ pub(crate) async fn submit_watch_set(
         .send(WatchUpdate {
             watches,
             caller,
+            same_computer,
             reply,
         })
         .await
@@ -186,7 +189,7 @@ impl FeedResource {
                     .and_then(|area| serde_json::from_value(area.clone()).ok())
                     .ok_or((
                         "invalid_params",
-                        "`area` must be one of network, bluetooth, modem, sound, display, power and contacts".into(),
+                        "`area` must be one of network, bluetooth, modem, sound, display, power, contacts and lock".into(),
                     ))?;
                 Ok(Self::DeviceArea { area })
             }
@@ -257,6 +260,7 @@ struct Feed {
     router: Arc<CommandRouter>,
     source: KernelCommandSource,
     caller: Option<KernelCaller>,
+    same_computer: bool,
     watched: BTreeMap<FeedResource, Watched>,
     /// The device resources among the watched ones, each followed for as long as it is watched.
     following: BTreeMap<FeedResource, PanelWatch>,
@@ -279,8 +283,14 @@ impl Feed {
         &mut self,
         watches: Vec<KernelResourceWatch>,
         caller: KernelCaller,
+        same_computer: bool,
     ) -> (Vec<KernelResourceRefusal>, Vec<KernelEvent>) {
         self.caller = Some(caller);
+        self.same_computer = same_computer;
+        let locked_screen = self
+            .caller
+            .as_ref()
+            .is_some_and(|caller| self.router.is_device_screen_locked(caller, same_computer));
         let mut previous = std::mem::take(&mut self.watched);
         let mut followed = std::mem::take(&mut self.following);
         let mut refused = Vec::new();
@@ -304,10 +314,19 @@ impl Feed {
                     .unwrap_or_else(|| self.router.runtime_state().device_services().follow(area));
                 self.following.insert(resource.clone(), following);
             }
-            if let Some(kept) = previous.remove(&resource) {
-                if watch.known_revision.as_deref() == Some(kept.revision.as_str()) {
-                    self.watched.insert(resource, kept);
-                    continue;
+            let allowed_while_locked = matches!(
+                resource,
+                FeedResource::DeviceAreas
+                    | FeedResource::DeviceArea {
+                        area: DeviceArea::Lock
+                    }
+            );
+            if !locked_screen || allowed_while_locked {
+                if let Some(kept) = previous.remove(&resource) {
+                    if watch.known_revision.as_deref() == Some(kept.revision.as_str()) {
+                        self.watched.insert(resource, kept);
+                        continue;
+                    }
                 }
             }
             match self.read_revised(&resource).await {
@@ -516,9 +535,20 @@ impl Feed {
                 // The address book has no one state to show and its contacts travel in no
                 // feed: the resource is a mark that moves when a contact may have changed,
                 // and the client lists again with its own query.
-                None => Ok(serde_json::json!({
-                    "mark": self.router.runtime_state().device_services().contacts_mark(),
-                })),
+                None => {
+                    if self.caller.as_ref().is_some_and(|caller| {
+                        self.router
+                            .is_device_screen_locked(caller, self.same_computer)
+                    }) {
+                        return Err(DaemonError::MachineRequest {
+                            code: "device_locked".into(),
+                            message: "This device is locked. Enter your PIN to unlock.".into(),
+                        });
+                    }
+                    Ok(serde_json::json!({
+                        "mark": self.router.runtime_state().device_services().contacts_mark(),
+                    }))
+                }
             },
         }
     }
@@ -574,7 +604,7 @@ impl Feed {
                 message: "send WatchKernelResources before reading".into(),
             })?;
         self.reads += 1;
-        let command = KernelCommand::from_local_request_with_caller(
+        let mut command = KernelCommand::from_local_request_with_caller(
             format!(
                 "kernel-resources-{}-{}",
                 crate::session::unix_epoch_ms(),
@@ -586,6 +616,7 @@ impl Feed {
             None,
             &request,
         );
+        command.same_computer = self.same_computer;
         self.router
             .authorize_relay_collaborator_request(&command, &request)?;
         let response = self.router.dispatch(command, request).await?;
@@ -675,6 +706,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
         router,
         source,
         caller: None,
+        same_computer: false,
         watched: BTreeMap::new(),
         following: BTreeMap::new(),
         reads: 0,
@@ -707,7 +739,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 let Some(update) = update else { return };
                 let (files, resources): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
                 file_watch = None;
-                let (mut refused, mut events) = feed.replace(resources, update.caller.clone()).await;
+                let (mut refused, mut events) = feed
+                    .replace(resources, update.caller.clone(), update.same_computer)
+                    .await;
                 if feed.watched.contains_key(&FeedResource::OwnerView) {
                     if owner_view_guard.is_none() {
                         owner_view_guard = owner_view_runtime.register_owner_view_feed();
@@ -718,15 +752,33 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 if files.len() > 1 {
                     refused.extend(files.into_iter().map(|watch| refusal(watch, "file_watch_limit".into(), "send one file_changes watch set per client".into())));
                 } else if let Some(watch) = files.into_iter().next() {
-                    match files::start(Arc::clone(&feed.router), feed.source.clone(), update.caller, &watch, file_events.clone()).await {
-                        Ok((running, initial)) => { file_watch = Some(running); events.push(initial); },
-                        Err(message) => refused.push(refusal(watch, "file_watch_refused".into(), message)),
+                    if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
+                        refused.push(refusal(
+                            watch,
+                            "device_locked".into(),
+                            "This device is locked. Enter your PIN to unlock.".into(),
+                        ));
+                    } else {
+                        match files::start(Arc::clone(&feed.router), feed.source.clone(), update.caller, &watch, file_events.clone()).await {
+                            Ok((running, initial)) => { file_watch = Some(running); events.push(initial); },
+                            Err(message) => refused.push(refusal(watch, "file_watch_refused".into(), message)),
+                        }
                     }
                 }
                 let _ = update.reply.send(refused);
                 events
             }
-            Some(event) = file_changes.recv(), if file_watch.is_some() => vec![event],
+            Some(event) = file_changes.recv(), if file_watch.is_some() => {
+                if feed.caller.as_ref().is_some_and(|caller| {
+                    feed.router
+                        .is_device_screen_locked(caller, feed.same_computer)
+                }) {
+                    file_watch = None;
+                    Vec::new()
+                } else {
+                    vec![event]
+                }
+            }
             () = sessions.wait_for_session_projection_change_after(sessions_seen), if !feed.session_followers().is_empty() => {
                 tokio::time::sleep(PERSON_INBOX_SETTLE).await;
                 sessions_seen = sessions.session_projection_change_sequence();
@@ -750,6 +802,14 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             changed = changes.changed() => {
                 if changed.is_err() {
                     return;
+                }
+                if file_watch.is_some()
+                    && feed.caller.as_ref().is_some_and(|caller| {
+                        feed.router
+                            .is_device_screen_locked(caller, feed.same_computer)
+                    })
+                {
+                    file_watch = None;
                 }
                 feed.refresh().await
             }

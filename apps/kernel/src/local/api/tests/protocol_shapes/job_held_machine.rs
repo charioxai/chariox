@@ -7,7 +7,7 @@ fn job_held_machine_1012_snapshot_and_hash() {
     let bytes = include_bytes!("job-held-machine-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3f36cd192ce6be4979c74a6cf0294d4c8d5e371a008bc250321f1b287d768417"
+        "db1e69e2b56d02def7e7ca35f3d7e1758ec0807ccce31ba8a03d5021184d11cc"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

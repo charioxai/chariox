@@ -1,0 +1,826 @@
+//! Device screen lock (Row 1013 / plan 3c): Chariox PIN lock and Linux desktop shell lock
+//! observation. While locked, the kernel refuses agent inference and data requests from the
+//! device's own screen, including across browser reloads.
+use crate::error::DaemonError;
+use crate::local::{DevicePin, LockCommand, LockState};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use zeroize::Zeroizing;
+
+const PIN_MIN_LEN: usize = 4;
+const PIN_MAX_LEN: usize = 12;
+const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
+const MIN_AUTO_LOCK_SECS: u64 = 15;
+const MAX_AUTO_LOCK_SECS: u64 = 86_400;
+const MAX_RECORDED_SCREEN_THUMBPRINTS: usize = 64;
+
+const ARGON2_MEMORY_KIB: u32 = 19 * 1024;
+const ARGON2_ITERATIONS: u32 = 2;
+const ARGON2_PARALLELISM: u32 = 1;
+const PIN_HASH_LEN: usize = 32;
+const PIN_SALT_LEN: usize = 16;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedLockRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_salt_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_hash_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_lock_secs: Option<u64>,
+    #[serde(default)]
+    chariox_locked: bool,
+    #[serde(default)]
+    screen_thumbprints: BTreeSet<String>,
+}
+
+impl PersistedLockRecord {
+    fn pin_configured(&self) -> bool {
+        self.pin_salt_b64.is_some() && self.pin_hash_b64.is_some()
+    }
+}
+
+#[derive(Debug)]
+struct LockRuntime {
+    persisted: PersistedLockRecord,
+    shell_locked: bool,
+    screen_blanked: bool,
+    failed_attempts: u32,
+    locked_until_ms: Option<u64>,
+}
+
+struct LockInner {
+    state_path: PathBuf,
+    runtime: Mutex<LockRuntime>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LockController(Arc<LockInner>);
+
+impl LockController {
+    pub(crate) fn new(state_path: PathBuf) -> Self {
+        let mut persisted = load_persisted(&state_path);
+        if !persisted.pin_configured() {
+            persisted.chariox_locked = false;
+        }
+        Self(Arc::new(LockInner {
+            state_path,
+            runtime: Mutex::new(LockRuntime {
+                persisted,
+                shell_locked: false,
+                screen_blanked: false,
+                failed_attempts: 0,
+                locked_until_ms: None,
+            }),
+        }))
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        let guard = self.lock_runtime();
+        guard.persisted.chariox_locked || guard.shell_locked
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock_runtime().persisted.pin_configured()
+    }
+
+    pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
+        let guard = self.lock_runtime();
+        guard
+            .persisted
+            .pin_configured()
+            .then_some(guard.persisted.auto_lock_secs)
+            .flatten()
+    }
+
+    pub(crate) fn record_screen_thumbprint(&self, thumbprint: &str) {
+        let trimmed = thumbprint.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let to_save = {
+            let mut guard = self.lock_runtime();
+            if guard.persisted.screen_thumbprints.contains(trimmed) {
+                return;
+            }
+            while guard.persisted.screen_thumbprints.len() >= MAX_RECORDED_SCREEN_THUMBPRINTS {
+                let Some(first) = guard.persisted.screen_thumbprints.iter().next().cloned() else {
+                    break;
+                };
+                guard.persisted.screen_thumbprints.remove(&first);
+            }
+            guard
+                .persisted
+                .screen_thumbprints
+                .insert(trimmed.to_owned());
+            guard.persisted.clone()
+        };
+        let path = self.0.state_path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = save_persisted(&path, &to_save);
+            });
+        } else {
+            let _ = save_persisted(&path, &to_save);
+        }
+    }
+
+    pub(crate) fn is_screen_thumbprint(&self, thumbprint: &str) -> bool {
+        self.lock_runtime()
+            .persisted
+            .screen_thumbprints
+            .contains(thumbprint.trim())
+    }
+
+    pub(crate) fn snapshot(&self) -> LockState {
+        let now_ms = crate::session::unix_epoch_ms();
+        let guard = self.lock_runtime();
+        snapshot_from(&guard, now_ms)
+    }
+
+    pub(crate) fn set_shell_observation(
+        &self,
+        shell_locked: Option<bool>,
+        screen_blanked: Option<bool>,
+    ) -> bool {
+        let mut guard = self.lock_runtime();
+        let mut changed = false;
+        if let Some(locked) = shell_locked {
+            if guard.shell_locked != locked {
+                guard.shell_locked = locked;
+                changed = true;
+            }
+        }
+        if let Some(blanked) = screen_blanked {
+            if guard.screen_blanked != blanked {
+                guard.screen_blanked = blanked;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) async fn lock_from_auto_timer(&self) -> bool {
+        let to_save = {
+            let mut guard = self.lock_runtime();
+            if !guard.persisted.pin_configured()
+                || !guard.screen_blanked
+                || guard.persisted.chariox_locked
+            {
+                return false;
+            }
+            guard.persisted.chariox_locked = true;
+            guard.persisted.clone()
+        };
+        let path = self.0.state_path.clone();
+        let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        true
+    }
+
+    pub(crate) async fn run_command(
+        &self,
+        command: LockCommand,
+        shell_locked_refresh: Option<(bool, bool)>,
+        lock_shell_fallback: impl std::future::Future<Output = bool>,
+    ) -> Result<LockState, DaemonError> {
+        if let Some((shell_locked, screen_blanked)) = shell_locked_refresh {
+            self.set_shell_observation(Some(shell_locked), Some(screen_blanked));
+        }
+        match command {
+            LockCommand::Status => Ok(self.snapshot()),
+            LockCommand::Lock => {
+                let has_pin = self.is_pin_configured();
+                if has_pin {
+                    let to_save = {
+                        let mut guard = self.lock_runtime();
+                        guard.persisted.chariox_locked = true;
+                        guard.persisted.clone()
+                    };
+                    self.persist(to_save).await?;
+                    // Best-effort also lock desktop shell if running, without failing if absent.
+                    let _ = lock_shell_fallback.await;
+                    return Ok(self.snapshot());
+                }
+                if lock_shell_fallback.await {
+                    self.set_shell_observation(Some(true), None);
+                    return Ok(self.snapshot());
+                }
+                Err(DaemonError::MachineRequest {
+                    code: "lock_pin_required".into(),
+                    message: "Set a Chariox lock PIN before locking this device.".into(),
+                })
+            }
+            LockCommand::Unlock { pin } => {
+                let now_ms = crate::session::unix_epoch_ms();
+                let (salt_b64, hash_b64) = {
+                    let guard = self.lock_runtime();
+                    if !guard.persisted.pin_configured() {
+                        if guard.shell_locked {
+                            return Err(DaemonError::MachineRequest {
+                                code: "shell_lock_active".into(),
+                                message: "This device is locked by the phone shell. Unlock it on the device screen.".into(),
+                            });
+                        }
+                        return Ok(snapshot_from(&guard, now_ms));
+                    }
+                    check_backoff(&guard, now_ms)?;
+                    (
+                        guard.persisted.pin_salt_b64.clone().unwrap_or_default(),
+                        guard.persisted.pin_hash_b64.clone().unwrap_or_default(),
+                    )
+                };
+                let matched = verify_pin_async(pin, salt_b64, hash_b64).await?;
+                if !matched {
+                    return Err(self.record_wrong_pin());
+                }
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.chariox_locked = false;
+                    guard.failed_attempts = 0;
+                    guard.locked_until_ms = None;
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                Ok(self.snapshot())
+            }
+            LockCommand::SetPin {
+                current_pin,
+                new_pin,
+            } => {
+                validate_pin_format(&new_pin)?;
+                let now_ms = crate::session::unix_epoch_ms();
+                let existing = {
+                    let guard = self.lock_runtime();
+                    if guard.persisted.pin_configured() {
+                        check_backoff(&guard, now_ms)?;
+                        Some((
+                            guard.persisted.pin_salt_b64.clone().unwrap_or_default(),
+                            guard.persisted.pin_hash_b64.clone().unwrap_or_default(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((salt_b64, hash_b64)) = existing {
+                    let Some(current) = current_pin else {
+                        return Err(DaemonError::MachineRequest {
+                            code: "current_pin_required".into(),
+                            message: "Enter your current PIN to change it.".into(),
+                        });
+                    };
+                    if !verify_pin_async(current, salt_b64, hash_b64).await? {
+                        return Err(self.record_wrong_pin());
+                    }
+                }
+                let (new_salt_b64, new_hash_b64) = hash_pin_async(new_pin).await?;
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    let was_configured = guard.persisted.pin_configured();
+                    guard.persisted.pin_salt_b64 = Some(new_salt_b64);
+                    guard.persisted.pin_hash_b64 = Some(new_hash_b64);
+                    if !was_configured && guard.persisted.auto_lock_secs.is_none() {
+                        guard.persisted.auto_lock_secs = Some(DEFAULT_AUTO_LOCK_SECS);
+                    }
+                    guard.failed_attempts = 0;
+                    guard.locked_until_ms = None;
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                Ok(self.snapshot())
+            }
+            LockCommand::ClearPin { current_pin } => {
+                let now_ms = crate::session::unix_epoch_ms();
+                let (salt_b64, hash_b64) = {
+                    let guard = self.lock_runtime();
+                    if !guard.persisted.pin_configured() {
+                        return Ok(snapshot_from(&guard, now_ms));
+                    }
+                    check_backoff(&guard, now_ms)?;
+                    (
+                        guard.persisted.pin_salt_b64.clone().unwrap_or_default(),
+                        guard.persisted.pin_hash_b64.clone().unwrap_or_default(),
+                    )
+                };
+                if !verify_pin_async(current_pin, salt_b64, hash_b64).await? {
+                    return Err(self.record_wrong_pin());
+                }
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.pin_salt_b64 = None;
+                    guard.persisted.pin_hash_b64 = None;
+                    guard.persisted.chariox_locked = false;
+                    guard.failed_attempts = 0;
+                    guard.locked_until_ms = None;
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                Ok(self.snapshot())
+            }
+            LockCommand::SetAutoLock { seconds } => {
+                let normalized = match seconds {
+                    None | Some(0) => None,
+                    Some(secs) if (MIN_AUTO_LOCK_SECS..=MAX_AUTO_LOCK_SECS).contains(&secs) => {
+                        Some(secs)
+                    }
+                    Some(_) => {
+                        return Err(DaemonError::MachineRequest {
+                            code: "invalid_auto_lock_timeout".into(),
+                            message: format!(
+                                "Auto-lock timeout must be between {MIN_AUTO_LOCK_SECS} and {MAX_AUTO_LOCK_SECS} seconds, or omitted to disable."
+                            ),
+                        });
+                    }
+                };
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.auto_lock_secs = normalized;
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                Ok(self.snapshot())
+            }
+        }
+    }
+
+    fn record_wrong_pin(&self) -> DaemonError {
+        let now_ms = crate::session::unix_epoch_ms();
+        let mut guard = self.lock_runtime();
+        guard.failed_attempts = guard.failed_attempts.saturating_add(1);
+        let delay_ms = backoff_ms_for_attempts(guard.failed_attempts);
+        if delay_ms > 0 {
+            guard.locked_until_ms = Some(now_ms.saturating_add(delay_ms));
+            let wait_secs = delay_ms.div_ceil(1000);
+            return DaemonError::MachineRequest {
+                code: "pin_rate_limited".into(),
+                message: format!(
+                    "Incorrect PIN. Too many attempts; wait {wait_secs} seconds and try again."
+                ),
+            };
+        }
+        DaemonError::MachineRequest {
+            code: "pin_incorrect".into(),
+            message: "Incorrect PIN. Try again.".into(),
+        }
+    }
+
+    async fn persist(&self, record: PersistedLockRecord) -> Result<(), DaemonError> {
+        let path = self.0.state_path.clone();
+        tokio::task::spawn_blocking(move || save_persisted(&path, &record))
+            .await
+            .map_err(|error| DaemonError::MachineRequest {
+                code: "lock_state_failed".into(),
+                message: format!("Could not save device lock state: {error}"),
+            })?
+    }
+
+    fn lock_runtime(&self) -> std::sync::MutexGuard<'_, LockRuntime> {
+        self.0
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
+    let retry_after_ms = guard
+        .locked_until_ms
+        .and_then(|until| until.checked_sub(now_ms))
+        .filter(|remaining| *remaining > 0);
+    let chariox_locked = guard.persisted.chariox_locked;
+    let shell_locked = guard.shell_locked;
+    LockState {
+        pin_configured: guard.persisted.pin_configured(),
+        locked: chariox_locked || shell_locked,
+        chariox_locked,
+        shell_locked,
+        screen_blanked: guard.screen_blanked,
+        auto_lock_secs: guard.persisted.auto_lock_secs,
+        failed_attempts: guard.failed_attempts,
+        retry_after_ms,
+        enforced_for_client: false,
+    }
+}
+
+fn check_backoff(guard: &LockRuntime, now_ms: u64) -> Result<(), DaemonError> {
+    if let Some(until) = guard.locked_until_ms {
+        if let Some(remaining) = until.checked_sub(now_ms).filter(|ms| *ms > 0) {
+            let wait_secs = remaining.div_ceil(1000);
+            return Err(DaemonError::MachineRequest {
+                code: "pin_rate_limited".into(),
+                message: format!("Too many wrong PINs. Wait {wait_secs} seconds and try again."),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn backoff_ms_for_attempts(attempts: u32) -> u64 {
+    match attempts {
+        0..=2 => 0,
+        3 => 5_000,
+        4 => 15_000,
+        5 => 30_000,
+        _ => 60_000,
+    }
+}
+
+fn validate_pin_format(pin: &DevicePin) -> Result<(), DaemonError> {
+    let text = pin.expose_secret();
+    if text.len() < PIN_MIN_LEN
+        || text.len() > PIN_MAX_LEN
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(DaemonError::MachineRequest {
+            code: "pin_invalid".into(),
+            message: format!(
+                "Choose a numeric PIN between {PIN_MIN_LEN} and {PIN_MAX_LEN} digits."
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn derive_pin_hash(pin: &str, salt: &[u8]) -> Result<Zeroizing<[u8; PIN_HASH_LEN]>, DaemonError> {
+    let params = Params::new(
+        ARGON2_MEMORY_KIB,
+        ARGON2_ITERATIONS,
+        ARGON2_PARALLELISM,
+        Some(PIN_HASH_LEN),
+    )
+    .map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("PIN hashing parameters failed: {error}"),
+    })?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; PIN_HASH_LEN]);
+    argon2
+        .hash_password_into(pin.as_bytes(), salt, out.as_mut())
+        .map_err(|error| DaemonError::MachineRequest {
+            code: "lock_state_failed".into(),
+            message: format!("Could not hash PIN: {error}"),
+        })?;
+    Ok(out)
+}
+
+async fn hash_pin_async(pin: DevicePin) -> Result<(String, String), DaemonError> {
+    tokio::task::spawn_blocking(move || {
+        let mut salt = [0u8; PIN_SALT_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let digest = derive_pin_hash(pin.expose_secret(), &salt)?;
+        let engine = base64::engine::general_purpose::STANDARD;
+        Ok((engine.encode(salt), engine.encode(digest.as_ref())))
+    })
+    .await
+    .map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("PIN hashing task failed: {error}"),
+    })?
+}
+
+async fn verify_pin_async(
+    pin: DevicePin,
+    salt_b64: String,
+    expected_hash_b64: String,
+) -> Result<bool, DaemonError> {
+    tokio::task::spawn_blocking(move || {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let Ok(salt) = engine.decode(salt_b64.as_bytes()) else {
+            return Ok(false);
+        };
+        let Ok(expected) = engine.decode(expected_hash_b64.as_bytes()) else {
+            return Ok(false);
+        };
+        let derived = derive_pin_hash(pin.expose_secret(), &salt)?;
+        Ok(constant_time_eq(derived.as_ref(), &expected))
+    })
+    .await
+    .map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("PIN verification task failed: {error}"),
+    })?
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn load_persisted(path: &Path) -> PersistedLockRecord {
+    let Ok(bytes) = std::fs::read(path) else {
+        return PersistedLockRecord::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_persisted(path: &Path, record: &PersistedLockRecord) -> Result<(), DaemonError> {
+    let Some(parent) = path.parent() else {
+        return Err(DaemonError::MachineRequest {
+            code: "lock_state_failed".into(),
+            message: "Device lock state path has no parent directory.".into(),
+        });
+    };
+    std::fs::create_dir_all(parent).map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("Could not create device lock state directory: {error}"),
+    })?;
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("Could not serialize device lock state: {error}"),
+    })?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("Could not write device lock state: {error}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|error| DaemonError::MachineRequest {
+        code: "lock_state_failed".into(),
+        message: format!("Could not finalize device lock state: {error}"),
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod linux {
+    use super::super::{
+        display, log_debug, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
+    };
+    use super::LockController;
+    use std::path::Path;
+    use std::time::Duration;
+    use zbus::zvariant::OwnedObjectPath;
+    use zbus::Connection;
+
+    pub(in crate::device) const SCREENSAVER: (&str, &str) =
+        ("org.gnome.ScreenSaver", "ScreenSaver");
+
+    pub(super) static LOGIND_WATCHED: [signals::Watched; 1] = [signals::Watched {
+        service: (LOGIND, "logind"),
+        objects: signals::Place::Under("/org/freedesktop/login1"),
+        properties: &[("org.freedesktop.login1.Session", &["LockedHint", "Active"])],
+        levels: &[],
+        signals: &[
+            ("org.freedesktop.login1.Session", "Lock"),
+            ("org.freedesktop.login1.Session", "Unlock"),
+            ("org.freedesktop.login1.Manager", "SessionNew"),
+            ("org.freedesktop.login1.Manager", "SessionRemoved"),
+        ],
+        object_manager: None,
+    }];
+
+    pub(super) static SCREENSAVER_WATCHED: [signals::Watched; 1] = [signals::Watched {
+        service: SCREENSAVER,
+        objects: signals::Place::At("/org/gnome/ScreenSaver"),
+        properties: &[],
+        levels: &[],
+        signals: &[("org.gnome.ScreenSaver", "ActiveChanged")],
+        object_manager: None,
+    }];
+
+    #[zbus::proxy(
+        interface = "org.freedesktop.login1.Manager",
+        default_service = "org.freedesktop.login1",
+        default_path = "/org/freedesktop/login1"
+    )]
+    trait LoginManager {
+        fn list_sessions(
+            &self,
+        ) -> zbus::Result<Vec<(String, u32, String, String, OwnedObjectPath)>>;
+    }
+
+    #[zbus::proxy(
+        interface = "org.freedesktop.login1.Session",
+        default_service = "org.freedesktop.login1"
+    )]
+    trait LoginSession {
+        #[zbus(property)]
+        fn active(&self) -> zbus::Result<bool>;
+        #[zbus(property)]
+        fn class(&self) -> zbus::Result<String>;
+        #[zbus(property)]
+        fn locked_hint(&self) -> zbus::Result<bool>;
+        fn lock(&self) -> zbus::Result<()>;
+    }
+
+    #[zbus::proxy(
+        interface = "org.gnome.ScreenSaver",
+        default_service = "org.gnome.ScreenSaver",
+        default_path = "/org/gnome/ScreenSaver"
+    )]
+    trait ScreenSaver {
+        fn get_active(&self) -> zbus::Result<bool>;
+        fn lock(&self) -> zbus::Result<()>;
+    }
+
+    fn current_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions and returns the effective user ID of the kernel.
+        unsafe { libc::geteuid() }
+    }
+
+    async fn find_user_session(system: &Connection) -> Option<OwnedObjectPath> {
+        let uid = current_uid();
+        let manager = uncached(LoginManagerProxy::builder(system)).await.ok()?;
+        let sessions = manager.list_sessions().await.ok()?;
+        let mut own_fallback = None;
+        let mut seat_active = None;
+        for (_, session_uid, _, seat, path) in sessions {
+            if seat.is_empty() {
+                continue;
+            }
+            let Ok(builder) = LoginSessionProxy::builder(system).path(path.clone()) else {
+                continue;
+            };
+            let Ok(session) = uncached(builder).await else {
+                continue;
+            };
+            let class = session.class().await.unwrap_or_default();
+            if class != "user" {
+                continue;
+            }
+            let active = session.active().await.unwrap_or(false);
+            if session_uid == uid {
+                if active {
+                    return Some(path);
+                }
+                if own_fallback.is_none() {
+                    own_fallback = Some(path);
+                }
+            } else if active && seat_active.is_none() {
+                seat_active = Some(path);
+            }
+        }
+        own_fallback.or(seat_active)
+    }
+
+    pub(in crate::device) async fn probe_shell_and_screen(
+        system: Option<&Connection>,
+        session: Option<&Connection>,
+        backlight_dir: &Path,
+    ) -> (bool, bool) {
+        let mut shell_locked = false;
+        if let Some(system) = system {
+            if let Some(path) = find_user_session(system).await {
+                if let Ok(builder) = LoginSessionProxy::builder(system).path(path) {
+                    if let Ok(proxy) = uncached(builder).await {
+                        if let Ok(locked) = proxy.locked_hint().await {
+                            shell_locked |= locked;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(session) = session {
+            if let Ok(proxy) = uncached(ScreenSaverProxy::builder(session)).await {
+                if let Ok(active) = proxy.get_active().await {
+                    shell_locked |= active;
+                }
+            }
+        }
+        let backlight_path = backlight_dir.to_path_buf();
+        let screen_blanked = tokio::task::spawn_blocking(move || {
+            display::Panel::find(&backlight_path)
+                .map(|panel| panel.is_screen_off())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        (shell_locked, screen_blanked)
+    }
+
+    pub(in crate::device) async fn lock_desktop_shell(
+        system: Option<&Connection>,
+        session: Option<&Connection>,
+    ) -> bool {
+        if let Some(session) = session {
+            if let Ok(proxy) = uncached(ScreenSaverProxy::builder(session)).await {
+                if proxy.lock().await.is_ok() {
+                    return true;
+                }
+            }
+        }
+        if let Some(system) = system {
+            if let Some(path) = find_user_session(system).await {
+                if let Ok(builder) = LoginSessionProxy::builder(system).path(path) {
+                    if let Ok(proxy) = uncached(builder).await {
+                        if proxy.lock().await.is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(in crate::device) async fn watch_shell_lock(
+        environment: &DeviceEnvironment,
+        controller: &LockController,
+        tell: Tell,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let notify_logind = Tell::from_sender(tx.clone());
+        let notify_screensaver = Tell::from_sender(tx.clone());
+        let notify_backlight = Tell::from_sender(tx);
+        let logind_watch = async move {
+            signals::tell_changes(environment, Bus::System, &LOGIND_WATCHED, &notify_logind).await;
+        };
+        let screensaver_watch = async move {
+            signals::tell_changes(
+                environment,
+                Bus::Session,
+                &SCREENSAVER_WATCHED,
+                &notify_screensaver,
+            )
+            .await;
+        };
+        let backlight_watch = async move {
+            display::follow(&environment.backlight_dir, &notify_backlight).await;
+        };
+
+        let react = async move {
+            let mut auto_lock_deadline: Option<tokio::time::Instant> = None;
+            let mut initialized = false;
+            loop {
+                if !initialized {
+                    initialized = true;
+                } else {
+                    match auto_lock_deadline {
+                        Some(deadline) => {
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    auto_lock_deadline = None;
+                                    if controller.lock_from_auto_timer().await {
+                                        tell.changed();
+                                    }
+                                    continue;
+                                }
+                                msg = rx.recv() => {
+                                    if msg.is_none() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if rx.recv().await.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let system = environment
+                    .connect(Bus::System, environment.waits.call)
+                    .await
+                    .ok();
+                let session = environment
+                    .connect(Bus::Session, environment.waits.call)
+                    .await
+                    .ok();
+                let (shell_locked, screen_blanked) = probe_shell_and_screen(
+                    system.as_ref(),
+                    session.as_ref(),
+                    &environment.backlight_dir,
+                )
+                .await;
+                if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {
+                    log_debug(
+                        "device lock observation changed",
+                        serde_json::json!({
+                            "shell_locked": shell_locked,
+                            "screen_blanked": screen_blanked,
+                        }),
+                    );
+                    tell.changed();
+                }
+                if screen_blanked && !controller.is_locked() {
+                    if let Some(secs) = controller.auto_lock_secs() {
+                        auto_lock_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_secs(secs)
+                        });
+                    } else {
+                        auto_lock_deadline = None;
+                    }
+                } else {
+                    auto_lock_deadline = None;
+                }
+            }
+        };
+
+        tokio::join!(logind_watch, screensaver_watch, backlight_watch, react);
+    }
+}

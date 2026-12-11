@@ -10,7 +10,7 @@ fn pane_feed_1015_snapshot_and_hash() {
     let bytes = include_bytes!("pane-feed-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "12f674a54fd10c0ccf9fdeab1b869676624942e043cd9644ba4d84178bd7f501"
+        "e5c6a0aff2adbb2f16d3b0aea07e50812a8379d3a06a4df84e119203d7a68280"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

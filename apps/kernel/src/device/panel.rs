@@ -41,6 +41,10 @@ impl Followed {
 pub(crate) struct Tell(mpsc::Sender<()>);
 
 impl Tell {
+    pub(super) fn from_sender(sender: mpsc::Sender<()>) -> Self {
+        Self(sender)
+    }
+
     pub(crate) fn changed(&self) {
         // A full queue already holds a change that is not yet passed on.
         let _ = self.0.try_send(());

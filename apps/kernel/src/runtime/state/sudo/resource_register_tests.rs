@@ -258,7 +258,7 @@ fn resource_register_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "b01002d4aa380bed98364e5c9c0340aa337259d46ed8054e02aff17343e0bae0"
+        "401face3fbd61ef7957d720e890dd82a82b043ea2ffa46198cabbc93adb298e3"
     );
 }
 

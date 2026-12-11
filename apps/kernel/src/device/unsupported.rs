@@ -7,33 +7,59 @@ const NEEDS_LINUX: &str = "Device services need Linux.";
 
 /// Nothing to find on this system.
 #[derive(Debug, Clone)]
-pub struct DeviceEnvironment;
+pub struct DeviceEnvironment {
+    pub lock_state_path: std::path::PathBuf,
+}
 
 impl DeviceEnvironment {
     pub fn of_this_machine() -> Self {
-        Self
+        Self {
+            lock_state_path: crate::config::paths::chariox_home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from(".chariox"))
+                .join("device-lock.json"),
+        }
     }
 
     #[cfg(test)]
-    pub fn without_buses(_dir: &std::path::Path) -> Self {
-        Self
+    pub fn without_buses(dir: &std::path::Path) -> Self {
+        Self {
+            lock_state_path: dir.join("device-lock.json"),
+        }
     }
 }
 
+#[path = "lock.rs"]
+pub(crate) mod lock;
 #[path = "panel.rs"]
 mod panel;
 pub(crate) use panel::{Followed, PanelWatch};
 
 pub struct DeviceServices {
+    lock: lock::LockController,
     panels: panel::Panels,
 }
 
 impl DeviceServices {
-    pub fn new(_environment: DeviceEnvironment) -> Self {
+    pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
+            lock: lock::LockController::new(environment.lock_state_path),
             panels: panel::Panels::new(),
         }
     }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.lock.is_locked()
+    }
+
+    pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
+        self.lock.record_screen_thumbprint(thumbprint);
+    }
+
+    pub(crate) fn is_device_screen_thumbprint(&self, thumbprint: &str) -> bool {
+        self.lock.is_screen_thumbprint(thumbprint)
+    }
+
+    pub(crate) async fn watch_lock_state(&self) {}
 
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of
     /// the requests made through the kernel, which are all refused.
@@ -71,6 +97,13 @@ impl DeviceServices {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
             }),
+            DeviceCommand::Lock(command) => {
+                let lock = self
+                    .lock
+                    .run_command(command, None, std::future::ready(false))
+                    .await?;
+                Ok(DeviceResult::Lock { lock })
+            }
         }
     }
 }
