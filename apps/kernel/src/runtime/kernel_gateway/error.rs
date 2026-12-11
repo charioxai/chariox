@@ -145,9 +145,15 @@ impl GatewayError {
                 "Your access ended before the request to kernel \"{name}\" was sent, so nothing was sent. Ask the user to approve a new access request."
             ),
             Self::GatewayRevoked => "This kernel's agent gateway was revoked in the Cloud clients list and the agent access grants ended. Ask the user to approve a new agent access request.".to_string(),
-            Self::Incompatible { name, detail } => format!(
-                "Kernel \"{name}\" cannot run this request ({detail}). Update the Chariox kernel on that machine."
-            ),
+            Self::Incompatible { name, detail } => {
+                if detail.contains("update the Chariox client or kernel") {
+                    format!("Kernel \"{name}\" cannot run this request: {detail}")
+                } else {
+                    format!(
+                        "Kernel \"{name}\" cannot run this request ({detail}). Update the Chariox kernel on that machine."
+                    )
+                }
+            }
             Self::UpdateNeeded {
                 name,
                 kernel_protocol,
