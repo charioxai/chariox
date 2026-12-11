@@ -155,12 +155,20 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
-    let attachment_root = run.agent_instance_id().map(|agent_id| {
-        crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
-            run.session_id(),
-            agent_id,
-        )
-    });
+    // The private directory the attachments were materialized in (o#2053 keeps it 0700).
+    let attachment_root = run
+        .agent_instance_id()
+        .map(|agent_id| {
+            crate::runtime::agent_actor::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
+                run.session_id(),
+                agent_id,
+            )
+        })
+        .transpose()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "codex prompt attachments",
+            message: error.to_string(),
+        })?;
     let mut input = codex_input(
         &envelope.visible_user_prompt,
         &envelope.attachments,
