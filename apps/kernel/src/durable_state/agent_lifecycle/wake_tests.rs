@@ -133,12 +133,13 @@ impl Drop for Fixture {
     }
 }
 
+/// Row 861 (o#2014): a later turn naming the timer its earlier, still waiting task holds folds that
+/// wait into its own instead of being refused; across a restart the timer still fires once.
 #[test]
-fn waitprior_rejects_the_second_wait_and_keeps_one_receipt_across_restart() {
+fn waitprior_folds_the_second_wait_and_keeps_one_receipt_across_restart() {
     let mut f = Fixture::new();
     f.create("timer", "timer", Some(1_000), None);
     f.wait_on(&["timer"]);
-    let original = f.task();
 
     let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
     drop(std::mem::replace(&mut f.store, temporary));
@@ -156,25 +157,40 @@ fn waitprior_rejects_the_second_wait_and_keeps_one_receipt_across_restart() {
         .agent_registrations_of_other_tasks("room", "agent", "later")
         .unwrap();
     assert_eq!(prior.len(), 1);
-    let refuse = |store: &DurableKernelStateStore| {
-        store
-            .agent_lifecycle(Operation::Yield {
-                task: "later".into(),
-                prompt: "later".into(),
-                registrations: vec![prior[0].id.clone()],
-                cursor: 0,
-                deadline: Some(20_000_000),
-                reason: "reuse the earlier timer".into(),
-                now: 50,
-            })
-            .unwrap_err()
-            .to_string()
+    let wait_on_prior = |store: &DurableKernelStateStore, task: &str| {
+        store.agent_lifecycle(Operation::Yield {
+            task: task.into(),
+            prompt: task.into(),
+            registrations: vec![prior[0].id.clone()],
+            cursor: 0,
+            deadline: Some(20_000_000),
+            reason: "reuse the earlier timer".into(),
+            now: 50,
+        })
     };
-    let error = refuse(&f.store);
-    assert!(error.contains("completion-timer"), "{error}");
-    assert!(error.contains("finish this turn"), "{error}");
-    assert_eq!(f.task(), original);
-    assert!(f.store.agent_registrations("later").unwrap().is_empty());
+    wait_on_prior(&f.store, "later").unwrap();
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "later".into(),
+        run: "run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 60,
+    });
+    let tasks = f.store.agent_tasks(Some("room"), Some("agent")).unwrap();
+    let state = |id: &str| {
+        tasks
+            .iter()
+            .find(|t| t.task_id == id)
+            .unwrap()
+            .state
+            .clone()
+    };
+    assert_eq!(state("p"), ExecutionState::Done);
+    assert_eq!(state("later"), ExecutionState::Waiting);
+    assert_eq!(f.wake("timer").task_id, "later");
+    assert!(f.store.agent_registrations("p").unwrap().is_empty());
 
     for _ in 0..2 {
         f.apply(Operation::FireWakes { now: 1_000 });
@@ -182,9 +198,17 @@ fn waitprior_rejects_the_second_wait_and_keeps_one_receipt_across_restart() {
     let inbox = f.inbox();
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].kind, "source_completed");
-    assert_eq!(inbox[0].payload["task_id"], original.task_id);
+    assert_eq!(inbox[0].payload["task_id"], "later");
     assert_eq!(f.wake("timer").fire_count, 1);
-    let ended = refuse(&f.store);
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "third".into(),
+        run: Some("run-third".into()),
+        now: 1_001,
+    });
+    let ended = wait_on_prior(&f.store, "third").unwrap_err().to_string();
     assert!(ended.contains("chariox.events.inbox"), "{ended}");
 }
 
