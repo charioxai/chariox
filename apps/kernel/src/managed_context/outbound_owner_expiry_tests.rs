@@ -98,7 +98,7 @@ async fn assert_owner_authorization_recovery(consumed: bool, legacy: bool) {
             crate::config::write_private_file(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         let (_, permit) = store
-            .start(&plan.context_id, &plan.plan_digest, false)
+            .start(&plan.context_id, &plan.plan_digest, false, 1)
             .unwrap();
         store.update(&plan.context_id, |status| {
             status.phase = ManagedContextOutboundOperationPhase::Failed;
