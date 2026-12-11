@@ -53,7 +53,14 @@ async function harness() {
   await script(join(root, "usr/bin/apt-get"), `#!/bin/sh
 echo "$*" >> "$HARNESS_STATE/native-apt"
 [ "\${HARNESS_NATIVE_APT_FAIL:-0}" = 0 ] || exit 42
-case "$1" in install) [ "\${HARNESS_NATIVE_STAYS_BROKEN:-0}" = 1 ] || { touch "$HARNESS_STATE/native-python-ready"; for b in ${DESKTOP.join(" ")}; do printf '#!/bin/sh\n' > "$HARNESS_ROOT/usr/bin/$b"; chmod 755 "$HARNESS_ROOT/usr/bin/$b"; done; } ;; esac
+case "$1" in install)
+  [ "\${HARNESS_NATIVE_STAYS_BROKEN:-0}" = 1 ] || { touch "$HARNESS_STATE/native-python-ready"; for b in ${DESKTOP.join(" ")}; do printf '#!/bin/sh\n' > "$HARNESS_ROOT/usr/bin/$b"; chmod 755 "$HARNESS_ROOT/usr/bin/$b"; done; }
+  for arg do
+    if [ "$arg" = "chromium" ] || [ "$arg" = "chromium-browser" ]; then
+      [ "\${HARNESS_CHROMIUM_STAYS_BROKEN:-0}" = 1 ] || { printf '#!/bin/sh\n' > "$HARNESS_ROOT/usr/bin/$arg"; chmod 755 "$HARNESS_ROOT/usr/bin/$arg"; }
+    fi
+  done
+;; esac
 `)
   // This fixture owns the system dependency inventory; do not consult the
   // runner's ldconfig cache or require its Chromium libraries to be installed.
@@ -316,11 +323,30 @@ test("WASM Apps need no root runtime bundle or storage enrollment", { skip: !lin
 test("local Linux root install on aarch64 never installs the linux64 Chromium pin", { skip: !linux }, async () => {
   const h = await harness()
   try {
-    // Without a linux-arm64 pin, aarch64 skips the pinned Chromium instead of installing linux64.
+    // Without a linux-arm64 pin on a clean aarch64 host, install-root.sh must fail if no system Chromium can be provisioned.
+    const armMissing = h.install(["alice"], [], {
+      CHARIOX_LOCAL_INSTALL_ARCH: "aarch64",
+      HARNESS_CHROMIUM_STAYS_BROKEN: "1",
+    })
+    assert.notEqual(armMissing.status, 0, armMissing.out)
+    assert.match(armMissing.out, /system Chromium|browser dependenc/i)
+    assert.equal(existsSync(p(h, "usr/lib/chariox/browser/chromium/1.2.3")), false)
+    assert.equal(existsSync(p(h, "usr/bin/chromium")), false)
+
+    // Without a linux-arm64 pin, aarch64 skips the linux64 pin and installs + verifies system Chromium.
+    await h.reset("native-apt")
     const armSkip = h.install(["alice"], [], { CHARIOX_LOCAL_INSTALL_ARCH: "aarch64" })
     assert.equal(armSkip.status, 0, armSkip.out)
     assert.match(armSkip.out, /skipping pinned Chromium on aarch64/)
+    assert.match(await h.log("native-apt"), /install -y --no-install-recommends .* chromium\b/)
+    assert.equal(existsSync(p(h, "usr/bin/chromium")), true)
     assert.equal(existsSync(p(h, "usr/lib/chariox/browser/chromium/1.2.3")), false)
+
+    // Re-running once /usr/bin/chromium is present requires no apt-get operation.
+    await h.reset("native-apt")
+    const armAgain = h.install(["alice"], [], { CHARIOX_LOCAL_INSTALL_ARCH: "aarch64" })
+    assert.equal(armAgain.status, 0, armAgain.out)
+    assert.equal(await h.log("native-apt"), "")
 
     // Passing --browser-archive on aarch64 without a linux-arm64 pin fails cleanly rather than verifying against linux64.
     const armArchiveRefused = h.install(
