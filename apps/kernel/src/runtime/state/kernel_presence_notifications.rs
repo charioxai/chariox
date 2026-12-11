@@ -118,25 +118,29 @@ impl KernelRuntimeOwnedState {
     /// is refreshed only while somebody follows it: this kernel follows it exactly while its
     /// presence source has a follower. Called where a follow starts or ends, and after every
     /// pass of the list, so a follow that ended any other way is noticed by the next pass.
-    /// The followers are read while the watch is held: of two calls (a follow that starts while
-    /// another ends), the one that reads last also decides last, so the watch never stays
-    /// dropped while somebody follows. The read is one query, and no hot path takes this lock.
+    /// No lock is held while the followers are read (up to two inventories, several queries).
+    /// A call that changed the watch reads again and settles it again until what it read after
+    /// its change agrees with the watch: of two calls that cross (a follow that starts while
+    /// another ends), the last read decides, so the watch never stays dropped while somebody
+    /// follows.
     pub(super) fn sync_kernel_presence_watch(&self) {
-        let mut watch = self
-            .kernel_presence_watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let followed = match self.kernel_presence_sources() {
-            Ok(sources) => sources.iter().any(|(_, followers)| *followers > 0),
-            Err(error) => {
-                tracing::warn!(%error, "kernel presence followers not read; the machine list watch is kept as it is");
-                return;
+        loop {
+            let followed = match self.kernel_presence_sources() {
+                Ok(sources) => sources.iter().any(|(_, followers)| *followers > 0),
+                Err(error) => {
+                    tracing::warn!(%error, "kernel presence followers not read; the machine list watch is kept as it is");
+                    return;
+                }
+            };
+            let mut watch = self
+                .kernel_presence_watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (followed, watch.is_some()) {
+                (true, false) => *watch = Some(self.notification_inventory_projection.watch()),
+                (false, true) => *watch = None,
+                _ => return,
             }
-        };
-        match (followed, watch.is_some()) {
-            (true, false) => *watch = Some(self.notification_inventory_projection.watch()),
-            (false, true) => *watch = None,
-            _ => {}
         }
     }
 }
