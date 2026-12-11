@@ -37,6 +37,25 @@ pub(crate) struct OpenCodeRuntimeBinding {
 pub(crate) fn initialize_opencode_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    #[cfg(unix)]
+    if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
+        let base_url = handover.base_url().to_string();
+        let session_id = handover.session_id().to_string();
+        let client = OpenCodeClient::new(run.id(), &base_url)?;
+        let event_subscription = client.subscribe_events_with_retry(
+            OPENCODE_EVENT_SUBSCRIBE_TIMEOUT,
+            OPENCODE_EVENT_SUBSCRIBE_RETRY_INTERVAL,
+        )?;
+        let mut state =
+            crate::provider::opencode_runtime::adopt_opencode_state(handover, event_subscription);
+        state.prompt_client = Some(client);
+        return Ok(OpenCodeRuntimeBinding {
+            state,
+            selection: OpenCodeRunSelection::default(),
+            resume_state: ProviderResumeState::from_opencode_session_id(session_id),
+        });
+    }
+
     let base_url = run
         .structured_endpoint()
         .ok_or_else(|| DaemonError::ProviderProtocol {
@@ -503,6 +522,9 @@ pub(super) fn submit_opencode_prompt(
     state: &mut OpenCodeRuntimeState,
     envelope: &crate::prompt_assembly::PromptEnvelope,
 ) -> Result<(), DaemonError> {
+    if !envelope.steering && state.take_adopted_turn() {
+        return Ok(());
+    }
     // A resumed native session can still carry an earlier permission policy.
     // Sync it before execution while preserving the session and transcript.
     if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?

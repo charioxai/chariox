@@ -48,6 +48,81 @@ pub(in crate::provider) fn drain_opencode_events(
     let mut resolved_usage_tokens_total = None;
     let drain_active_user_message_id = state.active_user_message_id.clone();
 
+    if state.active_user_message_id.is_some() && state.take_adopted_reconcile_pending() {
+        let client = OpenCodeClient::new(provider_run_id, &state.base_url)?;
+        if let Ok(snapshot) = client.snapshot(&state.session_id) {
+            if resolved_model.is_none() {
+                resolved_model = snapshot
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| message.info.resolved_model());
+                if resolved_model.is_some() {
+                    resolved_model_source = Some("snapshot");
+                }
+            }
+            if resolved_variant.is_none() {
+                resolved_variant = snapshot
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| message.info.resolved_variant());
+            }
+            if let Some(total_tokens) = latest_assistant_usage_tokens(&snapshot.messages) {
+                resolved_usage_tokens_total = Some(total_tokens);
+            }
+            record_snapshot_message_metadata(state, &snapshot.messages);
+            let snapshot_chunks = render_snapshot_output_chunks(
+                state,
+                run.remote_extension_manifest(),
+                &snapshot.messages,
+            );
+            chunks.extend(snapshot_chunks.chunks);
+            if state.last_status.as_ref() != Some(&snapshot.status) {
+                state.last_status = Some(snapshot.status.clone());
+                chunks.push(OpenCodeOutputChunk {
+                    kind: TerminalOutputKind::ProviderStatus,
+                    merge_key: Some(session_status_merge_key(&snapshot.status.kind).to_string()),
+                    bytes: format_session_status(&snapshot.status).into_bytes(),
+                });
+            }
+            let snapshot_failure = opencode_messages_active_prompt_failure(
+                state,
+                &snapshot.messages,
+                drain_active_user_message_id.as_deref(),
+                snapshot.status.kind == "idle",
+            );
+            if let Some(message) = snapshot_failure {
+                record_terminal_failure(
+                    state,
+                    message,
+                    &mut chunks,
+                    &mut completions,
+                    &mut notices,
+                    &mut terminal_failure,
+                    &mut explicit_provider_error,
+                    true,
+                    &mut prompt_completed,
+                    drain_active_user_message_id.as_deref(),
+                );
+            } else {
+                let snapshot_completions =
+                    collect_new_completed_assistant_messages(state, &snapshot.messages);
+                if !snapshot_completions.is_empty() {
+                    completions.extend(snapshot_completions);
+                }
+                if snapshot.status.kind == "idle"
+                    && (opencode_messages_complete_active_prompt(state, &snapshot.messages)
+                        || state.active_terminal_assistant_message_id.is_some())
+                {
+                    prompt_completed = true;
+                    state.active_terminal_assistant_message_id = None;
+                    state.active_user_message_id = None;
+                }
+            }
+        }
+    }
+
     let started = std::time::Instant::now();
     for _ in 0..OPENCODE_EVENT_DRAIN_MAX_EVENTS {
         // MP-08 / MP-10: publish ready text before a long render burst. The

@@ -537,6 +537,7 @@ impl ProviderRunRuntimeRegistry {
         let mut runs = busy_slot_runs(&self.claude_runs);
         runs.extend(busy_slot_runs(&self.codex_runs));
         runs.extend(busy_slot_runs(&self.antigravity_runs));
+        runs.extend(busy_slot_runs(&self.opencode_runs));
         runs
     }
 

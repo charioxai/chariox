@@ -109,6 +109,8 @@ pub(crate) use antigravity_runtime::AntigravityRuntimeState;
 pub(crate) use antigravity_runtime::{
     cleanup_antigravity_steer_hook_dir, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
+#[cfg(unix)]
+pub(crate) use antigravity_runtime::{hand_over_antigravity_runtime, AntigravityHandover};
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
     claude_native_permission_interaction_id, is_claude_native_permission,
@@ -225,6 +227,8 @@ pub use opencode_client::{
     OpenCodeProviderModel, OpenCodeProviderModelLimit, OpenCodeSelectedModel,
     OpenCodeSessionSnapshot, OpenCodeToolState, ProviderModelServiceTier,
 };
+#[cfg(unix)]
+pub(crate) use opencode_runtime::{hand_over_opencode_turn, OpenCodeHandover};
 pub use process_info::{ProviderProcessInfo, ProviderProcessStatus};
 pub(crate) use prompt_signals::{
     classify_provider_terminal_failure_output_text, classify_provider_terminal_failure_text,

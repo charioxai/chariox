@@ -66,6 +66,8 @@ pub(crate) struct OpenCodeRuntimeState {
     pub(super) running_tools: super::stuck_tool::RunningTools,
     pub(super) active_prompt_message_usage: BTreeMap<String, crate::provider::ModelTurnUsage>,
     pub(super) active_prompt_usage_dirty: bool,
+    adopted_turn: bool,
+    adopted_reconcile_pending: bool,
 }
 
 impl OpenCodeRuntimeState {
@@ -105,6 +107,8 @@ impl OpenCodeRuntimeState {
             running_tools: super::stuck_tool::RunningTools::new(port),
             active_prompt_message_usage: BTreeMap::new(),
             active_prompt_usage_dirty: false,
+            adopted_turn: false,
+            adopted_reconcile_pending: false,
         }
     }
 
@@ -165,6 +169,33 @@ impl OpenCodeRuntimeState {
 
     pub(in crate::provider) fn has_active_prompt(&self) -> bool {
         self.active_user_message_id.is_some()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn take_steered_user_message_ids(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.steered_user_message_ids)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn restore_adopted_prompt(
+        &mut self,
+        active_user_message_id: Option<String>,
+        steered_user_message_ids: BTreeSet<String>,
+    ) {
+        self.active_user_message_id = active_user_message_id;
+        self.steered_user_message_ids = steered_user_message_ids;
+        self.active_prompt_submitted_at = Some(Instant::now());
+        self.prompt_submitted_by_run = true;
+        self.adopted_turn = true;
+        self.adopted_reconcile_pending = true;
+    }
+
+    pub(in crate::provider) fn take_adopted_turn(&mut self) -> bool {
+        std::mem::take(&mut self.adopted_turn)
+    }
+
+    pub(super) fn take_adopted_reconcile_pending(&mut self) -> bool {
+        std::mem::take(&mut self.adopted_reconcile_pending)
     }
 
     pub(super) fn note_unmatched_session_error(&mut self, message: String) {
