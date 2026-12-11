@@ -416,7 +416,7 @@ impl KernelRuntimeOwnedState {
         interaction: &crate::session::RuntimeInteraction,
         phase: InteractionPhase<'_>,
     ) -> Result<(), DaemonError> {
-        if !interaction.is_card() {
+        if !super::provider_stall::listed_with_cards(interaction) {
             return Ok(());
         }
         // A decision an ancestor agent holds is not listed to the user; it is listed when it
