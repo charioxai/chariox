@@ -489,7 +489,6 @@ fn provider_only_mark_run_ended_returns_outcome_without_session_mutation() {
         .mark_run_ended_provider_only(session.id(), run.id())
         .expect("provider-only ending should succeed");
 
-    assert!(!outcome.already_ended);
     assert_eq!(outcome.run().id(), run.id());
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
     assert_eq!(
@@ -503,7 +502,6 @@ fn provider_only_mark_run_ended_returns_outcome_without_session_mutation() {
     let outcome = providers
         .mark_run_ended_provider_only(session.id(), run.id())
         .expect("already-ended provider-only ending should succeed");
-    assert!(outcome.already_ended);
     assert_eq!(outcome.run().id(), run.id());
 }
 
@@ -525,7 +523,6 @@ fn provider_only_terminate_run_returns_outcome_without_session_mutation() {
         .terminate_run_provider_only(session.id(), run.id())
         .expect("provider-only termination should succeed");
 
-    assert!(!outcome.already_ended);
     assert_eq!(outcome.run().id(), run.id());
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
     assert_eq!(
@@ -539,7 +536,6 @@ fn provider_only_terminate_run_returns_outcome_without_session_mutation() {
     let outcome = providers
         .terminate_run_provider_only(session.id(), run.id())
         .expect("already-ended provider-only termination should succeed");
-    assert!(outcome.already_ended);
     assert_eq!(outcome.run().id(), run.id());
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
 }

@@ -815,7 +815,7 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
     };
     router
         .runtime_state
-        .reconcile_cloud_machine_notices(&[failed.clone()])
+        .reconcile_cloud_machine_notices(std::slice::from_ref(&failed))
         .unwrap();
     let cards = inbox(&router).await;
     assert_eq!(cards.len(), 1);

@@ -428,11 +428,12 @@ mod tests {
             .stderr(Stdio::null());
         apply_catalog_child_pre_exec(&mut command);
         let run = crate::runtime::process_resources::Run::new("catalog-test").unwrap();
-        let child = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut child = crate::process_spawn::spawn_command(command, &run).unwrap();
         use std::io::Write as _;
         println!("\nCATALOG_CHILD_PID={}", child.id());
         std::io::stdout().flush().unwrap();
         std::thread::sleep(Duration::from_secs(30));
+        let _ = child.wait();
     }
 
     #[cfg(target_os = "linux")]

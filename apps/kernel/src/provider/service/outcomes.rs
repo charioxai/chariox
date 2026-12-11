@@ -11,16 +11,11 @@ pub(crate) enum ProviderRunLivenessReconciliation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderRunEndedOutcome {
     pub(super) run: RuntimeProviderRun,
-    pub(super) already_ended: bool,
 }
 
 impl ProviderRunEndedOutcome {
     pub(crate) fn run(&self) -> &RuntimeProviderRun {
         &self.run
-    }
-
-    pub(crate) fn already_ended(&self) -> bool {
-        self.already_ended
     }
 
     pub(crate) fn into_run(self) -> RuntimeProviderRun {

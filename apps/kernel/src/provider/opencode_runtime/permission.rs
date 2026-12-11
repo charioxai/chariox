@@ -657,7 +657,15 @@ mod tests {
     #[test]
     fn workspace_live_sync_rejects_only_unfenced_writes_into_the_protected_root() {
         // (fenced, tool, command, cwd, patterns, touches the protected root)
-        let cases: [(bool, &str, Option<&str>, Option<&str>, &[&str], bool); 7] = [
+        type Case = (
+            bool,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static [&'static str],
+            bool,
+        );
+        let cases: [Case; 7] = [
             (
                 false,
                 "bash",
