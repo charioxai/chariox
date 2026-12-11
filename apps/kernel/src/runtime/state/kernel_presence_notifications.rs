@@ -118,7 +118,14 @@ impl KernelRuntimeOwnedState {
     /// is refreshed only while somebody follows it: this kernel follows it exactly while its
     /// presence source has a follower. Called where a follow starts or ends, and after every
     /// pass of the list, so a follow that ended any other way is noticed by the next pass.
+    /// The followers are read while the watch is held: of two calls (a follow that starts while
+    /// another ends), the one that reads last also decides last, so the watch never stays
+    /// dropped while somebody follows. The read is one query, and no hot path takes this lock.
     pub(super) fn sync_kernel_presence_watch(&self) {
+        let mut watch = self
+            .kernel_presence_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let followed = match self.kernel_presence_sources() {
             Ok(sources) => sources.iter().any(|(_, followers)| *followers > 0),
             Err(error) => {
@@ -126,10 +133,6 @@ impl KernelRuntimeOwnedState {
                 return;
             }
         };
-        let mut watch = self
-            .kernel_presence_watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (followed, watch.is_some()) {
             (true, false) => *watch = Some(self.notification_inventory_projection.watch()),
             (false, true) => *watch = None,
