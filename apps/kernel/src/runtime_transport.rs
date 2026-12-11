@@ -445,6 +445,10 @@ struct ConnectionState {
     >,
     subscription: Option<KernelSubscription>,
     watch_task: Option<JoinHandle<()>>,
+    resource_watch: Option<(
+        String,
+        crate::transport::kernel_resource_feed::KernelResourceWatchSender,
+    )>,
     outside_wait_requests:
         std::collections::BTreeMap<String, crate::runtime::state::OutsideWaitGuard>,
 }
@@ -1137,6 +1141,7 @@ where
         browser_terminal_contexts: Default::default(),
         subscription: None,
         watch_task: None,
+        resource_watch: None,
         outside_wait_requests: Default::default(),
     }));
 
@@ -1317,6 +1322,7 @@ where
     connection_state.lock().await.terminal_lifetime.cancel();
     {
         let mut state = connection_state.lock().await;
+        state.resource_watch = None;
         if let Some(task) = state.watch_task.take() {
             task.abort();
         }
@@ -1340,7 +1346,7 @@ async fn detach_connection_subscription(
     router: &Arc<CommandRouter>,
     subscription: KernelSubscription,
 ) {
-    if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
+    if subscription.subscription_scope != KernelSubscriptionScope::Session {
         return;
     }
     match router
@@ -1383,7 +1389,7 @@ async fn record_connection_subscription_heartbeat(
     let Some(subscription) = subscription else {
         return;
     };
-    if subscription.subscription_scope == KernelSubscriptionScope::RoomList {
+    if subscription.subscription_scope != KernelSubscriptionScope::Session {
         return;
     }
     if let Err(error) = router
@@ -1660,6 +1666,113 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     );
                     return;
                 }
+            }
+            if let crate::local::LocalDaemonRequest::WatchKernelResources(watch) = request {
+                let inbox = {
+                    let state = connection_state.lock().await;
+                    state
+                        .resource_watch
+                        .as_ref()
+                        .filter(|(sub_id, _)| sub_id == &watch.subscription_request_id)
+                        .map(|(_, inbox)| inbox.clone())
+                };
+                let Some(inbox) = inbox else {
+                    let _ = try_send_outgoing_frame(
+                        outgoing_tx,
+                        close_tx,
+                        close_requested,
+                        &runtime.transport_health,
+                        KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response: Box::new(None),
+                            error: Some(KernelTransportError {
+                                code: "kernel_resources_subscription_required".into(),
+                                message:
+                                    "open a kernel_resources subscription with this id, then watch"
+                                        .into(),
+                                retryable: false,
+                            }),
+                        },
+                        None,
+                        None,
+                    );
+                    return;
+                };
+                let permit = match inbound_request_admission
+                    .try_acquire(connection_inbound_request_permits, &command.priority)
+                {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        runtime.transport_health.record_inbound_overload_rejection();
+                        let _ = try_send_outgoing_frame(
+                            outgoing_tx,
+                            close_tx,
+                            close_requested,
+                            &runtime.transport_health,
+                            KernelOutgoingFrame::Response {
+                                kernel: None,
+                                request_id,
+                                response: Box::new(None),
+                                error: Some(KernelTransportError {
+                                    code: "kernel_request_overloaded".to_string(),
+                                    message: format!(
+                                        "kernel request admission queue overloaded: {error}"
+                                    ),
+                                    retryable: true,
+                                }),
+                            },
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                };
+                let runtime = Arc::clone(runtime);
+                let outgoing_tx = outgoing_tx.clone();
+                let close_tx = close_tx.clone();
+                let close_requested = Arc::clone(close_requested);
+                let caller = command.caller;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let outgoing = match crate::transport::kernel_resource_feed::submit_watch_set(
+                        &inbox,
+                        watch.watches,
+                        caller,
+                    )
+                    .await
+                    {
+                        Ok(refused) => KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response: Box::new(Some(
+                                serde_json::to_value(
+                                    crate::local::LocalDaemonResponse::KernelResourcesWatched {
+                                        refused,
+                                    },
+                                )
+                                .unwrap_or(Value::Null),
+                            )),
+                            error: None,
+                        },
+                        Err(error) => KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response: Box::new(None),
+                            error: Some(map_kernel_error(&error)),
+                        },
+                    };
+                    let _ = try_send_outgoing_frame(
+                        &outgoing_tx,
+                        &close_tx,
+                        &close_requested,
+                        &runtime.transport_health,
+                        outgoing,
+                        None,
+                        None,
+                    );
+                });
+                return;
             }
             {
                 let connection = connection_state.lock().await;
@@ -2019,7 +2132,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             };
             let scope = kernel_subscription_scope(subscription_scope.as_deref());
             if agent_live.as_ref().is_some_and(|live| {
-                session_id != live.session_id() || scope == KernelSubscriptionScope::RoomList
+                session_id != live.session_id() || scope != KernelSubscriptionScope::Session
             }) {
                 let _ = try_send_outgoing_frame(
                     outgoing_tx,
@@ -2043,11 +2156,88 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 return;
             }
             if scope == KernelSubscriptionScope::KernelResources {
-                refuse(KernelTransportError {
-                    code: "kernel_resources_relay_only".into(),
-                    message: "kernel_resources subscriptions are served over the relay; on a direct socket read the resources with their list requests".into(),
-                    retryable: false,
+                if !try_send_outgoing_frame(
+                    outgoing_tx,
+                    close_tx,
+                    close_requested,
+                    &runtime.transport_health,
+                    KernelOutgoingFrame::Response {
+                        kernel: None,
+                        request_id: request_id.clone(),
+                        response: Box::new(Some(serde_json::json!({
+                            "ok": true,
+                            "resumed_from_event_id": null,
+                        }))),
+                        error: None,
+                    },
+                    None,
+                    None,
+                ) {
+                    return;
+                }
+                let (inbox, updates) = crate::transport::kernel_resource_feed::watch_inbox();
+                let source = if peer.is_some() {
+                    KernelCommandSource::LocalIpc
+                } else {
+                    KernelCommandSource::LocalCli
+                };
+                let feed_router = Arc::clone(router);
+                let feed_runtime = Arc::clone(runtime);
+                let feed_outgoing = outgoing_tx.clone();
+                let feed_close = close_tx.clone();
+                let feed_close_requested = Arc::clone(close_requested);
+                let next_event_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+                let task = tokio::spawn(async move {
+                    crate::transport::kernel_resource_feed::run_kernel_resource_feed(
+                        feed_router,
+                        source,
+                        updates,
+                        heartbeat_interval,
+                        move |event| {
+                            let runtime = Arc::clone(&feed_runtime);
+                            let outgoing_tx = feed_outgoing.clone();
+                            let close_tx = feed_close.clone();
+                            let close_requested = Arc::clone(&feed_close_requested);
+                            let event_id = next_event_id.fetch_add(1, Ordering::Relaxed);
+                            async move {
+                                runtime.transport_health.record_emitted_event();
+                                try_send_outgoing_frame(
+                                    &outgoing_tx,
+                                    &close_tx,
+                                    &close_requested,
+                                    &runtime.transport_health,
+                                    KernelOutgoingFrame::Event {
+                                        event_id,
+                                        kernel: None,
+                                        event: Box::new(event),
+                                    },
+                                    None,
+                                    None,
+                                )
+                            }
+                        },
+                    )
+                    .await;
                 });
+                {
+                    let mut state = connection_state.lock().await;
+                    if let Some(previous) = state.watch_task.take() {
+                        previous.abort();
+                    }
+                    if state.subscription.is_none() {
+                        runtime.transport_health.record_subscription_opened();
+                    }
+                    state.resource_watch = Some((request_id, inbox));
+                    state.subscription = Some(KernelSubscription {
+                        session_id,
+                        attachment_id,
+                        subscription_scope: scope,
+                        connection_class,
+                        heartbeat_interval,
+                    });
+                    state.watch_task = Some(task);
+                }
+                record_connection_subscription_heartbeat(router, connection_state).await;
                 return;
             }
             crate::logging::info_with_fields(
@@ -2140,6 +2330,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             }
             {
                 let mut state = connection_state.lock().await;
+                state.resource_watch = None;
                 if let Some(task) = state.watch_task.take() {
                     task.abort();
                 }
@@ -2178,6 +2369,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             );
             {
                 let mut state = connection_state.lock().await;
+                state.resource_watch = None;
                 if state.subscription.take().is_some() {
                     runtime.transport_health.record_subscription_closed();
                 }

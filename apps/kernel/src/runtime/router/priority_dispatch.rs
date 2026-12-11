@@ -354,8 +354,8 @@ impl CommandRouter {
             }),
             LocalDaemonRequest::WatchKernelResources(_) => boxed_handler(|| async move {
                 Err(DaemonError::MachineRequest {
-                    code: "kernel_resources_relay_only".into(),
-                    message: "WatchKernelResources is answered for a kernel_resources subscription over the relay; send it on that relay link".into(),
+                    code: "kernel_resources_subscription_required".into(),
+                    message: "open a kernel_resources subscription with this id, then watch".into(),
                 })
             }),
             request @ (LocalDaemonRequest::GetProviderCatalog(_)

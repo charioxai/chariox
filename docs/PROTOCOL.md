@@ -3049,9 +3049,10 @@ because the relay forwards `subscription_scope` as an opaque string.
 
 What 1006 implements:
 
-- The subscription is served over the relay. A direct socket refuses the scope with
-  `kernel_resources_relay_only`, and `WatchKernelResources` sent anywhere but a relay
-  link is refused with the same code.
+- The subscription is served over both the relay and local sockets (under the caller's
+  own authority: terminal token, active access grant, or owner's agent reach). Sending
+  `WatchKernelResources` without an active matching `kernel_resources` subscription is
+  refused with `kernel_resources_subscription_required`.
 - `subscription_request_id` is the relay subscription id. A browser signs each
   subscription with its own key and its requests with another, so the kernel finds
   the subscription by this id; every watch is read as the sender of the watch set.
