@@ -269,7 +269,7 @@ function printUsage() {
     "  /session attach <r>   attach to a session by id or alias",
     "  /session status       show owner, placement, extensions, and blockers",
     "  /session delete [r]   delete the current or referenced session",
-    "  /agent spawn [a] [m] [--dir d] [--worktree d --branch b] [--machine r|--kernel k|--slice off|new|s] [--slice-display headless|headed] spawn a local, remote, or slice agent",
+    "  /agent spawn [a] [m] [--dir d] [--worktree d --branch b [--from r]] [--machine r|--kernel k|--slice off|new|s] [--slice-display headless|headed] spawn a local, remote, or slice agent",
     "  /agent delete [r]     delete the focused or referenced agent",
     "  /agent destroy [r]    alias for /agent delete",
     "  /agent move K [r]     move the agent to kernel K (or home) after its turn; /agent move cancel [r] stops a waiting move",

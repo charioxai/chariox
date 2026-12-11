@@ -101,7 +101,7 @@ test("parseArgs help lists remote runtime once next to kernel health", () => {
   assert.match(output, /\/app install "FILE\.cxapp"\s+install an App/)
   assert.doesNotMatch(output, /\/app pack\b/)
   assert.match(output, /chariox app create\|keygen\|.*\|install\|update\|list\|/)
-  assert.match(output, /\/agent spawn \[a\] \[m\] \[--dir d\] \[--worktree d --branch b\] \[--machine r\|--kernel k\|--slice off\|new\|s\] \[--slice-display headless\|headed\] spawn a local, remote, or slice agent/)
+  assert.match(output, /\/agent spawn \[a\] \[m\] \[--dir d\] \[--worktree d --branch b \[--from r\]\] \[--machine r\|--kernel k\|--slice off\|new\|s\] \[--slice-display headless\|headed\] spawn a local, remote, or slice agent/)
   assert.match(output, /\/slice state \[s\]\s+show saved slice state and restart requirements/)
   assert.match(output, /\/slice save-state \[s\]\s+save slice state after shutdown or agent restart/)
   assert.match(output, /\/slice backup \[s\]\s+create a recoverable slice state backup/)

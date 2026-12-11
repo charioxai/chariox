@@ -181,7 +181,7 @@ fn session_worktree_paths_accept_linked_worktree_and_relative_creation_target() 
     request.worktree_placement = Some(crate::agent::GitWorktreePlacement {
         target_directory: Some("../created".to_string()),
         branch: Some("created".to_string()),
-        from_ref: None,
+        from_ref: Some("main".to_string()),
     });
     let response = harness
         .dispatch(LocalDaemonRequest::SpawnAgent(request))

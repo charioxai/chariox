@@ -231,7 +231,7 @@ async fn check_created_checkout_answer(fixture: &LiveWorker, checkout: &str) {
     let (answer, stored) = spawn_kid(fixture, |worker_ref| {
         format!(
             "agent spawn kid --provider managed-dev-stub --kernel {worker_ref} \
-             --worktree {checkout} --branch feature/kid"
+             --worktree {checkout} --branch feature/kid --from HEAD"
         )
     })
     .await;

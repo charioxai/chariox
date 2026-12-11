@@ -183,10 +183,10 @@ export function parsePlacementOptions(
     error = "usage: /agent spawn --unattached-agent <external-session-id> does not accept placement options"
   }
   if (!error && remoteRef && gitRequested && !gitWorktree) {
-    error = "usage: /agent spawn [alias] [model] --machine/--kernel <ref> --worktree <remote-directory> --branch <branch>"
+    error = "usage: /agent spawn [alias] [model] --machine/--kernel <ref> --worktree <remote-directory> --branch <branch> [--from <ref>]"
   }
   if (!error && remoteRef && gitRequested && !branch) {
-    error = "usage: /agent spawn [alias] [model] --machine/--kernel <ref> --worktree <remote-directory> --branch <branch>"
+    error = "usage: /agent spawn [alias] [model] --machine/--kernel <ref> --worktree <remote-directory> --branch <branch> [--from <ref>]"
   }
 
   return {
@@ -225,7 +225,7 @@ export function parseAgentSpawnOptions(args: string[]): PlacementParseResult {
   const parsed = parsePlacementOptions(spawnArgs, "/agent spawn", true)
   let error = parsed.error
   if (!error && parsed.positional.length > 2) {
-    error = "usage: /agent spawn [alias] [model] [--account <profile-id>] [--dir <directory>] [--worktree <directory> --branch <branch>] [--machine <machine-ref>|--kernel <kernel-ref>] [--slice off|new|new:headless|new:headed|<slice-ref>] [--unattached-agent <external-session-id>]"
+    error = "usage: /agent spawn [alias] [model] [--account <profile-id>] [--dir <directory>] [--worktree <directory> --branch <branch> [--from <ref>]] [--machine <machine-ref>|--kernel <kernel-ref>] [--slice off|new|new:headless|new:headed|<slice-ref>] [--unattached-agent <external-session-id>]"
   }
   if (!error && metaagent) {
     error = "creating separate metaagents is deprecated; send /meta <task> to a regular agent to enter meta mode"
@@ -306,19 +306,28 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
     throw new Error(`git did not report a repository root for ${baseDirectory}`)
   }
 
-  const fromRef = options.fromRef ?? "HEAD"
+  const explicitFromRef = options.fromRef?.trim() || undefined
   const targetDirectory = options.targetDirectory
     ? resolvePath(baseDirectory, options.targetDirectory)
-    : resolvePath(dirname(repoRoot), defaultWorktreeDirectoryBase(basename(repoRoot), options.branch ?? fromRef))
+    : resolvePath(dirname(repoRoot), defaultWorktreeDirectoryBase(basename(repoRoot), options.branch ?? explicitFromRef ?? "HEAD"))
 
   let args: string[]
   if (options.branch) {
     const branchExists = await gitBranchExists(repoRoot, options.branch)
-    args = branchExists
-      ? ["worktree", "add", targetDirectory, options.branch]
-      : ["worktree", "add", "-b", options.branch, targetDirectory, fromRef]
+    if (branchExists) {
+      args = ["worktree", "add", targetDirectory, options.branch]
+    } else {
+      if (!explicitFromRef) {
+        const current = await describeCheckoutHead(repoRoot)
+        const suffix = current ? ` (current checkout is ${current})` : ""
+        throw new Error(
+          `creating new branch \`${options.branch}\` for worktree \`${targetDirectory}\` requires \`--from <ref>\`${suffix}; pass \`--from <ref>\` (for example \`--from origin/main\` or \`--from HEAD\`)`,
+        )
+      }
+      args = ["worktree", "add", "-b", options.branch, targetDirectory, explicitFromRef]
+    }
   } else {
-    args = ["worktree", "add", targetDirectory, fromRef]
+    args = ["worktree", "add", targetDirectory, explicitFromRef ?? "HEAD"]
   }
 
   await runGit(repoRoot, args)
@@ -327,6 +336,22 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
     throw new Error(`created git worktree is not a directory: ${targetDirectory}`)
   }
   return targetDirectory
+}
+
+async function describeCheckoutHead(repoRoot: string): Promise<string | undefined> {
+  try {
+    const shortSha = (await runGit(repoRoot, ["rev-parse", "--short", "HEAD"])).trim()
+    if (!shortSha) return undefined
+    try {
+      const branch = (await runGit(repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"])).trim()
+      if (branch) return `branch \`${branch}\` at ${shortSha}`
+    } catch {
+      // detached HEAD
+    }
+    return `detached HEAD at ${shortSha}`
+  } catch {
+    return undefined
+  }
 }
 
 async function gitBranchExists(repoRoot: string, branch: string): Promise<boolean> {
