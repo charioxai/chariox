@@ -751,4 +751,7 @@ pub use workspace::*;
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// Local 1026 (provisional, row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
+/// on `AccountKernel` and `AccountKernelUnlinked`, and `AccountKernelsRequest::UndoUnlink` ->
+/// `AccountKernelRemovalUndone` so agents and CLI share the 24-hour Undo window with Settings.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;

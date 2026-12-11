@@ -41,6 +41,14 @@
     "seam": "account kernel enrollment"
   },
   {
+    "path": "/kernels/account/undo-unlink",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/account_kernels.rs"
+    ],
+    "why": "The connected service owns account kernel enrollment and its 24-hour Undo window",
+    "seam": "account kernel enrollment"
+  },
+  {
     "path": "/kernels/account/unlink",
     "callers": [
       "apps/kernel/src/runtime/cloud_api_client/account_kernels.rs"

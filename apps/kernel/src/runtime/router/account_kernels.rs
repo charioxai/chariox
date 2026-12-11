@@ -1,7 +1,9 @@
 use super::CommandRouter;
 use crate::error::DaemonError;
 use crate::local::{AccountKernelsRequest, LocalDaemonResponse};
-use crate::runtime::cloud_api_client::{list_account_kernels, unlink_account_kernel};
+use crate::runtime::cloud_api_client::{
+    list_account_kernels, undo_unlink_account_kernel, unlink_account_kernel,
+};
 use crate::runtime::command::KernelCommand;
 
 impl CommandRouter {
@@ -31,12 +33,26 @@ impl CommandRouter {
             AccountKernelsRequest::Unlink { target_id } => {
                 if target_id.is_empty() || target_id.trim() != target_id {
                     return Err(crate::runtime::kernel_access::error(
-                        "Choose the exact target ID returned by the account kernel directory",
+                        "Choose the exact target ID returned by `chariox kernels list --all` or `kernel list-account`",
                     ));
                 }
-                unlink_account_kernel(profile, target_id.clone(), actor).await?;
+                let receipt = unlink_account_kernel(profile, target_id.clone(), actor).await?;
                 Ok(LocalDaemonResponse::AccountKernelUnlinked {
-                    target_id: target_id.clone(),
+                    target_id: receipt.target_id,
+                    removed_at: receipt.removed_at,
+                    undo_until: receipt.undo_until,
+                })
+            }
+            AccountKernelsRequest::UndoUnlink { target_id } => {
+                if target_id.is_empty() || target_id.trim() != target_id {
+                    return Err(crate::runtime::kernel_access::error(
+                        "Choose the exact target ID returned by `chariox kernels list --all` or `kernel list-account`",
+                    ));
+                }
+                let restored_id =
+                    undo_unlink_account_kernel(profile, target_id.clone(), actor).await?;
+                Ok(LocalDaemonResponse::AccountKernelRemovalUndone {
+                    target_id: restored_id,
                 })
             }
         }

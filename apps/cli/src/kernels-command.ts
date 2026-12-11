@@ -204,10 +204,12 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   }
   // `chariox exec place` has its own flags: --kernel names where the held command runs.
   const execPlace = command === "exec" && rest[0] === "place"
+  const KERNELS_VERBS = ["list", "unlink", "undo-unlink", "restart"] as const
+  const kernelsVerb = command === "kernels" ? KERNELS_VERBS.find(name => name === rest[0]) : undefined
   if (wantsHelp(rest)) {
     const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : undefined
     const verb = family?.find(name => name === rest[0])
-    console.log(family && !verb ? familyUsageOf(command, family) : usageOf(command === "kernels" && rest[0] === "restart" ? "kernels restart" : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
+    console.log(family && !verb ? familyUsageOf(command, family) : usageOf(kernelsVerb ? `kernels ${kernelsVerb}` : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
     return true
   }
   let kernel: string | null = null
@@ -232,9 +234,8 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
     const split = terminalVerb === "open" || (command === "exec" && !execPlace) ? rest.indexOf("--") : -1
     const program = split < 0 ? [] : rest.slice(split + 1)
     const options = split < 0 ? rest : rest.slice(0, split)
-    // `chariox kernels restart [--browser] [--kernel NAME]` restarts a kernel as a hot reload (row 551), or only its browser (row 548); a bare `kernels` still lists them.
-    const kernelsRestart = command === "kernels" && rest[0] === "restart"
-    const { flags, positionals } = parseArguments(kernelsRestart ? "kernels restart" : verb ? `files ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command, verb || terminalVerb || execPlace || kernelsRestart ? options.slice(1) : options)
+    // `chariox kernels [list [--all] | unlink <id> | undo-unlink <id> | restart]` manages kernels; a bare `kernels` still lists reachable ones.
+    const { flags, positionals } = parseArguments(kernelsVerb ? `kernels ${kernelsVerb}` : verb ? `files ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command, verb || terminalVerb || execPlace || kernelsVerb ? options.slice(1) : options)
     const socket = flags.get("--socket") as string | undefined
     if (execPlace) {
       const session = flags.get("--session") as string | undefined
@@ -276,7 +277,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       process.stdout.write(response.AgentReleaseNotes.text)
     } else if (command === "guide") {
       console.log(guideText())
-    } else if (kernelsRestart) {
+    } else if (kernelsVerb === "restart") {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
       if (flags.has("--browser")) {
         const response = await sendRequest({ KernelBrowser: { command: { op: "restart" } } }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) + 60 }) as { KernelBrowser?: { result: unknown } }
@@ -285,9 +286,24 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         const response = await sendRequest({ RestartKernel: {} }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { KernelRestarting?: unknown }
         console.log(JSON.stringify(response))
       }
+    } else if (kernelsVerb === "unlink") {
+      if (positionals.length !== 1) throw new CommandFailure("usage", usageOf("kernels unlink"))
+      const response = await sendRequest({ CloudAccountKernels: { action: "unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { AccountKernelUnlinked: unknown }
+      console.log(JSON.stringify(response.AccountKernelUnlinked))
+    } else if (kernelsVerb === "undo-unlink") {
+      if (positionals.length !== 1) throw new CommandFailure("usage", usageOf("kernels undo-unlink"))
+      const response = await sendRequest({ CloudAccountKernels: { action: "undo_unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { AccountKernelRemovalUndone: unknown }
+      console.log(JSON.stringify(response.AccountKernelRemovalUndone))
     } else if (command === "kernels") {
-      const listed = await sendRequest({ ListGatewayKernels: {} }, { socket, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }) as { GatewayKernelsListed: unknown }
-      console.log(JSON.stringify(listed.GatewayKernelsListed))
+      if (positionals.length > 0) throw new CommandFailure("usage", usageOf(kernelsVerb ? `kernels ${kernelsVerb}` : "kernels"))
+      const timeoutSeconds = parseTimeout(flags.get("--timeout"))
+      if (flags.has("--all")) {
+        const listed = await sendRequest({ CloudAccountKernels: { action: "list" } }, { socket, timeoutSeconds }) as { AccountKernelsListed: unknown }
+        console.log(JSON.stringify(listed.AccountKernelsListed))
+      } else {
+        const listed = await sendRequest({ ListGatewayKernels: {} }, { socket, timeoutSeconds }) as { GatewayKernelsListed: unknown }
+        console.log(JSON.stringify(listed.GatewayKernelsListed))
+      }
     } else if (command === "watch") {
       // Stopping a watch is the normal way to end it, not a failure.
       for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => process.exit(0))
