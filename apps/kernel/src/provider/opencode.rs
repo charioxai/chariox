@@ -334,6 +334,14 @@ mod tests {
             .parse::<u16>()
             .expect("port argument should be numeric");
         assert_eq!(planned_port, port);
+        assert_eq!(
+            launch
+                .pty_env
+                .get("OPENCODE_DISABLE_AUTOUPDATE")
+                .map(String::as_str),
+            Some("true"),
+            "row 989: the person decides when OpenCode updates"
+        );
         let endpoint = format!("http://127.0.0.1:{planned_port}");
         assert_eq!(
             launch.structured_endpoint.as_deref(),
