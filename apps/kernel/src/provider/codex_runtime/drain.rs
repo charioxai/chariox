@@ -256,6 +256,21 @@ pub fn drain_codex_events(
         );
     }
 
+    if state.active_turn_id.is_some() {
+        chunks.extend(
+            state
+                .rollout_tools
+                .poll(&state.tool_items, &mut state.turn_tracker),
+        );
+    }
+    if prompt_completed || terminal_failure.is_some() {
+        chunks.extend(
+            state
+                .rollout_tools
+                .finish_turn(&state.tool_items, &mut state.turn_tracker),
+        );
+    }
+
     let chunks = state.tool_snapshots.coalesce(
         chunks,
         prompt_completed || terminal_failure.is_some(),

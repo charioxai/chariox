@@ -2,6 +2,8 @@
 //! messages outside the actor. Acknowledgement prevents a readable socket from
 //! spinning while its actor is queued or servicing another command.
 #[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(unix)]
@@ -9,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 struct WatchState {
     stopped: bool,
     polled: u64,
+    rollout_path: Option<PathBuf>,
+    rollout_len: u64,
     #[cfg(test)]
     entered_poll: bool,
 }
@@ -60,7 +64,23 @@ impl CodexOutputReadiness {
                         break;
                     }
                     if ready == 0 {
-                        continue;
+                        let rollout_grew = {
+                            let mut state = worker.0.lock().expect("codex readiness poisoned");
+                            if let Some(path) = state.rollout_path.as_ref() {
+                                match std::fs::metadata(path) {
+                                    Ok(meta) if meta.len() != state.rollout_len => {
+                                        state.rollout_len = meta.len();
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if !rollout_grew {
+                            continue;
+                        }
                     }
                     notifier.notify();
                     let mut state = worker.0.lock().expect("codex readiness poisoned");
@@ -77,6 +97,12 @@ impl CodexOutputReadiness {
         // stop flag/condvar still bound this thread's lifetime to one poll.
         Some(Self { shared })
     }
+    pub(super) fn set_rollout_path(&self, path: PathBuf, initial_len: u64) {
+        let mut state = self.shared.0.lock().expect("codex readiness poisoned");
+        state.rollout_path = Some(path);
+        state.rollout_len = initial_len;
+    }
+
     pub(super) fn polled(&self) {
         let mut state = self.shared.0.lock().expect("codex readiness poisoned");
         state.polled = state.polled.wrapping_add(1);
