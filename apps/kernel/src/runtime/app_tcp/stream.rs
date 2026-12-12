@@ -183,8 +183,10 @@ impl TlsTransport {
             self.conn
                 .process_new_packets()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            // rustls refuses more input while 16 KiB of plaintext wait for the reader, and one
+            // socket read can hold several full-size records (a mail attachment).
+            self.drain_plaintext_into_buf();
         }
-        self.drain_plaintext_into_buf();
         Ok(n)
     }
 

@@ -53,7 +53,7 @@ export function createBrokerImapClient(tcp, account, { expectedBindingId = null 
     },
   };
 
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: imap.host,
     port: imap.port,
     secure,
@@ -67,6 +67,11 @@ export function createBrokerImapClient(tcp, account, { expectedBindingId = null 
     logger: false,
     emitLogs: false,
   });
+  // A socket failure after connect (a failed tcp.read, a reset) arrives as an 'error' event. With no
+  // listener it throws out of the worker and ends every Mail call in flight; the command in flight
+  // fails through its own rejection, so the event itself carries nothing more to act on.
+  client.on('error', () => {});
+  return client;
 }
 
 /**

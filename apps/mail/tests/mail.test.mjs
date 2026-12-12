@@ -1342,6 +1342,20 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(typeof MailSyncEngine, 'function');
   });
 
+  it('survives a socket failure after connect: the IMAP client always has an error listener', () => {
+    const account = {
+      id: 'work',
+      email: 'alice@example.test',
+      authKind: 'app_password',
+      vaultAccountLabel: 'work',
+      imap: { host: 'imap.example.test', port: 993, tls: true, starttls: false },
+      smtp: { host: 'smtp.example.test', port: 465, tls: true, starttls: false },
+    };
+    const imap = createBrokerImapClient({ createConnection: () => {}, connectTls: () => {} }, account);
+    // An 'error' event with no listener throws out of the worker and ends every Mail call in flight.
+    assert.doesNotThrow(() => imap.emit('error', new Error('tcp.read failed')));
+  });
+
   it('exposes raw UiActionDeclaration array via viewActions and classifies wrapped broker policy errors as permanent', async () => {
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
