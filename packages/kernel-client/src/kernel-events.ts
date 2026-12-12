@@ -139,6 +139,11 @@ export type KernelEvent =
     body: { unchanged: Record<string, never> } | { snapshot: { data: unknown } }
   }
   | {
+    event: "call_transcript"
+    call_id: string
+    line: { seq: number; at_ms: number; speaker: "caller" | "agent"; text: string; final: boolean }
+  }
+  | {
     // Protocol 1025: one agent call for this tab's UI surface, on its `ui_surface` subscription only.
     event: "ui_action_requested"
     surface_id: string

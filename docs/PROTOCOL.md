@@ -3106,6 +3106,12 @@ Rules:
   one event per change, in order per key. `changes` is sent only when the kernel
   can produce it from the client's revision; otherwise `snapshot`. A client that
   cannot apply `changes` re-watches the key with `known_revision: null`.
+- On the owner's `calls` watch (local 1026), the initial snapshot includes the
+  transcript so far. Subsequent snapshots also deliver each new spoken line
+  as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,
+  "at_ms": 123, "speaker": "caller", "text": "Hello", "final": true } }`.
+  The speaker is `caller` or `agent`. Notes and instructions keep their sequence
+  numbers in the snapshot and do not generate speech events.
 - Revisions are opaque content hashes of the public projection (the
   `ClientCatalogRevisions` approach), so they survive a kernel restart.
 - Each watch is authorised like the request it replaces; a refused key is listed in

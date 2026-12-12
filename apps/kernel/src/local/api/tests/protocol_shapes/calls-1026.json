@@ -1,4 +1,17 @@
 {
+  "events": {
+    "call_transcript": {
+      "event": "call_transcript",
+      "call_id": "c",
+      "line": {
+        "seq": 1,
+        "at_ms": 123,
+        "speaker": "caller",
+        "text": "Hello",
+        "final": true
+      }
+    }
+  },
   "requests": {
     "status": {
       "Call": {

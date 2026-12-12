@@ -9,9 +9,14 @@ fn calls_1026_snapshot() {
     let bytes = include_bytes!("calls-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "58cde35e8783bf040785653f77c84bd323e83445b87f7853bd7ed3818fb00112"
+        "6ddebc5a85ed616dd49c37236cb477f63a58ccefdedc05c2217f9c436e464f54"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    for (key, event) in snapshot["events"].as_object().unwrap() {
+        let parsed: crate::transport::kernel_protocol::KernelEvent =
+            serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(parsed).unwrap(), event, "{key}");
+    }
     for (key, request) in snapshot["requests"].as_object().unwrap() {
         let parsed: crate::local::LocalDaemonRequest =
             serde_json::from_value(request.clone()).unwrap();
