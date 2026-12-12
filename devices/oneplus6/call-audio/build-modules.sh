@@ -7,7 +7,7 @@
 #                                   install OUT); WORK keeps the kernel tree between builds (default /root/chariox-call-audio-build)
 #
 # The source is the Debian kernel the image was built from: Mobian's qcom-linux at the tag of the installed
-# package, with its debian/patches series, plus patches/0002-0006 of this directory (0001 changes apr.c, which is
+# package, with its debian/patches series, plus patches/0002-0007 of this directory (0001 changes apr.c, which is
 # built into the kernel image, so it is not part of a module build). linux-headers for 6.12.49-1 is no longer
 # published and the kernel has CONFIG_MODVERSIONS=y, so Module.symvers is rebuilt from the symbol CRCs recorded in
 # the stock modules (gen-symvers.py).
@@ -50,7 +50,7 @@ $MAKE olddefconfig
 $MAKE -j"$(nproc)" modules_prepare
 python3 "$HERE/gen-symvers.py" "/lib/modules/$REL" > Module.symvers
 $MAKE -j"$(nproc)" W=1 M=sound/soc/qcom modules
-# Only the codec module patch 0006 changes, not the whole codecs directory.
+# Only the codec module patches 0006-0007 change, not the whole codecs directory.
 $MAKE W=1 M=sound/soc/codecs snd-soc-wcd934x.ko
 
 stage="${OUT:?}.new"

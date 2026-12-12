@@ -52,6 +52,17 @@ under `lib/chariox/call-audio/`, and `../provision-phone.sh` installs them.
    for a call. It happens on stock modules too, on every start after a shutdown stored a state with HiFi active.
    The patch reads a port as on only for the AIF that has it, and a write for an AIF takes the port from the AIF
    that had it, so the UCM verb wins.
+7. `ASoC: codecs: wcd934x: start SLIM streams on DAPM POST_PMU and supply MCLK to TX`: fixes two stock codec bugs on
+   the OnePlus 6 (`snd-soc-wcd934x`). First, `q6voiced` opens `VoiceMMode1` (`hw:0,6`) and calls `snd_pcm_prepare()`
+   without `snd_pcm_start()`; `q6afe_dai_prepare()` starts the ADSP SLIMbus ports and DAPM powers up the codec inside
+   `prepare()`, but `wcd934x` only called `slim_stream_prepare()`/`enable()` inside `trigger(START)`. When PipeWire
+   leaves `Voice Call` nodes `SUSPENDED`, neither earpiece downlink nor microphone uplink crosses SLIMbus. Starting
+   the SLIMbus stream inside `wcd934x_codec_enable_slim()` (`SND_SOC_DAPM_POST_PMU`, after `MCLK`, `INT_CLK` and port
+   interrupts are on so RX0 does not overflow) and stopping it on `POST_PMD`/`hw_free` fixes both voice directions
+   without a PipeWire dummy-silence workaround. Second, connecting `MCLK` to `AIF1..3 CAP` lets standalone microphone
+   recording (`Mic1`/`Mic2`) run without an active RX stream. Paired with `bundle/ucm2/OnePlus/enchilada/VoiceCall.conf`
+   (`RX INT0_1 INTERP = 'RX INT0_1 MIX1'` + `Speaker` device) and `bundle/audio/chariox-ringd` (`feedbackd` profile
+   `full` + `phone-incoming-call` trigger when `gnome-calls` is absent).
 
 The proven live call (2026-12-11) ran modules built from 0002-0005 plus a DEBUG patch (q6cvs module parameters for
 other record/playback ports, defaults equal to the code here, and a log line per start command). That patch is not

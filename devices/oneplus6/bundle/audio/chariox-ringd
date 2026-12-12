@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Trigger feedbackd phone-incoming-call on incoming ModemManager calls when gnome-calls is absent."""
+import select
+import subprocess
+import time
+
+
+def gnome_calls_running():
+    return subprocess.run(
+        ["busctl", "--user", "status", "org.gnome.Calls"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def has_incoming_ringing_call():
+    out = subprocess.run(
+        ["mmcli", "-m", "any", "--voice-list-calls"],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return False
+    return "(ringing-in)" in out.stdout
+
+
+def start_ring():
+    # Hold the D-Bus feedback client open via fbcli until the call stops ringing.
+    return subprocess.Popen(
+        ["fbcli", "-E", "phone-incoming-call", "-t", "-1"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def stop_ring(proc):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def main():
+    # Pre-warm callaudiod at session startup so the first call never hits D-Bus activation timeout.
+    subprocess.run(
+        [
+            "busctl", "--user", "get-property", "org.mobian_project.CallAudio",
+            "/org/mobian_project/CallAudio", "org.mobian_project.CallAudio", "AudioMode",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    ring_proc = None
+    mon = subprocess.Popen(
+        ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        while True:
+            timeout = 0.4 if ring_proc is not None else 2.0
+            r, _, _ = select.select([mon.stdout], [], [], timeout)
+            if r:
+                line = mon.stdout.readline()
+                if not line:
+                    time.sleep(1.0)
+                    continue
+                if "Call" not in line and "StateChanged" not in line:
+                    continue
+            ringing = has_incoming_ringing_call()
+            if ringing and (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
+                ring_proc = start_ring()
+                print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
+            elif not ringing and ring_proc is not None:
+                stop_ring(ring_proc)
+                print("chariox-ringd: ringing stopped", flush=True)
+                ring_proc = None
+    finally:
+        stop_ring(ring_proc)
+        mon.terminate()
+
+
+if __name__ == "__main__":
+    main()
