@@ -219,12 +219,12 @@ impl KernelRuntimeOwnedState {
             }
             return Ok(());
         }
-        let nothing_armed = !task.obligations.iter().any(|o| o.needs_live_source());
+        let wakes = store.agent_wakes(Some(room), Some(agent))?;
+        let nothing_armed = !self.has_armed_wake_for_stated_wait(room, agent, &task, &wakes)?;
         let now = crate::session::unix_epoch_ms();
         let mut told = Vec::new();
 
-        let covered: std::collections::BTreeSet<u32> = store
-            .agent_wakes(Some(room), Some(agent))?
+        let covered: std::collections::BTreeSet<u32> = wakes
             .iter()
             .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
             .flat_map(|wake| {
@@ -321,6 +321,97 @@ impl KernelRuntimeOwnedState {
             );
         }
         Ok(())
+    }
+
+    /// Row 1035: whether `agent` in `room` already holds a live wake or open wake-bearing
+    /// obligation — on the ending turn or on another open turn — that will wake it without a
+    /// stated-wait backstop timer.
+    fn has_armed_wake_for_stated_wait(
+        &self,
+        room: &str,
+        agent: &str,
+        task: &AgentTaskExecution,
+        wakes: &[AgentWake],
+    ) -> Result<bool, DaemonError> {
+        if task.obligations.iter().any(|o| o.needs_live_source()) {
+            return Ok(true);
+        }
+        let tasks = self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?;
+        let has_live_wake = wakes.iter().any(|wake| {
+            if !matches!(wake.state.as_str(), "scheduled" | "starting" | "running") {
+                return false;
+            }
+            if wake.task_id == task.task_id {
+                return true;
+            }
+            // Superseded earlier kernel backstops are retired without waking (agent_inbox_delivery).
+            if is_kernel_backstop(wake) {
+                return false;
+            }
+            // Earlier declared waits end when a new turn starts (turn_start_waits).
+            if super::turn_start_waits::is_declared(wake) {
+                return false;
+            }
+            // Auto-adopted leftovers may be long-lived servers that never exit; explicit
+            // `chariox.events.process` PID handovers (`HandedOver`) are intentional wakes.
+            if wake.kind == adopted::KIND
+                && serde_json::from_value::<AdoptedDetail>(wake.detail.clone())
+                    .map(|detail| detail.adoption != adopted::Adoption::HandedOver)
+                    .unwrap_or(true)
+            {
+                return false;
+            }
+            let Some(holder) = tasks.iter().find(|t| t.task_id == wake.task_id) else {
+                return false;
+            };
+            match holder.state {
+                ExecutionState::Blocked | ExecutionState::Cancelled => false,
+                ExecutionState::Done => holder.obligations.iter().any(|o| {
+                    o.id == wake.id && o.outlives_turn() && o.dispatch_state != "cancel_requested"
+                }),
+                ExecutionState::Working | ExecutionState::Waiting => holder
+                    .obligations
+                    .iter()
+                    .find(|o| o.id == wake.id)
+                    .is_none_or(|o| o.dispatch_state != "cancel_requested"),
+            }
+        });
+        if has_live_wake {
+            return Ok(true);
+        }
+        // Non-wake live obligations held by earlier turns (e.g. a running child delegate,
+        // workflow run, or peer follow whose completion wakes this agent).
+        Ok(tasks
+            .iter()
+            .filter(|other| other.task_id != task.task_id)
+            .any(|other| {
+                let allows = |o: &crate::durable_state::agent_lifecycle::AgentObligation| {
+                    if !o.needs_live_source() || o.dispatch_state == "cancel_requested" {
+                        return false;
+                    }
+                    if wakes.iter().any(|w| w.id == o.id)
+                        || matches!(
+                            o.kind.as_str(),
+                            "timer" | "process" | "adopted_process" | "terminal" | "job"
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                };
+                match other.state {
+                    ExecutionState::Waiting => other.obligations.iter().any(allows),
+                    ExecutionState::Done => other
+                        .obligations
+                        .iter()
+                        .any(|o| o.outlives_turn() && allows(o)),
+                    ExecutionState::Working
+                    | ExecutionState::Blocked
+                    | ExecutionState::Cancelled => false,
+                }
+            }))
     }
 }
 
