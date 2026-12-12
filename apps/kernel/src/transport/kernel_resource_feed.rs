@@ -599,7 +599,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let (file_events, mut file_changes) = mpsc::channel(1);
     let mut file_watch = None;
     let (call_audio_events, mut call_audio_frames) = mpsc::channel(32);
-    let mut call_audio_watch = None;
+    let mut call_audio_watch: Option<call_audio::CallAudioFeed> = None;
     let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
@@ -648,7 +648,6 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 let (files, rest): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
                 let (call_audio_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
                 file_watch = None;
-                call_audio_watch = None;
                 let (mut refused, mut events) = feed.replace(resources, update.caller.clone()).await;
                 if feed.watched.contains_key(&FeedResource::OwnerView) {
                     if owner_view_guard.is_none() {
@@ -666,12 +665,21 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     }
                 }
                 if call_audio_watches.len() > 1 {
+                    call_audio_watch = None;
                     refused.extend(call_audio_watches.into_iter().map(|watch| refusal(watch, "call_audio_watch_limit".into(), "watch one call_audio stream per client".into())));
                 } else if let Some(watch) = call_audio_watches.into_iter().next() {
-                    match call_audio::start(Arc::clone(&feed.router), update.caller, &watch, call_audio_events.clone()).await {
-                        Ok((running, initial)) => { call_audio_watch = Some(running); events.push(initial); },
-                        Err(message) => refused.push(refusal(watch, "call_audio_watch_refused".into(), message)),
+                    let keep_existing = call_audio_watch
+                        .as_ref()
+                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, &watch));
+                    if !keep_existing {
+                        call_audio_watch = None;
+                        match call_audio::start(Arc::clone(&feed.router), update.caller, &watch, call_audio_events.clone()).await {
+                            Ok((running, initial)) => { call_audio_watch = Some(running); events.push(initial); },
+                            Err(message) => refused.push(refusal(watch, "call_audio_watch_refused".into(), message)),
+                        }
                     }
+                } else {
+                    call_audio_watch = None;
                 }
                 let _ = update.reply.send(refused);
                 events

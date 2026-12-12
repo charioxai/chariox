@@ -3,6 +3,7 @@ use std::time::Duration;
 use base64::Engine as _;
 
 use super::bridge::CallAudioUse;
+use super::modem::ModemBackend;
 use super::remote_audio::{
     decode_remote_uplink_pcm, RemoteAudioEvent, MAX_REMOTE_AUDIO_FRAME_BYTES,
 };
@@ -192,4 +193,39 @@ fn r1052_k4_uplink_pcm_validation_and_8khz_resampling() {
     let b64_8k = base64::engine::general_purpose::STANDARD.encode(&pcm_8k);
     let pcm_16k = decode_remote_uplink_pcm(&b64_8k, 8_000, 16_000).unwrap();
     assert_eq!(pcm_16k.len(), 1_280);
+}
+
+#[tokio::test]
+async fn attach_remote_audio_to_reconciled_shell_call_fails_without_deadlocking() {
+    let dir = TestTempDir::new("r1052-shell-call-attach");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, _bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    // Simulate a call answered directly in the phone shell before Chariox reconciles it:
+    // reconcile tracks it as an Active Person call with no active_calls bridge handle.
+    let modem_call = modem.simulate_incoming_call("0", "+491709998877").unwrap();
+    modem.accept_call("0", &modem_call.id).await.unwrap();
+    let changed = calls.reconcile(600).await.unwrap();
+    let call_id = changed[0].call_id.clone();
+
+    let err = tokio::time::timeout(Duration::from_secs(2), calls.attach_remote_audio(&call_id))
+        .await
+        .expect("attach_remote_audio must not deadlock when no bridge handle exists")
+        .expect_err("attaching without a call audio bridge must return an error");
+    assert!(
+        err.to_string().contains("no call audio bridge"),
+        "unexpected error: {err}"
+    );
+
+    // Subsequent call operations must still acquire the lock cleanly without blocking.
+    let calls_ref = std::sync::Arc::clone(&calls);
+    let call_id_ref = call_id.clone();
+    let open = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || calls_ref.open_call(&call_id_ref)),
+    )
+    .await
+    .expect("open_call after failed attach must not block")
+    .unwrap();
+    assert_eq!(open.map(|call| call.call_id), Some(call_id));
 }

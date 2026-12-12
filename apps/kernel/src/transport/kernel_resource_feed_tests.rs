@@ -488,7 +488,7 @@ async fn the_call_audio_resource_streams_downlink_frames_and_detaches_on_disconn
 
     // Owner watches call_audio: gets ready snapshot, then live PCM frame pushed via bridge RX.
     let (inbox, mut events) = kernel.feed();
-    let refused = submit_watch_set(&inbox, vec![call_audio_watch], owner())
+    let refused = submit_watch_set(&inbox, vec![call_audio_watch.clone()], owner())
         .await
         .unwrap();
     assert!(refused.is_empty(), "{refused:?}");
@@ -509,6 +509,49 @@ async fn the_call_audio_resource_streams_downlink_frames_and_detaches_on_disconn
         .decode(b64)
         .unwrap();
     assert_eq!(decoded, pcm);
+
+    // Replacing the watch set while keeping the same call_audio watch (e.g. adding "calls")
+    // must preserve the live audio feed without detaching the remote session.
+    let refused = submit_watch_set(
+        &inbox,
+        vec![
+            call_audio_watch.clone(),
+            KernelResourceWatch {
+                resource: "calls".to_string(),
+                params: json!({}),
+                known_revision: None,
+            },
+        ],
+        owner(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(
+        bridge.audio_use(&modem_call.id),
+        Some(CallAudioUse::KernelVoice),
+        "retaining call_audio in a replacement watch set must not detach back to the handset"
+    );
+    let pcm2 = [0x33u8, 0x44u8].repeat(160);
+    bridge.push_rx_audio(&modem_call.id, &pcm2).unwrap();
+    let frame2_body = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (_, body) = next_change(&mut events).await;
+            if body["snapshot"]["data"]["kind"] == "frame" {
+                return body;
+            }
+        }
+    })
+    .await
+    .expect("PCM must keep streaming after replacement watch set keeps call_audio");
+    let decoded2 = base64::engine::general_purpose::STANDARD
+        .decode(
+            frame2_body["snapshot"]["data"]["pcm_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(decoded2, pcm2);
 
     // Dropping the feed (client disconnect) automatically hands audio back to the phone handset.
     drop(inbox);
