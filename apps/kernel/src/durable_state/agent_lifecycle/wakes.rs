@@ -41,7 +41,8 @@ pub(super) fn initialize(db: &Connection) -> Result<(), DaemonError> {
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling');
     CREATE INDEX IF NOT EXISTS agent_wakes_state ON agent_wakes(json_extract(payload,'$.state'));
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
-        WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');")
+        WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
+    CREATE INDEX IF NOT EXISTS agent_wakes_task ON agent_wakes(task_id);")
         .map_err(sql)
 }
 
