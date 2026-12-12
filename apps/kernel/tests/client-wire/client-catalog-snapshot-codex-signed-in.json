@@ -3,25 +3,6 @@
     "snapshot": {
       "provider_accounts": [
         {
-          "auth_state": "authenticated",
-          "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
-          "detected_provider_version": "codex-cli 0.159.3",
-          "is_default": true,
-          "label": "codex-1",
-          "last_validated_at_ms": 1767225600000,
-          "origin": "default",
-          "owner_user_id": "local",
-          "profile_id": "<codex-profile-id>",
-          "provider": "codex",
-          "usage": {
-            "availability": "unavailable",
-            "management_url": "https://chatgpt.com/codex/settings/usage",
-            "profile_id": "<codex-profile-id>",
-            "provider": "codex",
-            "source": "provider_not_observed"
-          }
-        },
-        {
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
@@ -35,6 +16,25 @@
             "management_url": "https://claude.ai/settings/usage",
             "profile_id": "<claude-profile-id>",
             "provider": "claude",
+            "source": "provider_not_observed"
+          }
+        },
+        {
+          "auth_state": "authenticated",
+          "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
+          "detected_provider_version": "codex-cli 0.159.3",
+          "is_default": true,
+          "label": "codex-1",
+          "last_validated_at_ms": 1797066484828,
+          "origin": "default",
+          "owner_user_id": "local",
+          "profile_id": "<codex-profile-id>",
+          "provider": "codex",
+          "usage": {
+            "availability": "unavailable",
+            "management_url": "https://chatgpt.com/codex/settings/usage",
+            "profile_id": "<codex-profile-id>",
+            "provider": "codex",
             "source": "provider_not_observed"
           }
         },
@@ -66,6 +66,7 @@
           "provider": "antigravity",
           "usage": {
             "availability": "unavailable",
+            "management_url": "https://antigravity.google/",
             "profile_id": "<antigravity-profile-id>",
             "provider": "antigravity",
             "source": "provider_not_observed"
@@ -614,26 +615,62 @@
       },
       "provider_commands": {
         "antigravity": {
+          "backends": [
+            {
+              "id": "antigravity",
+              "label": "Antigravity"
+            }
+          ],
           "commands": [],
           "discovery": "none",
+          "display_name": "Antigravity",
+          "hosts_third_party_models": false,
           "provider": "antigravity",
           "source": "shipped"
         },
         "claude": {
+          "backends": [
+            {
+              "id": "claude-p",
+              "label": "Claude -p"
+            },
+            {
+              "id": "claude-headless",
+              "label": "Claude headless"
+            }
+          ],
           "commands": [],
           "discovery": "none",
+          "display_name": "Claude",
+          "hosts_third_party_models": false,
           "provider": "claude",
           "source": "shipped"
         },
         "codex": {
+          "backends": [
+            {
+              "id": "codex",
+              "label": "Codex"
+            }
+          ],
           "commands": [],
           "discovery": "none",
+          "display_name": "Codex",
+          "hosts_third_party_models": false,
           "provider": "codex",
           "source": "shipped"
         },
         "opencode": {
+          "backends": [
+            {
+              "id": "opencode",
+              "label": "OpenCode"
+            }
+          ],
           "commands": [],
           "discovery": "none",
+          "display_name": "OpenCode",
+          "hosts_third_party_models": true,
           "provider": "opencode",
           "source": "shipped"
         }
@@ -641,7 +678,7 @@
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "33621ec5446590565a7be2e8fd309d7625828c7f0588d588677ea1f6a701c68e",
-        "provider_commands": "780c00ad439be58b175c04fc5f7d70cd188f0d30c1578f4956944609f86dd74b",
+        "provider_commands": "d0975276002407b22fd140cedab6e909bf9b280d8de8361f96ca659a71a8edf1",
         "terminal_commands": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
       },
       "terminal_commands": {
