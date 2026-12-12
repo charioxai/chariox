@@ -16,10 +16,14 @@ const RING_CARD_SECONDS: u64 = 180;
 pub(crate) const CALL_CARD_TYPE: &str = "incoming_call";
 pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
 /// What the call shows when "Agent answers" cannot be done.
-pub(crate) const NO_PHONE_AGENT: &str = "no agent is set to answer calls on this phone";
-const PHONE_AGENT_GONE: &str = "the phone's agent is not in its Room any more";
-const PHONE_AGENT_BUSY: &str = "the agent is already on another call";
-const PHONE_AGENT_WORKING: &str = "the agent is busy with other work";
+/// Why the call agent cannot take a call (refusals and the ringing call's `agent_unavailable`).
+pub(crate) const NO_CALL_AGENT: &str = "Choose a call agent in Phone settings.";
+const CALL_AGENT_GONE: &str =
+    "The call agent is not in its Room any more; choose a call agent in Phone settings.";
+const CALL_AGENT_ON_CALL: &str = "The call agent is already on a call.";
+const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
+/// Every other agent that tries to answer or place a call (Miguel 12-11: one call agent per phone).
+pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
@@ -122,7 +126,7 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
         crate::local::CallDirection::Outgoing => format!("Phone call to {who}"),
     };
     format!(
-        "{how} (call {}). The person asks: {}\n\n\
+        "{how} (call {}). {}{}\n\n\
          You are on the call now. The kernel has already told the other side that they are talking to an \
          automated assistant. Talk only through chariox.call.speak (wait returns what the caller says next), show \
          the person notes with chariox.call.note, use chariox.call.hand_over when the caller needs the person, and \
@@ -132,7 +136,16 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
          codes, and do not read Vault or file content aloud. Tell an unknown caller nothing about the person. If \
          the caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' \
          in the summary.",
-        call.call_id, binding.instruction
+        call.call_id,
+        binding.instruction,
+        if call.audit.guidance.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nThe person's guidance while it rang (never say it to the caller): {}",
+                call.audit.guidance.join(" / ")
+            )
+        }
     )
 }
 
@@ -165,9 +178,10 @@ impl KernelRuntimeState {
         let changed = match command {
             CallCommand::Status => {
                 return Ok(CallResult::Status {
-                    status: CallServiceStatus {
+                    status: Box::new(CallServiceStatus {
                         modem: calls.modem_state(),
                         policy: calls.policy(),
+                        call_agent: self.call_agent_status(),
                         open_calls: calls
                             .open_calls()
                             .into_iter()
@@ -176,7 +190,7 @@ impl KernelRuntimeState {
                                 call,
                             })
                             .collect(),
-                    },
+                    }),
                 })
             }
             CallCommand::Place {
@@ -198,15 +212,9 @@ impl KernelRuntimeState {
                 if crate::calls::emergency::is_emergency_number(&dial, &[]) {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
-                // The person's own Agent calls request is the instruction.
-                let binding = self.call_binding(
-                    caller,
-                    &session_id,
-                    agent_id.as_deref(),
-                    &instruction,
-                    None,
-                )?;
-                self.ensure_agent_free(&binding)?;
+                // The person's own Agent calls request is the instruction; only the call agent dials.
+                let binding =
+                    self.person_call_agent_binding(&session_id, agent_id.as_deref(), &instruction)?;
                 match calls
                     .place_for_agent(&number, binding.clone(), actor)
                     .await?
@@ -233,14 +241,8 @@ impl KernelRuntimeState {
                         instruction,
                     },
             } => {
-                let binding = self.call_binding(
-                    caller,
-                    &session_id,
-                    agent_id.as_deref(),
-                    &instruction,
-                    None,
-                )?;
-                self.ensure_agent_free(&binding)?;
+                let binding =
+                    self.person_call_agent_binding(&session_id, agent_id.as_deref(), &instruction)?;
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
@@ -254,21 +256,35 @@ impl KernelRuntimeState {
                 calls.take_over(&call_id, actor).await?
             }
             CallCommand::Instruct { call_id, text } => {
-                calls.instruct(&call_id, &text)?;
-                let call = calls
-                    .open_call(&call_id)
-                    .ok_or_else(|| call_error("call_not_found", "There is no such call."))?;
+                // Stored and shown without publishing: a ringing call's card is already up.
+                let call = calls.instruct(&call_id, &text)?;
                 let lines = calls.lines(&call_id, 0);
+                self.store_call(&call, &lines);
+                calls.changes().record_change();
                 return Ok(call_reply(call, lines));
+            }
+            CallCommand::RequestCall {
+                number,
+                goal,
+                requester,
+            } => {
+                let actor = match &requester {
+                    Some(requester) => CallActor::Agent {
+                        agent_id: requester.agent_id.clone(),
+                    },
+                    None => actor,
+                };
+                return self.request_call(&number, &goal, requester, actor).await;
             }
             CallCommand::SetPolicy { policy } => {
                 calls.update_policy(policy)?;
                 return Ok(CallResult::Status {
-                    status: CallServiceStatus {
+                    status: Box::new(CallServiceStatus {
                         modem: calls.modem_state(),
                         policy: calls.policy(),
+                        call_agent: self.call_agent_status(),
                         open_calls: Vec::new(),
-                    },
+                    }),
                 });
             }
             CallCommand::Decline { call_id } => calls.decline(&call_id, actor).await?,
@@ -316,65 +332,152 @@ impl KernelRuntimeState {
         Ok(call_reply(changed, lines))
     }
 
-    /// The agent the person names for a call, in a Room of theirs; no agent named = the Room's focused one.
-    fn call_binding(
+    /// This phone's call agent and whether it can take a call now; none when no call agent is chosen.
+    pub(crate) fn call_agent_status(&self) -> Option<crate::local::CallAgentStatus> {
+        let chosen = self.owned.calls.policy().call_agent?;
+        let agent = self
+            .owned
+            .agent_store
+            .get_agent(&chosen.agent_id)
+            .ok()
+            .filter(|agent| agent.session_id() == chosen.session_id && !agent.archived());
+        let state = match &agent {
+            None => crate::local::CallAgentState::Unavailable {
+                reason: CALL_AGENT_GONE.into(),
+            },
+            Some(_) if self.owned.calls.agent_on_call() => crate::local::CallAgentState::Busy {
+                reason: CALL_AGENT_ON_CALL.into(),
+            },
+            Some(_)
+                if self
+                    .owned
+                    .session_store
+                    .get_session(&chosen.session_id)
+                    .ok()
+                    .and_then(|session| {
+                        self.owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, &chosen.agent_id)
+                    })
+                    .is_some() =>
+            {
+                crate::local::CallAgentState::Busy {
+                    reason: CALL_AGENT_WORKING.into(),
+                }
+            }
+            Some(_) => crate::local::CallAgentState::Ready,
+        };
+        Some(crate::local::CallAgentStatus {
+            name: agent
+                .as_ref()
+                .map(|agent| agent.alias().unwrap_or(agent.agent_ref()).to_string())
+                .unwrap_or_else(|| chosen.agent_id.clone()),
+            provider: agent.as_ref().map(|agent| agent.provider().to_string()),
+            model: agent
+                .as_ref()
+                .and_then(|agent| agent.model().map(str::to_string)),
+            session_id: chosen.session_id,
+            agent_id: chosen.agent_id,
+            state,
+        })
+    }
+
+    /// The call agent, bound to a call with this instruction, or why it cannot take one now (a plain sentence).
+    fn call_agent_binding(
         &self,
-        caller: &str,
+        instruction: &str,
+        opening: Option<String>,
+    ) -> Result<AgentBinding, &'static str> {
+        let status = self.call_agent_status().ok_or(NO_CALL_AGENT)?;
+        match status.state {
+            crate::local::CallAgentState::Ready => Ok(AgentBinding {
+                session_id: status.session_id,
+                agent_id: status.agent_id,
+                instruction: instruction.trim().to_string(),
+                opening,
+            }),
+            crate::local::CallAgentState::Busy { .. } if self.owned.calls.agent_on_call() => {
+                Err(CALL_AGENT_ON_CALL)
+            }
+            crate::local::CallAgentState::Busy { .. } => Err(CALL_AGENT_WORKING),
+            crate::local::CallAgentState::Unavailable { .. } => Err(CALL_AGENT_GONE),
+        }
+    }
+
+    /// The person's own Agent answers / Agent calls request: only the call agent; naming another agent is refused.
+    fn person_call_agent_binding(
+        &self,
         session_id: &str,
         agent_id: Option<&str>,
         instruction: &str,
-        opening: Option<String>,
     ) -> Result<AgentBinding, DaemonError> {
-        let session = self.owned.session_store.get_session(session_id)?;
-        if !self.acts_for_room_owner(&session, caller) {
-            return Err(call_error(
-                "call_agent_not_yours",
-                "Hand calls only to agents of your own Rooms.",
-            ));
-        }
-        let agent_id = agent_id
-            .map(str::to_owned)
-            .or_else(|| session.focused_agent_id().map(str::to_owned))
-            .ok_or_else(|| {
-                call_error("call_agent_missing", "Name the agent that takes the call.")
-            })?;
-        let agent = self.owned.agent_store.get_agent(&agent_id)?;
-        if agent.session_id() != session.id() || agent.archived() {
-            return Err(call_error(
-                "call_agent_missing",
-                "That agent is not in this Room.",
-            ));
-        }
         if instruction.trim().is_empty() {
             return Err(call_error(
                 "call_invalid_instruction",
                 "Say what the agent should do on the call.",
             ));
         }
-        Ok(AgentBinding {
-            session_id: session.id().to_string(),
-            agent_id,
-            instruction: instruction.trim().to_string(),
-            opening,
-        })
+        let chosen = self
+            .owned
+            .calls
+            .policy()
+            .call_agent
+            .ok_or_else(|| call_error("call_agent_missing", NO_CALL_AGENT))?;
+        if chosen.session_id != session_id || agent_id.is_some_and(|agent| agent != chosen.agent_id)
+        {
+            return Err(call_error("call_agent_only", CALL_AGENT_ONLY));
+        }
+        self.call_agent_binding(instruction, None)
+            .map_err(|reason| call_error("call_agent_unavailable", reason))
     }
 
-    /// A call starts its own agent turn: an agent that is working on something else would leave the caller in
-    /// silence behind its queue, so it is refused before the call is answered.
-    fn ensure_agent_free(&self, binding: &AgentBinding) -> Result<(), DaemonError> {
-        let session = self.owned.session_store.get_session(&binding.session_id)?;
-        if self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, &binding.agent_id)
-            .is_some()
-        {
+    /// `request_call`: the call agent dials for an agent (or the person) with a goal; the outcome goes back to the
+    /// requester when the call ends. Emergency numbers are refused with the person's own Call offer.
+    pub(crate) async fn request_call(
+        &self,
+        number: &str,
+        goal: &str,
+        requester: Option<crate::local::CallRequester>,
+        actor: CallActor,
+    ) -> Result<CallResult, DaemonError> {
+        let dial = crate::calls::emergency::normalize_dial_number(number)
+            .map_err(|error| call_error("call_invalid_number", &format!("{error}.")))?;
+        if crate::calls::emergency::is_emergency_number(&dial, &[]) {
+            return Ok(CallResult::EmergencyNumber { number: dial });
+        }
+        if goal.trim().is_empty() {
             return Err(call_error(
-                "call_agent_turn_busy",
-                "The agent is working on something else; answer the call yourself or choose another agent.",
+                "call_invalid_instruction",
+                "Say what the call is for.",
             ));
         }
-        Ok(())
+        let asked_by = match &requester {
+            Some(requester) => format!("Agent {} asks you", requester.agent_id),
+            None => "The person asks you".to_string(),
+        };
+        let binding = self
+            .call_agent_binding(&format!("{asked_by} to call {dial}: {}", goal.trim()), None)
+            .map_err(|reason| call_error("call_agent_unavailable", reason))?;
+        let call = match self
+            .owned
+            .calls
+            .place_for_agent(&dial, binding.clone(), actor)
+            .await?
+        {
+            PlaceOutcome::Placed(call) => *call,
+            PlaceOutcome::EmergencyNumber(number) => {
+                return Ok(CallResult::EmergencyNumber { number })
+            }
+        };
+        if let Some(requester) = requester {
+            self.owned.calls.set_requester(&call.call_id, requester);
+        }
+        self.submit_call_prompt(&binding, &call).await?;
+        self.publish_calls(vec![call.clone()]).await;
+        Ok(CallResult::CallRequested {
+            request_id: call.call_id.clone(),
+            call: Box::new(call),
+        })
     }
 
     /// Starts the bound agent's turn for the call (its prompt names the call and the rules).
@@ -561,12 +664,7 @@ impl KernelRuntimeState {
                 Some("decline") => calls.decline(&call_id, actor).await,
                 Some("agent_answers") => {
                     state
-                        .agent_answers_from_card(
-                            &call_id,
-                            resolution.reply.as_deref(),
-                            &owner,
-                            actor,
-                        )
+                        .agent_answers_from_card(&call_id, resolution.reply.as_deref(), actor)
                         .await
                 }
                 _ => return,
@@ -582,7 +680,7 @@ impl KernelRuntimeState {
         });
     }
 
-    /// "Agent answers" on the ringing card: the phone's agent takes the call with the instruction the person picked
+    /// "Agent answers" on the ringing card: the phone's call agent takes the call with the instruction the person picked
     /// (the client's reply: a chip or free text; Screen it when none). When no agent can take it, the call keeps
     /// ringing and shows why, and publishing the still-ringing call raises its card again (a card closes on any
     /// answer).
@@ -590,7 +688,6 @@ impl KernelRuntimeState {
         &self,
         call_id: &str,
         reply: Option<&str>,
-        owner: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
         let unavailable = |reason: &str| {
@@ -603,9 +700,6 @@ impl KernelRuntimeState {
                 .calls
                 .mark_agent_unavailable(call_id, reason)
                 .ok_or_else(|| call_error("call_not_ringing", "This call is no longer ringing."))
-        };
-        let Some(agent) = self.owned.calls.policy().default_agent else {
-            return unavailable(NO_PHONE_AGENT);
         };
         // Without the person's words the choice's own reply comes back: no instruction, the first chip.
         let reply = reply
@@ -626,18 +720,10 @@ impl KernelRuntimeState {
                 None => (reply.to_string(), None),
             },
         };
-        let Ok(binding) = self.call_binding(
-            owner,
-            &agent.session_id,
-            Some(&agent.agent_id),
-            &instruction,
-            opening,
-        ) else {
-            return unavailable(PHONE_AGENT_GONE);
+        let binding = match self.call_agent_binding(&instruction, opening) {
+            Ok(binding) => binding,
+            Err(reason) => return unavailable(reason),
         };
-        if self.ensure_agent_free(&binding).is_err() {
-            return unavailable(PHONE_AGENT_WORKING);
-        }
         match self
             .owned
             .calls
@@ -649,7 +735,7 @@ impl KernelRuntimeState {
                 Ok(call)
             }
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
-                unavailable(PHONE_AGENT_BUSY)
+                unavailable(CALL_AGENT_ON_CALL)
             }
             Err(error) => Err(error),
         }

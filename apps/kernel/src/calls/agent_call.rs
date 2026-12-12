@@ -264,6 +264,11 @@ impl AgentConversation {
         self.push_line(LineSpeaker::Note, text);
     }
 
+    /// Guidance the person gave while the call rang: in the transcript, and in the agent's prompt.
+    pub fn record_guidance(&self, text: &str) {
+        self.push_line(LineSpeaker::PersonInstruction, text);
+    }
+
     pub fn instruct(&self, text: &str) {
         self.push_line(LineSpeaker::PersonInstruction, text);
         self.lock()

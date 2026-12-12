@@ -18,6 +18,7 @@ pub(crate) const CALL_HANG_UP: &str = "chariox.call.hang_up";
 pub(crate) const CALL_SEND_DTMF: &str = "chariox.call.send_dtmf";
 pub(crate) const CALL_HAND_OVER: &str = "chariox.call.hand_over";
 pub(crate) const CALL_NOTE: &str = "chariox.call.note";
+pub(crate) const CALL_REQUEST: &str = "chariox.call.request";
 const IN_CALL: [&str; 5] = [
     CALL_SPEAK,
     CALL_HANG_UP,
@@ -25,8 +26,9 @@ const IN_CALL: [&str; 5] = [
     CALL_HAND_OVER,
     CALL_NOTE,
 ];
-const ALL: [&str; 8] = [
+const ALL: [&str; 9] = [
     CALL_STATUS,
+    CALL_REQUEST,
     CALL_PLACE,
     CALL_ANSWER,
     CALL_SPEAK,
@@ -67,9 +69,17 @@ fn spec(name: &str, description: &str, schema: serde_json::Value) -> RuntimeTool
     }
 }
 
-fn modem_specs() -> Vec<RuntimeToolSpec> {
+/// For every agent of the owner on this phone's kernel.
+fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_STATUS, "This kernel's phone: its modem, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
+        spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Ask this phone's call agent to call a number with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+    ]
+}
+
+/// For this phone's call agent only.
+fn call_agent_specs() -> Vec<RuntimeToolSpec> {
+    vec![
         spec(CALL_PLACE, "Call a number for the person with a goal, when the person or your instructions ask for it. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
@@ -185,7 +195,10 @@ impl KernelRuntimeState {
         ) {
             return Vec::new();
         }
-        let mut specs = modem_specs();
+        let mut specs = phone_specs();
+        if self.is_call_agent(run.session_id(), agent) {
+            specs.extend(call_agent_specs());
+        }
         if self
             .owned
             .calls
@@ -265,15 +278,39 @@ impl KernelRuntimeState {
                     "your_call": bound,
                 })
             }
+            CALL_PLACE | CALL_ANSWER
+                if !self.is_call_agent(agent.session.id(), &agent.agent_id) =>
+            {
+                return Err(refusal(
+                    "call_agent_only",
+                    super::calls_runtime::CALL_AGENT_ONLY,
+                ))
+            }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
             CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,
+            CALL_REQUEST => {
+                let PlaceArgs { number, goal } = args(arguments)?;
+                let requester = crate::local::CallRequester {
+                    kernel_id: None,
+                    session_id: agent.session.id().to_string(),
+                    agent_id: agent.agent_id.clone(),
+                };
+                let actor = CallActor::Agent {
+                    agent_id: agent.agent_id.clone(),
+                };
+                let result = self
+                    .request_call(&number, &goal, Some(requester), actor)
+                    .await?;
+                serde_json::to_value(result)
+                    .map_err(|error| refusal("call_invalid_arguments", error.to_string()))?
+            }
             CALL_SPEAK => {
                 let SpeakArgs { text, wait } = args(arguments)?;
                 let (_, conversation) = self.bound_call(&agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 heard_payload(heard, spoken)
             }
-            CALL_HANG_UP => self.agent_hang_up(&agent, args(arguments)?).await?,
+            CALL_HANG_UP => self.agent_hang_up(token, &agent, args(arguments)?).await?,
             CALL_SEND_DTMF => {
                 let DtmfArgs { tones } = args(arguments)?;
                 if tones.chars().count() > MAX_AGENT_DTMF {
@@ -388,12 +425,22 @@ impl KernelRuntimeState {
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }
 
+    fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
+        self.owned
+            .calls
+            .policy()
+            .call_agent
+            .is_some_and(|chosen| chosen.session_id == session_id && chosen.agent_id == agent_id)
+    }
+
     async fn agent_hang_up(
         &self,
+        token: &str,
         agent: &CallAgent,
         HangUpArgs { farewell, summary }: HangUpArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        let requester = self.owned.calls.requester_of(&call_id);
         // A call the kernel ended (its voice stopped) is in the history before its summary is added.
         self.publish_calls(Vec::new()).await;
         let ended = match self
@@ -419,7 +466,77 @@ impl KernelRuntimeState {
         self.store_call(&ended, &conversation.lines_after(0));
         self.owned.calls.changes().record_change();
         self.call_summary_notice(&agent.session, &agent.agent_id, &ended);
-        Ok(serde_json::json!({ "event": "ended", "call": ended }))
+        let requester_told = match requester {
+            Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
+            None => None,
+        };
+        Ok(serde_json::json!({ "event": "ended", "call": ended, "requester_told": requester_told }))
+    }
+
+    /// The agent that asked for the call gets one message from the call agent: the outcome and the summary.
+    async fn tell_requester(
+        &self,
+        token: &str,
+        agent: &CallAgent,
+        requester: &crate::local::CallRequester,
+        call: &CallSnapshot,
+    ) -> bool {
+        let outcome = match call.state {
+            CallState::Ended { reason } => serde_json::to_value(reason)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| "ended".into()),
+            _ => "ended".into(),
+        };
+        let message = format!(
+            "Your call request {} to {}: {outcome}. Summary: {}",
+            call.call_id,
+            call.number.as_deref().unwrap_or("the number"),
+            call.audit.summary.as_deref().unwrap_or("none"),
+        );
+        let Some(run) = self.provider_run_for_auth_token(token) else {
+            return false;
+        };
+        let Some(prompt) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&agent.session, &agent.agent_id)
+        else {
+            return false;
+        };
+        let Ok(sender) = self.owned.agent_store.get_agent(&agent.agent_id) else {
+            return false;
+        };
+        let own_kernel = self.owned.config_projection.snapshot().daemon_id;
+        let mut arguments = serde_json::json!({
+            "agent": requester.agent_id,
+            "message": message,
+            "origin_prompt_id": prompt.id(),
+        });
+        if requester.session_id != agent.session.id() {
+            arguments["room"] = serde_json::json!(requester.session_id);
+        }
+        if let Some(kernel) = requester
+            .kernel_id
+            .as_ref()
+            .filter(|kernel| **kernel != own_kernel)
+        {
+            arguments["kernel"] = serde_json::json!(kernel);
+        }
+        match self
+            .send_agent_message_for_provider_run(&run, &agent.session, &sender, arguments)
+            .await
+        {
+            Ok(result) if result.ok => true,
+            outcome => {
+                crate::logging::warn_with_fields(
+                    "calls.request",
+                    "the requesting agent was not told the call's outcome",
+                    serde_json::json!({ "call_id": call.call_id, "outcome": format!("{outcome:?}") }),
+                );
+                false
+            }
+        }
     }
 
     async fn agent_hand_over(
@@ -516,7 +633,14 @@ impl KernelRuntimeState {
         let owner = self.owned.config_projection.local_owner_user_id();
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}, {minutes} min"),
-            body: call.audit.summary.clone(),
+            body: match (&call.audit.summary, call.audit.guidance.is_empty()) {
+                (summary, true) => summary.clone(),
+                (summary, false) => Some(format!(
+                    "{}\nYour guidance: {}",
+                    summary.as_deref().unwrap_or(""),
+                    call.audit.guidance.join(" / ")
+                )),
+            },
             link: None,
             priority: Default::default(),
         };

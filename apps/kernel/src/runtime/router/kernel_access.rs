@@ -34,7 +34,6 @@ impl CommandRouter {
                     | LocalDaemonRequest::RespondToHandoff(_)
                     | LocalDaemonRequest::Notes(_)
                     | LocalDaemonRequest::Dictation(_)
-                    | LocalDaemonRequest::Call(_)
                     | LocalDaemonRequest::CaptureVisibleRegion(_)
                     | LocalDaemonRequest::ClientAppView(_)
                     | LocalDaemonRequest::OpenUserAppView(_)
@@ -49,6 +48,9 @@ impl CommandRouter {
             ) || matches!(
                 request,
                 LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+            ) || matches!(
+                request,
+                LocalDaemonRequest::Call(call) if !call.open_to_agents()
             ))
         {
             return Err(DaemonError::UserDomainRefused {

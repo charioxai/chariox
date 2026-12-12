@@ -45,7 +45,7 @@ test("call agent keeps the policy and changes only the phone's agent", async () 
     return { Call: { result: { event: "status", status: { policy: body.Call.command.policy } } } }
   }
   await runCall(parseCallArguments(["agent", "18efec969085dc0c", "agent-6eb8"]), send)
-  assert.deepEqual(sent[1], { Call: { command: { op: "set_policy", policy: { ...policy, default_agent: { session_id: "18efec969085dc0c", agent_id: "agent-6eb8" } } } } })
+  assert.deepEqual(sent[1], { Call: { command: { op: "set_policy", policy: { ...policy, call_agent: { session_id: "18efec969085dc0c", agent_id: "agent-6eb8" } } } } })
   await runCall(parseCallArguments(["agent", "none"]), send)
   assert.deepEqual(sent[3]!.Call.command.policy, policy)
   await assert.rejects(runCall(parseCallArguments(["agent", "room-only"]), send), /SESSION_ID AGENT_ID/)

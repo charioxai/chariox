@@ -10,6 +10,14 @@ pub struct CallRequest {
     pub command: CallCommand,
 }
 
+impl CallRequest {
+    /// The one call op an agent may send (through the owner's gateway, from any of the owner's kernels): a request
+    /// to this phone's call agent. Every other op is the person's.
+    pub fn open_to_agents(&self) -> bool {
+        matches!(self.command, CallCommand::RequestCall { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallCommand {
@@ -52,6 +60,14 @@ pub enum CallCommand {
     SetPolicy {
         policy: crate::calls::CallPolicy,
     },
+    /// Asks this phone's call agent to call a number with a goal: any agent of the owner, on any of the owner's
+    /// kernels. The outcome and the summary go back to `requester` as an agent message when the call ends.
+    RequestCall {
+        number: String,
+        goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester: Option<CallRequester>,
+    },
     /// One call and its transcript lines after `after_seq`, for a client that (re)connects.
     Read {
         call_id: String,
@@ -64,6 +80,16 @@ pub enum CallCommand {
         before_ms: Option<u64>,
         limit: u32,
     },
+}
+
+/// The agent that asked for a call, where the outcome message goes: its kernel (none = this one), Room and id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallRequester {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_id: Option<String>,
+    pub session_id: String,
+    pub agent_id: String,
 }
 
 /// Who takes the call. An agent handler names the Room agent that is bound to it.
@@ -83,7 +109,7 @@ pub enum CallHandlerChoice {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallResult {
     Status {
-        status: CallServiceStatus,
+        status: Box<CallServiceStatus>,
     },
     Call {
         call: Box<CallSnapshot>,
@@ -92,6 +118,11 @@ pub enum CallResult {
     },
     History {
         calls: Vec<CallSnapshot>,
+    },
+    /// The call agent is dialling for a `request_call`; `request_id` is the call's id.
+    CallRequested {
+        request_id: String,
+        call: Box<CallSnapshot>,
     },
     /// An agent may not call an emergency number. Nothing was dialled; the client offers
     /// the person's own Call (`Place` with the person as handler).
@@ -105,7 +136,36 @@ pub enum CallResult {
 pub struct CallServiceStatus {
     pub modem: CallModemState,
     pub policy: crate::calls::CallPolicy,
+    /// This phone's call agent and whether it can take a call now; none = no call agent chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_agent: Option<CallAgentStatus>,
     pub open_calls: Vec<OpenCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAgentStatus {
+    pub session_id: String,
+    pub agent_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub state: CallAgentState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallAgentState {
+    Ready,
+    /// On a call, or working on something else.
+    Busy {
+        reason: String,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// An open call and what was said on it so far.
@@ -230,6 +290,9 @@ pub struct CallAudit {
     pub summary: Option<String>,
     /// Always false: call audio stays in bounded memory and is dropped at the call's end.
     pub audio_kept: bool,
+    /// The person's guidance to the agent during the call (or while it rang), in order; never said to the caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -130,11 +130,34 @@
             "outbound_allowed_numbers": [],
             "max_call_duration_secs": 600,
             "quiet_hours": null,
-            "default_agent": {
+            "call_agent": {
               "session_id": "room-1",
               "agent_id": "agent-1"
             }
           }
+        }
+      }
+    },
+    "request_call": {
+      "Call": {
+        "command": {
+          "op": "request_call",
+          "number": "+4930123456",
+          "goal": "Ask for the opening hours.",
+          "requester": {
+            "kernel_id": "kernel-laptop",
+            "session_id": "room-2",
+            "agent_id": "agent-2"
+          }
+        }
+      }
+    },
+    "request_call_local": {
+      "Call": {
+        "command": {
+          "op": "request_call",
+          "number": "+4930123456",
+          "goal": "Ask for the opening hours."
         }
       }
     }
@@ -369,6 +392,123 @@
             }
           ],
           "next_seq": 2
+        }
+      }
+    },
+    "status_call_agent": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "session_id": "room-1",
+                "agent_id": "agent-1"
+              }
+            },
+            "call_agent": {
+              "session_id": "room-1",
+              "agent_id": "agent-1",
+              "name": "phone-sonnet",
+              "provider": "claude",
+              "model": "sonnet",
+              "state": {
+                "state": "busy",
+                "reason": "The call agent is already on a call."
+              }
+            },
+            "open_calls": [
+              {
+                "call": {
+                  "call_id": "call-00000000000000a1",
+                  "direction": "incoming",
+                  "number": "+491701234567",
+                  "contact_name": null,
+                  "state": {
+                    "phase": "ringing_in"
+                  },
+                  "handler": {
+                    "kind": "none"
+                  },
+                  "audio": {
+                    "muted": false,
+                    "speaker": false
+                  },
+                  "started_at_ms": 1765450000000,
+                  "answered_at_ms": null,
+                  "ended_at_ms": null,
+                  "audit": {
+                    "voice_mode": "none",
+                    "voice_services": [],
+                    "disclosure_played": false,
+                    "tools_used": [],
+                    "audio_kept": false
+                  }
+                },
+                "lines": []
+              }
+            ]
+          }
+        }
+      }
+    },
+    "call_requested": {
+      "Call": {
+        "result": {
+          "event": "call_requested",
+          "request_id": "call-00000000000000a3",
+          "call": {
+            "call_id": "call-00000000000000a3",
+            "direction": "outgoing",
+            "number": "+491701234567",
+            "contact_name": null,
+            "state": {
+              "phase": "dialing"
+            },
+            "handler": {
+              "kind": "agent",
+              "session_id": "room-1",
+              "agent_id": "agent-1",
+              "instruction": "Take a message."
+            },
+            "audio": {
+              "muted": false,
+              "speaker": false
+            },
+            "started_at_ms": 1765450000000,
+            "answered_at_ms": null,
+            "ended_at_ms": null,
+            "audit": {
+              "handler_chosen_by": {
+                "by": "agent",
+                "agent_id": "agent-2"
+              },
+              "instruction": "Take a message.",
+              "voice_mode": "cascade",
+              "voice_services": [
+                "whisper (on this phone)",
+                "piper (on this phone)"
+              ],
+              "disclosure_played": true,
+              "tools_used": [],
+              "audio_kept": false,
+              "guidance": [
+                "Say Thursday is fine."
+              ]
+            }
+          }
         }
       }
     }

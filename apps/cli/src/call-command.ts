@@ -79,8 +79,8 @@ async function setPhoneAgent({ target, text }: CallArguments, send: SendRequest)
   if (!target || (target !== "none" && !text)) throw new CommandFailure("usage", "call agent needs SESSION_ID AGENT_ID, or none")
   const current = await send({ Call: { command: { op: "status" } } }) as { Call: { result: CallStatusResult } }
   const policy = { ...current.Call.result.status.policy }
-  if (target === "none") delete policy.default_agent
-  else policy.default_agent = { session_id: target, agent_id: text }
+  if (target === "none") delete policy.call_agent
+  else policy.call_agent = { session_id: target, agent_id: text }
   const reply = await send({ Call: { command: { op: "set_policy", policy } } }) as { Call: { result: unknown } }
   return reply.Call.result
 }

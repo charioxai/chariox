@@ -65,6 +65,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             tools_used: Vec::new(),
             summary: None,
             audio_kept: false,
+            guidance: Vec::new(),
         },
         agent_unavailable: None,
     }

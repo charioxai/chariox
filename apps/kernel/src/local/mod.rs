@@ -344,10 +344,10 @@ pub use api::{
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
-    CallActor, CallAudioRoute, CallAudit, CallCommand, CallDirection, CallEndReason, CallHandler,
-    CallHandlerChoice, CallModemState, CallRequest, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
-    CALL_HISTORY_MAX_LIMIT,
+    CallActor, CallAgentState, CallAgentStatus, CallAudioRoute, CallAudit, CallCommand,
+    CallDirection, CallEndReason, CallHandler, CallHandlerChoice, CallModemState, CallRequest,
+    CallRequester, CallResult, CallServiceStatus, CallSnapshot, CallState, CallTranscriptLine,
+    CallTranscriptSpeaker, CallVoiceMode, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,

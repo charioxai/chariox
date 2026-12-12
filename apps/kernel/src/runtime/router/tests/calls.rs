@@ -472,7 +472,7 @@ fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringi
     );
     assert_eq!(
         ringing.agent_unavailable.as_deref(),
-        Some("no agent is set to answer calls on this phone")
+        Some("Choose a call agent in Phone settings.")
     );
     // The card is up again with all its choices, and Answer still works.
     wait_until(&harness, "the card again", || {

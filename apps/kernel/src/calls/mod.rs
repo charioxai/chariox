@@ -64,7 +64,7 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallDefaultAgent, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision,
+    save_policy, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision,
     QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
     POLICY_FILE_NAME,
 };

@@ -35,6 +35,8 @@ pub(super) struct AgentCall {
     voice: Option<std::thread::JoinHandle<()>>,
     /// An outgoing call's voice starts when the other side answers.
     greeting: String,
+    /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
+    requester: Option<crate::local::CallRequester>,
 }
 
 /// What the agent's `hang_up` found.
@@ -248,6 +250,10 @@ impl CallService {
                 return Err(error);
             }
         };
+        // Guidance sent while it rang goes into the transcript (and into the agent's prompt).
+        for guidance in &tracked.snapshot.audit.guidance {
+            conversation.record_guidance(guidance);
+        }
         let mut snapshot = tracked.snapshot;
         snapshot.state = CallState::Active;
         snapshot.answered_at_ms = Some(crate::session::unix_epoch_ms());
@@ -263,6 +269,7 @@ impl CallService {
                     conversation: conversation.clone(),
                     voice: Some(voice),
                     greeting,
+                    requester: None,
                 },
             );
         let snapshot = self
@@ -332,6 +339,7 @@ impl CallService {
                     conversation,
                     voice: None,
                     greeting: greeting(CallDirection::Outgoing, binding.opening.as_deref()),
+                    requester: None,
                 },
             );
         self.lock().calls.insert(
@@ -501,8 +509,9 @@ impl CallService {
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
     }
 
-    /// The person steers the agent on the call.
-    pub fn instruct(&self, call_id: &str, text: &str) -> Result<(), DaemonError> {
+    /// The person's guidance: to the agent talking on the call now, or kept for the agent that answers a ringing
+    /// call. Never said to the caller; every piece goes into the audit row.
+    pub fn instruct(&self, call_id: &str, text: &str) -> Result<CallSnapshot, DaemonError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(refuse(
@@ -513,10 +522,34 @@ impl CallService {
         }
         let conversation = self
             .conversation(call_id)
-            .filter(|conversation| conversation.ended().is_none())
-            .ok_or_else(|| refuse("call_not_agent", "No agent is talking on this call.", false))?;
-        conversation.instruct(text);
-        Ok(())
+            .filter(|conversation| conversation.ended().is_none());
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id).ok_or_else(|| {
+            refuse(
+                "call_not_found",
+                "There is no open call with this id.",
+                false,
+            )
+        })?;
+        match (
+            &tracked.snapshot.state,
+            &tracked.snapshot.handler,
+            &conversation,
+        ) {
+            (CallState::RingingIn, ..) => {}
+            (CallState::Active, CallHandler::Agent { .. }, Some(conversation)) => {
+                conversation.instruct(text)
+            }
+            _ => {
+                return Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                ))
+            }
+        }
+        tracked.snapshot.audit.guidance.push(text.to_string());
+        Ok(tracked.snapshot.clone())
     }
 
     /// The agent ends its call: it says its farewell first, then the call ends; its summary goes into the audit.
@@ -589,6 +622,35 @@ impl CallService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(call_id);
         Ok(result)
+    }
+
+    /// The call was placed for another agent's request: the outcome goes back to it.
+    pub fn set_requester(&self, call_id: &str, requester: crate::local::CallRequester) {
+        if let Some(call) = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(call_id)
+        {
+            call.requester = Some(requester);
+        }
+    }
+
+    pub fn requester_of(&self, call_id: &str) -> Option<crate::local::CallRequester> {
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .and_then(|call| call.requester.clone())
+    }
+
+    /// Whether an agent is on a call now (one agent call at a time).
+    pub fn agent_on_call(&self) -> bool {
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|call| call.conversation.ended().is_none())
     }
 
     /// The tools the agent used on a call, for its audit row.
