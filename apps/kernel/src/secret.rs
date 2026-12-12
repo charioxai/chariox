@@ -27,6 +27,7 @@ use http_boundary::{decode_http_response, http_error};
 mod vault;
 pub(crate) use vault::chariox_encrypted_vault_unlock_snapshot;
 pub(crate) use vault::chariox_vault_held_for_another;
+pub(crate) use vault::chariox_vault_lock_reason;
 pub(crate) use vault::chariox_vault_single_use_claim_active;
 pub(crate) use vault::claim_chariox_vault_unlock_for_guard;
 pub(crate) use vault::current_chariox_encrypted_vault_generation;
@@ -57,11 +58,11 @@ pub use vault::{
     TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultLockCause,
     VaultLockedState, VaultPasskeyVerifier, VaultUnlockLease,
 };
-pub(crate) use vault::{chariox_vault_lock_reason, chariox_vault_locked_state};
 #[cfg(test)]
 pub(crate) use vault::{
-    create_chariox_encrypted_vault_for_test, expire_chariox_encrypted_vault_for_test,
-    fail_next_vault_dir_sync_for_test, CharioxEncryptedCredentialVaultStore,
+    chariox_vault_locked_state, create_chariox_encrypted_vault_for_test,
+    expire_chariox_encrypted_vault_for_test, fail_next_vault_dir_sync_for_test,
+    CharioxEncryptedCredentialVaultStore,
 };
 pub(crate) use vault::{is_vault_companion, normalize_vault_path};
 
