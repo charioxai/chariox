@@ -771,4 +771,8 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1038;
+/// Local 1039 (row 1054, provisional, relay peer stays 461): adds owner-approved "unlock at kernel start"
+/// for always-on machines (`VaultUnlockDuration::UnlockAtKernelStart`,
+/// `SetCredentialVaultUnlockAtStart` -> `CredentialVaultUnlockAtStartUpdated`, and
+/// `CharioxVaultUnlockStatus.unlock_at_start`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;

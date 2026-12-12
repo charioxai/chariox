@@ -150,10 +150,20 @@ test("credential vault unlock reads the passphrase hidden and sends it with no s
   assert.deepEqual(sent, [["correct horse", undefined]], "no length given: the kernel preselects")
   await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock 2h") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
   assert.deepEqual(sent[1], ["correct horse", { kind: "minutes", minutes: 120 }])
+  await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock start") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
+  assert.deepEqual(sent[2], ["correct horse", { kind: "unlock_at_kernel_start" }])
   await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock forever") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
-  assert.equal(sent.length, 2, "a length that is not understood sends nothing")
-  assert.deepEqual(harness.footers, ["info:vault unlocked", "info:vault unlocked", 'error:unknown unlock length "forever". Use once, kernel, or a length such as 30m or 2h.'])
+  assert.equal(sent.length, 3, "a length that is not understood sends nothing")
+  assert.deepEqual(harness.footers, ["info:vault unlocked", "info:vault unlocked", "info:vault unlocked", 'error:unknown unlock length "forever". Use once, kernel, start, or a length such as 30m or 2h.'])
   assert.deepEqual(harness.notices, [])
+
+  const toggle = capabilityHarness(agent())
+  const toggled: boolean[] = []
+  toggle.deps.setCredentialVaultUnlockAtStart = async (enabled) => { toggled.push(enabled); return { unlocked: true, unlock_at_start: enabled } }
+  await handleCredentialSlashCommand(toggle.deps, parseSlashCommand("/credential vault unlock-at-start on") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
+  await handleCredentialSlashCommand(toggle.deps, parseSlashCommand("/credential vault unlock-at-start off") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
+  assert.deepEqual(toggled, [true, false])
+  assert.deepEqual(toggle.footers, ["info:vault unlock at kernel start enabled", "info:vault unlock at kernel start disabled"])
 
   const empty = capabilityHarness(agent())
   empty.deps.readSecret = async () => ""

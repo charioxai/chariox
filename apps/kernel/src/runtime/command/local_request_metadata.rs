@@ -274,6 +274,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::SealCredentialVaultKey(_) => {
             LocalRequestMetadata::new("credential_vault.seal_key", Interactive)
         }
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_) => {
+            LocalRequestMetadata::new("credential_vault.set_unlock_at_start", Interactive)
+        }
         LocalDaemonRequest::ManageCredentialVault(request) => {
             LocalRequestMetadata::new("credential_vault.manage", Interactive)
                 .session(&request.session_id)
@@ -979,6 +982,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::UnlockCredentialVault(_) => "credential_vault.unlock",
         LocalDaemonRequest::CreateCredentialVault(_) => "credential_vault.create",
         LocalDaemonRequest::SealCredentialVaultKey(_) => "credential_vault.seal_key",
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_) => {
+            "credential_vault.set_unlock_at_start"
+        }
         LocalDaemonRequest::ManageCredentialVault(_) => "credential_vault.manage",
         LocalDaemonRequest::RegisterCredential(_) => "credential.register",
         LocalDaemonRequest::UpsertCredential(_) => "credential.upsert",

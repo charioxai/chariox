@@ -14,6 +14,7 @@ import {
   getUserConfigSchemaRequest,
   lockCredentialVaultRequest,
   manageCredentialVaultRequest,
+  setCredentialVaultUnlockAtStartRequest,
   unlockCredentialVaultRequest,
   vaultUnlockDefaultFromStatus,
   type VaultUnlockDuration,
@@ -101,6 +102,14 @@ export async function unlockCredentialVault(
   const chosen = duration ?? vaultUnlockDefaultFromStatus(await client.send<Record<string, unknown>>(getCredentialVaultStatusRequest()))
   const response = await client.send<Record<string, unknown>>(unlockCredentialVaultRequest(passphrase, chosen, "terminal"))
   return expectVariant<{ action: string; status: Record<string, unknown> }>(response, "CredentialVaultUnlocked")
+}
+
+export async function setCredentialVaultUnlockAtStart(
+  client: LocalIpcClient,
+  enabled: boolean,
+): Promise<Record<string, unknown>> {
+  const response = await client.send<Record<string, unknown>>(setCredentialVaultUnlockAtStartRequest(enabled))
+  return expectVariant<{ status: Record<string, unknown> }>(response, "CredentialVaultUnlockAtStartUpdated").status
 }
 
 export async function manageCredentialVault(
