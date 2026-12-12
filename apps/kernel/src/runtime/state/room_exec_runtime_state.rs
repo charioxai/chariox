@@ -73,10 +73,22 @@ impl KernelRuntimeState {
                     .user_id
                     .as_deref()
                     .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
-                if !matches!(
+                // Row 994: an owner's live agent CLI run (`agent-cli:<run_id>`) has the same
+                // kernel-exec reach as MCP `chariox_kernel_request`; placed jobs (`job-cli:`)
+                // and revoked/non-owner runs stay refused.
+                let agent_reach = caller.caller_kind == KernelCallerKind::Metaagent
+                    && caller
+                        .caller_id
+                        .strip_prefix("agent-cli:")
+                        .is_some_and(|run_id| {
+                            self.reach_for_id(&format!("{}{run_id}", super::reach::REACH_PREFIX))
+                                .is_some()
+                        });
+                if (!matches!(
                     caller.caller_kind,
                     KernelCallerKind::LocalClient | KernelCallerKind::RemoteClient
-                ) || !self.is_gateway_owner(owner)
+                ) && !agent_reach)
+                    || !self.is_gateway_owner(owner)
                     || request
                         .acting_agent
                         .as_deref()

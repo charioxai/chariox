@@ -162,6 +162,57 @@ impl Live {
             }
         }
     }
+
+    /// Row 994: admits a live owner's agent run to route through this kernel's gateway
+    /// under its `reach:<run_id>` identity, matching MCP `chariox_kernel_request` and
+    /// Unix-socket reach. Placed jobs stay confined to their own Room.
+    pub(super) async fn gateway_caller(
+        &self,
+        router: &CommandRouter,
+        request: Option<&LocalDaemonRequest>,
+    ) -> Result<KernelCaller, KernelTransportError> {
+        let Some(run) = self.run() else {
+            return Err(KernelTransportError {
+                code: "kernel_access_denied".into(),
+                message: "This agent CLI credential is scoped to its own Room.".into(),
+                retryable: false,
+            });
+        };
+        let state = router.runtime_state();
+        let reach = state.reach_caller_for_run(run.id()).map_err(|error| {
+            let message = match &error {
+                crate::error::DaemonError::LocalTransport { message, .. } => message.clone(),
+                _ => error.to_string(),
+            };
+            if message.contains("reach revoked") {
+                crate::runtime::kernel_access::Refusal::EndedRevoked.transport_error()
+            } else if message.contains("has ended") {
+                crate::runtime::kernel_access::Refusal::Ended.transport_error()
+            } else {
+                KernelTransportError {
+                    code: "kernel_access_denied".into(),
+                    message,
+                    retryable: false,
+                }
+            }
+        })?;
+        if let Some(request) = request {
+            state
+                .authorize_gateway_request(&reach.id, request)
+                .map_err(|error| {
+                    crate::runtime::kernel_access::Refusal::of(&error).transport_error()
+                })?;
+        }
+        let mut caller = router
+            .local_command_caller(
+                KernelCommandSource::LocalIpc,
+                KernelConnectionClass::KernelAgent,
+            )
+            .await;
+        caller.caller_id = reach.id;
+        caller.user_id = Some(reach.owner_user_id);
+        Ok(caller)
+    }
 }
 
 fn job_authenticator(key: &[u8], job: &LaunchIntent) -> Option<Hmac<Sha256>> {
