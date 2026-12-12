@@ -429,6 +429,11 @@ impl KernelRuntimeState {
                     .agent_store
                     .set_agent_state(&agent_id, crate::agent::AgentState::Working)?;
                 let _ = owned.session_snapshot(session_id)?;
+            } else {
+                // Failing a queued workflow prompt on an exhausted account releases
+                // its runtime instance; drain any workflow runs waiting behind it.
+                let dispatches = owned.workflow_maybe_start_next_queued_prompt(session_id);
+                self.spawn_workflow_prompt_dispatches(dispatches);
             }
         }
         if workflow_failed {

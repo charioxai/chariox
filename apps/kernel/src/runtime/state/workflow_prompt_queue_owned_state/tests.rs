@@ -2933,3 +2933,353 @@ fn waiting_reason_is_shown_while_ready_and_cleared_on_dispatch() {
     node_run.set_waiting_reason(WorkflowNodeWaitingReason::ProviderProfileUnverified);
     assert_eq!(node_run.waiting_reason(), None, "only a Ready node waits");
 }
+
+fn usage_exhausted_refusal() -> DaemonError {
+    DaemonError::ProviderProfileRefused {
+        reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+        provider: "codex".into(),
+        account_name: "Primary".into(),
+        requester: None,
+    }
+}
+
+fn exhaust_agent_with_primary_codex(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+    retire_existing_run: bool,
+) {
+    let owner = crate::account_profile::provider_account_authority_owner_user_id(
+        &runtime.owned.config_projection.snapshot(),
+        runtime
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .unwrap()
+            .owner_user_id(),
+    );
+    let account = runtime
+        .owned
+        .provider_account_profiles
+        .create_managed(&owner, "codex", "Primary")
+        .unwrap();
+    crate::test_support::exhaust_provider_account(
+        &runtime.owned.provider_account_profiles,
+        &owner,
+        "codex",
+        &account.profile_id,
+        crate::session::unix_epoch_ms() + 6 * 24 * 60 * 60 * 1000,
+    )
+    .unwrap();
+    runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            agent_id,
+            "codex",
+            Some("gpt-test".to_string()),
+            None,
+            Some(account.profile_id),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    if retire_existing_run {
+        if let Some(run) = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+        {
+            runtime
+                .owned
+                .provider_store
+                .terminate_run_provider_only(session_id, run.id())
+                .unwrap();
+            runtime
+                .owned
+                .session_store
+                .set_active_provider_run(session_id, None)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn refused_entry_fails_immediately_on_usage_exhausted() {
+    assert_eq!(
+        refused_entry(&usage_exhausted_refusal(), None, 1_000),
+        Some(RefusedEntry::Fail)
+    );
+    assert_eq!(
+        refused_entry(&usage_exhausted_refusal(), Some(2_000), 1_000),
+        Some(RefusedEntry::Fail)
+    );
+}
+
+#[test]
+fn workflow_entry_on_exhausted_account_fails_and_unblocks_queued_runs() {
+    let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+    let entry_agent_id = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .workflows()
+        .iter()
+        .find(|wf| wf.id() == workflow_id)
+        .unwrap()
+        .nodes()[0]
+        .agent_id()
+        .to_string();
+    exhaust_agent_with_primary_codex(&runtime, &session_id, &entry_agent_id, true);
+
+    for prompt in ["first exhausted run", "second exhausted run"] {
+        let (outcome, _) = runtime
+            .owned
+            .workflow_enqueue_prompt_and_maybe_start(
+                &session_id,
+                &workflow_id,
+                &endpoint_id,
+                Some(prompt.to_string()),
+                None,
+                None,
+            )
+            .expect("invoke on exhausted account settles cleanly");
+        match outcome {
+            crate::app::workflow_runtime::WorkflowLaunchOutcome::Started {
+                workflow_run, ..
+            } => {
+                assert_eq!(
+                    workflow_run.status(),
+                    crate::session::WorkflowRunStatus::Failed,
+                    "exhausted run must fail immediately instead of waiting"
+                );
+            }
+            other => panic!("expected Failed WorkflowRun outcome, got {other:?}"),
+        }
+    }
+
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(
+        session.workflow_queued_prompts().is_empty(),
+        "no workflow prompts may remain stuck in the queue"
+    );
+    let listed_runs = match runtime
+        .owned
+        .workflow_list_runs(
+            crate::local::ListWorkflowRunsRequest {
+                session_id: session_id.clone(),
+                workflow_ref: Some(workflow_id.clone()),
+                cursor: None,
+                limit: Some(10),
+            },
+            None,
+        )
+        .unwrap()
+    {
+        crate::local::LocalDaemonResponse::WorkflowRunsListed { workflow_runs, .. } => {
+            workflow_runs
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    };
+    assert_eq!(listed_runs.len(), 2);
+    for run in &listed_runs {
+        assert_eq!(run.status(), crate::session::WorkflowRunStatus::Failed);
+        let node = &run.node_runs()[0];
+        assert_eq!(node.status(), crate::session::WorkflowNodeRunStatus::Failed);
+        assert_eq!(node.waiting_reason(), None);
+        assert!(
+            run.failure_events().iter().any(|event| {
+                event.kind() == crate::session::WorkflowFailureKind::ProviderFailure
+                    && event.message().contains("Primary")
+            }),
+            "expected ProviderFailure citing exhausted account: {:?}",
+            run.failure_events()
+        );
+    }
+    let waiting_notices = runtime
+        .owned
+        .terminal_stream
+        .notice_records()
+        .into_iter()
+        .filter(|notice| notice.message.starts_with("Waiting:"))
+        .collect::<Vec<_>>();
+    assert!(
+        waiting_notices.is_empty(),
+        "exhausted workflow runs must not emit Waiting notices: {waiting_notices:?}"
+    );
+}
+
+#[test]
+fn queued_workflow_prompt_on_exhausted_account_fails_and_unblocks_subsequent_runs() {
+    let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+    runtime
+        .owned
+        .session_store
+        .write()
+        .set_workflow_flush_agent_context_before_run(&session_id, &workflow_id, false)
+        .unwrap();
+    let entry_agent_id = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .workflows()
+        .iter()
+        .find(|wf| wf.id() == workflow_id)
+        .unwrap()
+        .nodes()[0]
+        .agent_id()
+        .to_string();
+
+    // Occupy the workflow agent with an active prompt so workflow run #1 queues behind it.
+    let active_prompt = crate::session::PromptQueueItem::new(
+        "active-prompt-before-exhaustion",
+        "client-1",
+        &entry_agent_id,
+        "busy turn",
+        crate::session::PromptStatus::Running,
+    );
+    let session_before = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session_before, active_prompt, false)
+        .unwrap();
+    runtime
+        .owned
+        .mirror_prompt_owner_agent_state(&session_id, &entry_agent_id)
+        .unwrap();
+
+    // Run #1 starts and queues its entry prompt on the busy agent; Run #2 queues behind it
+    // in the workflow queue because max_instances defaults to 1.
+    let (outcome_1, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            &session_id,
+            &workflow_id,
+            &endpoint_id,
+            Some("queued run 1".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+    let run_1_id = match outcome_1 {
+        crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("expected Run #1 Started (queued on busy agent), got {other:?}"),
+    };
+    let (outcome_2, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            &session_id,
+            &workflow_id,
+            &endpoint_id,
+            Some("queued run 2".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome_2,
+        crate::app::workflow_runtime::WorkflowLaunchOutcome::Enqueued { .. }
+    ));
+
+    // Mid-turn exhaustion: the agent's account is now exhausted when the active turn ends.
+    exhaust_agent_with_primary_codex(&runtime, &session_id, &entry_agent_id, true);
+    let agent = runtime
+        .owned
+        .agent_store
+        .get_agent(&entry_agent_id)
+        .unwrap();
+
+    assert!(
+        !runtime.owned.provider_account_allows_queued_prompt_advance(
+            &session_id,
+            &agent,
+            "advance queued prompt",
+        ),
+        "exhausted account cannot advance"
+    );
+
+    // Run #1's queued workflow prompt was popped and failed cleanly (not held Waiting).
+    let session_after_pop = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let (_, queued_on_agent) = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session_after_pop, &entry_agent_id);
+    assert!(
+        queued_on_agent.is_empty(),
+        "queued workflow prompt must be removed from the agent queue: {queued_on_agent:?}"
+    );
+    let run_1 = session_after_pop
+        .workflow_runs()
+        .iter()
+        .find(|run| run.id() == run_1_id)
+        .unwrap();
+    assert_eq!(run_1.status(), crate::session::WorkflowRunStatus::Failed);
+    assert_eq!(run_1.node_runs()[0].waiting_reason(), None);
+    assert!(run_1.failure_events().iter().any(|event| {
+        event.kind() == crate::session::WorkflowFailureKind::ProviderFailure
+            && event.message().contains("Primary")
+    }));
+
+    // Advancing the workflow queue unblocks and settles Run #2 cleanly too.
+    let _ = runtime
+        .owned
+        .workflow_maybe_start_next_queued_prompt(&session_id);
+    let session_final = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(
+        session_final.workflow_queued_prompts().is_empty(),
+        "queued workflow run #2 must be unblocked and drained"
+    );
+    let listed_runs = match runtime
+        .owned
+        .workflow_list_runs(
+            crate::local::ListWorkflowRunsRequest {
+                session_id: session_id.clone(),
+                workflow_ref: Some(workflow_id.clone()),
+                cursor: None,
+                limit: Some(10),
+            },
+            None,
+        )
+        .unwrap()
+    {
+        crate::local::LocalDaemonResponse::WorkflowRunsListed { workflow_runs, .. } => {
+            workflow_runs
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    };
+    assert_eq!(listed_runs.len(), 2);
+    assert!(listed_runs
+        .iter()
+        .all(|run| run.status() == crate::session::WorkflowRunStatus::Failed));
+    let waiting_notices = runtime
+        .owned
+        .terminal_stream
+        .notice_records()
+        .into_iter()
+        .filter(|notice| notice.message.starts_with("Waiting:"))
+        .collect::<Vec<_>>();
+    assert!(
+        waiting_notices.is_empty(),
+        "no Waiting notices may be emitted for usage exhaustion: {waiting_notices:?}"
+    );
+}
