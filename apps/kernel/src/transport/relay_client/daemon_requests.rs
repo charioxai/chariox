@@ -4,6 +4,8 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+mod call_tests;
+#[cfg(test)]
 mod collaborator_gate_tests;
 #[cfg(test)]
 mod framed_plaintext_tests;

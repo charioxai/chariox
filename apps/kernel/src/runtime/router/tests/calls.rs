@@ -170,7 +170,9 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
     });
     assert!(ringing_cards(&harness, "laptop").is_empty());
     assert!(ringing_cards(&harness, "phone").is_empty());
-    assert!(bridge.is_bridged(&first.id), "the call's audio path is on");
+    wait_until(&harness, "the call's audio path", || {
+        bridge.is_bridged(&first.id)
+    });
     let error = try_call(
         &harness,
         "laptop",
@@ -513,5 +515,76 @@ fn a_call_signal_looks_for_the_modem_when_none_was_watched_yet() {
     assert_eq!(ringing[0].state, CallState::RingingIn);
     wait_until(&harness, "the ringing card", || {
         !ringing_cards(&harness, "phone").is_empty()
+    });
+}
+
+#[test]
+fn the_persons_answer_shows_at_once_while_the_call_audio_starts_and_a_hang_up_meanwhile_stops_it() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, bridge) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    // callaudiod's mode switch: the call audio takes seconds to start.
+    bridge.delay_starts(Duration::from_secs(3));
+    let incoming = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let ringing = open_calls(&harness).remove(0);
+
+    let asked = Instant::now();
+    let CallResult::Call { call: answered, .. } = call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: ringing.call_id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    ) else {
+        panic!("the answered call")
+    };
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the answer waited {:?} for the call audio",
+        asked.elapsed()
+    );
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+    assert_eq!(
+        open_calls(&harness)[0].state,
+        CallState::Active,
+        "the calls feed shows the call answered"
+    );
+    assert!(
+        !bridge.is_bridged(&incoming.id),
+        "its audio is still starting"
+    );
+
+    // The person's next action is not refused while the audio starts: the hang-up ends the call at once.
+    let CallResult::Call { call: ended, .. } = call(
+        &harness,
+        "laptop",
+        CallCommand::Hangup {
+            call_id: ringing.call_id.clone(),
+        },
+    ) else {
+        panic!("the ended call")
+    };
+    assert_eq!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(open_calls(&harness).is_empty());
+
+    // The audio that finished starting after the hang-up is stopped right after.
+    wait_until(&harness, "the started audio", || {
+        bridge.started_history().contains(&incoming.id)
+    });
+    wait_until(&harness, "the audio stopped", || {
+        !bridge.is_bridged(&incoming.id) && bridge.stopped_history().contains(&incoming.id)
     });
 }

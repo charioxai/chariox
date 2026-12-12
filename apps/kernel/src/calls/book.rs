@@ -34,7 +34,7 @@ pub enum PlaceOutcome {
 fn not_found(call_id: &str) -> DaemonError {
     refuse(
         "call_not_found",
-        format!("There is no open call `{call_id}`."),
+        format!("This call is not open any more ({call_id})."),
         false,
     )
 }
@@ -363,7 +363,7 @@ impl CallService {
             .remove(&(modem_id, modem_call_id.clone()))
             .is_some();
         if had_audio {
-            if let Err(error) = self.stop_bridge_blocking(&modem_call_id).await {
+            if let Err(error) = self.stop_bridge_after_end(&modem_call_id).await {
                 crate::logging::warn_with_fields(
                     "calls.audio",
                     "the call audio of an ended call did not stop cleanly",
@@ -539,7 +539,7 @@ impl CallService {
             (CallState::Active, CallHandler::Person) => Ok(()),
             (CallState::Active, _) => Err(refuse(
                 "call_handled_by_agent",
-                "The kernel's call voice holds the microphone on this call.",
+                "The call agent's voice holds the microphone on this call.",
                 false,
             )),
             _ => Err(refuse(
@@ -602,28 +602,17 @@ impl CallService {
             .create_and_start_call(&modem_id, &number)
             .await?;
         let now_ms = crate::session::unix_epoch_ms();
-        // The person's call never waits on the kernel's call audio: without it the phone still carries the call.
-        match self
-            .start_bridge_blocking(&call.id, CallAudioUse::Person)
-            .await
-        {
-            Ok(handle) => {
-                self.lock().active_calls.insert(
-                    (modem_id.clone(), call.id.clone()),
-                    super::ActiveCall {
-                        modem_id: modem_id.clone(),
-                        call: call.clone(),
-                        bridge: Some(handle),
-                        started_at_ms: now_ms,
-                    },
-                );
-            }
-            Err(error) => crate::logging::warn_with_fields(
-                "calls.audio",
-                "the person's call goes on without the kernel's call audio",
-                serde_json::json!({ "error": error.to_string() }),
-            ),
-        }
+        // The person's call never waits on the phone's call audio: without it the phone still carries the call.
+        self.lock().active_calls.insert(
+            (modem_id.clone(), call.id.clone()),
+            super::ActiveCall {
+                modem_id: modem_id.clone(),
+                call: call.clone(),
+                bridge: None,
+                started_at_ms: now_ms,
+            },
+        );
+        self.start_person_audio(&modem_id, &call.id).await;
         let mut snapshot = outgoing_snapshot(&call, &number, now_ms);
         snapshot.handler = CallHandler::Person;
         snapshot.audit.handler_chosen_by = Some(actor);

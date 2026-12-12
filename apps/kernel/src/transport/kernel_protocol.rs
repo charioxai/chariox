@@ -1345,6 +1345,17 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             retryable,
             ..
         } => kernel_error(code, error, *retryable),
+        // A call refusal is the phone's own sentence for the person (what to do next) under its own code.
+        DaemonError::RelayTransport {
+            operation: "calls",
+            code,
+            message,
+            retryable,
+        } => KernelTransportError {
+            code: code.clone(),
+            message: message.clone(),
+            retryable: *retryable,
+        },
         DaemonError::RelayTransport {
             code,
             message,

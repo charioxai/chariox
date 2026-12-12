@@ -187,7 +187,7 @@ impl KernelRuntimeState {
         if !self.owned.kernel_decision_owner_matches(caller, &owner) {
             return Err(call_error(
                 "call_not_owner",
-                "Only the owner of this kernel uses its phone.",
+                "Only the owner of this phone uses its calls.",
             ));
         }
         let actor = CallActor::Person {

@@ -152,6 +152,9 @@ pub struct CallService {
     follows_modem_manager: bool,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
+    /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
+    /// ends while its audio starts never keeps the audio.
+    audio_ops: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     test_parts: Option<(Arc<MockModemBackend>, Arc<LoopbackCallBridge>)>,
     #[cfg(test)]
@@ -285,6 +288,7 @@ impl CallService {
             unpublished: Mutex::new(Vec::new()),
             follows_modem_manager: false,
             reconciling: tokio::sync::Mutex::new(()),
+            audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             test_parts: None,
             #[cfg(test)]
@@ -426,6 +430,16 @@ impl CallService {
         call_id: &str,
         audio_use: CallAudioUse,
     ) -> Result<BridgeHandle, DaemonError> {
+        let _audio = self.audio_ops.lock().await;
+        self.start_bridge_held(call_id, audio_use).await
+    }
+
+    /// Starts a call's audio; the caller holds `audio_ops`.
+    async fn start_bridge_held(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         let bridge = Arc::clone(&self.bridge);
         let call_id = call_id.to_string();
         tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id, audio_use))
@@ -440,6 +454,34 @@ impl CallService {
     }
 
     async fn stop_bridge_blocking(&self, call_id: &str) -> Result<(), DaemonError> {
+        let _audio = self.audio_ops.lock().await;
+        self.stop_bridge_held(call_id).await
+    }
+
+    /// Stops the audio of a call that ended. While an audio start still runs (callaudiod's mode switch takes
+    /// seconds), the stop runs in the background right after it, so the person's hang-up is not held meanwhile.
+    async fn stop_bridge_after_end(&self, call_id: &str) -> Result<(), DaemonError> {
+        if let Ok(_audio) = self.audio_ops.try_lock() {
+            return self.stop_bridge_held(call_id).await;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return self.stop_bridge_blocking(call_id).await;
+        };
+        let call_id = call_id.to_string();
+        tokio::spawn(async move {
+            if let Err(error) = me.stop_bridge_blocking(&call_id).await {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the call audio of an ended call did not stop cleanly",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// Stops a call's audio; the caller holds `audio_ops`.
+    async fn stop_bridge_held(&self, call_id: &str) -> Result<(), DaemonError> {
         let bridge = Arc::clone(&self.bridge);
         let call_id = call_id.to_string();
         tokio::task::spawn_blocking(move || bridge.stop_bridge(&call_id))
@@ -454,7 +496,8 @@ impl CallService {
     }
 
     /// Accepts an incoming call on the modem and starts its audio bridge. The kernel's call voice needs the call
-    /// audio and hangs up without it; a person's call goes on without it (the phone carries the call itself).
+    /// audio and hangs up without it. A person's call is theirs as soon as the modem accepted it: its audio starts
+    /// in the background (callaudiod's mode switch takes seconds) and the call goes on without it when it fails.
     pub async fn answer_call(
         &self,
         modem_id: &str,
@@ -465,22 +508,16 @@ impl CallService {
         validate_call_id(call_id)?;
 
         let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
-        let bridge = match (
-            self.start_bridge_blocking(call_id, audio_use).await,
-            audio_use,
-        ) {
-            (Ok(handle), _) => Some(handle),
-            (Err(error), CallAudioUse::Person) => {
-                crate::logging::warn_with_fields(
-                    "calls.audio",
-                    "the person's call goes on without the kernel's call audio",
-                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                );
-                None
-            }
-            (Err(error), CallAudioUse::KernelVoice) => {
-                let _ = self.backend.hangup_call(modem_id, call_id).await;
-                return Err(error);
+        let bridge = match audio_use {
+            CallAudioUse::Person => None,
+            CallAudioUse::KernelVoice => {
+                match self.start_bridge_blocking(call_id, audio_use).await {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        let _ = self.backend.hangup_call(modem_id, call_id).await;
+                        return Err(error);
+                    }
+                }
             }
         };
         let started_at_ms = accepted
@@ -497,7 +534,46 @@ impl CallService {
                 started_at_ms,
             },
         );
+        if matches!(audio_use, CallAudioUse::Person) {
+            self.start_person_audio(modem_id, call_id).await;
+        }
         Ok((accepted, bridge))
+    }
+
+    /// Starts the audio of the person's call (an entry in `active_calls` without its bridge yet) in the background.
+    /// The start holds `audio_ops` from here: a hang-up meanwhile ends the call on the modem at once and stops the
+    /// audio once it started; a call that already ended gets none.
+    pub(super) async fn start_person_audio(&self, modem_id: &str, call_id: &str) {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let audio = Arc::clone(&self.audio_ops).lock_owned().await;
+        let key = (modem_id.to_string(), call_id.to_string());
+        tokio::spawn(async move {
+            let _audio = audio;
+            if !me.lock().active_calls.contains_key(&key) {
+                return;
+            }
+            match me.start_bridge_held(&key.1, CallAudioUse::Person).await {
+                // A call that ended while its audio started has no entry: its stop waits for `audio_ops`, runs next.
+                Ok(handle) => {
+                    if let Some(active) = me.lock().active_calls.get_mut(&key) {
+                        active.bridge = Some(handle);
+                    }
+                }
+                Err(error) => crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's call goes on without the phone's call audio",
+                    serde_json::json!({ "call_id": key.1, "error": error.to_string() }),
+                ),
+            }
+        });
+    }
+
+    /// Waits until no call audio start or stop runs.
+    #[cfg(test)]
+    pub async fn audio_settled(&self) {
+        drop(self.audio_ops.lock().await);
     }
 
     /// Places an outbound call after enforcing call policy and optional owner confirmation.
@@ -565,15 +641,14 @@ impl CallService {
         let key = (modem_id.to_string(), call_id.to_string());
         match self.backend.hangup_call(modem_id, call_id).await {
             Ok(()) => {
-                let bridge_result = self.stop_bridge_blocking(call_id).await;
+                // Removed first: an audio start still waiting for its turn then finds the call ended.
                 self.lock().active_calls.remove(&key);
-                bridge_result?;
-                Ok(())
+                self.stop_bridge_after_end(call_id).await
             }
             Err(error) if is_call_already_gone_error(&error) => {
                 let removed = self.lock().active_calls.remove(&key).is_some();
                 if removed {
-                    let _ = self.stop_bridge_blocking(call_id).await;
+                    let _ = self.stop_bridge_after_end(call_id).await;
                 }
                 Err(error)
             }

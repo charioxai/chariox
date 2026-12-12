@@ -80,6 +80,7 @@ async fn a_ringing_call_is_answered_by_the_person_with_a_live_microphone_and_end
     assert_eq!(answered.handler, CallHandler::Person);
     assert!(answered.answered_at_ms.is_some());
     assert_eq!(answered.audit.handler_chosen_by, Some(person("phone")));
+    phone.service.audio_settled().await;
     assert_eq!(
         phone.bridge.audio_use(&modem_call),
         Some(CallAudioUse::Person)

@@ -325,8 +325,14 @@ async fn a_person_answers_with_the_phone_microphone_and_sets_mute_and_speaker_th
         .answer_call("0", &call.id, CallAudioUse::Person)
         .await
         .expect("answer");
+    assert!(
+        handle.is_none(),
+        "the person's call audio starts after the answer"
+    );
+    service.audio_settled().await;
 
-    assert_eq!(handle.expect("call audio").audio_use, CallAudioUse::Person);
+    let started = service.active_calls().remove(0).bridge;
+    assert_eq!(started.expect("call audio").audio_use, CallAudioUse::Person);
     let during = phone.mixer();
     assert_eq!(
         during[MIC_MUX], before[MIC_MUX],

@@ -417,6 +417,7 @@ async fn vo_08_inbound_ask_owner_waits_until_owner_answers() {
         .await
         .expect("owner answer");
     assert_eq!(answered.state, ModemCallState::Active);
+    service.audio_settled().await;
     assert!(bridge.is_bridged(&incoming.id));
 }
 

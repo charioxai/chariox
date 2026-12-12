@@ -74,6 +74,8 @@ pub struct LoopbackCallBridge {
     state: Mutex<LoopbackState>,
     /// How long giving a call's audio back takes (a slow mixer), for tests of what happens meanwhile.
     stop_delay: Mutex<std::time::Duration>,
+    /// How long starting a call's audio takes (callaudiod's mode switch), for tests of what happens meanwhile.
+    start_delay: Mutex<std::time::Duration>,
 }
 
 impl LoopbackCallBridge {
@@ -115,6 +117,13 @@ impl LoopbackCallBridge {
     pub fn delay_stops(&self, delay: std::time::Duration) {
         *self
             .stop_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    pub fn delay_starts(&self, delay: std::time::Duration) {
+        *self
+            .start_delay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
     }
@@ -173,6 +182,11 @@ impl CallAudioBridge for LoopbackCallBridge {
         audio_use: CallAudioUse,
     ) -> Result<BridgeHandle, DaemonError> {
         validate_call_id(call_id)?;
+        let delay = *self
+            .start_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::thread::sleep(delay);
         let mut state = self.lock();
         if state.active.contains_key(call_id) {
             return Err(super::refuse(
