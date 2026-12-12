@@ -27,7 +27,7 @@ export function reportFailure(error: unknown, kernel: string | null = null): voi
 }
 
 export async function probeKernel(socket: string | undefined, timeoutSeconds = PROBE_TIMEOUT_SECONDS): Promise<unknown> {
-  const client = kernelUnixClient(socket)
+  const client = kernelClientFor(socket)
   try { return await sendWithin(client.send({ ListGatewayKernels: {} }), timeoutSeconds) } finally { await client.close() }
 }
 
@@ -58,7 +58,7 @@ async function sendWithin<T>(send: Promise<T>, seconds: number): Promise<T> {
 // An older kernel ignores `kernel` and would run the request on this computer.
 async function requireKernelGateway(socket: string | undefined, timeoutSeconds: number): Promise<void> {
   const unsupported = new CommandFailure("kernel_not_available", "This computer's Chariox kernel cannot forward to other kernels; update it.")
-  const client = kernelUnixClient(socket)
+  const client = kernelClientFor(socket)
   try {
     const response = await sendWithin(client.send<{ RelayStatus?: { status?: { capabilities?: unknown } } }>({ RelayStatus: null }), timeoutSeconds)
     const capabilities = response.RelayStatus?.status?.capabilities
@@ -70,21 +70,32 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
   } finally { await client.close() }
 }
 
+// An agent's own shell: the kernel gave its run a credential for the kernel's own endpoint
+// (CHARIOX_AGENT_CLI_TOKEN + CHARIOX_KERNEL_URL). It comes first — for this kernel and for
+// `--kernel <remote>` (row 994) — so the agent needs no access grant and has the same reach as
+// MCP `chariox_kernel_request`; the kernel's own reach and gateway gates answer for what an agent
+// may not do. An explicit `--socket` still selects that grant socket.
+function kernelClientFor(
+  socket: string | undefined,
+  route: { kernel?: string | undefined; commandId?: string | undefined; onSubscriptionEnded?: (error: unknown) => void } = {},
+): LocalIpcClient {
+  if (socket === undefined && agentCredentialInEnvironment()) {
+    return new LocalIpcClient(defaultKernelEndpoint(), {
+      ...localAgentClientOptions(route.commandId),
+      kernel: route.kernel,
+      onSubscriptionEnded: route.onSubscriptionEnded,
+    })
+  }
+  return kernelUnixClient(socket, route)
+}
+
 // Every request of `use` shares one connection and its own timeout; a transfer is many requests.
 export async function withKernel<T>(
   options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined; timeoutSeconds: number },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
-  // An agent's own shell: the kernel gave its run a credential for the kernel's own endpoint
-  // (CHARIOX_AGENT_CLI_TOKEN + CHARIOX_KERNEL_URL). It comes first, so the agent needs no access
-  // grant; the kernel's own gates then answer for what an agent may not do. An explicit --socket or
-  // --kernel is a different target and keeps the grant socket.
-  if (options.socket === undefined && options.kernel === undefined && agentCredentialInEnvironment()) {
-    const client = new LocalIpcClient(defaultKernelEndpoint(), localAgentClientOptions(options.commandId))
-    try { return await use(body => sendWithin(client.send<unknown>(body), options.timeoutSeconds)) } finally { await client.close() }
-  }
   if (options.kernel !== undefined) await requireKernelGateway(options.socket, options.timeoutSeconds)
-  const client = kernelUnixClient(options.socket, { kernel: options.kernel, commandId: options.commandId })
+  const client = kernelClientFor(options.socket, { kernel: options.kernel, commandId: options.commandId })
   try {
     return await use(body => sendWithin(client.send<unknown>(body), options.timeoutSeconds).catch(async error => {
       // Normalize transport loss before a streaming command attaches its resume
@@ -157,7 +168,7 @@ export async function watchKernel(
   let lastEventId = options.from
   let lose!: (failure: unknown) => void
   const lost = new Promise<never>((_, reject) => { lose = reject })
-  const client = kernelUnixClient(options.socket, { kernel: options.kernel, onSubscriptionEnded: lose })
+  const client = kernelClientFor(options.socket, { kernel: options.kernel, onSubscriptionEnded: lose })
   client.onKernelEvent((event, frame) => {
     if (frame) {
       lastEventId = frame.event_id

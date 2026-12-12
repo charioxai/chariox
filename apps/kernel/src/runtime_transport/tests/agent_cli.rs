@@ -1904,3 +1904,363 @@ fn the_path_leads_with_the_chariox_folder_when_launch_preparation_already_named_
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Row 994: an owner's agent authenticated by `CHARIOX_AGENT_CLI_TOKEN` reaches
+/// other owner kernels through `--kernel <remote>` (requests and subscriptions)
+/// and runs kernel-scoped `exec` locally under its live `reach:<run_id>`
+/// identity — matching MCP `chariox_kernel_request`. Human-only/excluded
+/// requests and revoked reach runs are refused with the same policy.
+#[tokio::test]
+async fn row994_agent_cli_routes_remote_kernel_requests_and_subscriptions_with_reach_parity() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let (mut socket, _) = connect_async(kernel.upgrade(room))
+        .await
+        .expect("agent CLI token is admitted");
+
+    // 1. Remote exec request (`--kernel remote-b3`) passes authority and enters the gateway
+    //    (never refused with KERNEL_ROUTING_ACCESS_REQUIRED or kernel_access_not_covered).
+    let remote_exec = request(
+        &mut socket,
+        serde_json::json!({
+            "type": "request",
+            "kernel": "remote-b3",
+            "request": {
+                "RunCommand": {
+                    "target": {"kind": "kernel"},
+                    "operation": {
+                        "operation": "exec_open",
+                        "command": ["/bin/echo", "row994-ok"]
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        remote_exec["kernel"], "remote-b3",
+        "request must enter serve_gateway and echo target kernel: {remote_exec}"
+    );
+    let remote_code = remote_exec["error"]["code"].as_str().unwrap_or("");
+    let remote_message = remote_exec["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        !remote_code.starts_with("kernel_access_")
+            && !remote_message.contains("chariox access request"),
+        "owner's agent CLI must not be blocked at local gateway admission: {remote_exec}"
+    );
+
+    // 2. Remote subscription (`watch --kernel remote-b3`) also enters the gateway.
+    let remote_sub = request(
+        &mut socket,
+        serde_json::json!({
+            "type": "subscribe",
+            "kernel": "remote-b3",
+            "session_id": room.session_id,
+            "attachment_id": room.attachment_id
+        }),
+    )
+    .await;
+    assert_eq!(
+        remote_sub["kernel"], "remote-b3",
+        "subscription must enter serve_gateway_subscription and echo target kernel: {remote_sub}"
+    );
+    let sub_code = remote_sub["error"]["code"].as_str().unwrap_or("");
+    let sub_message = remote_sub["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        !sub_code.starts_with("kernel_access_") && !sub_message.contains("chariox access request"),
+        "owner's agent CLI subscription must not be blocked at local gateway admission: {remote_sub}"
+    );
+
+    // 3. Local kernel-scoped `exec` (both without --kernel and naming this kernel's daemon id)
+    //    succeeds for a live owner's agent run, matching MCP chariox_kernel_request.
+    let local_id = kernel.router.local_daemon_id();
+    for target_kernel in [None, Some(local_id.as_str())] {
+        let mut open_frame = serde_json::json!({
+            "type": "request",
+            "request": {
+                "RunCommand": {
+                    "target": {"kind": "kernel"},
+                    "operation": {
+                        "operation": "exec_open",
+                        "command": ["/bin/echo", "row994-local-ok"]
+                    }
+                }
+            }
+        });
+        if let Some(id) = target_kernel {
+            open_frame["kernel"] = id.into();
+        }
+        let opened = request(&mut socket, open_frame).await;
+        assert!(
+            opened["error"].is_null(),
+            "local kernel exec for {target_kernel:?} was refused: {opened}"
+        );
+        let exec_id = opened["response"]["RunCommand"]["result"]["exec_id"]
+            .as_str()
+            .expect("exec_id")
+            .to_string();
+        let mut cursor = 0u64;
+        let mut stdout = Vec::new();
+        loop {
+            let read = request(
+                &mut socket,
+                serde_json::json!({
+                    "type": "request",
+                    "request": {
+                        "RunCommand": {
+                            "target": {"kind": "kernel"},
+                            "operation": {
+                                "operation": "exec_read",
+                                "exec_id": exec_id,
+                                "after_cursor": cursor,
+                                "wait_ms": 2000
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(read["error"].is_null(), "exec_read failed: {read}");
+            let output = &read["response"]["RunCommand"]["result"]["output"];
+            for chunk in output["chunks"].as_array().unwrap() {
+                if chunk["stream"] == "stdout" {
+                    stdout.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(chunk["data_base64"].as_str().unwrap())
+                            .unwrap(),
+                    );
+                }
+            }
+            cursor = output["next_cursor"].as_u64().unwrap();
+            if !output["outcome"].is_null() {
+                assert_eq!(output["outcome"]["kind"], "exited");
+                assert_eq!(output["outcome"]["code"], 0);
+                break;
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&stdout), "row994-local-ok\n");
+    }
+
+    // 4. Human-only and excluded requests stay refused on remote kernels (parity with reach).
+    for forbidden in [
+        serde_json::json!({"OwnerVault": {"action": "reveal", "id": "entry-1"}}),
+        serde_json::json!({"SetUserConfigValue": {"path": "agents.offload_without_asking", "value": "true"}}),
+        serde_json::json!({"RequestKernelAccess": {"holder_pid": 0}}),
+    ] {
+        let refused = request(
+            &mut socket,
+            serde_json::json!({
+                "type": "request",
+                "kernel": "remote-b3",
+                "request": forbidden
+            }),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["code"], "kernel_access_human_only",
+            "human-only remote request must be refused: {refused}"
+        );
+    }
+
+    // 5. Revoking reach ends remote gateway access and local kernel exec immediately.
+    kernel
+        .router
+        .runtime_state()
+        .revoke_kernel_access(None, Some(&format!("reach:{}", room.run_id)), "test_revoke")
+        .unwrap();
+    let after_revoke_req = request(
+        &mut socket,
+        serde_json::json!({
+            "type": "request",
+            "kernel": "remote-b3",
+            "request": {"GetDaemonHealth": null}
+        }),
+    )
+    .await;
+    assert_eq!(
+        after_revoke_req["error"]["code"], "kernel_access_ended",
+        "revoked reach run must be refused remote requests: {after_revoke_req}"
+    );
+    let after_revoke_sub = request(
+        &mut socket,
+        serde_json::json!({
+            "type": "subscribe",
+            "kernel": "remote-b3",
+            "session_id": room.session_id,
+            "attachment_id": room.attachment_id
+        }),
+    )
+    .await;
+    assert_eq!(
+        after_revoke_sub["error"]["code"], "kernel_access_ended",
+        "revoked reach run must be refused remote subscriptions: {after_revoke_sub}"
+    );
+    let after_revoke_local_exec = request(
+        &mut socket,
+        serde_json::json!({
+            "type": "request",
+            "request": {
+                "RunCommand": {
+                    "target": {"kind": "kernel"},
+                    "operation": {
+                        "operation": "exec_open",
+                        "command": ["/bin/echo", "nope"]
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        after_revoke_local_exec["error"]["code"], "exec_access_denied",
+        "revoked reach run must be refused local kernel exec: {after_revoke_local_exec}"
+    );
+
+    socket.close(None).await.unwrap();
+    kernel.stop().await;
+}
+
+/// Row 994 security boundaries: a placed job (`chx_job_...`) and a non-owner's
+/// agent run must never route to remote kernels or run kernel-scoped exec.
+#[tokio::test]
+async fn row994_placed_job_and_non_owner_agent_cli_cannot_route_to_remote_kernels() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+
+    // 1. Placed job (no agent run of this kernel behind it) stays confined to its own Room:
+    //    never admitted to gateway requests/subscriptions or local kernel-scoped exec.
+    let job_live = crate::runtime_transport::agent_cli::Live::Job {
+        job: crate::room_exec::LaunchIntent {
+            exec_id: "exec-placed-994".into(),
+            session_id: room.session_id.clone(),
+            owner_user_id: room.owner_user_id.clone(),
+            acting_agent: None,
+            agent_run_id: None,
+            cwd: room.workspace.clone(),
+            command: vec!["/bin/true".into()],
+            timeout_ms: Some(5_000),
+        },
+        agent: room.agent_id.clone(),
+    };
+    let job_req_err = job_live
+        .gateway_caller(
+            &kernel.router,
+            Some(&crate::local::LocalDaemonRequest::GetDaemonHealth(
+                crate::local::GetDaemonHealthRequest,
+            )),
+        )
+        .await
+        .expect_err("placed job must not forward to remote kernels");
+    assert_eq!(job_req_err.code, "kernel_access_denied");
+    let job_sub_err = job_live
+        .gateway_caller(&kernel.router, None)
+        .await
+        .expect_err("placed job must not subscribe to remote kernels");
+    assert_eq!(job_sub_err.code, "kernel_access_denied");
+    let job_local_exec = kernel
+        .router
+        .runtime_state()
+        .run_command_for_client(
+            &job_live.caller(),
+            crate::local::RunCommandRequest {
+                target: crate::local::CommandTarget::Kernel,
+                operation: crate::local::RunCommandOperation::ExecOpen {
+                    command: vec!["/bin/echo".into(), "nope".into()],
+                    directory: None,
+                    timeout_ms: Some(5_000),
+                    deadline_unix_ms: None,
+                    stdin_file: None,
+                },
+                acting_agent: None,
+            },
+        )
+        .await
+        .expect_err("placed job must not run kernel-scoped exec");
+    assert!(
+        matches!(job_local_exec, DaemonError::MachineRequest { ref code, .. } if code == "exec_access_denied"),
+        "expected exec_access_denied for placed job, got: {job_local_exec:?}"
+    );
+
+    // 2. Non-owner agent (another user's Room on this kernel) gets no gateway reach.
+    let (stranger_session, stranger_credential) = {
+        let mut app = kernel.app.lock().await;
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                kernel
+                    ._worktree
+                    .session_request()
+                    .with_owner_user_id("stranger-user"),
+            )
+            .unwrap();
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "terminal-echo-stranger",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .unwrap();
+        let cred = run
+            .process_environment()
+            .get("CHARIOX_AGENT_CLI_TOKEN")
+            .expect("stranger agent gets CLI token")
+            .clone();
+        (session.id().to_string(), cred)
+    };
+    let (mut stranger_socket, _) = connect_async(kernel.upgrade_with(&stranger_credential))
+        .await
+        .expect("stranger agent CLI token admitted");
+    let stranger_remote = request(
+        &mut stranger_socket,
+        serde_json::json!({
+            "type": "request",
+            "kernel": "remote-b3",
+            "request": {"GetDaemonHealth": null}
+        }),
+    )
+    .await;
+    assert_eq!(
+        stranger_remote["error"]["code"], "kernel_access_denied",
+        "non-owner agent must not forward to remote kernels: {stranger_remote}"
+    );
+    let stranger_sub = request(
+        &mut stranger_socket,
+        serde_json::json!({
+            "type": "subscribe",
+            "kernel": "remote-b3",
+            "session_id": stranger_session,
+            "attachment_id": "att-stranger"
+        }),
+    )
+    .await;
+    assert_eq!(
+        stranger_sub["error"]["code"], "kernel_access_denied",
+        "non-owner agent must not subscribe to remote kernels: {stranger_sub}"
+    );
+    let stranger_local_exec = request(
+        &mut stranger_socket,
+        serde_json::json!({
+            "type": "request",
+            "request": {
+                "RunCommand": {
+                    "target": {"kind": "kernel"},
+                    "operation": {
+                        "operation": "exec_open",
+                        "command": ["/bin/echo", "nope"]
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        stranger_local_exec["error"]["code"], "exec_access_denied",
+        "non-owner agent must not run kernel-scoped exec: {stranger_local_exec}"
+    );
+    stranger_socket.close(None).await.unwrap();
+    kernel.stop().await;
+}
