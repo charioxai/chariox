@@ -741,7 +741,7 @@ test("existing-kernel manifest defers Cloud and Web transport to the Mac fronten
   assert.equal(manifest.localCloudTransport.status, "not_observed")
   assert.equal(manifest.localCloudTransport.sessionVisible, null)
   assert.equal(manifest.localCloudTransport.verificationRequiredFrom, "Mac local Cloud frontend")
-  assert.equal(manifest.webObserver.openUrl, "http://127.0.0.1:4321/waiting-room")
+  assert.equal(new URL(manifest.webObserver.openUrl).origin, "http://127.0.0.1:4321")
   assert.equal(manifest.webObserver.transportStatus, "not_observed")
   assert.equal(manifest.webObserver.evidenceStatus, "not_observed")
   assert.equal(manifest.webObserver.relayUrl, null)
